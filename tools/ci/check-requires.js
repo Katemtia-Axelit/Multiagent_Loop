@@ -66,13 +66,107 @@ const broken = [];
 const violations = [];
 let checked = 0;
 
-/** Strip comments so that a documented example import is not treated as code. */
+/**
+ * Strip comments and string literals so that neither is treated as code.
+ *
+ * A `require()` inside a string literal is DATA, not an import. A test that
+ * compares a "legacy style" snippet against a "current style" snippet keeps
+ * both inside string literals, and scanning those as imports produced a false
+ * broken-import report.
+ *
+ * The scanner is character based rather than a regex. A regex that pairs
+ * quotes cannot tell that the `'` in `require('x')` sits inside a
+ * double-quoted literal, so it swallowed real imports and left genuine
+ * literals unmatched. It also has no notion of a regex literal, and a regex
+ * containing an unbalanced quote puts the scanner into string mode for the
+ * rest of the file.
+ *
+ * @param {string} text
+ * @returns {string} the text with comments removed and literal requires
+ *   neutralised
+ */
 function stripComments(text) {
-  return text
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .split(/\r?\n/)
-    .map((l) => l.replace(/\/\/.*$/, ''))
-    .join('\n');
+  let out = '';
+  let i = 0;
+  const n = text.length;
+
+  // The last significant character emitted, used to tell a regex literal
+  // from a division operator.
+  const lastMeaningful = () => {
+    for (let k = out.length - 1; k >= 0; k--) {
+      const c = out[k];
+      if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\r') return c;
+    }
+    return '';
+  };
+
+  while (i < n) {
+    const ch = text[i];
+
+    // A line comment runs to the end of the line.
+    if (ch === '/' && text[i + 1] === '/') {
+      while (i < n && text[i] !== '\n') i++;
+      continue;
+    }
+
+    // A block comment runs to its closing marker.
+    if (ch === '/' && text[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+
+    // A regex literal. A `/` after an identifier, a number or a closing
+    // bracket is a division; anywhere else it opens a literal.
+    if (ch === '/') {
+      const previous = lastMeaningful();
+      const isDivision = /[A-Za-z0-9_)\]]/.test(previous);
+      if (!isDivision) {
+        i++;
+        let inCharacterClass = false;
+        while (i < n) {
+          if (text[i] === '\\') { i += 2; continue; }
+          if (text[i] === '[') inCharacterClass = true;
+          else if (text[i] === ']') inCharacterClass = false;
+          else if (text[i] === '/' && !inCharacterClass) { i++; break; }
+          else if (text[i] === '\n') break;
+          i++;
+        }
+        while (i < n && /[a-z]/.test(text[i])) i++; // flags
+        out += ' ';
+        continue;
+      }
+    }
+
+    // A string literal: keep its text, but neutralise any require() inside,
+    // because inside a literal it is data rather than an import.
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      let literal = quote;
+      i++;
+      while (i < n) {
+        if (text[i] === '\\') {
+          literal += text[i] + (text[i + 1] || '');
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) {
+          literal += quote;
+          i++;
+          break;
+        }
+        literal += text[i];
+        i++;
+      }
+      out += literal.replace(/require\(\s*(['"`])[^'"`]*\1\s*\)/g, "require('')");
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 /**
