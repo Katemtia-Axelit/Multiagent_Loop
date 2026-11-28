@@ -151,6 +151,70 @@ function result(state, dimension, evidence, since) {
 }
 
 /**
+ * The order in which states escalate.
+ *
+ * A business-dimension problem (an inconsistent state) is more
+ * actionable than a missing heartbeat, and a missing process is more
+ * actionable than both.
+ */
+const SEVERITY_ORDER = [
+  'HEALTHY', 'UNKNOWN', 'BACKLOG_ACCUMULATING', 'TARGET_BUSY',
+  'HEARTBEAT_EXPIRED', 'TRANSPORT_UNREACHABLE', 'STATE_INCONSISTENT', 'PROCESS_EXITED'
+];
+
+/**
+ * Aggregate a set of classified components into an overall verdict.
+ *
+ * This is a pure function so that both the collect layer (which reads
+ * the observations) and the viz layer (which reads the recorded
+ * verdicts) can aggregate WITHOUT requiring each other.
+ *
+ * @param {Array<{component:string,state:string,dimension:string}>} entries
+ * @returns {{overall:string, overall_dimension:string, by_dimension:object,
+ *            repair_candidates:string[]}}
+ */
+function aggregate(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  const byDimension = {};
+  let overall = 'UNKNOWN';
+  let overallDimension = 'none';
+  let worstIndex = -1;
+  for (const entry of list) {
+    const state = entry && entry.state ? entry.state : 'UNKNOWN';
+    const dimension = entry && entry.dimension ? entry.dimension : 'none';
+    byDimension[dimension] = (byDimension[dimension] || 0) + 1;
+    const index = SEVERITY_ORDER.indexOf(state);
+    if (index > worstIndex) {
+      worstIndex = index;
+      overall = state;
+      overallDimension = dimension;
+    }
+  }
+  return {
+    overall,
+    overall_dimension: overallDimension,
+    by_dimension: byDimension,
+    repair_candidates: list
+      .filter((e) => e && mayRequestRepair(e.state))
+      .map((e) => e.component)
+      .filter((c) => typeof c === 'string')
+  };
+}
+
+/**
+ * The dimension a state belongs to.
+ * @param {string} state
+ * @returns {string}
+ */
+function dimensionOf(state) {
+  if (state === 'PROCESS_EXITED') return 'process';
+  if (state === 'TRANSPORT_UNREACHABLE' || state === 'HEARTBEAT_EXPIRED') return 'transport';
+  if (state === 'TARGET_BUSY') return 'target';
+  if (state === 'BACKLOG_ACCUMULATING' || state === 'STATE_INCONSISTENT') return 'business';
+  return 'none';
+}
+
+/**
  * May this state ever be repaired without a human decision?
  * Only PROCESS_EXITED and STATE_INCONSISTENT may request a repair, and
  * even then the repair itself needs an explicit authorization.
@@ -247,6 +311,9 @@ module.exports = {
   NEVER_RESTART,
   HEARTBEAT_TIMEOUT_MS,
   EVENT_TYPES,
+  SEVERITY_ORDER,
+  aggregate,
+  dimensionOf,
   allowedActions,
   classifyObservation,
   mayRequestRepair,

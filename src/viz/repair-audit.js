@@ -1,0 +1,118 @@
+'use strict';
+/**
+ * repair-audit.js
+ * ---------------------------------------------------------------------------
+ * Viz layer: the repair audit trail (V2).
+ *
+ * Every repair attempt leaves a trace. There are three kinds of trace:
+ *
+ *   REPAIR_EXECUTED              - a repair ran, under an authorization.
+ *   REPAIR_VERIFIED              - the repair was verified to have worked.
+ *   REPAIR_WITHOUT_AUTHORIZATION - a repair was requested without one.
+ *
+ * The third is the important one. A refused repair that leaves no trace
+ * is indistinguishable from a repair that was never requested, and the
+ * next observer will ask the same question again.
+ *
+ * The audit trail is written to `DATA_ROOT/events/`, alongside every
+ * other event. It uses the same envelope shape, so a repair is
+ * indistinguishable in the log from any other thing that happened.
+ *
+ * This module is `viz`. See PLAN_MULTIAGENT_LOOP.md §3.4 (V2).
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const healthSemantics = require('../core/health-semantics.js');
+
+/**
+ * Write an event to the canonical event stream.
+ *
+ * @param {string} dataRoot
+ * @param {object} event
+ */
+function writeEvent(dataRoot, event) {
+  const dir = path.join(dataRoot, 'events');
+  fs.mkdirSync(dir, { recursive: true });
+  const id = crypto.randomBytes(8).toString('hex');
+  const file = path.join(dir, 'repair-' + id + '.json');
+  const temp = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(temp, JSON.stringify(event, null, 2) + '\n', { flag: 'wx' });
+  fs.renameSync(temp, file);
+  return file;
+}
+
+/**
+ * Record a refused repair request.
+ *
+ * @param {object} params {dataRoot, component, state, action, reason}
+ * @returns {object} the recorded event
+ */
+function recordUnauthorized(params) {
+  const p = params || {};
+  const event = {
+    event_type: healthSemantics.EVENT_TYPES.REPAIR_WITHOUT_AUTHORIZATION,
+    component: p.component || null,
+    state: p.state || 'UNKNOWN',
+    action: p.action || null,
+    reason: p.reason || 'REPAIR_WITHOUT_AUTHORIZATION',
+    created_at: new Date().toISOString(),
+    schema_version: 1
+  };
+  writeEvent(p.dataRoot, event);
+  return event;
+}
+
+/**
+ * Record a repair that ran.
+ *
+ * @param {object} params {dataRoot, component, state, action, authorization, result}
+ * @returns {object} the recorded event
+ */
+function recordExecuted(params) {
+  const p = params || {};
+  const event = {
+    event_type: healthSemantics.EVENT_TYPES.REPAIR_EXECUTED,
+    component: p.component || null,
+    state: p.state || 'UNKNOWN',
+    action: p.action || null,
+    authorization_id: p.authorization && p.authorization.authorization_id ? p.authorization.authorization_id : null,
+    result: p.result || 'UNKNOWN',
+    created_at: new Date().toISOString(),
+    schema_version: 1
+  };
+  writeEvent(p.dataRoot, event);
+  return event;
+}
+
+/**
+ * Record that a repair was verified to have worked.
+ *
+ * @param {object} params {dataRoot, component, state, action, authorization, verified}
+ * @returns {object} the recorded event
+ */
+function recordVerified(params) {
+  const p = params || {};
+  const event = {
+    event_type: healthSemantics.EVENT_TYPES.REPAIR_VERIFIED,
+    component: p.component || null,
+    state: p.state || 'UNKNOWN',
+    action: p.action || null,
+    authorization_id: p.authorization && p.authorization.authorization_id ? p.authorization.authorization_id : null,
+    verified: p.verified === true,
+    evidence: p.evidence || [],
+    created_at: new Date().toISOString(),
+    schema_version: 1
+  };
+  writeEvent(p.dataRoot, event);
+  return event;
+}
+
+module.exports = {
+  writeEvent,
+  recordUnauthorized,
+  recordExecuted,
+  recordVerified
+};
