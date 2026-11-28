@@ -68,8 +68,19 @@ core ──► transport ──► driver    control   决定「做什么」
 | `core/health-semantics.js` | 健康八态 + 允许动作 + 修复授权边界 |
 | `core/adapter-registry.js` | 适配器能力声明与探测聚合 |
 | `core/facts.js` | 共享事实记录模型 + 冲突与权威规则 |
+| `core/capsule-schema.js` | ContextCapsule 结构契约 + 12KB/3 项必读上限 |
 
 **契约变更规则**：`core` 契约变更必须**向后兼容**（`V4.valid ⟹ V3.valid` 是不变量，有测试锁住）。既有模块读取契约的方式是「从 `core` import」，不是「复制一份定义」。
+
+**职责轴三层的对外契约**（各层互不 require，跨层只走 `core` 或文件契约）：
+
+| 层 | 对外契约 | 模块 |
+|---|---|---|
+| control | `buildCapsule(intent) → Capsule` · `synthesizeContract(capsule, routing) → Envelope v4` · `requestApproval(scope) → Approval` | `control/capsule.js` · `control/contract-synthesis.js` · `control/approval-gate.js` · `control/prompt-builder.js` · `control/facts-commit.js` · `control/control-cli.js` |
+| routing | `route(envelope) → {carrier, model, tier, topology, budget}` | `routing/route.js` · `routing/topology*.js` · `routing/budget-ledger.js` |
+| execution | `dispatch(envelope) → Receipt` | `execution/adapters/*.js` · `execution/worktree.js` · `execution/scope-diff-check.js` |
+
+**事实单写者**：`facts/` 目录**只允许 `control/facts-commit.js` 写入**。Agent 只能提交结构化提议，由控制层校验后落盘。该规则由 `tests/unit/single-writer.test.js` 扫描源码断言，不靠注释维持。
 
 ### 0.5.2 路径登记规则（新增，取代散落的硬编码）
 
@@ -106,6 +117,7 @@ Multiagent_Loop/
 │  │  ├─ routing-decision.js ← L0-L5 分级（纯函数）
 │  │  ├─ health-semantics.js ← 健康语义八态（纯函数）
 │  │  ├─ adapter-registry.js ← 适配器能力声明与探测聚合
+│  │  ├─ capsule-schema.js   ← ContextCapsule 结构契约与上限
 │  │  └─ facts.js            ← 共享事实记录模型与冲突规则
 │  ├─ control/               ← 职责轴：控制层（capsule / contract / approval）
 │  ├─ routing/               ← 职责轴：路由层（route / topology / budget）
@@ -149,6 +161,9 @@ Multiagent_Loop/
 | 目录 | 放什么 | 绝不放什么 |
 |---|---|---|
 | `src/core/` | 路径解析、契约定义、纯函数工具 | 任何 I/O 副作用、任何具体设备逻辑 |
+| `src/control/` | 胶囊收口、契约合成、审批门、事实单写 | 路由判定、设备控制、批次结算 |
+| `src/routing/` | 分级、拓扑、席位绑定、预算账本 | 设备控制、事实写入 |
+| `src/execution/` | 适配器派发、worktree 隔离、只读 diff 校验 | 分级判定、事实写入 |
 | `src/transport/` | 事件投递与通道适配 | 业务状态机、批次概念 |
 | `src/driver/` | 设备/浏览器控制 | 批次与派发编排 |
 | `src/dispatch/` | 派发流程编排 | 收集与评审逻辑 |
