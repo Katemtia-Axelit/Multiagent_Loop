@@ -1,157 +1,180 @@
-# Runtime Cutover Runbook
+# 运行期切换手册（Runtime Cutover Runbook）
 
-The Multiagent_Loop runtime has four resident services. Before the cutover they ran
-from **legacy copies** in the runtime data root. After it they run from **this
-repository**.
-
-**The code moves. The state does not.** Both the legacy and the repository runtime
-read and write the same `DATA_ROOT`, so the cutover is a change of *where the code
-lives*, not a change of *where the state lives*.
+> Status: **CANONICAL** · Owner: Main Controller · 建立 2026-11-28
+> 对应计划：`docs/PLAN_MULTIAGENT_LOOP.md` §4.7（S8）
+> 关联契约：`src/core/runtime-services.js`（服务注册表，真源）
 
 ---
 
-## 1. The four services
+## 0. 一句话
 
-The canonical list lives in one place: `src/core/runtime-services.js`. The scripts
-read it; they do not restate it.
-
-| id | source in this repository | legacy entry point | port | pid file |
-|---|---|---|---|---|
-| `visible-tab-relay` | `src/relay/visible-tab-relay.js` | `visible-tab-relay.js` | 37951 | `visible-tab-relay.pid` |
-| `controller-activity-watchdog` | `src/watchers/controller-activity-watchdog.js` | `controller-activity-watchdog.js` | — | `controller-activity-watchdog.pid` |
-| `late-handoff-reconciler` | `src/watchers/late-handoff-reconciler.js` | `late-handoff-reconciler.js` | — | `late-handoff-watch.pid` |
-| `long-running-watch` | `src/watchers/long-running-watch.js` | `long-running-watch.js` | — | `long-running-watch.pid` |
-
-`controller-activity-watchdog` runs with the argument `serve`;
-`late-handoff-reconciler` runs with `--serve`.
+**代码搬家，状态不动。** 切换前后用**同一个** `DATA_ROOT`；变的只是四个
+常驻进程从"数据根里的散装副本"改成"本仓库 `CODE_ROOT/src/...`"。
 
 ---
 
-## 2. Roots
+## 1. 切换前必须成立的四件事
 
-| concept | meaning | resolution |
-|---|---|---|
-| **CODE_ROOT** | this repository | resolved from the script's own location (`$PSScriptRoot/..`), so the scripts keep working when the repository is moved |
-| **DATA_ROOT** | the runtime record tree | `CONTROLLER_LOOP_ROOT` if set, otherwise `$HOME/.cursor/controller-loop` |
-
-`CODE_ROOT` and `DATA_ROOT` are separate on purpose. Code is version-controlled;
-runtime records are not.
+| # | 条件 | 判定命令 | 不通过时 |
+|---|---|---|---|
+| 1 | 逻辑等价：仓库副本与旧副本的差异**全部有据可查** | `node src/core/cutover-cli.js precheck` → `equivalent: true` | **不切换**。`unexplained` 非空 = 有人改了行为却没登记 |
+| 2 | 记录快照已落盘 | `node src/core/cutover-cli.js snapshot --out <file>` | **不切换**。没有"切换前"的数，就无法证明"切换后"没有丢失 |
+| 3 | 机器门禁全绿 | `npm run verify && npm test` | **不切换** |
+| 4 | 回滚路径可用：旧副本都在 | `scripts/rollback-to-legacy-runtime.ps1 -DryRun` | **不切换**。回滚不可用就没有安全网 |
 
 ---
 
-## 3. Before you cut over
+## 2. 切换步骤
 
-### 3.1 Prove the code is equivalent
-
-The repository copy of each service must be **behaviourally equivalent** to the
-legacy copy. `src/core/runtime-equivalence.js` compares them line by line and
-reports any difference that is not covered by a reviewed rule.
+### 2.1 留快照
 
 ```powershell
+node src/core/cutover-cli.js snapshot --out "$env:TEMP\cutover-before.json"
+```
+
+快照记录 `DATA_ROOT` 下八个规范记录目录的文件数：
+
+```
+batch-ledgers / envelopes / state / events / dispatches / reviews / collections / tasks
+```
+
+### 2.2 切换
+
+```powershell
+scripts\start-multiagent-runtime.ps1
+```
+
+脚本会：
+
+1. 读服务注册表 `src/core/runtime-services.js`（**唯一真源**）；
+2. 对每个服务，先按 pid 文件 + **命令行身份校验**找到已运行进程；
+   - 若已从 `CODE_ROOT` 运行 → `ALREADY_RUNNING_FROM_REPO`，不动；
+   - 若从旧副本运行 → 先停，再从 `CODE_ROOT` 启；
+3. 写 pid 文件到 `DATA_ROOT/<service>.pid`（**pid 文件仍在数据根**，
+   状态与 pid 归属不随代码搬家）。
+
+### 2.3 核验
+
+```powershell
+node src/core/cutover-cli.js processes      # 4 个进程的命令行是否都指向 CODE_ROOT/src/...
+node src/core/cutover-cli.js verify --before "$env:TEMP\cutover-before.json"
+```
+
+- `processes` → `all_from_repo: true`（**断言：命令行指向 `CODE_ROOT/src/...`**）
+- `verify` → `ok: true`（**断言：规范记录数一个都没减少**）
+
+> `verify` 的判定是**单向**的：记录**增加**没问题（新运行时会写自己的），
+> **减少**就是回归。
+
+### 2.4 收尾
+
+```powershell
+npm run verify
+npm test
+```
+
+---
+
+## 3. 回滚（显式，不是自动）
+
+```powershell
+scripts\rollback-to-legacy-runtime.ps1
+```
+
+回滚脚本**先检查旧副本是否齐全**，再停仓库副本、启旧副本。
+如果旧副本缺失，它**什么都不停**并报 `LEGACY_COPY_MISSING` —— 因为
+"停了新的、旧的又起不来"是最坏的结果。
+
+回滚目标：**5 分钟内**把四个进程切回旧副本。
+
+回滚后同样要核验：
+
+```powershell
+node src/core/cutover-cli.js processes      # all_from_repo 应为 false
+```
+
+---
+
+## 4. 演练留痕
+
+首次切换**必须演练一次**并留痕。留痕文件写入
+`docs/operations/cutover-drills/<日期>.md`，至少包含：
+
+| 字段 | 内容 |
+|---|---|
+| 演练时间 | ISO 时间戳 |
+| 切换前 `precheck` 结果 | `equivalent` / `unexplained_total` |
+| 切换前记录数 | 八个目录的计数 |
+| 切换后记录数 | 同上 |
+| `processes` 输出 | 四个 pid 与命令行 |
+| 回滚耗时 | 从执行回滚到四个进程重新就绪的秒数 |
+| 异常 | 无 / 有（写清） |
+
+演练**不改变** `DATA_ROOT` 的口径 —— 它验证的是"能切回来"，不是"能切
+过去"。
+
+---
+
+## 5. 演练流程（可复制）
+
+```powershell
+# 1. 前置门禁
 node src/core/cutover-cli.js precheck
-node src/core/cutover-cli.js verify
-node src/core/cutover-cli.js snapshot
+node src/core/cutover-cli.js snapshot --out "$env:TEMP\cutover-before.json"
+
+# 2. 切过去
+scripts\start-multiagent-runtime.ps1
+node src/core/cutover-cli.js processes
+node src/core/cutover-cli.js verify --before "$env:TEMP\cutover-before.json"
+
+# 3. 切回来（计时开始）
+$sw = [Diagnostics.Stopwatch]::StartNew()
+scripts\rollback-to-legacy-runtime.ps1
+$sw.Stop()
+"rollback_seconds=$($sw.Elapsed.TotalSeconds)"
+
+# 4. 核验已回滚
 node src/core/cutover-cli.js processes
 ```
 
-`precheck` and `verify` are read-only. `snapshot` records the current state.
-`processes` reports what is running right now.
+---
 
-**A difference that is not explained is not a difference you may ignore.** The
-report distinguishes:
+## 6. 失败模式与处置
 
-- `REMOVED` / `ADDED` — a line exists on one side only
-- `CHANGED` — a line was modified
-
-A modified line is reported as **one** `CHANGED` difference, not as a removal plus
-an addition, so a reviewed rule can state the edit as *"this line became that
-line"*.
-
-### 3.2 Dry run the cutover
-
-```powershell
-.\scripts\start-multiagent-runtime.ps1 -DryRun
-```
-
-`-DryRun` reports what it would do and starts nothing.
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| `precheck` → `equivalent: false` | 仓库副本与旧副本有未登记的行为差异 | **不切换**。登记差异（`runtime-services.js` 的 `expected_differences` / `reviewed_rewrites`）或改回旧副本 |
+| `verify` → `shrinks` 非空 | 切换丢了记录 | **立即回滚**。回滚后比对 `snapshot` 找出丢失的目录 |
+| `start` → `STOP_FAILED` | 进程身份校验失败 | 不强杀。看 `logs/<service>.stderr.log`，手工确认后处理 |
+| `rollback` → `LEGACY_COPY_MISSING` | 数据根里的旧副本没了 | **什么都不停**。旧副本的权威位置是 `DATA_ROOT` 根（`src/core/runtime-services.js` 的 `legacy` 字段即相对数据根的路径）；从备份恢复这些文件后再回滚 |
+| `processes` → 某服务 `running: false` | 服务没起来 | 看该服务的 stderr；`start` 是幂等的，重跑即可 |
+| 端口 `37951` 被占 | 旧 relay 还在 | `start` 会先停旧副本再启新的；若仍占用，说明有第三方进程占端口 —— **不要强杀**，先查明 |
 
 ---
 
-## 4. Cut over
+## 7. 路径与身份规则（贯穿全流程）
 
-```powershell
-.\scripts\start-multiagent-runtime.ps1
-```
-
-Start a single service with `-Service <id>`.
-
-The script is **idempotent**. A service that is already running from this
-repository is reported as `ALREADY_RUNNING` and left alone.
-
----
-
-## 5. Roll back
-
-```powershell
-.\scripts\rollback-to-legacy-runtime.ps1 -DryRun   # report first
-.\scripts\rollback-to-legacy-runtime.ps1
-```
-
-The rollback is the safety net of the cutover, so it must work when this
-repository is broken. It therefore resolves the legacy entry points **from the data
-root** and never depends on a module inside `src/`.
-
-Rollback stops the repository copies and starts the legacy copies from
-`DATA_ROOT`, using the same `DATA_ROOT` for state.
+| 规则 | 说明 |
+|---|---|
+| 代码从 `CODE_ROOT` 来 | 四个服务的入口是 `src/<layer>/<service>.js`，由 `src/core/paths.js` 推导 |
+| 状态在 `DATA_ROOT` | 记录、pid 文件、日志全在数据根；切换不改变它们的位置 |
+| pid 归属靠**命令行**校验，不靠 pid 文件 | pid 会被复用。一个 pid 文件指向别人时，不杀它 |
+| 不硬编码绝对路径 | 脚本用 `Join-Path $HOME '.cursor\controller-loop'` 与 `Resolve-Path` 推导 |
+| 不使用 `??` 运算符 | 部分脚本经 `powershell.exe`（5.1）调用，`??` 会直接解析失败 |
 
 ---
 
-## 6. Stop
+## 8. 与其它边界
 
-```powershell
-.\scripts\stop-multiagent-runtime.ps1
-```
-
-This stops the four resident services whether they are running from the repository
-copy or from the legacy copy. Each service is stopped **by PID with its identity
-verified first**: a PID that has been reused by an unrelated process is never
-killed.
+- 旧运行时 `~/.cursor/controller-loop` **既是数据根，也是回滚时的旧代码副本**。
+  切换后它仍是数据根；回滚脚本从那里取旧副本。**在用户明确决定之前，
+  不删除它。**
+- 本仓库**不接管**上游治理台账（CGOV / CIG）的裁决权。
+- 圆桌、可视化 GUI（V3）、跨平台适配器属于**待设计**能力。
 
 ---
 
-## 7. Verifying after a cutover
-
-```powershell
-node src/core/cutover-cli.js processes
-```
-
-Every service should be reported as running from this repository, and the relay
-should be listening on port 37951.
-
-Check the data root for fresh records rather than trusting the process list alone:
-a service that is running but writing nowhere is a failure the process list cannot
-show.
-
----
-
-## 8. Notes and constraints
-
-- The scripts are invoked through `powershell.exe` (Windows PowerShell 5.1), so
-  they must not use the `??` null-coalescing operator. The 5.1 parser rejects it.
-  The compatibility test parses each script with the 5.1 parser; it does not
-  search for the operator as text, because a comment that explains why the
-  operator is avoided also contains the characters.
-- No script hardcodes a drive path. The data root and the code root are resolved
-  at run time, so the repository stays portable.
-- The four services are described once, in `src/core/runtime-services.js`. The
-  PowerShell scripts read that registry, so the two cannot drift apart.
-
----
-
-## 9. Related documents
-
-- `docs/operations/CI_FIRST_RUN_FINDINGS_20261128.md` — defects found by the first
-  real CI run
-- `docs/operations/CI_SECOND_RUN_FINDINGS_20261128.md` — the contract digest
-  defect and the environment-dependent test failures
-- `AGENTS.md` — the layering rules and the dual-root rule
+**相关文档**：`docs/PLAN_MULTIAGENT_LOOP.md`（计划）·
+`src/core/runtime-services.js`（服务注册表）·
+`src/core/runtime-equivalence.js`（等价判定）·
+`src/core/runtime-records.js`（记录计数）· `AGENTS.md`（工程契约）
