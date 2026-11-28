@@ -1,0 +1,25 @@
+{
+  "name": "multiagent-loop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Control / Routing / Execution layer for multi-agent dispatch. Migrated from controller-loop.",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "src/core/paths.js",
+  "exports": {
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "check": "node tools/ci/check-syntax.js",
+    "check:paths": "node tools/ci/check-paths.js",
+    "check:requires": "node tools/ci/check-requires.js",
+    "verify": "npm run check && npm run check:requires && npm run check:paths",
+    "test": "node --test tests/unit/",
+    "test:integration": "node --test tests/integration/",
+    "migrate:dry": "node tools/migration/migrate-from-controller-loop.cjs --dry-run",
+    "migrate": "node tools/migration/migrate-from-controller-loop.cjs"
+  }
+}

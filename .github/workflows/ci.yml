@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+# Cancel superseded runs on the same ref.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Syntax / Dependencies / Paths / Tests
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Syntax check (JS + PowerShell)
+        shell: pwsh
+        run: node tools/ci/check-syntax.js
+
+      - name: Dependency integrity (relative require resolution)
+        shell: pwsh
+        run: node tools/ci/check-requires.js
+
+      - name: Path compliance (no hardcoded absolute paths)
+        shell: pwsh
+        run: node tools/ci/check-paths.js
+
+      - name: Unit tests
+        shell: pwsh
+        run: node --test "tests/unit/*.test.js"
+
+  integration:
+    name: Integration tests
+    runs-on: windows-latest
+    # Integration tests may need a live browser / local services.
+    # They are allowed to fail while the environment is being built out,
+    # but failures are always reported.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Integration tests
+        shell: pwsh
+        run: node --test "tests/integration/*.test.js"

@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "batch_id": "CONTROLLER_LOOP_CONFLICT_SMOKE_BATCH_20261007",
+  "workspace": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+  "workers": [
+    {
+      "worker_id": "W1",
+      "role": "writer-a",
+      "envelope": "W1.json",
+      "depends_on": [],
+      "write_scope": [
+        "server/**"
+      ]
+    },
+    {
+      "worker_id": "W2",
+      "role": "writer-b",
+      "envelope": "W2.json",
+      "depends_on": [],
+      "write_scope": [
+        "server/backend_api.py"
+      ]
+    }
+  ]
+}

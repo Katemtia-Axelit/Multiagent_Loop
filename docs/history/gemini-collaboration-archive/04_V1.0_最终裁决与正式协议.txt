@@ -1,0 +1,436 @@
+**正式裁决：有条件批准定稿为 V1.0 并进入试点准备。** 当前架构思想与工程闭环已完全成熟，不再存在架构层面的致命逻辑矛盾，无需再进行理念探讨。唯一阻止立即开跑试点的前置条件，是完成**交付物 7（Controller Loop 兼容性源码审计）**——在核实底层调度器是否支持单 Task 挂起/恢复前，严禁靠猜测直接上线；若源码不支持，则按本文给出的 **Class C 极简外部适配层**落地，不改造 Dispatcher 核心源码。
+
+---
+
+## 第一部分：最终裁决清单（A / B / C / D 分类）
+
+### A. 直接冻结进入 V1.0（不再讨论）
+
+* 三级智能体职责体系（Main / Subcontroller / Cursor）+ 确定性控制面基础设施定位。
+* 外部里程碑单授权（1 Milestone = 1 `Task Identity`）与内部切片自治分离；内部切片不建外部 Task/Worker/HandOff。
+* 单 Task 内的 `Recon → Contract Freeze → Autonomous Execution` 两阶段握手。
+* 合同透明 + 实现黑盒化；契约四件套（MMC 架构摘要 + 真实接口代码 + 冻结契约测试 + 必要 ADR）及零重复原则。
+* 聚合级单一写者原则、合理 `A→B→C` 业务分层判据、`Common` 无反向业务依赖红线、显式跨模块事务声明。
+* 三层解耦机制：活动监控（Liveness）、进展记录（Progress）、熔断器（Circuit Breaker）。
+* 独立隔离验证（可信测试源与候选实现物理分离）+ 三层风险导向审查（强制 / 信号触发 / 最低代表性抽检）。
+
+### B. 本轮修订后冻结进入 V1.0（已纳入下文正式规范）
+
+* **修订 1（任务状态模型）**：确立 `Task.status`（6 态）× `Task.phase`（3 阶段）× `Attempt.status`（4 态）的正交模型，明确中断与决策挂起不新建外部 Task。
+* **修订 2（合同演进防掩盖机制）**：引入追加式 `Contract Revision (R0..Rn)` 外部账本 + 独立修订提交 + **修订前受保护路径白名单净空审计**，杜绝合法修订掩盖历史非法修改。
+* **修订 3（无损恢复与外置状态）**：`MILESTONE_STATE` 移出 Git 工作区由控制面持有；彻底废除无前置检查的自动 `git reset --hard`，改为“先落盘 `Recovery Snapshot` 再由新 Attempt 研判处置”；强制专用 Worktree + 单写者锁。
+* **修订 4（测试与实现分离执行）**：验收不再在 Cursor 活工作区直接跑，而是由控制面在临时隔离 Worktree 中将 `CANDIDATE_HEAD` 与 `FREEZE_SHA_latest` 的受保护文件叠加，并运行工作区外的只读门禁脚本。
+* **修订 5（试点判定重构）**：将“协调开销下降 60%”降格为观测目标而非单一成功红线，采用效率、质量、覆盖率、恢复力四维复合判定，并区分四类试点结果。
+
+### C. 需通过真实试点验证、V1.0 中作为可调参数不写死的内容
+
+* Liveness Watchdog 的静默超时阈值 `T_silent` 与长调试软预警阈值 `T_debug_warn`。
+* 空转熔断的连续同错收敛轮次阈值 `N_stall`（建议试点初值：3 轮）。
+* Diff 风险画像的量化触发阈值（如单模块文件膨胀系数、Mock 占比阈值、圈复杂度红线）。
+* 工具调用效率预警参考线与单位工程复杂度归一化系数。
+* 试点结束后“最低代表性抽检”是否从常驻 1 模块调整为按需触发。
+
+### D. 必须经 Controller Loop 源码审计才能确定的内容
+
+* `Dispatcher`、`Task State`、`Task Identity`、`Receipt`、`Collection`、`HandOff`、`Watchdog`、`Hooks`、`Relay`、`Reconciler` 十项组件的实际支持度。当前**全部标记为 `UNVERIFIED**`（详见交付物 7 审计清单），严禁在读取真实源码前假定其为原生支持或纯配置支持。
+
+---
+
+## 第二部分：九项核心工程交付物（交付物 1–9）
+
+### 交付物 1：最终三级职责与决策权矩阵
+
+| 维度 | L1：Main Controller（项目级） | L2：Subcontroller（里程碑架构级，按复杂度启用） | L3：Cursor（模块内自主工程级） | 确定性控制面（基础设施，非智能体） |
+| --- | --- | --- | --- | --- |
+| **管理对象** | 产品哲学、系统能力、跨里程碑依赖与顺序 | 本里程碑模块边界、公开接口、聚合数据所有权、依赖方向、跨模块事务与不变量 | 模块内部结构、内部切片拆分、内部子 Agent、编码、测试与调试闭环 | Task/Attempt 状态、外置账本、Worktree 锁、快照、门禁校验与事实采集 |
+| **专属决策权** | 跨里程碑接口/架构变更、全局范围与技术路线、安全红线、里程碑立项与关单 | 模块划分终审、Contract Freeze（R0）与 Revision（R1..Rn）审批冻结、里程碑风险导向验收 | 模块内文件/类/函数组织、算法设计、内部切片与 Checkpoint、局部重构与单测 | 机械门禁一票否决、越权路径拦截、自动快照、进程锁与事实入库（零主观裁量） |
+| **信息边界** | 仅维护项目级能力与跨里程碑契约 | 仅维护活架构清单、MMC 摘要、契约测试与风险画像 | 按需读取真实源码、MMC 与 `MILESTONE_STATE` | 维护原始 Git/Diff/测试/Trace 证据与外置状态文件 |
+| **严禁越界** | 不介入里程碑内模块划分与编码细节 | 不脱离源码预写底层实现；不外部拆分内部切片；不轮询中间过程 | 不擅改受保护路径与门禁脚本；不跨里程碑改码；不自报替代控制面事实 | 不做业务设计评判，不擅自破坏未提交工作区数据 |
+
+> **职责无重叠/无真空规则**：单一封闭模块、无跨模块数据所有权博弈的低风险里程碑，可不实例化 Subcontroller，由 Main 直接兼任 L2 冻结与验收角色；涉及多模块交互、聚合写权变更或历史边界重构的里程碑，必须实例化唯一 Subcontroller。
+
+---
+
+### 交付物 2：Task Identity 与 Session Attempt 生命周期协议
+
+#### 2.1 三维正交状态模型（回答议题一 Q1–Q7）
+
+* **分离原则（Q1）**：必须分离。`Task Identity` 是**里程碑级逻辑合同**（全局唯一且跨会话不变）；`Session Attempt`（编号 `A1, A2...`）是**物理执行载体**（受上下文窗口与进程稳定性制约，可多次更换）。
+* **阶段属性（Q2）**：`Recon`、`Implementation`、`Acceptance` 作为 `Task.phase` 属性存在，不膨胀为独立状态；Recon 结束即转入 `Task.status = WAITING_FOR_DECISION`（且 `phase = RECON`）。
+* **正交枚举**：
+* `Task.status`：`ACTIVE` | `WAITING_FOR_DECISION` | `BLOCKED_ENV` | `VERIFYING` | `COMPLETED` | `ABORTED`
+* `Task.phase`：`RECON` | `IMPLEMENTATION` | `ACCEPTANCE`
+* `Attempt.status`：`STARTED` | `FINISHED`（正常让出控制权） | `INTERRUPTED`（崩溃/超时/强杀） | `EXHAUSTED`（上下文耗尽）
+
+
+* **审批恢复与关联（Q3–Q4）**：Subcontroller 批准冻结或修订后，控制面更新外置 `MILESTONE_STATE` 与合同账本，对**同一 `Task Identity**` 触发 `RESUME` 并启动新 `Attempt`（或复用存活会话）。新 Attempt 通过 `Task Identity` 索引外置 `MILESTONE_STATE`、有效 `FREEZE_SHA` 及最近 `Stable Checkpoint` / `Recovery Snapshot` 无损接续。
+* **Receipt / HandOff / Collection 归属（Q5–Q7）**：
+* **Receipt**：绑定到 `Session Attempt` 结束。每次 Attempt 正常挂起（含 Recon 交付、架构升级请求、开发完成）或异常终止，均产生一条轻量 `Attempt Receipt` 记录结果与控制事件，供控制面推进状态机。
+* **HandOff**：**严格仅限三次里程碑级边界交接**——① Main 授权立项交接给 Subcontroller；② Cursor 宣告里程碑开发完成进入 `VERIFYING` 的正式交付 HandOff；③ Subcontroller 验收通过向 Main 关单的最终 HandOff。中途 Recon 草案、合同修订请求、环境阻塞均属于 **Task 内部控制事件**，不产生外部 HandOff。
+* **Collection**：1 个里程碑对应 1 个主 Collection 目录（锚定 `Task Identity`），下挂追加式子索引：`attempts/`、`contract_revisions/`、`verification_runs/`、`final_review.json`。
+
+
+
+#### 2.2 完整状态转换表
+
+| 当前状态 (`Task.status` / `phase`) | 触发事件 | 执行者 | 下一状态 (`Task.status` / `phase`) | 是否新建 Session Attempt | 是否外部交接 (HandOff) | 是否保留原 Task Identity |
+| --- | --- | --- | --- | --- | --- | --- |
+| `(INIT)` | 里程碑立项授权 | Main → Subcontroller | `ACTIVE` / `RECON` | 是 (`A1`) | 是（立项授权） | 创建唯一 ID |
+| `ACTIVE` / `RECON` | 提交 Recon 契约草案包 | Cursor（`A1` → `FINISHED`） | `WAITING_FOR_DECISION` / `RECON` | 否 | 否（控制事件） | 是 |
+| `WAITING_FOR_DECISION` / `RECON` | 签发初始冻结 `R0` (`FREEZE_SHA_0`) | Subcontroller + 控制面 | `ACTIVE` / `IMPLEMENTATION` | 是（若原会话已结束） | 否（`RESUME`） | 是 |
+| `WAITING_FOR_DECISION` / `RECON` | 驳回草案要求单轮补测（限 1 次） | Subcontroller | `ACTIVE` / `RECON` | 是 | 否（控制事件） | 是 |
+| `ACTIVE` / `IMPLEMENTATION` | 完成内部切片提交 Stable Checkpoint | Cursor（同 Attempt 继续） | `ACTIVE` / `IMPLEMENTATION` | 否 | 否 | 是 |
+| `ACTIVE` / `IMPLEMENTATION` | 触发硬熔断（需修订契约/跨里程碑升级） | Cursor（当前 Attempt → `FINISHED`） | `WAITING_FOR_DECISION` / `IMPLEMENTATION` | 否 | 否（控制事件） | 是 |
+| `WAITING_FOR_DECISION` / `IMPLEMENTATION` | 审批修订 `Rk` 并固化 `FREEZE_SHA_k`（或维持原契约） | Subcontroller / Main + 控制面 | `ACTIVE` / `IMPLEMENTATION` | 是 | 否（`RESUME`） | 是 |
+| `ACTIVE` / 任意阶段 | 上下文耗尽 (`EXHAUSTED`) 或进程失联/崩溃 (`INTERRUPTED`) | Watchdog / 控制面（先落 `Recovery Snapshot`） | `ACTIVE` / 原阶段（自动续跑） | 是（`A(n+1)`） | 否（内部恢复） | 是 |
+| `ACTIVE` / 任意阶段 | Env Pre-check 失败 (`ENV_BLOCKED`) | 控制面 / Cursor | `BLOCKED_ENV` / 原阶段 | 否 | 否（环境告警） | 是 |
+| `BLOCKED_ENV` / 任意阶段 | 环境修复且探针复测通过 | 运维/用户/控制面 | `ACTIVE` / 原阶段 | 是 | 否（`RESUME`） | 是 |
+| `ACTIVE` / `IMPLEMENTATION` | 宣告全部切片与集成完成，提交交付 | Cursor（当前 Attempt → `FINISHED`） | `VERIFYING` / `ACCEPTANCE` | 否 | 是（交付验收） | 是 |
+| `VERIFYING` / `ACCEPTANCE` | 机械门禁失败或 Subcontroller 验收打回 | 控制面 / Subcontroller | `ACTIVE` / `IMPLEMENTATION` | 是（带失败报告） | 否（打回修复） | 是 |
+| `VERIFYING` / `ACCEPTANCE` | 机械门禁全绿 + 风险审查通过 + 活架构清单更新 | Subcontroller → Main | `COMPLETED` / `ACCEPTANCE` | 否 | 是（关单归档） | 是 |
+| 非终态任意状态 | 触发止损线或范围取消经批准终止 | Subcontroller / Main | `ABORTED` / 原阶段 | 否（先落快照） | 是（终止归档） | 是 |
+
+---
+
+### 交付物 3：Contract Freeze 与 Revision 协议
+
+#### 3.1 追加式合同账本（外置只读保护）
+
+合同修订历史由控制面保存在**工作区外**的追加式账本 `contract_ledger.json` 中，旧版本永不覆盖：
+
+* `R0`：`freeze_sha_0`、初始 `protected_paths[]`、签发人、时间戳。
+* `R(k)`（$k \ge 1$）：`parent_revision`（`R(k-1)`）、`proposal_id`、`approved_by`、`approved_paths[]`、`justification`、`assertion_change_reviewed`（布尔值，改动测试文件时必须为 `true`）、`freeze_sha_k`、更新后的 `protected_paths[]`。
+
+#### 3.2 三态严格区分（回答议题二 Q1–Q3）
+
+1. **Proposed（Cursor 提议）**：Cursor 停机提交 3 项精简申请包（阻塞事实、拟改接口/测试补丁、影响范围），此时**无权直接修改受保护路径作为有效基线**。
+2. **Approved（Subcontroller 批准）**：Subcontroller 明确批准拟变更的精确文件路径清单与语义（若触及冻结测试文件，必须人工审查测试 Diff 确认非断言弱化），生成带批准白名单的审批记录。
+3. **Frozen（控制面固化为独立 Git Commit）**：仅由获批修订落地为**单一隔离的 Git Commit**（如 `contract(R1): adjust pool probability signature`），该提交**只允许包含 `approved_paths[]` 内的文件改动**，禁止混杂业务实现代码。控制面记录该 Commit 为 `FREEZE_SHA_k` 并追加写入 `contract_ledger.json`。
+
+#### 3.3 防“合法修订掩盖历史非法修改”与防“借机弱化测试”机制（回答 Q4–Q7）
+
+* **前置净空审计（防掩盖核心防线）**：在允许落地 `R(k)` 之前，控制面强制检查 `git diff FREEZE_SHA_{k-1}..PRE_REVISION_HEAD -- <Protected Paths_{k-1}>`。**结果必须为空**。如果在提出 `R(k)` 之前，工作区已经存在未经审批的受保护路径改动，控制面直接拦截冻结并标记违规——彻底杜绝用后一次合法修订把前一次非法改动“洗白”进新基线。
+* **断言弱化防线**：任何 `R(k)` 若命中冻结测试路径，控制面自动提取测试 Diff 摘要（标注删除的 `assert`/新增 `skip`/放宽的边界条件），强制 Subcontroller 显式勾选 `assertion_change_reviewed = true` 并写入 ADR 原因，否则拒绝签发 `FREEZE_SHA_k`。
+* **最终验收双校验（回答 Q5–Q6）**：最终验收既不盲信 `R0`，也不盲信最新 `HEAD`，而是按顺序校验两条链：
+1. **链式溯源校验**：逐段验证 `R0 → R1 → ... → Rn` 中每个相邻提交 `FREEZE_SHA_{i-1}..FREEZE_SHA_i` 的受保护路径 Diff，是否 100% 落在该版本审批记录的 `approved_paths[]` 白名单内且全部存在审批签字。
+2. **尾部零偏差校验**：验证最新有效冻结基线到最终候选实现 `git diff FREEZE_SHA_latest..CANDIDATE_HEAD -- <Protected Paths_latest>` **必须为零 Diff**。任何不匹配一票否决。
+
+
+
+---
+
+### 交付物 4：Checkpoint 与无损中断恢复协议
+
+#### 4.1 状态归属与工作区隔离（回答议题三 Q1–Q3、Q8–Q9）
+
+* **`MILESTONE_STATE` 归属与存储**：由**确定性控制面持有**，存储在**Git 工作区之外**（优先复用 Controller Loop 既有任务状态目录；若不支持则存于工作区同级隔离目录，如 `.agent_state/{task_id}/milestone_state.json`）。工作区内严禁生成或提交状态文件，彻底消除“提交后更新状态导致工作区变脏”的死循环。
+* **专用 Worktree 与用户修改保护（Q7–Q8）**：每个里程碑任务强制运行在从干净基线拉出的**专用 Git Worktree**（例如 `../wt-{task_id}`），与用户日常开发主工作区物理隔离，从根源避免误伤用户修改。
+* **并发写锁（Q9）**：控制面在专用 Worktree 外维护排他锁 `.agent_state/{task_id}/worktree.lock`（记录 `task_id`、`attempt_id`、`pid`、`acquired_at`）。新 `Session Attempt` 启动前必须校验前序 `pid` 已退出并成功换锁，杜绝两个会话并发写坏同一工作区。
+
+#### 4.2 两类快照分离定义（回答 Q4）
+
+* **Stable Checkpoint（正式恢复点）**：满足“当前内部切片完整 + 本切片测试全绿 + 冻结契约测试无退化 + 本地 Git Commit 成功 + 工作区干净”。控制面将其 Commit SHA 追加写入 `MILESTONE_STATE.stable_checkpoints[]`。
+* **Recovery Snapshot（现场保全快照，非验收成果）**：当会话发生 `INTERRUPTED`、`EXHAUSTED`、`BLOCKED_ENV` 或 `ABORTED` 且 `git status --porcelain` 非空时，由控制面自动捕获。采用**零副作用临时索引打包法**（使用临时 `GIT_INDEX_FILE` 对工作区执行 `git add -A` → `git write-tree` → `git commit-tree` 生成独立不可变引用 `refs/recovery/{task_id}/{attempt_id}`，同时将当前测试日志与 `git status` 文本存入外部快照目录）。该过程**既不修改分支历史 `HEAD`，也不破坏现有暂存区/工作区，且 100% 完整保留已暂存、未暂存与未跟踪文件**。
+
+#### 4.3 无损恢复流程（回答 Q5–Q6，严禁无前置检查的 `git reset --hard`）
+
+1. **锁回收与自动快照**：控制面确认旧 Attempt 终止，若工作区非空，自动生成并校验 `Recovery Snapshot` 落盘，更新 `MILESTONE_STATE.latest_recovery_snapshot`。
+2. **新 Attempt 冷启动研判**：新 `Session Attempt` 启动后，按固定顺序读取：① MMC 架构摘要；② 外置 `MILESTONE_STATE`；③ 最新 `Stable Checkpoint` 日志与 `Recovery Snapshot` 摘要（当前脏文件清单 + 失败日志）。
+3. **显式分流处置（恢复起点选择）**：
+* **路径 A（增量续写）**：若未提交代码思路正确、处于半成品状态，新 Attempt 直接在当前工作区继续完成切片，零成果浪费。
+* **路径 B（安全回退）**：仅当新 Attempt 确认当前脏改动已陷入死胡同或结构污染，且满足全部三项前置条件——① `Recovery Snapshot` 引用已通过 `git rev-parse` 确认落盘；② 确认当前工作区属于本任务专用 Worktree 且无外部人工新提交；③ 在 `MILESTONE_STATE` 中写明放弃原因——才允许执行受控回滚至 `latest_stable_checkpoint_sha`。
+
+
+
+---
+
+### 交付物 5：Watchdog、Progress Monitor 与 Circuit Breaker 协议
+
+遵循“被动监听、零高频轮询、活动与进展解耦”原则（回答议题四 Q1–Q8）：
+
+| 机制模块 | 核心职责 | 观测来源（被动/事件驱动，零轮询） | 触发条件 | 动作与边界 |
+| --- | --- | --- | --- | --- |
+| **1. Liveness Watchdog** | 检测进程崩溃或彻底失联 | 进程退出码 + 输出流/文件最后修改时间戳 | 进程异常退出，或超过 `T_silent` 无任何进程 I/O 与工具事件 | 自动捕获 `Recovery Snapshot` → 标记 Attempt `INTERRUPTED` → 触发安全续跑（连续崩溃 2 次则告警人工） |
+| **2. Progress Monitor** | 沉淀有效工程进展事实 | 仅在自然事件点写入：测试封装命令退出、Git Commit 钩子、状态机切换 | **机械信号**：新 `Stable Checkpoint`、测试失败集合哈希 `fail_set_hash` 变化、失败用例数减少、Env Pre-check 结果。<br>
+
+<br>**语义信号**（仅升级/阶段汇总时由 Cursor 提供）：根因定位更新、架构冲突说明 | 只记录不中断；**明确允许长时间无 Commit 的深度调试**，只要失败集合或报错签名在演进 |
+| **3. Circuit Breaker** | 阻断无效空转、环境死循环与越权 | 消费 Progress Monitor 事件与受保护路径钩子 | **硬熔断（自动暂停）**：<br>
+
+<br>① Env Pre-check 失败（`ENV_BLOCKED`）；<br>
+
+<br>② 连续 `N_stall` 轮测试 `fail_set_hash` 与归一化报错栈均无变化且无新根因证据；<br>
+
+<br>③ 试图修改受保护路径或越界目录。<br>
+
+<br>**软预警（仅记录不暂停）**：<br>
+
+<br>超过 `T_debug_warn` 未产出新 Checkpoint 但错误签名仍在变化 | 硬熔断：落 `Recovery Snapshot`，切至 `BLOCKED_ENV` 或 `WAITING_FOR_DECISION` 走 3 项极简上报。<br>
+
+<br>软预警：仅记入效率日志，绝不打断自主调试 |
+
+* **防刷假 Commit 规则（Q7）**：Watchdog 与 Progress Monitor **严禁将“单位时间 Commit 次数”作为考核或存活条件**。无意义的 WIP Commit 不会重置空转计数器（空转判定看的是测试失败集是否收敛，而不是看有没有 Commit）。
+
+---
+
+### 交付物 6：确定性机械门禁与风险导向架构验收协议
+
+#### 6.1 可信测试源与候选实现的物理分离方案（回答议题五 Q1–Q3）
+
+为彻底消除“Cursor 修改验收脚本或弱化冻结测试”的风险，且**不增加任何 Reviewer Agent**，验收由控制面按以下 5 步在独立沙箱执行：
+
+1. **外置只读脚本**：门禁执行脚本存放在**受控只读路径（工作区外）**，Cursor 进程无写权限。
+2. **链式合规前置校验**：控制面先核验 `contract_ledger.json` 的修订链完整性，并确认 `git diff FREEZE_SHA_latest..CANDIDATE_HEAD -- <Protected Paths_latest>` 为空。若非空，立即判定 `CONTRACT_VIOLATION` 打回。
+3. **临时隔离 Worktree 叠加构建**：控制面在临时目录创建干净的 detached Worktree 指向 `CANDIDATE_HEAD`（获取完整候选业务代码与新增单元测试），随后强制执行 `git checkout FREEZE_SHA_latest -- <Protected Paths_latest>`（确保测试桩、公开接口定义与依赖规则 100% 来自最新获批冻结基线）。
+4. **分层门禁执行**：在隔离 Worktree 内依次执行——① 5 秒 Env Pre-check（失败直接转 `BLOCKED_ENV`，不计代码失败）；② 接口/类型检查；③ 静态依赖方向与新增循环依赖拦截（对照历史豁免清单）；④ 冻结契约测试全量运行；⑤ 候选单元测试与回归测试运行（同时输出改动模块覆盖率变化）；⑥ Diff 风险画像生成。
+5. **证据封存与清理**：控制面将含 `candidate_sha`、`effective_freeze_sha`、各项退出码及风险画像的 `verification_report.json` 写入 Collection，随后销毁临时 Worktree。
+
+#### 6.2 三层风险导向架构审查与审查负荷度量（回答 Q4–Q8）
+
+仅当机械门禁全绿时，Subcontroller 介入审查（门禁不过直接打回 Cursor，不消耗 Subcontroller 上下文）：
+
+* **第一层：强制审查（必审，与 Diff 形态无关）**
+* 涉及权威数据聚合写入路径的代码；
+* 跨模块事务协调器与失败补偿/回滚路径；
+* 本里程碑经由 `R1..Rn` 合同修订触及的核心接口与适配路径；
+* 共享契约（Shared Kernel）或高爆炸半径入口改动。
+
+
+* **第二层：信号触发定向审查（最低必要 5 项画像信号）**
+* 信号 1：类型/静态检查绕过标记新增（如 `any`、`type: ignore`、`noqa`、`@ts-ignore`）；
+* 信号 2：空异常捕获或宽泛异常吞没新增；
+* 信号 3：候选单元测试出现新增 `skip`、断言密度异常下降或测试覆盖率净下降；
+* 信号 4：单测中对私有方法/内部私有状态的过度 Mock；
+* 信号 5：结构膨胀异味（单模块新增文件数或净增行数显著偏离契约能力规模）。
+
+
+* **第三层：最低限度代表性抽检（防漏报兜底，非固定比例）**
+* 试点期间，除第一、二层已审模块外，仅抽取 **1 个代表性业务模块**检查黑盒内部整洁度与隐性耦合（固定抽检 1 个，避免按比例抽检在大里程碑下退化为全面代码审计）。
+
+
+* **Subcontroller 审查负荷度量与防退化红线（Q7–Q8）**：Collection 自动记录审查阶段 Subcontroller 的**读取文件占比（已读文件数 / 变更文件总数）**、**审查工具调用数**与**审查耗时**。若非高危修订里程碑出现读取占比持续高于 40%，必须在复盘中检查契约粒度或门禁信号是否失灵。
+
+---
+
+### 交付物 7：Controller Loop 兼容性审计矩阵（严格证据导向）
+
+> **诚实性声明**：本轮未读取本地 Controller Loop 仓库源码，因此以下 10 项组件的现有能力**全部标记为 `UNVERIFIED**`，严禁臆测为原生支持。试点启动前（Step 0），须由本地执行节点（如 `agy` 或人工）逐项读取下表列出的源码证据，据此落位 A / B / C / D 分类；若核实为 D（源码缺失），**优先启用表末对应的 Class C 外部适配最短路径**，暂不重写 Dispatcher。
+
+| 组件 | 需核实的核心能力 | 当前状态 | Step 0 必须采集的源码证据 | 分类判定规则（A/B/C/D） | 若不支持时的最短 Class C 外部适配路径（不改核心源码） |
+| --- | --- | --- | --- | --- | --- |
+| **Dispatcher** | 是否允许同一 Task 暂停、保存上下文并原 ID 恢复 | `UNVERIFIED` | 调度主循环文件、任务状态流转函数、`dispatch/resume` 入口签名 | 支持 `resume(task_id)` 为 A；配置项开启为 B；否则 C/D | 外部维护 `milestone_run_id` 作为逻辑 Task ID；若底层强制每次 `RESUME` 建新子调度 ID，由外置映射表把多个底层子 ID 归并到同一逻辑里程碑 |
+| **Task State** | 是否支持 `WAITING_FOR_DECISION` / `BLOCKED_ENV` 与 `phase` 字段 | `UNVERIFIED` | 状态枚举定义文件、状态持久化 schema 及校验逻辑 | 枚举已含挂起态且支持扩展字段为 A/B；强校验枚举且无法外挂为 D | 在外部 `.agent_state/{task_id}/milestone_state.json` 独立维护正交状态机，底层 Task State 仅映射为粗粒度 `RUNNING/PAUSED/DONE` |
+| **Task Identity** | 是否能跨多个物理 Session 保持稳定不变 | `UNVERIFIED` | Task ID 生成规则、与 Cursor 会话 ID 的绑定代码 | 1:N 解耦为 A；硬编码 1:1 绑定为 D | 在 Task Contract 头部固定注入 `milestone_id`，外置状态文件以 `milestone_id` 为主键聚合多个物理 Session |
+| **Receipt** | 是否允许同一 Task 关联多条 `Attempt Receipt` | `UNVERIFIED` | Receipt schema、写入接口（覆盖写 vs 追加写） | 支持数组追加且带 `attempt_id` 为 A；单文件覆盖写为 C/D | 外置 `attempts/A{n}_receipt.json` 按序号落盘，Task 结束时汇总生成兼容旧格式的单一总 Receipt |
+| **Collection** | 是否能归集多次 Attempt、合同修订链与独立门禁报告 | `UNVERIFIED` | Collection 目录结构规范、收集器脚本/函数 | 支持子目录聚合为 A/B；仅收单次输出为 C | 编写单一收口打包脚本，在 `VERIFYING` 阶段将外置账本、各 Attempt 摘要与验收报告统一写入最终 Collection |
+| **HandOff** | 是否能区分“最终交付 HandOff”与“中间控制事件” | `UNVERIFIED` | HandOff 触发钩子、状态流转依赖（是否每次暂停强制写 HandOff） | 仅终态触发为 A/B；每次暂停必生成为 C | 中间暂停统一写轻量 `decision_packet.json`；若旧框架强制校验 HandOff，自动生成标记 `kind: control_event` 的轻量占位，不触发完整交接审批 |
+| **Watchdog** | 是否支持长周期静默超时检测且允许关闭 18 次硬拦截 | `UNVERIFIED` | Watchdog 定时器逻辑、工具调用预算硬终止条件代码 | 参数可调/可关闭硬拦截为 B；写死常量为 D | 试点中先调大既有配置超时；由外置轻量守护脚本监听进程 PID 与测试包装器日志，独立承担 Liveness 与空转熔断 |
+| **Hooks** | 是否能在暂停/收口时调用外部脚本采集 Git/Diff/测试事实 | `UNVERIFIED` | 全局/项目 Hooks 注册点、执行权限与超时配置 | 支持 `post-run` 自定义命令为 A/B；无扩展点为 C | 不改全局 Hooks，直接由控制面验收入口命令统一执行独立门禁与事实采集脚本 |
+| **Relay** | 是否支持同一任务暂停审批后的续接消息投递 | `UNVERIFIED` | Relay 路由表、消息与 Task ID 匹配逻辑 | 支持定向投递至挂起任务为 A/B；仅支持新任务为 C | 试点期间由 Subcontroller 审批完成后手动或经轻量封装命令触发同 Worktree 新 Attempt 续跑，绕过 Relay 改造 |
+| **Reconciler** | 能否正确处理延迟交付、多 Attempt 恢复而不误判重复 | `UNVERIFIED` | Late Handoff Reconciler 幂等键与状态比对代码 | 以 `task_id + attempt_id` 去重为 A；仅按 `task_id` 冲突覆盖为 D | 试点阶段先关闭对中途 `control_event` 的 Reconciler 介入，仅在最终里程碑交付 HandOff 生效 |
+
+---
+
+### 交付物 8：正式执行流程（含完整异常分支）
+
+```text
+[Main Authorization] (HandOff #1: 立项目标 / Non-Goals / 系统不变量)
+        │
+        ▼
+[Create Milestone Task (唯一 Task ID) + 专用 Worktree + 加 worktree.lock]
+        │
+        ▼
+┌─► [ACTIVE / RECON] (Attempt A1: Cursor 只读调研真实代码)
+│       │
+│       ├──(异常: ENV_BLOCKED)──► [BLOCKED_ENV] ──(环境修复+探针绿)──┐
+│       ├──(异常: CRASH/EXHAUST)─► [落 Recovery Snapshot] ──(新 Attempt)─┤
+│       ▼                                                          │
+│   [WAITING_FOR_DECISION / RECON] (提交单轮契约草案包 + 最多3项分歧)  │
+│       │                                                          │
+│       ├──(单轮驳回补查, 限1次)────────────────────────────────────┘
+│       ├──(跨里程碑阻塞)──► [升级 Main 裁决 / 或 ABORTED]
+│       ▼
+│   [Contract Freeze R0] (锁定接口/测试/受保护路径 → 独立 Commit FREEZE_SHA_0 → 记外置账本)
+│       │
+│       ▼ (RESUME 同 Task ID)
+│   [ACTIVE / IMPLEMENTATION] (Cursor 内部切片自治: 编码→单测→Stable Checkpoint)
+│       │
+│       ├──(异常: CRASH/EXHAUST)──► [落 Recovery Snapshot] ──► [新 Attempt 研判续写或安全回退] ──┐
+│       ├──(异常: ENV_BLOCKED)────► [BLOCKED_ENV] ──(修复+探针绿)────────────────────────────┤
+│       ├──(硬熔断: 需改契约/空转)─► [WAITING_FOR_DECISION / IMPL]                           │
+│       │                               ├──(批准修订 Rk: 先净空审计→独立 Commit FREEZE_SHA_k)──┤
+│       │                               ├──(驳回/维持原契约→附指导 RESUME)────────────────────┤
+│       │                               └──(触发止损线)──► [落快照 → ABORTED]                 │
+│       ▼                                                                                  │
+│   [提交交付] (HandOff #2: 进入 VERIFYING / ACCEPTANCE)                                     │
+│       │                                                                                  │
+│       ▼                                                                                  │
+│   [确定性控制面独立机械验收] (外置脚本 + 临时隔离 Worktree: CANDIDATE_HEAD 叠加 FREEZE_SHA_latest)
+│       │                                                                                  │
+│       ├──(ENV_BLOCKED)──► [BLOCKED_ENV]                                                  │
+│       ├──(越权/环依赖/测试红)──► [自动打回 ACTIVE / IMPLEMENTATION (新 Attempt 带报告修复)] ──┘
+│       ▼ (机械门禁全绿 + 输出 Diff 风险画像)
+│   [Subcontroller 三层风险导向架构审查] (L1强制 + L2信号触发 + L3最低1模块抽检)
+│       │
+│       ├──(发现结构缺陷)──► [打回 ACTIVE / IMPLEMENTATION (附审查意见)] ────────────────────┘
+│       ▼ (审查通过)
+│   [合并更新仓库活架构清单 → 归档 Collection → 清理临时工作区与锁]
+│       │
+│       ▼
+[Main Milestone Acceptance] (HandOff #3) ──► [COMPLETED]
+
+```
+
+---
+
+### 交付物 9：最小试点方案（AR03 模块化重构实证）
+
+#### 9.1 前置条件（Step 0，缺一不可）
+
+1. **完成交付物 7 的源码审计**：明确 10 项组件的 A/B/C/D 真实等级；对 D 项启用 Class C 外部适配脚本，严禁在未验明兼容性的前提下启动试点。
+2. **环境清洁门禁**：隔离 G15.4 遗留未结事项，为试点建立独立干净 Worktree，确保 5 秒 Env Pre-check 与基线回归测试 100% 稳定通过。
+3. **只读门禁脚本就位**：在工作区外部署验收脚本（涵盖受保护路径链式校验、临时 Worktree 叠加复跑、循环依赖检查、覆盖率对比与 5 项风险画像统计）。
+
+#### 9.2 试点标的选择标准
+
+从 AR03 后续模块化重构中选取 **1 个中等复杂度、边界封闭的真实里程碑**：
+
+* 包含 **2–3 个互相存在聚合写权与契约交互的模块**（确保能真实检验 Subcontroller 的模块间治理价值）；
+* 不涉及修改全局共享基础设施或跨里程碑数据库破坏性迁移；
+* 与历史 AR03 批次（W19–W22）处于同一技术栈与相近重构形态。
+
+#### 9.3 观测指标与公平对照方法（回答议题七 Q1–Q6）
+
+* **核心 5 项观测指标**：
+1. **外部协调开销**：单里程碑外部派发次数、外部 HandOff 次数、Subcontroller 活跃工具调用与等待时长（*方向性观测目标：较历史同类批次下降 60% 以上，但不单独作为成功充要条件*）。
+2. **有效交付周期**：从立项授权到 `COMPLETED` 的净墙钟时间（**严格剥离 `BLOCKED_ENV` 耗时**）。
+3. **首次独立验收通过率（防覆盖率注水）**：Cursor 宣告交付后隔离门禁一次通过的比例；**硬约束**：冻结契约测试由控制面锁定不可篡改，且改动模块代码覆盖率较基线不得净下降、新增内部逻辑须具备对应单测。
+4. **架构质量**：受保护路径未报备越权次数（硬红线 = 0）、新增循环依赖（硬红线 = 0）、Subcontroller 审查发现的隐性耦合/数据所有权错误/胶水绕行缺陷数。
+5. **恢复能力**：若发生自然会话中断（或试点中人为注入 1 次可控 `EXHAUSTED` 演练），验证能否经 `Recovery Snapshot` + 外置 `MILESTONE_STATE` 在 0 代码丢失前提下完成续跑，并记录恢复开销。
+
+
+* **辅助观测数据与复杂度归一化（Q1–Q2、Q5–Q6）**：
+* 记录实际改动文件数、净增删 LOC、冻结接口数、Cursor 内部工具调用数、重复文件读取率、测试返工次数、Subcontroller 审查读取文件占比。
+* 与 W19–W22 对照时，按**单位功能切片 / 单位模块复杂度**归一化比较“总净交付时间”与“Subcontroller 认知负担（Subcontroller 工具调用数 + 审阅文件数）”；通过**重复探索率与无效同错重试率**区分 Cursor 是在“做有效内部组织”还是在“盲目堆内部工具调用”。
+
+
+
+#### 9.4 止损线与四类试点裁决标准
+
+* **止损触发条件（Kill Switch）**：① Recon–Freeze 超过 1 轮补查仍无法收敛边界 → 暂停升级 Main；② 同一切片连续触发 2 次无进展空转熔断，或出现未报备篡改受保护路径试图绕过门禁 → 立即暂停、落 `Recovery Snapshot` 并复盘。
+* **四类试点结果判定**：
+* **试点成功（PASS）**：未报备越权 = 0 且架构质量无退化 + 有效交付周期持平或缩短 + 外部协调开销与 Subcontroller 认知负担显著下降 + 恢复演练零丢失。
+* **试点部分成功（CONDITIONAL PASS）**：工程质量达标、外部协调开销下降，但局部效率未达预期（如 Watchdog 阈值偏紧、单切片过大导致上下文退化或内部工具冗余偏高）→ 调优参数后进行第二轮验证。
+* **试点失败（FAIL）**：在环境健康前提下，出现净交付周期显著恶化、频繁不可控架构漂移、或独立门禁反复不通过且返工成本高于旧体系 → 暂停推广并回退反思边界设计。
+* **因环境问题无法评价（INCONCLUSIVE_ENV）**：试点过程中 `BLOCKED_ENV` 累计中断占主导或底层工具链故障导致对照组失真 → 不归咎于架构或 Cursor，修复环境后重置试点。
+
+
+
+---
+
+## 第三部分：交付物 10——《智能体模块化开发体系 V1.0 正式协议》正文
+
+> 以下为可直接归档下发给 Main Controller、Subcontroller 与 Cursor 执行节点使用的正式协议正文。
+
+---
+
+# 智能体模块化开发体系正式协议（V1.0）
+
+**状态**：待试点验证定稿（Pilot-Ready V1.0）
+**适用范围**：Main Controller、Subcontroller、Cursor 执行节点及确定性控制面
+
+## 1. 核心架构原则
+
+1. **外部授权与内部执行分离**：一个里程碑对应唯一外部 `Task Identity`。Cursor 在授权内自主拆分内部切片、组织子任务、编写代码与测试；内部切片不创建新的外部 Task、Worker、Receipt 或 HandOff。
+2. **合同透明与实现黑盒化**：上层只治理模块职责、公开接口、聚合数据所有权、依赖方向、跨模块事务与系统不变量，不常态化维护底层函数与文件图谱。
+3. **两阶段契约握手**：每个里程碑在单一 `Task Identity` 内依次执行 `Recon → Contract Freeze → Autonomous Execution`。Cursor 贴地只读侦察起草，Subcontroller 裁决并冻结基线。
+4. **契约代码化与零重复**：能用公开接口代码、冻结契约测试与静态依赖规则表达的约束，严禁在 Markdown 中复述。
+5. **机械验真与风险导向审查分离**：确定性控制面负责不可篡改的合规门禁与事实采集；Subcontroller 仅在机械门禁全绿后执行三层风险导向架构审查，不新增独立 Reviewer Agent。
+6. **无损中断恢复**：外部控制面独立持有任务状态与快照；严禁无前置检查的自动破坏性回滚（如裸 `git reset --hard`）。
+
+## 2. 角色职责与权限边界
+
+* **L1 Main Controller（项目级）**：定义产品哲学、系统级架构、里程碑目标与 Non-Goals、跨里程碑接口与技术路线；审批跨里程碑变更与里程碑最终关单。不介入里程碑内模块划分与编码。
+* **L2 Subcontroller（里程碑架构级，复杂跨模块里程碑实例化）**：基于 Recon 草案裁决里程碑内模块边界、聚合数据所有权与公开接口；签发初始冻结 `R0` 与后续修订 `R1..Rn`；在机械门禁全绿后执行风险导向验收并更新仓库活架构清单。不预写内部实现，不调度内部切片，不轮询执行进度。
+* **L3 Cursor（模块内自主工程级）**：拥有模块内部完整工程组织权（文件/类/函数结构、算法模式、内部切片、子 Agent 协作、局部重构、单元测试与调试）。禁止擅改受保护路径、跨里程碑改码或篡改测试/验收脚本。
+* **确定性控制面（基础设施）**：维护 `Task Identity` / `Attempt` 状态、外置 `MILESTONE_STATE`、`contract_ledger.json`、专用 Worktree 与排他锁、被动监控与熔断、以及隔离环境下的独立机械验收。
+
+## 3. 生命周期与状态机规范
+
+* **正交模型**：
+* `Task.status`：`ACTIVE` | `WAITING_FOR_DECISION` | `BLOCKED_ENV` | `VERIFYING` | `COMPLETED` | `ABORTED`
+* `Task.phase`：`RECON` | `IMPLEMENTATION` | `ACCEPTANCE`
+* `Attempt.status`：`STARTED` | `FINISHED` | `INTERRUPTED` | `EXHAUSTED`
+
+
+* **Attempt 规则**：物理会话正常让出（Recon 结束、熔断升级、交付完成）标记 `FINISHED`；异常中断或上下文耗尽由控制面先落盘 `Recovery Snapshot`，再沿用**同一 `Task Identity**` 启动新 `Attempt` 续跑。
+* **交接与归档规则**：
+* `Attempt Receipt` 记录每次物理会话的退出事实与控制事件。
+* 正式 `HandOff` 仅用于立项授权、开发完成交付验收、里程碑最终关单三处节点。
+* 主 `Collection` 锚定 `Task Identity`，统一归集全部 `attempts`、`contract_revisions`、`verification_runs` 与 `final_review`。
+
+
+
+## 4. MMC 与代码合同规范
+
+每个里程碑的完整合同由四部分组成，遵循严格零重复原则：
+
+1. **MMC 架构摘要**：仅包含里程碑目标与 Non-Goals、各模块职责与不负责事项、**权威聚合数据所有权矩阵**、跨模块事务/一致性策略、受保护路径清单。
+2. **真实接口代码**：公开类型、Interface/Protocol、DTO 与错误定义（纳入受保护路径）。
+3. **冻结契约测试**：验证核心跨模块行为语义、边界条件与系统不变量的可运行测试（纳入受保护路径）。
+4. **轻量 ADR（按需追加）**：仅记录反直觉设计权衡、历史债务妥协或合同修订原因。
+
+**模块间依赖五项判据**：
+
+* **单一写者**：以权威数据实体/聚合为单位确立唯一写者模块，外部模块经公开命令接口交互或维护只读派生视图。
+* **分层调用（`A→B→C`）**：B 承担业务编排、状态机、权限、事务边界或防腐层职责时允许保留；纯无语义透传壳必须消除。
+* **Common 边界**：允许存放无业务语义的纯技术原语及归属明确的共享契约（Shared Kernel），严禁 `Common` 反向依赖任何业务模块。
+* **循环依赖**：严禁新增模块级静态循环依赖；既有历史环须登记在只减不增的豁免清单中。
+* **跨模块事务**：须在 MMC 中显式声明采用统一工作单元编排或事件驱动最终一致性（含幂等/补偿语义），禁止跨聚合隐式直写底层表。
+
+## 5. 两阶段握手与 Contract Revision 规范
+
+1. **Recon 下发与单轮打包**：Subcontroller 提供目标、Non-Goals、活架构清单片段与硬红线。Cursor 只读调研后单轮提交《契约草案包》（现状债务位置、接口草案、最多 3 项边界分歧与推荐方案、参考切片路线），随后挂起至 `WAITING_FOR_DECISION`。
+2. **初始冻结 `R0**`：Subcontroller 原则上在 1 轮裁决内定稿，锁定受保护路径并生成独立基线提交 `FREEZE_SHA_0`，写入工作区外 `contract_ledger.json`，对同 Task 下发 `RESUME`。
+3. **追加式修订 `R1..Rn**`：
+* Cursor 发现必须变更公开契约时停机提交 3 项精简申请包（阻塞事实与代码位置、拟改方案、影响范围）。
+* **前置净空审计**：冻结 `R(k)` 前，控制面必须确认 `FREEZE_SHA_{k-1}` 至今的受保护路径无任何未报备改动；否则拦截修订。
+* **测试防弱化**：若 `R(k)` 修改冻结测试，Subcontroller 必须显式审阅测试 Diff 并确认非断言弱化。
+* **独立修订提交**：获批变更必须落地为只含获批文件的单一提交 `FREEZE_SHA_k`，追加记入外置账本，永不覆盖历史基线。
+
+
+
+## 6. 内部切片、Checkpoint 与无损恢复规范
+
+* **专用工作区与锁**：每个里程碑在独立 Git Worktree 运行，由外置 `worktree.lock` 保证任意时刻最多一个活跃 `Attempt`。
+* **外置状态文件**：`MILESTONE_STATE` 由控制面存放在 Git 工作区外，仅记录 `task_id`、当前 `freeze_sha`、已完成 `stable_checkpoints[]`、当前切片摘要与 `pending_observations[]`。
+* **Stable Checkpoint**：单切片满足“可构建 + 本切片单测全绿 + 冻结测试无退化 + 工作区干净”时，提交语义化本地 Git Commit 并登记。不以提交频率考核进度。
+* **Recovery Snapshot**：异常中断、耗尽或环境阻塞时，若工作区非空，控制面通过临时索引将已暂存、未暂存与未跟踪文件零副作用固化至独立 Git 引用 `refs/recovery/{task_id}/{attempt_id}` 并保存日志。
+* **安全恢复**：新 `Attempt` 读取 MMC、`MILESTONE_STATE` 与快照摘要后自主判断增量续写或回退；仅在确认快照已落盘且属本任务专用 Worktree 时，才允许回退至最近 `Stable Checkpoint`。
+
+## 7. 被动监控、熔断与双通道上报规范
+
+* **Liveness Watchdog**：被动监控进程存活与 I/O 活动，失联或崩溃超过 `T_silent` 时落快照并触发续跑。
+* **Progress Monitor**：在测试执行与提交等自然节点被动记录 `fail_set_hash` 与 Checkpoint，允许长时间无 Commit 的有效调试。
+* **Circuit Breaker**：
+* **硬熔断（通道 A：停机并提交 3 项极简包）**：仅限 ① Env Pre-check 失败（转 `BLOCKED_ENV`）；② 连续 `N_stall` 轮测试 `fail_set_hash` 与报错签名无收敛且无新根因证据；③ 必须修改受保护路径或触及跨里程碑风险。
+* **非阻塞观察（通道 B：禁止停机）**：历史债务与非紧迫重构建议写入 `pending_observations`，随交付一并提交。
+
+
+
+## 8. 独立机械门禁与三层风险导向验收规范
+
+1. **可信源隔离验真**：控制面校验 `R0..Rn` 修订链完整性及 `FREEZE_SHA_latest..CANDIDATE_HEAD` 受保护路径零 Diff 后，在临时隔离 Worktree 检出 `CANDIDATE_HEAD` 并从 `FREEZE_SHA_latest` 覆盖加载受保护接口/测试/依赖规则，运行工作区外的只读门禁脚本（Env Pre-check → 类型检查 → 静态依赖/环检查 → 冻结契约测试 → 候选回归测试与覆盖率对比 → Diff 风险画像）。任何越权、新增环或测试失败直接打回 Cursor。
+2. **三层风险导向审查（门禁全绿后由 Subcontroller 执行）**：
+* **第一层（强制必审）**：权威聚合写路径、跨模块事务协调、合同修订涉及路径、高爆炸半径改动。
+* **第二层（信号触发）**：定向审阅命中类型/检查绕过、空异常吞没、测试 `skip`/覆盖率下降、重度私有 Mock 或结构异常膨胀的模块。
+* **第三层（兜底抽检）**：试点期固定抽查 1 个未命中信号的代表性模块，防止黑盒腐烂漏报。
+
+
+3. **知识沉淀与关单**：审查通过后，将最新模块边界与聚合归属同步合并至仓库内生**活架构清单**，清理临时工作区与锁，由 Main Controller 确认关闭里程碑。
+
+## 9. 信息分层维护铁律
+
+* **长期架构事实**（活架构清单 + 真实接口代码）：随代码库同版本常驻演进。
+* **当前执行状态**（外置 `MILESTONE_STATE`）：里程碑完结即归档清理。
+* **可推导事实**（源码结构、函数清单、Git Diff）：严禁手写抄录进文档，按需实时读取。
+* **历史过程信息**（Collection、Trace、Receipt）：只读归档，默认不注入新会话上下文。

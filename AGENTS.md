@@ -1,0 +1,206 @@
+# AGENTS.md · Multiagent_Loop
+
+> Status: **CANONICAL** · Owner: Main Controller · 建立 2026-11-28
+> 适用对象: 在本仓库工作的所有 Agent（Main / Subcontroller / Worker）与人类贡献者。
+> 本文件是本仓库的**工程契约**。与仓库内其他文档冲突时，以本文件为准。
+
+---
+
+## 0. 最高工程哲学
+
+> **高内聚，低耦合；可维护，可扩展。**
+
+这句话不是口号，它在本仓库有**可检验的落地含义**。任何一次改动都必须能回答下面四个问题，答不上来就不该合入。
+
+| 哲学 | 在本仓库的落地含义 | 可检验标志 |
+|---|---|---|
+| **高内聚** | 一个模块只负责一件事，且它的依赖是**它真正需要**的，而不是"顺手就能拿到"的 | 模块的 `require` 只指向它真实使用的模块；没有"为了方便"而引入的横向依赖 |
+| **低耦合** | 层与层之间只通过**公开接口**交互；跨层调用必须经过该层的唯一入口 | 不允许下层反向依赖上层；不允许跨层 `require` 兄弟模块绕过中间层 |
+| **可维护** | 任何一个文件被单独打开时，人能立刻知道它是什么、依赖什么、失败了会怎样 | 文件顶部有职责说明；路径不硬编码；行为可被测试覆盖 |
+| **可扩展** | 新增一层/新模块时，**不修改既有模块** | 新增能力通过新文件 + 在 `src/core/paths.js` 与 `package.json#exports` 注册完成 |
+
+**分层依赖方向（单向，禁止逆向依赖）：**
+
+```
+core  ──►  transport  ──►  driver  ──►  { dispatch, batch, collect, relay, watchers }
+  │             │             │
+  └─────────────┴─────────────┘
+        所有层都可以依赖 core
+```
+
+`core` 不依赖任何其他层。`transport` 只依赖 `core`。`driver` 依赖 `core` + `transport`。上层（dispatch/batch/collect/relay/watchers）之间**不直接互相 `require`**；需要协作时经由 `core` 的公开接口，或经由事件/文件契约。
+
+---
+
+## 1. 目录规范
+
+```
+Multiagent_Loop/
+├─ AGENTS.md                 ← 本文件，工程契约
+├─ README.md                 ← 项目入口
+├─ CONTRIBUTING.md           ← 贡献与提交规范
+├─ package.json
+├─ .editorconfig
+├─ .gitignore
+├─ .github/
+│  ├─ PULL_REQUEST_TEMPLATE.md
+│  ├─ workflows/ci.yml
+│  └─ CODEOWNERS
+├─ src/
+│  ├─ core/                  ← 唯一公共底座：路径、契约、模型、工具
+│  │  └─ paths.js            ← 全仓库唯一的路径真源
+│  ├─ transport/             ← 传输与事件通道（focus-free / bridge / readonly）
+│  ├─ driver/                ← 设备与浏览器驱动（CDP / UIA / primary）
+│  ├─ dispatch/              ← 派发：plan → prepare → preflight → send
+│  ├─ batch/                 ← 批次：ledger / gate / supervisor
+│  ├─ collect/               ← 收集：handoff / collection / review / inbox
+│  ├─ relay/                 ← 事件中继与状态上报
+│  ├─ watchers/              ← 后台观察者（watchdog / late-handoff / long-running）
+│  ├─ bridge/                ← ChatGPT 桥接
+│  └─ dev-env/               ← 一键开发环境
+├─ scripts/                  ← 面向操作者的启停脚本（start-*/stop-*/rollback-*）
+├─ tools/
+│  ├─ ci/                    ← 校验工具（语法 / 依赖 / 路径）
+│  ├─ migration/             ← 可重跑的迁移脚本
+│  ├─ probes/                ← 一次性探针与审计脚本
+│  └─ project-scripts/       ← 面向具体项目的历史派发脚本
+├─ tests/
+│  ├─ unit/                  ← 单元测试
+│  ├─ integration/           ← 集成测试
+│  └─ fixtures-src/          ← 测试夹具（源快照）
+├─ extension/                ← 浏览器扩展（Edge visible-tab relay）
+├─ docs/
+│  ├─ governance/            ← 治理与角色合同（canonical）
+│  ├─ architecture/          ← 架构设计与已验证基线
+│  ├─ operations/            ← 运行手册
+│  ├─ decisions/             ← 决策记录
+│  ├─ history/               ← 历史档案（只读，不删）
+│  ├─ transcripts/           ← 原始转录
+│  ├─ migration/             ← 迁移映射报告
+│  └─ archive-index/         ← 执行记录索引（指向外部 runtime）
+└─ archive/
+   └─ publish-snapshots/     ← 已脱敏的可发布快照
+```
+
+### 目录职责与边界
+
+| 目录 | 放什么 | 绝不放什么 |
+|---|---|---|
+| `src/core/` | 路径解析、契约定义、纯函数工具 | 任何 I/O 副作用、任何具体设备逻辑 |
+| `src/transport/` | 事件投递与通道适配 | 业务状态机、批次概念 |
+| `src/driver/` | 设备/浏览器控制 | 批次与派发编排 |
+| `src/dispatch/` | 派发流程编排 | 收集与评审逻辑 |
+| `src/batch/` | 批次账本与结算 | 具体派发实现 |
+| `src/collect/` | 收集/评审/收件箱 | 派发实现 |
+| `src/relay/` | 事件中继 | 业务判定 |
+| `src/watchers/` | 只读观察与告警 | **任何写操作**（观察者不得修改被观察对象） |
+| `scripts/` | 操作者入口 | 业务逻辑（应调用 `src/`） |
+| `tools/` | 开发与校验工具 | 生产运行路径依赖 |
+| `docs/` | 文档 | 可执行代码 |
+| `archive/` | 历史快照，只读 | 活跃代码 |
+
+---
+
+## 2. 路径规范（**最高优先级**）
+
+这是本仓库最容易出错、也最容易造成生产事故的地方。
+
+### 2.1 两个根目录，两个含义
+
+| 概念 | 常量 | 位置 | 是否进 Git | 覆盖变量 |
+|---|---|---|---|---|
+| **代码根** | `CODE_ROOT` | 本仓库根目录 | ✅ 是 | 无（由 `__dirname` 推导） |
+| **数据根** | `DATA_ROOT` | `~/.cursor/controller-loop` | ❌ 否 | `CONTROLLER_LOOP_ROOT` |
+| 追踪根 | `TRACE_ROOT` | `~/.cursor/agent-traces` | ❌ 否 | `CONTROLLER_LOOP_TRACE_ROOT` |
+| 项目根 | `PROJECTS_ROOT` | `~/.cursor/projects` | ❌ 否 | `CONTROLLER_LOOP_PROJECTS_ROOT` |
+
+### 2.2 铁律
+
+1. **代码里禁止出现绝对路径字面量。** 任何 `C:\Users\...` / `C:/Users/...` 都必须改为经 `src/core/paths.js` 解析。
+2. **代码根与数据根不得混用。**
+   - 读/写 `tasks/`、`state/`、`dispatches/`、`collections/`、`reviews/`、`envelopes/`、`events/`、`batch-ledgers/`、`batches/`、`logs/` → 用 `DATA_ROOT`。
+   - 定位本仓库内的脚本、模块、扩展文件 → 用 `CODE_ROOT`。
+3. **子进程的工作目录用 `CODE_ROOT`**，让子进程自行解析自己的数据根。
+4. **PowerShell 脚本**用 `$(if ($env:CONTROLLER_LOOP_ROOT) { $env:CONTROLLER_LOOP_ROOT } else { Join-Path $HOME '.cursor\controller-loop' })` 形式取数据根。
+   **禁止使用 `??` 运算符** —— 部分脚本经 `powershell.exe`（Windows PowerShell 5.1）调用，`??` 会直接解析失败。
+5. **CI 必须拦截回归**：`npm run check:paths` 在提交前扫描全部源码，出现绝对路径即失败。
+
+### 2.3 为什么代码根与数据根要分开
+
+派发链路中 `controller-dispatch-task.js` 会 `spawn` 子进程执行 `controller-loop.js`。
+若两者共用一个根，则代码一移位，所有 `path.join(ROOT, 'controller-loop.js')` 都会指向不存在的路径。
+分离后：**代码位置决定行为，数据位置决定状态**，迁移代码不会破坏运行时状态。
+
+---
+
+## 3. 依赖与模块规则
+
+- **只允许 `require` 绝对/相对确定的模块**，不允许 `require(variable)` 动态拼接。
+- **下层不得依赖上层**。`core` 不得 `require` 任何 `src/core` 之外的模块。
+- **兄弟模块不直接互相 `require`**：例如 `dispatch` 需要 `batch` 的能力时，走 `core` 暴露的接口或事件契约。
+- **新增模块的注册流程**：
+  1. 放入其所属层的目录；
+  2. 若需要新的路径常量 → 在 `src/core/paths.js` 增加；
+  3. 若需要被外部按包名引用 → 在 `package.json#exports` 增加通配；
+  4. 加测试到 `tests/unit/` 或 `tests/integration/`。
+- **测试就近但分离**：测试文件放 `tests/`，不与源码同目录。
+
+---
+
+## 4. 错误处理与证据纪律
+
+- **不要把 UNKNOWN 变成 PASS。** 不确定的提交状态必须保留 UNKNOWN 并停止，不盲目重试。
+- **失败必须可诊断**：错误信息包含 token、阶段、路径，不含凭据。
+- **绝不在代码、文档、日志中写入凭据**（`visible-tab-secret.json` 等一律不入库）。
+- **观察者不得写入。** `src/watchers/` 只读；告警不等于熔断。
+- **传输完成 ≠ 工程验收 ≠ 批次关闭 ≠ 里程碑完成** —— 四个状态不可互相替代。
+
+---
+
+## 5. 测试与 CI 门禁
+
+合并前必须全部通过：
+
+| 门禁 | 命令 | 判定 |
+|---|---|---|
+| 语法 | `npm run check` | 所有 `.js`/`.cjs` 通过 `node --check`；所有 `.ps1` 通过 PowerShell 解析器（零错误） |
+| 依赖完整性 | `npm run check:requires` | 所有相对 `require()` 均可解析到真实文件 |
+| 路径合规 | `npm run check:paths` | 源码中零绝对路径字面量 |
+| 单元测试 | `npm test` | 全部通过 |
+
+CI 配置见 `.github/workflows/ci.yml`；PR 规范见 `CONTRIBUTING.md` 与 `.github/PULL_REQUEST_TEMPLATE.md`。
+
+---
+
+## 6. 迁移与历史纪律
+
+- 本仓库由 `controller-loop` 迁移而来，迁移映射见 `docs/migration/MIGRATION_MAP.md`。
+- 迁移脚本 `tools/migration/migrate-from-controller-loop.cjs` **只读源目录**，可重复执行（幂等）。
+- **历史文档不删改**：`docs/history/` 与 `docs/transcripts/` 是原始材料，保持原样；更正以新文档追加，不改原文。
+- **执行记录不入库**：`collections/`、`tasks/`、`state/` 等运行时证据留在外部数据根，仓库内只保留索引（`docs/archive-index/`）。
+- 计划文档只证明**意图**，不证明**已实现**。任何"已完成"主张必须回到源码与测试验证。
+
+---
+
+## 7. Agent 工作纪律
+
+1. **先读后写**：改动前先读目标文件与它的依赖。
+2. **一次改动一件事**：不夹带无关重构、格式化、依赖升级。
+3. **不扩大授权范围**：只改被明确授权的文件。发现需要改别的文件时，先说明并请求授权。
+4. **不改无关的东西**：不顺手升级依赖、不重排目录、不改 CI 配置，除非任务明确要求。
+5. **失败要报告，不要掩盖**：命令失败就贴出真实输出，不用"应该没问题"代替。
+6. **不伪造状态**：不写"已完成"而不给证据；不把计划说成实现。
+7. **控制爆炸半径**：破坏性操作（删除、迁移、重命名、批量提交）先确认再执行。
+
+---
+
+## 8. 与其它项目的边界
+
+- 本仓库是 **`controller-loop` 的抽象化继任项目**，当前承载其已验证的派发链路与治理资产。
+- `controller-loop`（`~/.cursor/controller-loop`）仍是**运行时数据根**，在用户明确决定切换之前保持原样、只读。
+- 本仓库**不接管**上游治理台账（CGOV / CIG）的裁决权；相关文档在 `docs/governance/` 中作为参考归档。
+- 圆桌、可视化、跨平台适配器属于**待设计**能力，当前代码中不存在对应实现，不得当作既有功能引用。
+
+---
+
+**相关文档**：`README.md`（入口）· `CONTRIBUTING.md`（贡献规范）· `docs/governance/`（治理合同）· `docs/migration/MIGRATION_MAP.md`（迁移映射）

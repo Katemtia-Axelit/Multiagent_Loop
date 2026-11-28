@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "task_id": "CONTROLLER-LOOP-SCHEDULER-SMOKE-C",
+  "task_token": "CONTROLLER_LOOP_SCHEDULER_SMOKE_C_TOKEN_20261007",
+  "workspace": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+  "mode": "Agent",
+  "chat": "NEW",
+  "mutation": "READ_ONLY",
+  "subagent_policy": "DENY_INTERNAL",
+  "handoff_policy": "HISTORICAL_BY_TASK_TOKEN",
+  "parallel_group": "CONTROLLER_LOOP_SCHEDULER_SMOKE_20261007",
+  "integration_owner": null,
+  "acceptance": [
+    "Historical Handoff resolves uniquely by TASK_TOKEN",
+    "Collector reaches CONTROLLER_READY",
+    "No internal subagent transcript is present"
+  ],
+  "prompt": "TASK_ID: CONTROLLER-LOOP-SCHEDULER-SMOKE-C\nTASK_TOKEN: CONTROLLER_LOOP_SCHEDULER_SMOKE_C_TOKEN_20261007\n\n模式：Agent。\n这是 Controller Multitask Scheduler v0 的顶层 worker 冒烟测试。\n所有可见执行进度、观察结果、验证结果和最终报告使用中文。不要输出隐藏推理过程。\n\n禁止启动 Cursor 内部 subagent / Task worker。\n禁止使用 /multitask。\n禁止修改、创建、删除、移动或重命名任何文件。\n禁止 Shell。\n不读取文件、不调用工具。只报告：SCHEDULER_DEPENDENCY_GATE: PASS。\n\nFinal Response 必须包含：\nWORKER_ID: C\nFiles modified: 0\nInternal subagents used: 0\n\n最后一行精确输出：\nCONTROLLER_LOOP_SCHEDULER_SMOKE_C_TOKEN_20261007"
+}

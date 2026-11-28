@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "updated_on": "2026-11-13",
+  "owner": "CCGS",
+  "governance_id": "CGOV",
+  "authority_source": "knowledge/CONTROLLER_GOVERNANCE_KERNEL.md",
+  "reading_path_source": "knowledge/READING_PATHS.md",
+  "continuity_source": "knowledge/CONTINUITY_STATE.md",
+  "history_source": "knowledge/HISTORY_INDEX.md",
+  "entries": [
+    {"id":"main-entry","path":"START_HERE_MAIN_CONTROLLER.md","kind":"role-entry","authority":"canonical","owner":"Main Controller","audience":["Main Controller"]},
+    {"id":"loop-entry","path":"START_HERE_CONTROLLER.md","kind":"role-entry","authority":"canonical","owner":"Loop / Execution Controller","audience":["Loop / Execution Controller"]},
+    {"id":"governance-kernel","path":"knowledge/CONTROLLER_GOVERNANCE_KERNEL.md","kind":"governance-policy","authority":"canonical","owner":"CCGS","audience":["all Controller roles"]},
+    {"id":"reading-paths","path":"knowledge/READING_PATHS.md","kind":"navigation","authority":"canonical","owner":"CCGS","audience":["all roles"]},
+    {"id":"continuity-state","path":"knowledge/CONTINUITY_STATE.md","kind":"current-continuity","authority":"canonical-for-CCGS-state","owner":"CCGS","audience":["Main Controller","CCGS"]},
+    {"id":"history-index","path":"knowledge/HISTORY_INDEX.md","kind":"historical-navigation","authority":"canonical-index-only","owner":"CCGS","audience":["Main Controller","CCGS","Loop / Execution Controller"]},
+    {"id":"startup-contract","path":"governance-control/CONTROLLER_GOVERNANCE_SUBCONTROLLER_STARTUP_20261113.md","kind":"domain-startup-contract","authority":"Main-issued-contract","owner":"Main Controller","audience":["CCGS"]},
+    {"id":"main-milestones","path":"governance-control/CONTROLLER_GOVERNANCE_MILESTONES.md","kind":"high-level-governance-plan","authority":"Main-owned","owner":"Main Controller","audience":["Main Controller","CCGS"]},
+    {"id":"main-batch-plan","path":"governance-control/CONTROLLER_GOVERNANCE_BATCH_PLAN_20261113.md","kind":"high-level-batch-plan","authority":"Main-owned","owner":"Main Controller","audience":["Main Controller","CCGS"]},
+    {"id":"loop-recovery-reference","path":"CONTROLLER_KERNEL.md","kind":"loop-recovery-reference-and-legacy-guidance","authority":"supplemental-operational-reference-not-role-policy","owner":"Loop / Execution Controller","audience":["Loop / Execution Controller","historical reference"],"superseded_by":["START_HERE_CONTROLLER.md","knowledge/CONTROLLER_GOVERNANCE_KERNEL.md"]},
+    {"id":"legacy-successor-manual","path":"CONTROLLER_SUCCESSOR_MANUAL.md","kind":"legacy-guidance","authority":"historical","owner":"legacy","audience":["topic-specific reference"],"superseded_by":["knowledge/CONTROLLER_GOVERNANCE_KERNEL.md","knowledge/READING_PATHS.md","knowledge/HISTORY_INDEX.md"]},
+    {"id":"legacy-batch-policy","path":"BATCH_TURN_POLICY.md","kind":"legacy-operational-policy","authority":"dated-reference-verify-against-code","owner":"legacy","audience":["Loop / Execution Controller"],"superseded_by":["batch-supervisor.js","batch-gate.js","knowledge/CONTROLLER_GOVERNANCE_KERNEL.md"]},
+    {"id":"legacy-task-contract-policy","path":"TASK_CONTRACT_V2_RELEASE_POLICY.md","kind":"legacy-operational-policy","authority":"dated-reference-verify-against-code","owner":"legacy","audience":["Loop / Execution Controller"],"superseded_by":["task-contract-v2.js","scheduler.js"]},
+    {"id":"legacy-next-init","path":"NEXT_CONTROLLER_INIT_20261010.md","kind":"retired-startup-prompt","authority":"historical","owner":"legacy","audience":["historical reference"],"superseded_by":["START_HERE_MAIN_CONTROLLER.md","START_HERE_CONTROLLER.md","knowledge/READING_PATHS.md"]},
+    {"id":"legacy-takeover-handoff","path":"TAKEOVER_HANDOFF.md","kind":"historical-takeover","authority":"historical","owner":"legacy","audience":["historical reference"],"superseded_by":["START_HERE_MAIN_CONTROLLER.md","START_HERE_CONTROLLER.md","knowledge/CONTROLLER_GOVERNANCE_KERNEL.md"]},
+    {"id":"legacy-takeover-state","path":"TAKEOVER_STATE.json","kind":"historical-snapshot","authority":"navigation-only","owner":"legacy","audience":["historical reference"],"superseded_by":["knowledge/CONTINUITY_STATE.md","START_HERE_MAIN_CONTROLLER.md","START_HERE_CONTROLLER.md"]},
+    {"id":"legacy-lifecycle-interface","path":"CONTROLLER_LIFECYCLE_INTERFACE_20261012.md","kind":"dated-interface-note","authority":"historical-verify-against-code","owner":"legacy","audience":["topic-specific reference"],"superseded_by":["controller-lifecycle-inspect.js","batch-supervisor.js","batch-gate.js","scheduler.js"]},
+    {"id":"legacy-readme","path":"README.md","kind":"implementation-history","authority":"historical-verify-against-source","owner":"legacy","audience":["topic-specific reference"],"superseded_by":["START_HERE_MAIN_CONTROLLER.md","START_HERE_CONTROLLER.md","knowledge/CONTROLLER_GOVERNANCE_KERNEL.md"]},
+    {"id":"legacy-handoff-changelog","path":"HANDOFF_CHANGELOG_20261010.md","kind":"historical-migration-record","authority":"historical-only","owner":"legacy","audience":["historical reference"],"superseded_by":["knowledge/HISTORY_INDEX.md"]},
+    {"id":"global-task-authority","path":"C:/Users/wn/.cursor/rules/task-authority-evidence.mdc","kind":"user-global-rule","authority":"authoritative-global","owner":"user","audience":["all Cursor projects"]},
+    {"id":"global-automatic-handoff","path":"C:/Users/wn/.cursor/rules/automatic-handoff.mdc","kind":"user-global-rule","authority":"authoritative-global","owner":"user","audience":["all Cursor projects"]},
+    {"id":"ccgs-architecture-report","path":"governance-control/CCGS_ARCHITECTURE_BUILD_REPORT_20261113.md","kind":"governance-handoff-report","authority":"report-only-not-policy","owner":"CCGS","audience":["Main Controller"]},
+    {"id":"ccgs-g3-convergence-report","path":"governance-control/CCGS_G3_LEGACY_CONVERGENCE_REPORT_20261113.md","kind":"governance-handoff-report","authority":"report-only-not-policy","owner":"CCGS","audience":["Main Controller"]},
+    {"id":"succession-acceptance-test-plan","path":"governance-control/CONTROLLER_SUCCESSION_ACCEPTANCE_TEST_PLAN_20261113.md","kind":"succession-test-plan","authority":"planned-not-active-policy","owner":"CCGS","audience":["Main Controller","CCGS","independent Reviewer"]}
+  ],
+  "excluded_paths": [
+    {"path":"handoff/","status":"excluded","reason":"Execution evidence only; never a CCGS knowledge, role, continuity, policy or onboarding source."}
+  ]
+}

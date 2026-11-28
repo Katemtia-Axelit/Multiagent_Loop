@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "task_id": "CURSOR_FOCUSFREE_FORMAL_C_INTEGRATION",
+  "task_token": "CURSOR_FOCUSFREE_FORMAL_READONLY_C_20261009",
+  "workspace": "C:\\Users\\wn\\.cursor\\controller-loop\\scratch-cursor-focusfree",
+  "mode": "Agent",
+  "chat": "NEW",
+  "mutation": "READ_ONLY",
+  "subagent_policy": "DENY_INTERNAL",
+  "handoff_policy": "HISTORICAL_BY_TASK_TOKEN",
+  "parallel_group": null,
+  "integration_owner": null,
+  "acceptance": [
+    "Only the isolated scratch workspace is addressed",
+    "Never steal Windows foreground or change clipboard",
+    "Exactly one matching historical Handoff and response after submission",
+    "Existing controller-loop watch/collect yields CONTROLLER_READY"
+  ],
+  "prompt": "TASK_ID: CURSOR_FOCUSFREE_FORMAL_C_INTEGRATION\nTASK_TOKEN: CURSOR_FOCUSFREE_FORMAL_READONLY_C_20261009\nMODE: Agent. NEW CHAT. MUTATION: READ_ONLY.\nYou are completing a strictly isolated automated GUI dispatch and Handoff test.\nWork exclusively within scratch-cursor-focusfree. Do not edit files, use terminals or tools, create subagents, or use multitask.\nRespond with exactly the following two lines, with no extra characters or explanation:\nRESULT: OK\nTASK_TOKEN: CURSOR_FOCUSFREE_FORMAL_READONLY_C_20261009",
+  "created_at": "2026-10-09T06:21:37.072Z"
+}

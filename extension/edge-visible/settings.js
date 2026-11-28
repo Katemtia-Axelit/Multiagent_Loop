@@ -1,0 +1,1 @@
+self.CONTROLLER_SETTINGS = Object.freeze({"targetChatUrl":"https://chatgpt.com/g/g-p-6ac12184ac748191af9788f6a16f9159-cursor/c/6ac62bfd-f84c-83e9-96de-222ef82c1d6f","secret":"fc5a66d39ed24babdd4f02878372925aa29d950c16ad233273c9c47b7b5242e9"});

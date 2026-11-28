@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "task_id": "CONTROLLER-LOOP-CONFLICT-W1",
+  "task_token": "CONTROLLER_LOOP_CONFLICT_W1_TOKEN_20261007",
+  "workspace": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+  "mode": "Agent",
+  "chat": "NEW",
+  "mutation": "ALLOW",
+  "subagent_policy": "DENY_INTERNAL",
+  "handoff_policy": "HISTORICAL_BY_TASK_TOKEN",
+  "parallel_group": "CONFLICT_SMOKE",
+  "integration_owner": null,
+  "acceptance": [
+    "Not dispatched; scheduler conflict planning only"
+  ],
+  "prompt": "TASK_ID: CONTROLLER-LOOP-CONFLICT-W1\nTASK_TOKEN: CONTROLLER_LOOP_CONFLICT_W1_TOKEN_20261007\n仅用于 scheduler plan 冲突测试，不应实际派发。\n最后一行：CONTROLLER_LOOP_CONFLICT_W1_TOKEN_20261007"
+}

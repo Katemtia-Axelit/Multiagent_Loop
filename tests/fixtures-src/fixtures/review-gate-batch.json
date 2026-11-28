@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "batch_id": "CONTROLLER_LOOP_REVIEW_GATE_PROBE_20261007",
+  "workers": [
+    {
+      "envelope": "review-gate-probe.json",
+      "depends_on": [],
+      "write_scope": []
+    }
+  ]
+}

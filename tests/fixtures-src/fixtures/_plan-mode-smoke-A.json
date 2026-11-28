@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "task_id": "CONTROLLER-LOOP-V02-PLAN-MODE-SMOKE-A",
+  "task_token": "CONTROLLER_LOOP_V02_PLAN_MODE_SMOKE_A_TOKEN_20261007",
+  "workspace": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+  "mode": "Plan",
+  "chat": "NEW",
+  "mutation": "READ_ONLY",
+  "subagent_policy": "DENY_INTERNAL",
+  "handoff_policy": "HISTORICAL_BY_TASK_TOKEN",
+  "parallel_group": null,
+  "integration_owner": null,
+  "acceptance": [
+    "Dispatcher verifies Plan before submit",
+    "Historical Handoff resolves uniquely by TASK_TOKEN",
+    "No file mutation"
+  ],
+  "prompt": "TASK_ID: CONTROLLER-LOOP-V02-PLAN-MODE-SMOKE-A\nTASK_TOKEN: CONTROLLER_LOOP_V02_PLAN_MODE_SMOKE_A_TOKEN_20261007\n\n模式：Plan。\n这是 Dispatcher v0.2 的模式路由冒烟测试。\n\n所有可见的执行进度、观察结果、验证结果和最终报告使用中文。不要输出隐藏推理过程。\n\n约束：\n- 禁止启动 Cursor 内部 subagent / Task worker。\n- 禁止使用 /multitask。\n- 禁止修改、创建、删除、移动或重命名任何文件。\n- 禁止 Shell。\n- 不读取任何项目文件。\n- 不调用任何工具。\n- 不创建 Plan artifact。\n- 不进行调试插桩。\n\n唯一任务：\n直接回复以下两行，不做任何额外动作：\nMODE_SMOKE: Plan\nFILES_MODIFIED: 0\n\n最后一行精确输出：\nCONTROLLER_LOOP_V02_PLAN_MODE_SMOKE_A_TOKEN_20261007"
+}

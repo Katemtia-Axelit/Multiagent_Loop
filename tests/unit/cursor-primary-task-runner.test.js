@@ -1,0 +1,85 @@
+'use strict';
+// Pure contract regression: no GUI, no filesystem mutations, no real submission.
+const assert=require('node:assert/strict');
+const R=require('../../src/driver/cursor-primary-task-runner.js');
+const t='LT_SYNTHETIC_RUNNER_CONTRACT_20261012_Z';
+const taskId='LT-SYNTHETIC-RUNNER-CONTRACT';
+const sample={
+ schema_version:1,contract_version:3,task_id:taskId,task_token:t,
+ workspace:R.WORKSPACE,mode:'Agent',chat:'NEW',mutation:'ALLOW',
+ subagent_policy:'DENY_INTERNAL',handoff_policy:'HISTORICAL_BY_TASK_TOKEN',
+ batch_id:'LEARNING_TOOL_M1_CORE_LOOP_20261011',
+ purpose:'Synthetic validation for fixed primary Cursor task runner',
+ deliverables:['src/index.html'],write_scope:['src/index.html'],
+ execution_budget:{max_tool_calls:35,max_debug_cycles:2},
+ prompt:'TASK_TOKEN: '+t+'\nTASK_ID: '+taskId+'\n'+
+  'Pure contract validation. No Cursor UI dispatch. '.repeat(10)+
+  '\nTASK_TOKEN: '+t
+};
+let checks=0;
+const ok=(condition,message)=>{assert.ok(condition,message);checks++};
+const reject=(overrides,message)=>{
+ const e={...sample,...overrides,
+  execution_budget:{...sample.execution_budget,...(overrides.execution_budget||{})}};
+ ok(R.validateTask(e).length>0,message);
+};
+ok(R.validateTask(sample).length===0,'valid baseline v3');
+for(const s of [
+ '../src/index.html','C:/Users/win/private','.cursor/hooks/x.js',
+ 'config/config.json','data/task_publisher.db','src/notes/private.md',
+ 'src\\index.html','/etc/passwd','src//index.html'
+]){
+ assert.throws(()=>R.boundedFile(s));checks++;
+}
+reject({workspace:'C:/Windows'},'workspace mismatch');
+reject({contract_version:2},'v3 mandatory');
+reject({mode:'Ask'},'non-agent mode cannot mutate');
+for(const mode of ['Ask','Plan','Debug']){
+ const e={...sample,mode,mutation:'READ_ONLY',write_scope:[],deliverables:['Evidence-only Historical Handoff']};
+ ok(R.validateTask(e).length===0,mode+' read-only accepted');
+ reject({mode,mutation:'ALLOW'},mode+' write scope rejected');
+}
+reject({mode:'UNSUPPORTED'},'invalid native mode');
+reject({chat:'CURRENT'},'new chat only');
+reject({mutation:'READ_ONLY'},'readonly cannot write');
+reject({write_scope:[]},'mutating must have write scope');
+reject({write_scope:['src/index.html','src/index.html']},'no duplicate scope');
+reject({deliverables:['not-allowed.txt']},'deliverables bounded');
+reject({execution_budget:{max_tool_calls:201}},'finite tool budget');
+reject({execution_budget:{max_debug_cycles:11}},'finite debug budget');
+reject({prompt:sample.prompt+'\nextra prose'},'terminal exact task token');
+reject({task_token:'BAD'},'safe token');
+let batchRejected=false;try{R.gateBatch(sample)}catch{batchRejected=true}
+ok(batchRejected,'unregistered token refused by Batch gate');
+let priorRejected=false;
+try{R.noReuse('LT_M1_5A_ASSET_SEAM_CONTRACT_20261012_M')}catch{priorRejected=true}
+ok(priorRejected,'historical M token cannot replay');
+ok(R.userQueryMatches(sample.prompt,sample.prompt),'raw exact prompt');
+const flattened=sample.prompt.replace(/\s+/g,'');
+ok(R.userQueryMatches('<timestamp>TEST</timestamp>\n<user_query>\n'+flattened+'\n</user_query>',sample.prompt),'Cursor flattened multiline prompt');
+ok(!R.userQueryMatches('<user_query>'+flattened+'INJECTED</user_query>',sample.prompt),'reject extra appended content');
+ok(!R.userQueryMatches('<user_query>'+flattened.replace('LT-SYNTHETIC-RUNNER-CONTRACT','FAKE-TASK')+'</user_query>',sample.prompt),'reject wrong task identifier');
+ok(!R.userQueryMatches('<user_query>'+flattened.replace('validation','EXTRA')+'</user_query>',sample.prompt),'reject modified content');
+const confirmed={
+ state:'CONFIRMED',confirmation:'CURSOR_USER_TRANSCRIPT_CONFIRMED',
+ task_token:t,task_id:taskId,requested_mode:'Agent',verified_mode:'Agent',
+ evidence:{kind:'CURSOR_USER_TRANSCRIPT',conversation_id:'00000000-0000-4000-8000-000000000007'}
+};
+const receipt=R.buildReceipt(sample,confirmed,'SYNTHETIC_SHA','SYNTHETIC_JOURNAL');
+ok(receipt.status==='SUBMITTED','receipt submitted');
+ok(receipt.task_token===sample.task_token,'receipt token matches');
+ok(receipt.requested_mode===sample.mode&&receipt.verified_mode===sample.mode,'consumer mode fields present');
+ok(receipt.conversation_id===confirmed.evidence.conversation_id,'real conversation binding');
+ok(receipt.allowed_write_scope[0]==='src/index.html','scope retained in receipt');
+ok(receipt.no_retry===true,'receipt forbids replay');
+for(const mode of ['Ask','Plan','Debug']){
+ const e={...sample,mode,mutation:'READ_ONLY',write_scope:[],deliverables:['Evidence-only Historical Handoff']};
+ const proof={...confirmed,requested_mode:mode,verified_mode:mode};
+ const r=R.buildReceipt(e,proof,'SYNTHETIC_SHA','SYNTHETIC_JOURNAL');
+ ok(r.requested_mode===mode&&r.verified_mode===mode,mode+' genuine mode receipt');
+}
+assert.throws(()=>R.buildReceipt(sample,{...confirmed,requested_mode:'Plan'},'',''),/RECEIPT_IDENTITY_OR_MODE_MISMATCH/);checks++;
+assert.throws(()=>R.buildReceipt(sample,{...confirmed,verified_mode:'Ask'},'',''),/RECEIPT_IDENTITY_OR_MODE_MISMATCH/);checks++;
+assert.throws(()=>R.buildReceipt(sample,{...confirmed,task_token:'DIFFERENT_TOKEN'},'',''),/RECEIPT_IDENTITY_OR_MODE_MISMATCH/);checks++;
+assert.throws(()=>R.buildReceipt(sample,{...confirmed,state:'SUBMITTING'},'',''),/PROOF_MISSING/);checks++;
+console.log(JSON.stringify({ok:true,checks,synthetic_only:true,no_real_cursor:true,no_file_writes:true}));

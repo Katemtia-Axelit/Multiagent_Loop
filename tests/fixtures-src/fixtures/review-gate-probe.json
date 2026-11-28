@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "task_id": "CONTROLLER-LOOP-REVIEW-GATE-PROBE",
+  "task_token": "CONTROLLER_LOOP_REVIEW_GATE_PROBE_TOKEN_20261007",
+  "workspace": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+  "mode": "Ask",
+  "chat": "NEW",
+  "mutation": "READ_ONLY",
+  "subagent_policy": "DENY_INTERNAL",
+  "handoff_policy": "HISTORICAL_BY_TASK_TOKEN",
+  "parallel_group": null,
+  "integration_owner": null,
+  "acceptance": [
+    "scheduler waits for Controller review"
+  ],
+  "prompt": "TASK_TOKEN: CONTROLLER_LOOP_REVIEW_GATE_PROBE_TOKEN_20261007\nSynthetic review gate fixture; must never dispatch."
+}

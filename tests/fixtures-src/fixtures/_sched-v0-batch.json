@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "batch_id": "CONTROLLER_LOOP_SCHED_V0_SMOKE_20261007",
+  "workers": [
+    {
+      "envelope": "_sched-v0-A.json",
+      "depends_on": [],
+      "write_scope": []
+    },
+    {
+      "envelope": "_sched-v0-B.json",
+      "depends_on": [],
+      "write_scope": []
+    },
+    {
+      "envelope": "_sched-v0-C.json",
+      "depends_on": [
+        "CONTROLLER_LOOP_SCHED_V0_BATCH_A_TOKEN_20261007",
+        "CONTROLLER_LOOP_SCHED_V0_BATCH_B_TOKEN_20261007"
+      ],
+      "write_scope": []
+    }
+  ]
+}

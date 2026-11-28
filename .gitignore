@@ -1,0 +1,72 @@
+# ---------------------------------------------------------------------------
+# Runtime data root (NOT version controlled).
+# Absolute path to the machine-specific data root is never committed.
+# ---------------------------------------------------------------------------
+.env
+*.local
+.env.*
+!.env.example
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-error.log*
+.pnpm-store/
+
+# ---------------------------------------------------------------------------
+# Runtime evidence: these are produced by the running system, never committed.
+# See docs/archive-index/ARCHIVE_INDEX.md
+# ---------------------------------------------------------------------------
+collections/
+tasks/
+state/
+dispatches/
+envelopes/
+reviews/
+events/
+batch-ledgers/
+batches/
+batch-inputs/
+dispatch-plans/
+dispatch-prompts/
+logs/
+recovery-backups/
+*.pid
+*.lock
+*.tmp
+
+# ---------------------------------------------------------------------------
+# Browser profiles (machine-local)
+# ---------------------------------------------------------------------------
+cursor-cdp-isolated-profile*/
+dedicated-chatgpt-profile/
+isolated-browser-probe-profile/
+scratch-cursor-focusfree*/
+
+# ---------------------------------------------------------------------------
+# Credentials
+# ---------------------------------------------------------------------------
+visible-tab-secret.json
+*.secret.json
+.env.production
+
+# ---------------------------------------------------------------------------
+# OS / editor
+# ---------------------------------------------------------------------------
+Thumbs.db
+Desktop.ini
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# ---------------------------------------------------------------------------
+# Local migration scratch
+# ---------------------------------------------------------------------------
+tools/migration/*.log
+tools/migration/out/
+
+# The publish snapshot is itself a git repository upstream.
+# Its metadata is preserved as .git.upstream but is not tracked.
+archive/publish-snapshots/.git/
+archive/publish-snapshots/.git.upstream/

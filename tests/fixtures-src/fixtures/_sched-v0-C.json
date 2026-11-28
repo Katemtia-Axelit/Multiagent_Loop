@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "task_id": "CONTROLLER-LOOP-SCHED-V0-C",
+  "task_token": "CONTROLLER_LOOP_SCHED_V0_BATCH_C_TOKEN_20261007",
+  "workspace": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+  "mode": "Agent",
+  "chat": "NEW",
+  "mutation": "READ_ONLY",
+  "subagent_policy": "DENY_INTERNAL",
+  "handoff_policy": "HISTORICAL_BY_TASK_TOKEN",
+  "parallel_group": "CONTROLLER_LOOP_SCHED_V0_SMOKE",
+  "integration_owner": "C",
+  "acceptance": [
+    "Unique Historical Handoff",
+    "No mutation",
+    "No internal subagents"
+  ],
+  "prompt": "TASK_ID: CONTROLLER-LOOP-SCHED-V0-C\nTASK_TOKEN: CONTROLLER_LOOP_SCHED_V0_BATCH_C_TOKEN_20261007\n\n模式：Agent。\n这是 Controller Multitask Scheduler v0 的只读调度冒烟测试。\n\n所有可见执行进度、观察结果、验证结果和最终报告使用中文。不要输出隐藏推理过程。\n\n约束：\n- 禁止 Cursor 内部 subagent / Task worker。\n- 禁止 /multitask。\n- 禁止修改任何文件。\n- 禁止 Shell。\n- 禁止读取项目文件。\n- 禁止调用任何工具。\n\n直接回复：\nSCHEDULER_WORKER: C\nMODE: Agent\nFILES_MODIFIED: 0\n\n最后一行精确输出：\nCONTROLLER_LOOP_SCHED_V0_BATCH_C_TOKEN_20261007"
+}

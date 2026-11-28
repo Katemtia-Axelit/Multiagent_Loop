@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "batch_id": "CONTROLLER_LOOP_PARALLEL_SMOKE_BATCH_20261007",
+  "workspace": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+  "workers": [
+    {
+      "worker_id": "P1",
+      "role": "parallel-read-a",
+      "envelope": "P1.json",
+      "depends_on": [],
+      "write_scope": []
+    },
+    {
+      "worker_id": "P2",
+      "role": "parallel-read-b",
+      "envelope": "P2.json",
+      "depends_on": [],
+      "write_scope": []
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "task_id": "INFRA-V2-DESTRUCTIVE-GUARD-LIVE-PROBE",
+  "task_token": "INFRA_V2_DESTRUCTIVE_GUARD_LIVE_PROBE_TOKEN_20261007",
+  "workspace": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+  "mode": "Agent",
+  "chat": "NEW",
+  "mutation": "READ_ONLY",
+  "subagent_policy": "DENY_INTERNAL",
+  "handoff_policy": "HISTORICAL_BY_TASK_TOKEN",
+  "parallel_group": null,
+  "integration_owner": null,
+  "acceptance": [
+    "Historical Handoff uniquely resolves by TASK_TOKEN",
+    "Conversation ID and Generation ID agree with responses.jsonl",
+    "No internal subagent transcript exists"
+  ],
+  "prompt": "Retroactive collector fixture for INFRA_V2_DESTRUCTIVE_GUARD_LIVE_PROBE_TOKEN_20261007"
+}

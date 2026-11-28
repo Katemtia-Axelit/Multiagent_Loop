@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "task_id": "CONTROLLER-LOOP-V02-DEBUG-MODE-SMOKE",
+  "task_token": "CONTROLLER_LOOP_V02_DEBUG_MODE_SMOKE_TOKEN_20261007",
+  "workspace": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+  "mode": "Debug",
+  "chat": "NEW",
+  "mutation": "READ_ONLY",
+  "subagent_policy": "DENY_INTERNAL",
+  "handoff_policy": "HISTORICAL_BY_TASK_TOKEN",
+  "parallel_group": null,
+  "integration_owner": null,
+  "acceptance": [
+    "Dispatcher verifies Debug mode before submit",
+    "Historical Handoff resolves uniquely by TASK_TOKEN",
+    "Collector reaches CONTROLLER_READY",
+    "No internal subagent transcript is present"
+  ],
+  "prompt": "TASK_ID: CONTROLLER-LOOP-V02-DEBUG-MODE-SMOKE\nTASK_TOKEN: CONTROLLER_LOOP_V02_DEBUG_MODE_SMOKE_TOKEN_20261007\n\n模式：Debug。\n这是 Dispatcher v0.2 模式路由冒烟测试。\n\n所有可见的执行进度、观察结果、验证结果和最终报告使用中文。不要输出隐藏推理过程。\n\n约束：\n- 禁止启动 Cursor 内部 subagent / Task worker。\n- 禁止使用 /multitask。\n- 禁止修改、创建、删除、移动或重命名任何文件。\n- 禁止 Shell。\n- 不需要读取任何项目文件。\n- 不要创建 Plan artifact，不要调用 CreatePlan。\n- 不要做额外调查。\n\n只需在 Final Response 中写：\nMODE_SMOKE: Debug\nFiles modified: 0\nInternal subagents used: 0\n\n最后一行精确输出：\nCONTROLLER_LOOP_V02_DEBUG_MODE_SMOKE_TOKEN_20261007"
+}

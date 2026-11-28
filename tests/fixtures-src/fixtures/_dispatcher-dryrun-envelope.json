@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "task_id": "CONTROLLER-LOOP-DISPATCHER-DRYRUN",
+  "task_token": "CONTROLLER_LOOP_DISPATCHER_DRYRUN_TOKEN_20261007",
+  "workspace": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+  "mode": "Agent",
+  "chat": "NEW",
+  "mutation": "READ_ONLY",
+  "subagent_policy": "DENY_INTERNAL",
+  "handoff_policy": "HISTORICAL_BY_TASK_TOKEN",
+  "parallel_group": null,
+  "integration_owner": null,
+  "acceptance": [
+    "Dispatcher finds the already-open project IDE",
+    "Dispatcher does not open or reuse another Cursor window",
+    "New Agent control is exposed through UI Automation"
+  ],
+  "prompt": "TASK_TOKEN: CONTROLLER_LOOP_DISPATCHER_DRYRUN_TOKEN_20261007\nDry-run only; do not submit."
+}

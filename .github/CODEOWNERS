@@ -1,0 +1,41 @@
+# Code owners for Multiagent_Loop.
+#
+# Ownership reflects the layering contract in AGENTS.md §1:
+# a layer is owned by whoever understands its contract best.
+
+# Default owner for everything not matched below.
+*                       @main-controller
+
+# Core is the shared foundation: changes here affect every layer.
+# Requires the strictest review.
+/src/core/              @main-controller
+
+# Layer-specific owners.
+/src/transport/         @main-controller
+/src/driver/            @main-controller
+/src/dispatch/          @main-controller
+/src/batch/             @main-controller
+/src/collect/           @main-controller
+/src/relay/             @main-controller
+/src/watchers/          @main-controller
+/src/bridge/            @main-controller
+/src/dev-env/           @main-controller
+
+# Governance contracts are Main-owned and change rarely.
+/docs/governance/       @main-controller
+
+# Verification tooling must not be weakened without explicit review.
+/tools/ci/              @main-controller
+/tools/migration/       @main-controller
+/tests/                 @main-controller
+
+# Runtime records must never be committed. See docs/archive-index/.
+collections/            @main-controller
+tasks/                  @main-controller
+state/                  @main-controller
+dispatches/             @main-controller
+envelopes/              @main-controller
+reviews/                @main-controller
+events/                 @main-controller
+batch-ledgers/          @main-controller
+logs/                   @main-controller

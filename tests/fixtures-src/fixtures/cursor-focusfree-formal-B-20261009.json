@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "task_id": "CURSOR_FOCUSFREE_FORMAL_MULTISPACE_B",
+  "task_token": "CURSOR_FOCUSFREE_FORMAL_B_20261009_J",
+  "workspace": "C:\\Users\\wn\\.cursor\\controller-loop\\scratch-cursor-focusfree-2",
+  "mode": "Agent",
+  "chat": "NEW",
+  "mutation": "READ_ONLY",
+  "subagent_policy": "DENY_INTERNAL",
+  "handoff_policy": "HISTORICAL_BY_TASK_TOKEN",
+  "parallel_group": null,
+  "integration_owner": null,
+  "acceptance": [
+    "Only scratch workspace B",
+    "Correct independent profile and PID binding",
+    "Exact token reply and unique Handoff",
+    "Standard controller-loop watch/collect CONTROLLER_READY"
+  ],
+  "created_at": "2026-10-09T09:11:29.218Z",
+  "prompt": "TASK_ID: CURSOR_FOCUSFREE_FORMAL_MULTISPACE_B\nTASK_TOKEN: CURSOR_FOCUSFREE_FORMAL_B_20261009_J\nMODE: Agent. NEW CHAT. MUTATION: READ_ONLY.\nIsolated scratch-cursor-focusfree-2 workspace only. Do not execute tools, modify files or start subagents.\nReply with these two lines, and no other content:\nRESULT: OK\nTASK_TOKEN: CURSOR_FOCUSFREE_FORMAL_B_20261009_J"
+}
