@@ -32,6 +32,56 @@ core  ──►  transport  ──►  driver  ──►  { dispatch, batch, col
 
 ---
 
+## 0.5 职责轴（Control / Routing / Execution）
+
+§0 的分层是**引擎轴**：它回答「代码放在哪、谁 require 谁」。下面这一节是**职责轴**：它回答「一次任务由谁负责、对外契约是什么」。**两条轴正交，不合并。**
+
+```
+控制轴职责                        职责轴三层（互相不 require）
+─────────                        ──────────────────────────────
+core ──► transport ──► driver    control   决定「做什么」
+              │                  routing   决定「谁来做、怎么做」
+              ▼                  execution 决定「怎么干完」
+   dispatch / batch / collect
+   relay / watchers
+```
+
+**硬规则**
+
+1. `core` 不依赖任何层，且**不含 I/O 副作用**。
+2. 职责轴三层**互相不 require**；跨层协作只走 `core` 的公开接口，或 `DATA_ROOT` 下的文件/事件契约。
+3. **引擎轴不得 require 职责轴**（防止「为了方便」倒灌）。
+4. 职责轴**不得重写引擎轴的行为**——只能编排、校验、补充。
+5. 职责轴**不得搬家**引擎轴的文件。引擎轴的文件留在原层。
+6. 新模块的落地顺序：入目录 → `src/core/paths.js` 增路径常量（如需）→ `package.json#exports` 增通配 → 加 `tests/unit/` 测试。
+
+### 0.5.1 `core` 契约清单（唯一真源）
+
+| 契约文件 | 它是下列内容的唯一真源 |
+|---|---|
+| `core/paths.js` | `CODE_ROOT` / `DATA_ROOT` / `TRACE_ROOT` / `PROJECTS_ROOT` |
+| `core/workspace-registry.json` | 全部机器本地绝对路径（工作区与外部工具） |
+| `core/envelope-v4.js` | 统一信封 V4 契约 + V3 双向映射 |
+| `core/scope-policy.js` | 写范围授权 + 事后 diff 门禁 |
+| `core/task-state-machine.js` | `STATE_EDGES` / `TERMINAL_STATES` / `RESOLUTIONS` / `REVIEW_DECISIONS` |
+| `core/routing-decision.js` | L0-L5 分级判据 + 15% 协调预算门禁 |
+| `core/health-semantics.js` | 健康八态 + 允许动作 + 修复授权边界 |
+| `core/adapter-registry.js` | 适配器能力声明与探测聚合 |
+| `core/facts.js` | 共享事实记录模型 + 冲突与权威规则 |
+
+**契约变更规则**：`core` 契约变更必须**向后兼容**（`V4.valid ⟹ V3.valid` 是不变量，有测试锁住）。既有模块读取契约的方式是「从 `core` import」，不是「复制一份定义」。
+
+### 0.5.2 路径登记规则（新增，取代散落的硬编码）
+
+**`src/core/workspace-registry.json` 是全仓库唯一允许写绝对机器路径的文件。**
+
+- JavaScript 读它：`require('../core/workspace-registry.js')` 的 `workspacePath(id)` / `toolPath(id)`。
+- PowerShell 读它：`. core/workspace-registry.ps1` 的 `Get-ControllerWorkspacePath` / `Get-ControllerToolPath`。
+- 每一条都可用环境变量覆盖（`CONTROLLER_LOOP_WS_<ID>` / `CONTROLLER_LOOP_TOOL_<ID>`），仓库因此可移植。
+- `npm run check:paths` 扫描**全部驱动根路径**（`X:\...` 与 POSIX 系统根），不再只匹配 `C:\Users\`。`tools/probes/`、`tools/project-scripts/`、`tools/migration/`、`tests/` 因其用途豁免；**`src/` 与 `scripts/` 零豁免**。
+
+---
+
 ## 1. 目录规范
 
 ```
@@ -48,7 +98,19 @@ Multiagent_Loop/
 │  └─ CODEOWNERS
 ├─ src/
 │  ├─ core/                  ← 唯一公共底座：路径、契约、模型、工具
-│  │  └─ paths.js            ← 全仓库唯一的路径真源
+│  │  ├─ paths.js            ← 全仓库唯一的路径真源
+│  │  ├─ workspace-registry.json ← 唯一允许写机器绝对路径的清单
+│  │  ├─ envelope-v4.js      ← 统一信封契约（唯一真源）
+│  │  ├─ scope-policy.js     ← 写范围授权 + 事后 diff 门禁
+│  │  ├─ task-state-machine.js ← 状态转移图 + Resolution 枚举（唯一真源）
+│  │  ├─ routing-decision.js ← L0-L5 分级（纯函数）
+│  │  ├─ health-semantics.js ← 健康语义八态（纯函数）
+│  │  ├─ adapter-registry.js ← 适配器能力声明与探测聚合
+│  │  └─ facts.js            ← 共享事实记录模型与冲突规则
+│  ├─ control/               ← 职责轴：控制层（capsule / contract / approval）
+│  ├─ routing/               ← 职责轴：路由层（route / topology / budget）
+│  ├─ execution/             ← 职责轴：执行层（adapters / worktree / diff）
+│  ├─ viz/                   ← 只读诊断与受控修复（S7）
 │  ├─ transport/             ← 传输与事件通道（focus-free / bridge / readonly）
 │  ├─ driver/                ← 设备与浏览器驱动（CDP / UIA / primary）
 │  ├─ dispatch/              ← 派发：plan → prepare → preflight → send
