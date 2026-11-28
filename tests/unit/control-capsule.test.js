@@ -163,7 +163,11 @@ function synthesized() {
       worktree_path: 'worktrees/token',
       branch: 'task/ML_AR03_S12_TOKEN_0001',
       base_sha: 'a'.repeat(40)
-    }
+    },
+    // The timestamp is pinned: the contract digest covers the whole
+    // envelope, so an unpinned clock would make the digest depend on
+    // whether two calls straddled a millisecond boundary.
+    provenance: { created_at: '2026-11-28T13:00:00.000Z', envelope_epoch: 'UNSPECIFIED' }
   });
 }
 
