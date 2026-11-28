@@ -107,12 +107,38 @@ test('an unexplained difference is not equivalent', () => {
   assert.strictEqual(result.unexplained.length, 1);
 });
 
-test('the repository copies are logically equivalent to the legacy copies', () => {
+test('the repository copies are logically equivalent to the legacy copies', (t) => {
   const report = runtimeEquivalence.report({
     codeRoot: CODE_ROOT,
     dataRoot: DATA_ROOT,
     services: runtimeServices.SERVICES
   });
+
+  // The comparison needs the legacy copy of each service to exist. Those live
+  // in the runtime data root, so the check can only run on a machine that has
+  // the legacy runtime installed. A CI runner does not, and there the
+  // absence is an environment fact, not a defect. An unmet precondition is
+  // UNKNOWN: report it as an explicit skip rather than as a failure.
+  const missingLegacy = report.entries.filter((e) => !e.legacy_present);
+  const missingCurrent = report.entries.filter((e) => !e.current_present);
+  if (missingCurrent.length > 0) {
+    // The repository copy missing IS a defect: the cutover target is absent.
+    assert.deepEqual(
+      missingCurrent.map((e) => e.id),
+      [],
+      'every repository copy must be present'
+    );
+  }
+  if (missingLegacy.length > 0) {
+    t.skip(
+      'LEGACY_COPIES_ABSENT:' +
+        missingLegacy.map((e) => e.id).join(',') +
+        '; the legacy runtime is not installed in this data root, so the ' +
+        'equivalence of the two copies cannot be compared'
+    );
+    return;
+  }
+
   const unexplained = report.entries
     .filter((e) => e.unexplained_count > 0)
     .map((e) => ({
