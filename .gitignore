@@ -71,3 +71,8 @@ tools/migration/out/
 # Its metadata is preserved as .git.upstream but is not tracked.
 archive/publish-snapshots/.git/
 archive/publish-snapshots/.git.upstream/
+
+# Scratch probes left by ad-hoc sessions. Never part of the repository.
+tmp-probe.js
+tmp-*.js
+*.probe.js
