@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "_comment": [
+    "Machine-local path manifest. This file is the ONLY place in the repository",
+    "allowed to name an absolute machine path (workspaces and external tools).",
+    "JavaScript consumers read it through src/core/workspace-registry.js;",
+    "PowerShell consumers read it through src/core/workspace-registry.ps1.",
+    "Every entry may be overridden by an environment variable so that the",
+    "repository stays portable: CONTROLLER_LOOP_WS_<ID> and CONTROLLER_LOOP_TOOL_<ID>."
+  ],
+  "workspaces": {
+    "main": {
+      "path": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具",
+      "kind": "workspace",
+      "purpose": "Primary Cursor dispatch workspace",
+      "require_real_directory": true,
+      "env_override": "CONTROLLER_LOOP_WS_MAIN"
+    },
+    "training": {
+      "path": "D:\\Axelit\\.工作\\人工智能实训",
+      "kind": "workspace",
+      "purpose": "Roundtable / multi-vendor training workspace",
+      "require_real_directory": true,
+      "env_override": "CONTROLLER_LOOP_WS_TRAINING"
+    },
+    "ar03": {
+      "path": "D:\\Axelit\\.工作\\trae\\超级自动化学习工具-ar03",
+      "kind": "worktree",
+      "purpose": "Registered AR03 frontend modularization git worktree",
+      "branch": "milestone/ar03-frontend-modularization",
+      "worktree_base": "main",
+      "require_real_directory": true,
+      "env_override": "CONTROLLER_LOOP_WS_AR03"
+    },
+    "multiagent-loop": {
+      "path": "",
+      "kind": "repository",
+      "purpose": "This repository. Registered as a legal dispatch workspace by user decision 2026-11-28.",
+      "path_source": "CODE_ROOT",
+      "require_real_directory": true,
+      "env_override": "CONTROLLER_LOOP_WS_MULTIAGENT_LOOP"
+    }
+  },
+  "tools": {
+    "edge": {
+      "path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      "purpose": "Dedicated headless Edge profile for the focus-free ChatGPT transport",
+      "env_override": "CONTROLLER_LOOP_TOOL_EDGE"
+    },
+    "cursor": {
+      "path": "D:\\Axelit\\cursor\\Cursor.exe",
+      "purpose": "Primary Cursor application used by the CDP cutover script",
+      "env_override": "CONTROLLER_LOOP_TOOL_CURSOR"
+    },
+    "clash": {
+      "path": "D:\\Axelit\\com.tidalfast.client\\FlClash.exe",
+      "purpose": "FlClash client used by the one-click dev environment",
+      "env_override": "CONTROLLER_LOOP_TOOL_CLASH"
+    },
+    "clash-core": {
+      "path": "D:\\Axelit\\com.tidalfast.client\\FlClashCore.exe",
+      "purpose": "FlClash core executable",
+      "env_override": "CONTROLLER_LOOP_TOOL_CLASH_CORE"
+    },
+    "clash-verge": {
+      "path": "D:\\Axelit\\Clash Verge\\clash-verge.exe",
+      "purpose": "Clash Verge client used by the one-click dev environment",
+      "env_override": "CONTROLLER_LOOP_TOOL_CLASH_VERGE"
+    },
+    "clash-verge-core": {
+      "path": "C:\\ProgramData\\clash-verge-service\\cores\\verge-mihomo.exe",
+      "purpose": "Clash Verge service core executable",
+      "env_override": "CONTROLLER_LOOP_TOOL_CLASH_VERGE_CORE"
+    }
+  }
+}

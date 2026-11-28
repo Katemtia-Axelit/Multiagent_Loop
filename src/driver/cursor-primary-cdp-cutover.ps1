@@ -16,10 +16,12 @@ public static class PrimaryCutoverNative {
  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 }
 '@
-$exe='D:\Axelit\cursor\Cursor.exe'
+# 机器本地路径一律经 src/core/workspace-registry.json 解析，禁止硬编码。
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'core\workspace-registry.ps1')
+$exe=Get-ControllerToolPath 'cursor'
 $profile=Join-Path $env:APPDATA 'Cursor'
-# 目标工作区：显式传入时用传入值（并校验存在），否则回落到历史默认工作区。
-$defaultWorkspace='D:\Axelit\'+[char]0x2e+'工作\trae\超级自动化学习工具'
+# 目标工作区：显式传入时用传入值（并校验存在），否则回落到注册的主工作区。
+$defaultWorkspace=Get-ControllerWorkspacePath 'main'
 if([string]::IsNullOrWhiteSpace($Workspace)){$workspace=$defaultWorkspace}
 else{$workspace=[System.IO.Path]::GetFullPath($Workspace)}
 # 工作区目录名（不含分隔符），用于匹配 Cursor 窗口标题。

@@ -5,9 +5,10 @@ const {OneShotDispatcher,validateEnvelope}=require('../driver/cursor-focus-free-
 const {CursorIsolatedCDPDriver}=require('../driver/cursor-cdp-isolated-driver.js');
 const {PrimaryCursorCDPDriver}=require('../driver/cursor-primary-cdp-driver.js');
 const { DATA_ROOT: root } = require('../core/paths.js');
+const registry=require('../core/workspace-registry.js');
 const slot=process.argv[3]||'MAIN';
 const safeSlots={
- MAIN:{workspace:'D:\\Axelit\\.工作\\trae\\超级自动化学习工具',port:41383,primary:true},
+    MAIN:{workspace:registry.workspacePath('main'),port:41383,primary:true},
  A:{workspace:path.join(root,'scratch-cursor-focusfree'),port:41381,profilePath:path.join(root,'cursor-cdp-isolated-profile')},
  B:{workspace:path.join(root,'scratch-cursor-focusfree-2'),port:41382,profilePath:path.join(root,'cursor-cdp-isolated-profile-B')}
 };

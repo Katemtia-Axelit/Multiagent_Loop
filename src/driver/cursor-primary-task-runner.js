@@ -9,55 +9,15 @@ const {checkProfile,label}=require('../core/cursor-model-profile.js');
 const {acquireSharedCursorLock}=require('../core/cursor-shared-lock.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
-const WORKSPACE='D:\\Axelit\\.工作\\trae\\超级自动化学习工具';
-// 圆桌会议工作区。正式 dispatch 允许在受控白名单工作区执行，
-// 每个工作区必须是一个真实目录（非符号链接）。
-const APPROVED_WORKSPACES=new Map([
- [normWinPath('D:\\Axelit\\.工作\\人工智能实训'),'D:\\Axelit\\.工作\\人工智能实训']
-]);
-const APPROVED_WORKTREES=new Map([
- ['d:\\axelit\\.工作\\trae\\超级自动化学习工具-ar03','milestone/ar03-frontend-modularization']
-]);
+const registry=require('../core/workspace-registry.js');
+// Workspaces and external tools resolve through src/core/workspace-registry.json
+// (the single manifest allowed to name a machine path). Never hardcode them here.
+const WORKSPACE=registry.workspacePath('main');
 const INPUT_ROOT=path.join(ROOT,'envelopes');
-const normWin=p=>path.win32.normalize(String(p||'')).toLowerCase();
-function normWinPath(p){return path.win32.normalize(String(p||'')).toLowerCase()}
-function validateWorkspaceBinding(value){
- const requested=normWin(value);
- if(requested===normWin(WORKSPACE))return [];
- // 圆桌会议等受控白名单工作区：必须是真实目录且非符号链接。
- const approved=APPROVED_WORKSPACES.get(requested);
- if(approved){
-  try{
-   const st=fs.lstatSync(approved);
-   if(!st.isDirectory()||st.isSymbolicLink())return ['WORKSPACE_NOT_REAL_DIRECTORY'];
-   const real=fs.realpathSync.native(approved);
-   if(normWin(real)!==requested)return ['WORKSPACE_REALPATH_MISMATCH'];
-   return [];
-  }catch(err){return ['WORKSPACE_BINDING_UNVERIFIED:'+String(err.message||err).slice(0,140)]}
- }
- const expectedBranch=APPROVED_WORKTREES.get(requested);
- if(!expectedBranch)return ['WORKSPACE_NOT_ALLOWLISTED'];
- try{
-  const st=fs.lstatSync(value);
-  if(!st.isDirectory()||st.isSymbolicLink())return ['WORKSPACE_NOT_REAL_DIRECTORY'];
-  const real=fs.realpathSync.native(value);
-  if(normWin(real)!==requested)return ['WORKSPACE_REALPATH_MISMATCH'];
-  const git=(args)=>cp.execFileSync('git.exe',['-C',real,...args],{encoding:'utf8',timeout:10000,windowsHide:true}).trim();
-  const top=git(['rev-parse','--show-toplevel']);
-  const branch=git(['branch','--show-current']);
-  if(normWin(top)!==requested)return ['WORKTREE_TOPLEVEL_MISMATCH'];
-  if(branch!==expectedBranch)return ['WORKTREE_BRANCH_MISMATCH'];
-  const registry=cp.execFileSync('git.exe',['-C',WORKSPACE,'worktree','list','--porcelain'],{encoding:'utf8',timeout:10000,windowsHide:true});
-  const registered=registry.split(/\r?\n\r?\n/).some(block=>{
-   const lines=block.split(/\r?\n/);
-   const p=lines.find(x=>x.startsWith('worktree '))?.slice(9);
-   const b=lines.find(x=>x.startsWith('branch '))?.slice(7);
-   return !!p&&normWin(p)===requested&&b==='refs/heads/'+expectedBranch;
-  });
-  if(!registered)return ['WORKTREE_NOT_REGISTERED'];
-  return [];
- }catch(err){return ['WORKSPACE_BINDING_UNVERIFIED:'+String(err.message||err).slice(0,140)];}
-}
+const normWin=registry.normWin;
+// Workspace binding validation lives in src/core/workspace-registry.js so that
+// the allowlist has exactly one definition. See AGENTS.md §2.4.
+function validateWorkspaceBinding(value,options){return registry.validateWorkspaceBinding(value,options)}
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').toUpperCase();
 const exists=(dir,token)=>fs.existsSync(path.join(ROOT,dir,token+'.json'));

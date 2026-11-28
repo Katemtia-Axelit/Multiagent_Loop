@@ -1,15 +1,17 @@
 ﻿param([switch]$Check,[switch]$Status,[switch]$ProbeColdTransition,[switch]$ProxyOnly)
 $ErrorActionPreference='Stop'
 $root= if ($env:CONTROLLER_LOOP_ROOT) { $env:CONTROLLER_LOOP_ROOT } else { $(if ($env:CONTROLLER_LOOP_ROOT) { $env:CONTROLLER_LOOP_ROOT } else { Join-Path $HOME '.cursor\controller-loop' }) }
-$clash='D:\Axelit\com.tidalfast.client\FlClash.exe'
-$clashCore='D:\Axelit\com.tidalfast.client\FlClashCore.exe'
-$clashVerge='D:\Axelit\Clash Verge\clash-verge.exe'
-$clashVergeCore='C:\ProgramData\clash-verge-service\cores\verge-mihomo.exe'
-$cursor='D:\Axelit\cursor\Cursor.exe'
-$edge='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+# 机器本地路径一律经 src/core/workspace-registry.json 解析，禁止硬编码。
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'core\workspace-registry.ps1')
+$clash=Get-ControllerToolPath 'clash'
+$clashCore=Get-ControllerToolPath 'clash-core'
+$clashVerge=Get-ControllerToolPath 'clash-verge'
+$clashVergeCore=Get-ControllerToolPath 'clash-verge-core'
+$cursor=Get-ControllerToolPath 'cursor'
+$edge=Get-ControllerToolPath 'edge'
 $node=(Get-Command node.exe -ErrorAction SilentlyContinue).Source
 $npx=(Get-Command npx.cmd -ErrorAction SilentlyContinue).Source
-$workspace='D:\Axelit\.工作\trae\超级自动化学习工具'
+$workspace=Get-ControllerWorkspacePath 'main'
 $profile=Join-Path $env:APPDATA 'Cursor'
 $port=41383
 $npxDirect=Join-Path (Split-Path -Parent $node) 'node_modules\npm\bin\npx-cli.js'

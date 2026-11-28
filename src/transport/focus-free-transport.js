@@ -7,7 +7,8 @@
  */
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto');
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
-const EDGE='C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+const registry=require('../core/workspace-registry.js');
+const EDGE=registry.toolPath('edge');
 const PROFILE=path.join(ROOT,'dedicated-chatgpt-profile');
 const READINESS_SELECTORS=['#prompt-textarea','[data-testid="prompt-textarea"]','[contenteditable="true"][data-lexical-editor="true"]'];
 const clean=s=>String(s||'').replace(/\s+/g,'');

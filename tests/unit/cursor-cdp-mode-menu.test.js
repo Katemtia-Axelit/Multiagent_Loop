@@ -1,7 +1,19 @@
 'use strict';
+/**
+ * cursor-cdp-mode-menu.test.js
+ *
+ * Inspects the REAL Cursor composer mode menu through the isolated CDP
+ * target on port 41381. Requires a live isolated Cursor instance; without
+ * it the test reports an EXPLICIT SKIP with the reason - never a pass.
+ */
+const test=require('node:test');
 const {findPuppeteer}=require('../../src/transport/focus-free-transport.js');
-(async()=>{
- const b=await findPuppeteer().connect({browserURL:'http://127.0.0.1:41381'});
+const {isolatedCursorReady}=require('./helpers/environment-capability.js');
+const PORT=41381;
+test('real Cursor composer mode menu is inspectable',async(t)=>{
+ const ready=await isolatedCursorReady(PORT);
+ if(!ready.ready){t.skip(ready.reason);return}
+ const b=await findPuppeteer().connect({browserURL:'http://127.0.0.1:'+PORT});
  try{
  const pages=await b.pages();if(pages.length!==1)throw Error('PAGE_AMBIGUOUS');
  const p=pages[0];
@@ -22,4 +34,4 @@ const {findPuppeteer}=require('../../src/transport/focus-free-transport.js');
  await p.evaluate(()=>document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true})));
  console.log(JSON.stringify({ok:opened,code:'MODE_MENU_INSPECTED',menu},null,2));
  }finally{b.disconnect()}
-})().catch(e=>{console.log(JSON.stringify({ok:false,code:String(e.message||e)}));process.exitCode=1});
+});
