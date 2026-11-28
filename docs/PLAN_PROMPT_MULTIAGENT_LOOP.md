@@ -5,6 +5,8 @@
 > 本 prompt **不授权**任何写操作。Plan 阶段只做 Recon 与计划产出。
 >
 > **先读**：`D:\Axelit\.工作\Multiagent_Loop\docs\MAIN_BRIEF_MULTIAGENT_LOOP.md`（Main 的事实基线与裁决，含五个主题的实测结论、已确认缺口、失败教训）。它已经替你做过侦察，**不要重复做同样的读取**；你只补 Plan 需要的部分。
+>
+> **⚠️ 版本（2026-11-28 20:15）**：**源码迁移已完成**。分层结构、路径真源、git 仓库、CI 门禁**均已就位**。本 prompt 已按新现状改写 —— 不要再把「新项目不是 git 仓库」「源码还在 controller-loop 根目录」当作前提。见 §2.1、§2.3、§2.3.1。
 
 ====
 
@@ -40,17 +42,20 @@
 
 完整版在 `MAIN_BRIEF_MULTIAGENT_LOOP.md`。以下是结论摘要：
 
-### 2.1 已验证存在的资产（在 `C:\Users\wn\.cursor\controller-loop`）
+### 2.1 已验证存在的资产
 
-| 层 | 资产 | 状态 |
-|---|---|---|
-| 契约 | `task-envelope.schema.json`、`batch.schema.json` | ⚠️ CIG-0 确认二者**未被当前根目录 JS 引用**，字段与当前 canonical Batch（用 `tasks` 结构）已不一致 → **不能当作现行运行时合同** |
-| 调度 | `scheduler.js`（DAG + 写作用域冲突 + 审批门禁） | 存在，但未接入当前 V3 Envelope 与 canonical Ledger（BKL-001 CL01 = PARKED） |
-| 执行 | `controller-dispatch-task.js` → `controller-dispatch-worker.js` → `cursor-primary-task-runner.js` → `PrimaryCursorCDPDriver` + `OneShotDispatcher` | **当前唯一正式链路，已验证可跑** |
-| 观测 | `controller-loop.js`（register/collect/watch/mark/status/review）、`late-handoff-reconciler.js`、`controller-activity-watchdog.js`、`controller-lifecycle-inspect.js`、`visible-tab-relay.js` | 存在；watchdog 纯观察型，不熔断 |
-| 证据 | `dispatches/` `state/` `collections/` `reviews/` `batch-ledgers/` `envelopes/` `events/` | canonical 记录体系完整 |
-| 一键环境 | `Start_Dev_Environment.bat` + `controller-dev-environment.ps1`（36KB）+ `controller-dev-dc-headless.js` + `controller-runtime-headless.vbs` | **已实现并做过真机验收**；`--check` / `--status` / 无参三态 |
-| 圆桌 | `D:\Axelit\.工作\人工智能实训\tmp\`：`rt_v2.ps1`、`rt_speak.ps1`、`roundtable_run.ps1`、`roundtable_driver.js`、`github_api.ps1` | **实验级**。四通道（UIA/CDP/CLI/文件）资产在位；v2 出现过跨席位实质反驳 |
+> **位置已变**：源码在迁移后位于 `D:\Axelit\.工作\Multiagent_Loop\src\`，按层分目录。
+> 下表「层」列右侧给出**新路径**。**旧路径（`controller-loop/` 根）已无源码。**
+
+| 层 | 资产 | 位置 | 状态 |
+|---|---|---|---|
+| 契约 | `task-envelope.schema.json`、`batch.schema.json` | `archive/publish-snapshots/` | ⚠️ CIG-0 确认二者**未被当前根目录 JS 引用**，字段与当前 canonical Batch（用 `tasks` 结构）已不一致 → **不能当作现行运行时合同** |
+| 调度 | `scheduler.js`（DAG + 写作用域冲突 + 审批门禁） | `src/dispatch/scheduler.js` | 存在，但未接入当前 V3 Envelope 与 canonical Ledger（BKL-001 CL01 = PARKED） |
+| 执行 | `controller-dispatch-task.js` → `controller-dispatch-worker.js` → `cursor-primary-task-runner.js` → `PrimaryCursorCDPDriver` + `OneShotDispatcher` | `src/dispatch/` → `src/driver/` | **当前唯一正式链路，已验证可跑**。注意 `controller-dispatch-worker.js` 是 **relocatable 模块**：它被单独复制进数据根运行，因此**不依赖 `src/core/`**，根由自身目录解析 |
+| 观测 | `controller-loop.js`（register/collect/watch/mark/status/review）、`late-handoff-reconciler.js`、`controller-activity-watchdog.js`、`controller-lifecycle-inspect.js`、`visible-tab-relay.js` | `src/collect/`、`src/watchers/`、`src/relay/` | 存在；watchdog 纯观察型，不熔断 |
+| 证据 | `dispatches/` `state/` `collections/` `reviews/` `batch-ledgers/` `envelopes/` `events/` | **不在本仓库** —— 在 `~/.cursor/controller-loop` | canonical 记录体系完整；索引见 `docs/archive-index/ARCHIVE_INDEX.md` |
+| 一键环境 | `Start_Dev_Environment.bat` + `controller-dev-environment.ps1`（36KB）+ `controller-dev-dc-headless.js` + `controller-runtime-headless.vbs` | `src/dev-env/`、`scripts/` | **已实现并做过真机验收**；`--check` / `--status` / 无参三态 |
+| 圆桌 | `D:\Axelit\.工作\人工智能实训\tmp\`：`rt_v2.ps1`、`rt_speak.ps1`、`roundtable_run.ps1`、`roundtable_driver.js`、`github_api.ps1` | **不在本仓库**（只读外部资产） | **实验级**。四通道（UIA/CDP/CLI/文件）资产在位；v2 出现过跨席位实质反驳 |
 
 ### 2.2 已确认的结构性缺口（本项目要解决的）
 
@@ -64,13 +69,32 @@
 8. Watchdog 只告警（5 分钟阈值），**不等于**熔断/快照/恢复编排
 9. `task-envelope.schema.json` / `batch.schema.json` / `long-running-watch.js` 仍用旧格式，与当前 `batch-ledgers/tasks` 结构脱节（CIG-0 CONFIRMED #9/#10）
 
-### 2.3 现场状态（2026-11-28 探测，**可能已变，先复核再引用**）
+### 2.3 现场状态（2026-11-28 **20:15 更新**，Plan 开始时**仍须复核**）
+
+> ⚠️ **迁移已完成**（20:10）。下面三条与迁移前不同，以 **bold** 标出的是**新事实**。
 
 - 四个后台进程存活：`visible-tab-relay`(30176) / `long-running-watch`(39876) / `controller-activity-watchdog`(13404) / `late-handoff-watch`(47272)
 - CDP 端口 9222 / 41383 / 41381 / 41382 **全部未监听**
 - `cursor-agent` CLI 在 PATH，`status` → **Not logged in**
-- controller-loop **不是 git 仓库**（无 `.git`）→ 这直接影响 worktree 隔离协议在新项目里的落法
+- **Git 状态已变**：**`Multiagent_Loop` 现在已是 git 仓库**（`df1f979` / `5a907a0` / `1dc60a8`，工作树干净，CI 已配置）。`controller-loop` **仍不是** git 仓库，但**现在只承担运行时数据根职责，源码已全部迁出**。
+  → **这消解了 §4.1 和 §4.3 中「隔离协议怎么落」的前提问题**：worktree 隔离可以直接基于新仓库的 git 设计。**不要再把「新项目不是 git 仓库」当作待解问题。**
+- **源码已分层迁入本仓库**：`src/` 下按 `core` / `transport` / `driver` / `dispatch` / `batch` / `collect` / `relay` / `watchers` / `bridge` / `dev-env` 分目录，依赖严格单向：`core → transport → driver → {dispatch,batch,collect,relay,watchers}`。
+- **代码根 / 数据根已分离**：`src/core/paths.js` 是唯一路径真源 —— `CODE_ROOT`（本仓库）与 `DATA_ROOT`（`~/.cursor/controller-loop`，可用 `CONTROLLER_LOOP_ROOT` 覆盖）。
 - `late-handoff-reconciler.test.js` SHA-256 = `55D6E762…F43797A3`（CIG 记录的 `854956A8…` 已失效 → CIG preflight 阻塞对象已变）
+
+### 2.3.1 已存在的工程门禁 —— **复用，不要另造**
+
+迁移阶段已落地 4 个可机械验证的门禁，**Plan 的验收判据应直接引用它们**：
+
+| 命令 | 判定 |
+|---|---|
+| `npm run check` | 173 JS + 43 PowerShell 全部可解析 |
+| `npm run check:requires` | 243 个相对 `require()` 全部可解析 |
+| `npm run check:paths` | 源码零硬编码绝对路径 |
+| `npm run check:artifacts` | 仓库内零运行时记录 / 浏览器 profile / 临时工作区 |
+
+实测基线：**44 tests / 40 pass / 4 fail**（4 个失败在源树中同样失败，**非回归**）。
+CI 配置见 `.github/workflows/ci.yml`；工程契约见 `AGENTS.md`。
 
 ### 2.4 纯提案（代码中不存在，**不得当既定需求**）
 
@@ -91,6 +115,8 @@
 ## 3. 硬边界（违反即失败）
 
 1. **`controller-loop` 全程只读。** 不编辑、不移动、不重命名、不删除任何文件；不改源码、配置、Kernel、插件绑定、全局 hook、全局规则、凭据、跨项目设置；不改任何 canonical 记录（`batch-ledgers/` `state/` `dispatches/` `collections/` `reviews/` `envelopes/` `events/` `tasks/` `dispatch-plans/` `dispatch-prompts/`）；不停启任何进程；**不派发任何 Worker**；不读 `handoff/`（除 `MAIN_CONTROLLER_BACKLOG.md` 这一份 Main-owned canonical 待办册，它是你需要的台账来源）。
+   > **迁移已完成后的准确理解**：`controller-loop` 现在**没有源码**，只是运行时数据根。它是**四个活跃后台进程正在写入**的目录（实测 4,901 文件，四个服务均存活）。只读的理由不再是「防止破坏运行时」，而是「防止让运行时数据与新仓库产生分叉」——这两个目录将来必须是同一份数据的两个视角，不是两份数据。
+   > **本仓库 `D:\Axelit\.工作\Multiagent_Loop` 现在是唯一可写的工作区。** 计划的产出物、后续实现的写入都应落在这里。
 2. **本轮不写实现代码。** 只产出计划文件与契约草案（Markdown / JSON Schema 草案在计划文件里内联即可）。用户点 Build 之后才进入实现。
 3. **不得绕过既有安全门**。新项目若最终接管派发，必须**继承**而不是绕过：物理 UI 派发串行化（`dispatch-ui.lock`）、TASK_TOKEN 唯一性、write_scope 校验、preflight、幂等事件 outbox、不得伪造 Receipt/Collection/Review。**不新建第二个并行派发器或第二套监控守护进程。**
 4. **不改 `handoff/MAIN_CONTROLLER_BACKLOG.md`**。BKL-001/002/003/005/006/007 与本项目的重叠关系，只在计划里给出「建议的台账映射表」供用户裁决。
@@ -107,8 +133,12 @@
 ### 4.1 项目形态
 
 - 新项目与 controller-loop 的最终关系：**继任 / 包装 / 并存**？给出至少两个可行选项 + 取舍 + 推荐。
-  - 提示：controller-loop **不是 git 仓库**，而你的隔离协议、版本化、CI 全都依赖 git。这本身就是 Phase 0 必须解决的问题。
+  - **迁移已完成，当前事实**：源码已在 `Multiagent_Loop/src/`（分层就位），`controller-loop` 只剩运行时数据根（无源码、仍非 git 仓库）。
+  - 因此这个问题现在实质是：**运行期是否也切到新仓库**，以及**何时切**。要回答的是：正式派发链路在什么条件下从旧运行时切到新运行时？切换期的双写/回滚怎么做？
+  - 注意：`src/` 已是分层结构，`core → transport → driver → {...}` 的单向依赖**已落地**。Plan 要设计的是**在既有分层之上**如何加抽象，而不是重新划分目录。
 - 新项目的**最小可运行内核**是什么？它长什么样（目录结构 + 核心接口签名 + 一个端到端最短路径：接需求 → 出契约 → 派一个 Worker → 收产出 → 验收 → 关批）？
+  - **分层骨架已存在**（`src/core` → `transport` → `driver` → `{dispatch,batch,collect,relay,watchers}`）。你要设计的是**在既有分层之上**新增抽象层，还是调整该分层本身 —— 说清理由，并给出依赖方向图（必须单向，禁止环）。
+  - 现成的接口真源：`src/core/paths.js`（路径）、`src/core/task-contract-v2.js`（合同）、`src/core/batch-token-ownership.js`（token 唯一性）、`src/core/plan-artifact-proof.js`（计划产物证明）、`src/core/cursor-model-profile.js`（模型档位）。
 - 三层边界如何落到**具体文件与函数**？每层对外暴露什么、隐藏什么？给出依赖方向图（必须单向，禁止环）。
 
 ### 4.2 路由层（本项目的核心）
@@ -125,7 +155,9 @@
   - 每个适配器需要实现的**最小能力集**是什么？
   - 哪些平台**当前本机不可用**（CDP 端口关、CLI 未登录）？计划里如何让系统在部分适配器缺席时仍能跑（**降级策略**）？
   - 适配器的能力**如何被探测和声明**（而不是硬编码在调度里）？
-- **隔离与合入门禁**：worktree 协议怎么落（在新项目不是 git 仓库的前提下）？合入前的类型检查/单测/契约 diff 门禁由谁执行、失败如何挂起而不污染其他并行线？
+- **隔离与合入门禁**：worktree 协议怎么落？**新项目已是 git 仓库，前提已消解** —— 直接基于本仓库的 git 设计即可。要回答的是：隔离粒度（每 Task 一个 worktree？每 Batch 一个？）、合入前的类型检查/单测/契约 diff 门禁由谁执行、失败如何挂起而不污染其他并行线。
+  - 现成资产：`src/core/cursor-shared-lock.js`（物理串行化）与 `src/core/cursor-shared-lock-holder.ps1`；`npm run verify` + `npm test` 已是可用的门禁命令。
+  - 注意 `controller-loop` 侧已无源码，**不要**再设计「把旧目录纳入版本管理」的方案。
 - **观测与恢复**：把 watchdog（只告警）、lifecycle-inspect（只读诊断）、reconciler（迟到恢复）、relay（唤醒）整合成统一的**健康语义模型** —— 至少要能区分：进程已退出 / 通信通道暂时失效 / 目标忙碌 / 心跳过期 / 消息积压 / 状态不一致。**并明确：不能因为暂时不可通信就自动重启进程。**
 - **状态机守卫**：Task State 的合法转移图由谁定义和强制？Resolution 枚举如何有界？Review 如何强绑定 Collection SHA-256？
 
@@ -166,10 +198,16 @@
    - 每个设计点标注：来源（已验证源码 / 提案转录 / 你的新提议）、依据、是否采纳
 4. 契约草案（envelope / 拓扑 / 适配器接口 / 健康语义 —— 以 schema 或接口签名内联）
 5. 分阶段里程碑（表格：阶段 / 目标 / 依赖 / 产出物 / 验收判据 / 停止条件 / 授权文件数与分批方式）
+   - **验收判据尽量引用现成门禁**（`npm run check` / `check:requires` / `check:paths` / `check:artifacts` / `npm test`），
+     只有确实需要新工具时才提出新命令 —— 避免制造第二套验证体系。
 6. 风险、UNKNOWN 与回滚（每条写明「什么证据会推翻它」）
 7. 台账映射建议（BKL-001/002/003/005/006/007 → 本项目哪一阶段；标注「建议，等用户裁决」）
 8. 附录：本轮读过的文件清单 + 证据哈希/时间戳
 ```
+
+> **§1 的额外要求**：请明确列出**「本轮复核到的现状」与本 prompt §2 的差异**，
+> 尤其是：源码分层现状、`paths.js` 的双根语义、既有门禁的实际输出、运行时记录的实际位置。
+> **差异即结论** —— 若你的复核与本 prompt 冲突，以你的实测为准，并在计划里写明冲突点。
 
 ---
 

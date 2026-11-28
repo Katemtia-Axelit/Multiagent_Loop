@@ -7,6 +7,26 @@
 
 ---
 
+## ⚠️ 2026-11-28 20:15 更新 —— 迁移已完成，本文件的部分现状描述已过期
+
+本 brief 最初写于迁移**之前**。迁移已执行完毕，以下事实**已变**，Plan 会话必须以本节为准：
+
+| 项 | brief 原文（已过期） | 现状 |
+|---|---|---|
+| 新目录的 git 状态 | 「也还不是 git 仓库」 | **已是 git 仓库**，3 次提交：`df1f979`（迁移+文档）、`5a907a0`（产物门禁）、`1dc60a8`（基线文档）。工作树干净。 |
+| 源码位置 | 隐含在 `C:\Users\wn\.cursor\controller-loop` | 源码**已迁移**到 `D:\Axelit\.工作\Multiagent_Loop\src\`，按层分目录（`core`/`transport`/`driver`/`dispatch`/`batch`/`collect`/`relay`/`watchers`/`bridge`/`dev-env`）。`controller-loop` 现在**只**承担运行时数据根职责，无源码。 |
+| 代码根 / 数据根 | 未区分 | **已分离**。`src/core/paths.js` 是唯一路径真源：`CODE_ROOT`（本仓库）与 `DATA_ROOT`（`~/.cursor/controller-loop`，可用 `CONTROLLER_LOOP_ROOT` 覆盖）。 |
+| 运行时记录 | 在 `controller-loop/` 下 | **仍在** `~/.cursor/controller-loop`（未复制入库，3,359 文件 / 502.9 MB）。索引见 `docs/archive-index/ARCHIVE_INDEX.md`。 |
+| 隔离与合入门禁的落法 | 「在新项目不是 git 仓库的前提下」 | **前提已消解** —— 新项目已是 git 仓库，worktree 隔离协议可以直接基于 git 设计。`controller-loop` 侧已无源码需要隔离。 |
+| 硬边界「controller-loop 全程只读」 | 适用 | **仍然适用且已遵守**（4,901 文件数迁移前后不变）。但只读理由已变：不再是「防止破坏运行时」，而是「防止与运行时数据根产生分叉」。 |
+| 已完成的工程门禁 | 未提及 | 已存在 4 个可机械验证的门禁：`npm run check`（语法）、`check:requires`（依赖完整性）、`check:paths`（零硬编码路径）、`check:artifacts`（零运行时产物）。**Plan 的验收判据应复用这些，而不是另造一套。** |
+
+**迁移的实测结果（供 Plan 直接引用，无需重测）**：
+- 语法：173 JS + 43 PowerShell 全部通过；依赖：243 个相对 `require()` 全部可解析；硬编码路径：0。
+- 测试：44 tests / 40 pass / 4 fail。**4 个失败在源树中同样失败**（3 个 CDP 需 41381 端口活浏览器；`workspace-binding` 需本机不存在的 AR03 worktree），**非迁移回归**。
+
+---
+
 ## 0. 用户 2026-11-28 的原始意图（事实，不是我加的）
 
 用户要求：
@@ -71,7 +91,7 @@ dispatch-plans/<TOKEN>.json + dispatch-prompts/<TOKEN>.md
 | 存活后台进程 | `visible-tab-relay` (pid 30176)、`long-running-watch` (pid 39876)、`controller-activity-watchdog` (pid 13404)、`late-handoff-watch` (pid 47272) —— 四者均 alive=True |
 | CDP 端口 | 9222 / 41383 / 41381 / 41382 **全部未监听**（Test-NetConnection 均 False） |
 | `cursor-agent` CLI | 在 PATH（`C:\Users\wn\AppData\Local\cursor-agent\cursor-agent.ps1`），`status` → **Not logged in** |
-| Git | controller-loop **不是 git 仓库**（`fatal: not a git repository`）；新目录 `Multiagent_Loop` 也还不是 |
+| Git | **迁移已完成（2026-11-28 20:10）**：`Multiagent_Loop` 已是 git 仓库（3 次提交 `df1f979`/`5a907a0`/`1dc60a8`，工作树干净）；`controller-loop` **仍不是** git 仓库，且现在只承担**运行时数据根**职责（无源码） |
 | `late-handoff-reconciler.test.js` | SHA-256 = `55D6E762…F43797A3`，mtime 2026-11-24 12:57:28 —— 与 CIG 记录的 `854956A8…` 不同（CIG preflight 阻塞对象已变） |
 | `late-handoff-reconciler.js` | SHA-256 = `1C439DF8…3FB5B8DA`，mtime 2026-11-28 01:19:30 |
 
