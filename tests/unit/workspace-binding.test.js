@@ -15,11 +15,13 @@ const test=require('node:test');
 const {WORKSPACE,validateWorkspaceBinding,validateTask}=require('../../src/driver/cursor-primary-task-runner.js');
 const registry=require('../../src/core/workspace-registry.js');
 const {contract}=require('../../src/dispatch/controller-dispatch-task.js');
-const {directoryExists}=require('./helpers/environment-capability.js');
+const {directoryExists,workspaceDirectoryReady}=require('./helpers/environment-capability.js');
 
 const worktree=registry.workspacePath('ar03');
 
-test('main workspace and unapproved paths are bound correctly',()=>{
+test('main workspace and unapproved paths are bound correctly',(t)=>{
+ const present=workspaceDirectoryReady(WORKSPACE);
+ if(!present.ready){t.skip(present.reason);return}
  assert.deepEqual(validateWorkspaceBinding(WORKSPACE),[],'main workspace remains supported');
  assert.deepEqual(validateWorkspaceBinding('D:\\temp\\unapproved'),['WORKSPACE_NOT_ALLOWLISTED']);
 });
@@ -30,7 +32,9 @@ test('registered AR03 worktree is accepted when the worktree exists',(t)=>{
  assert.deepEqual(validateWorkspaceBinding(worktree),[],'registered AR03 worktree is accepted');
 });
 
-test('contract builder preserves the workspace and rejects an empty one',()=>{
+test('contract builder preserves the workspace and rejects an empty one',(t)=>{
+ const present=workspaceDirectoryReady(WORKSPACE);
+ if(!present.ready){t.skip(present.reason);return}
  const manifest={schema_version:1,task_token:'CTRL_AR03_WORKTREE_BINDING_TEST_20261112',
   task_id:'CTRL-AR03-WORKTREE-BINDING-TEST',batch_id:'CTRL_AR03_WORKTREE_BINDING_TEST_20261112',
   purpose:'Verify the registered AR03 worktree binding in the official contract builder.',
@@ -44,8 +48,10 @@ test('contract builder preserves the workspace and rejects an empty one',()=>{
  assert.throws(()=>contract({...manifest,workspace:''},body),/INVALID_WORKSPACE/);
 });
 
-test('this repository is a registered dispatch workspace',()=>{
+test('this repository is a registered dispatch workspace',(t)=>{
  const here=registry.workspacePath('multiagent-loop');
  assert.ok(here,'the repository is registered');
+ const present=workspaceDirectoryReady(here);
+ if(!present.ready){t.skip(present.reason);return}
  assert.deepEqual(validateWorkspaceBinding(here),[],'this repository binds cleanly');
 });

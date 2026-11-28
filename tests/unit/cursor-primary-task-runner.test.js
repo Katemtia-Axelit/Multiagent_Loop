@@ -20,6 +20,17 @@ fs.writeFileSync(path.join(fixtureRoot,'dispatches',historicalToken+'.json'),
 process.env.CONTROLLER_LOOP_ROOT=fixtureRoot;
 
 const R=require('../../src/driver/cursor-primary-task-runner.js');
+const {workspaceDirectoryReady}=require('./helpers/environment-capability.js');
+// The task contract is bound to a real machine workspace, and validateTask
+// verifies that the directory exists. A CI runner does not have it, so the
+// contract checks must report an EXPLICIT SKIP there rather than fail.
+const workspaceCapability=workspaceDirectoryReady(R.WORKSPACE);
+if(!workspaceCapability.ready){
+ console.log(JSON.stringify({ok:false,skipped:true,reason:workspaceCapability.reason,
+  synthetic_only:true,no_real_cursor:true,no_file_writes:true}));
+ fs.rmSync(fixtureRoot,{recursive:true,force:true});
+ process.exit(0);
+}
 const t='LT_SYNTHETIC_RUNNER_CONTRACT_20261012_Z';
 const taskId='LT-SYNTHETIC-RUNNER-CONTRACT';
 const sample={

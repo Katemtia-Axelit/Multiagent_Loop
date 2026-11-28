@@ -92,4 +92,26 @@ function puppeteerReady() {
   }
 }
 
-module.exports = { portListening, isolatedCursorReady, directoryExists, puppeteerReady };
+/**
+ * Whether a registered workspace directory is present on this machine.
+ *
+ * The workspace registry names real machine directories. A CI runner does
+ * not have them, so binding checks that need the directory to exist must
+ * report an EXPLICIT SKIP there.
+ *
+ * @param {string} dir
+ * @returns {{ready:boolean, reason:string}}
+ */
+function workspaceDirectoryReady(dir) {
+  if (!dir) return { ready: false, reason: 'WORKSPACE_PATH_UNKNOWN' };
+  const present = directoryExists(dir);
+  return present.ready ? present : { ready: false, reason: 'WORKSPACE_ABSENT:' + dir };
+}
+
+module.exports = {
+  portListening,
+  isolatedCursorReady,
+  directoryExists,
+  puppeteerReady,
+  workspaceDirectoryReady
+};

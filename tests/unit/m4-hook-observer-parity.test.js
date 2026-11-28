@@ -8,6 +8,15 @@ process.env.CONTROLLER_LOOP_ROOT=__dirname;
 const guard=path.join(project,'.cursor','hooks','redline-guard.js');
 const hooks=path.join(project,'.cursor','hooks.json');
 const fixtures=path.join(project,'.cursor','infra-tests','redline-guard','fixtures');
+// The project tree that holds the hook fixtures is a machine-local
+// directory. A CI runner does not have it, so the parity check must report
+// an EXPLICIT SKIP there instead of failing for a missing precondition.
+if(!fs.existsSync(fixtures)){
+ console.log(JSON.stringify({ok:false,skipped:true,
+  reason:'PROJECT_FIXTURES_ABSENT:'+fixtures,
+  detail:'this test compares the candidate observer against the live redline-guard hook fixtures'}));
+ process.exit(0);
+}
 const wrapper=path.join(root,'cursor-hook-envelope-observer.candidate.js');
 const sha=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const before=[sha(guard),sha(hooks)];

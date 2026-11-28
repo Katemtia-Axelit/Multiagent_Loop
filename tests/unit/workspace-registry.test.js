@@ -10,6 +10,7 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('fs'),path=require('path');
 const registry=require('../../src/core/workspace-registry.js');
+const {workspaceDirectoryReady}=require('./helpers/environment-capability.js');
 
 test('the manifest is the only file that may name a machine path',()=>{
  assert.ok(fs.existsSync(registry.MANIFEST_FILE),'the manifest exists');
@@ -47,13 +48,19 @@ test('an unregistered path is rejected',()=>{
  assert.deepEqual(issues,['WORKSPACE_NOT_ALLOWLISTED']);
 });
 
-test('the main workspace binds cleanly',()=>{
- const issues=registry.validateWorkspaceBinding(registry.workspacePath('main'));
+test('the main workspace binds cleanly',(t)=>{
+ const dir=registry.workspacePath('main');
+ const present=workspaceDirectoryReady(dir);
+ if(!present.ready){t.skip(present.reason);return}
+ const issues=registry.validateWorkspaceBinding(dir);
  assert.deepEqual(issues,[],'the main workspace binds without issues');
 });
 
-test('the training workspace binds cleanly',()=>{
- const issues=registry.validateWorkspaceBinding(registry.workspacePath('training'));
+test('the training workspace binds cleanly',(t)=>{
+ const dir=registry.workspacePath('training');
+ const present=workspaceDirectoryReady(dir);
+ if(!present.ready){t.skip(present.reason);return}
+ const issues=registry.validateWorkspaceBinding(dir);
  assert.deepEqual(issues,[],'the training workspace binds without issues');
 });
 
