@@ -36,6 +36,10 @@ jobs:
         shell: pwsh
         run: node tools/ci/check-paths.js
 
+      - name: Stray artifact check (no runtime records / browser profiles in tree)
+        shell: pwsh
+        run: node tools/ci/check-artifacts.js
+
       - name: Unit tests
         shell: pwsh
         run: node --test "tests/unit/*.test.js"

@@ -124,6 +124,8 @@ Multiagent_Loop/
 4. **PowerShell 脚本**用 `$(if ($env:CONTROLLER_LOOP_ROOT) { $env:CONTROLLER_LOOP_ROOT } else { Join-Path $HOME '.cursor\controller-loop' })` 形式取数据根。
    **禁止使用 `??` 运算符** —— 部分脚本经 `powershell.exe`（Windows PowerShell 5.1）调用，`??` 会直接解析失败。
 5. **CI 必须拦截回归**：`npm run check:paths` 在提交前扫描全部源码，出现绝对路径即失败。
+6. **CI 必须拦截产物污染**：`npm run check:artifacts` 拒绝仓库内出现运行时记录目录、浏览器 profile 或临时工作区。
+   测试与 CDP 驱动产生的 profile、scratch 目录**必须落在仓库之外**（用 `DATA_ROOT` 或系统临时目录），否则机器本地状态会混入版本库。
 
 ### 2.3 为什么代码根与数据根要分开
 
@@ -166,6 +168,7 @@ Multiagent_Loop/
 | 语法 | `npm run check` | 所有 `.js`/`.cjs` 通过 `node --check`；所有 `.ps1` 通过 PowerShell 解析器（零错误） |
 | 依赖完整性 | `npm run check:requires` | 所有相对 `require()` 均可解析到真实文件 |
 | 路径合规 | `npm run check:paths` | 源码中零绝对路径字面量 |
+| 产物洁净 | `npm run check:artifacts` | 仓库内无运行时记录目录、无浏览器 profile、无临时工作区 |
 | 单元测试 | `npm test` | 全部通过 |
 
 CI 配置见 `.github/workflows/ci.yml`；PR 规范见 `CONTRIBUTING.md` 与 `.github/PULL_REQUEST_TEMPLATE.md`。

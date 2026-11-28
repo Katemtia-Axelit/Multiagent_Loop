@@ -17,6 +17,7 @@ npm test         # 单元测试
 | `npm run check` | 所有 `.js`/`.cjs` 过 `node --check`；所有 `.ps1` 过 PowerShell 解析器 | 语法错误 |
 | `npm run check:requires` | 所有相对 `require()` 都能解析到真实文件 | 目录重构后 import 断裂 |
 | `npm run check:paths` | 源码中零硬编码绝对路径 | 换机器/换数据根即失效 |
+| `npm run check:artifacts` | 仓库内无运行时记录目录 / 浏览器 profile / 临时工作区 | 机器本地状态混入版本库 |
 | `npm test` | 单元测试全绿 | 行为回归 |
 
 CI 会跑同一组门禁（`.github/workflows/ci.yml`）。
@@ -76,6 +77,7 @@ PR 描述模板见 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEM
 - [ ] `npm test` 结果与合并前一致（新增失败必须解释）
 - [ ] 没有引入硬编码绝对路径
 - [ ] 没有把运行时记录写进仓库
+- [ ] 没有在仓库内留下浏览器 profile / 临时工作区
 - [ ] 没有改动 `docs/history/` 与 `docs/transcripts/` 中的原始材料
 - [ ] 没有触碰 `src/watchers/` 的只读边界
 - [ ] 破坏性变更已在提交信息中声明
