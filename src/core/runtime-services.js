@@ -1,0 +1,160 @@
+'use strict';
+/**
+ * runtime-services.js
+ * ---------------------------------------------------------------------------
+ * The canonical registry of the runtime services.
+ *
+ * Before the cutover, the four resident services ran as loose copies in
+ * the data root (`~/.cursor/controller-loop/*.js`). After the cutover
+ * they run from this repository's `CODE_ROOT/src/...`.
+ *
+ * Both the start/stop scripts and the rollback script need to agree on
+ * WHICH services exist, what their entry points are, which arguments they
+ * take, where their pid files live and which port they own. If those
+ * facts are written twice - once in a script and once in a test - the
+ * two will drift, and the drift will be discovered during an incident.
+ *
+ * So they are written ONCE, here, in `core`, and everything else reads
+ * them.
+ *
+ * The `expected_differences` of each service are the REVIEWED differences
+ * between the legacy copy and the repository copy. A difference that is
+ * not on the list is a difference nobody reviewed - and therefore a
+ * difference nobody understands.
+ *
+ * This module is `core`: pure data, no I/O.
+ */
+
+/**
+ * The four resident services.
+ *
+ * `source` is relative to CODE_ROOT.
+ * `legacy` is relative to DATA_ROOT - it is the pre-cutover copy.
+ */
+const SERVICES = [
+  {
+    id: 'visible-tab-relay',
+    source: 'src/relay/visible-tab-relay.js',
+    legacy: 'visible-tab-relay.js',
+    args: [],
+    pid_file: 'visible-tab-relay.pid',
+    port: 37951,
+    health_component: 'relay',
+    description: 'HTTP relay for the Edge visible-tab extension.',
+    expected_differences: [
+      {
+        // The transport modules moved from the flat layout into src/transport/.
+        legacy: /require\('focus-free-bridge\.js'\)/,
+        current: /require\('transport\/focus-free-bridge\.js'\)/,
+        reason: 'the transport modules moved into src/transport/'
+      },
+      {
+        legacy: /require\('focus-free-transport\.js'\)/,
+        current: /require\('transport\/focus-free-transport\.js'\)/,
+        reason: 'the transport modules moved into src/transport/'
+      }
+    ]
+  },
+  {
+    id: 'controller-activity-watchdog',
+    source: 'src/watchers/controller-activity-watchdog.js',
+    legacy: 'controller-activity-watchdog.js',
+    args: ['serve'],
+    pid_file: 'controller-activity-watchdog.pid',
+    port: null,
+    health_component: 'watchdog',
+    description: 'The single resident poller. It only observes and emits.',
+    expected_differences: []
+  },
+  {
+    id: 'late-handoff-reconciler',
+    source: 'src/watchers/late-handoff-reconciler.js',
+    legacy: 'late-handoff-reconciler.js',
+    args: ['--serve'],
+    pid_file: 'late-handoff-watch.pid',
+    port: null,
+    health_component: 'reconciler',
+    description: 'Reconciles late handoffs against the dispatch records.',
+    expected_differences: [
+      {
+        // The canonical-ownership helper moved into src/core/.
+        legacy: /require\('batch-token-ownership\.js'\)/,
+        current: /require\('core\/batch-token-ownership\.js'\)/,
+        reason: 'the canonical-ownership helper moved into src/core/'
+      }
+    ]
+  },
+  {
+    id: 'long-running-watch',
+    source: 'src/watchers/long-running-watch.js',
+    legacy: 'long-running-watch.js',
+    args: [],
+    pid_file: 'long-running-watch.pid',
+    port: null,
+    health_component: null,
+    description: 'Flags dispatched tasks that run past their review threshold.',
+    expected_differences: [
+      {
+        // The canonical-ownership helper moved into src/core/.
+        legacy: /require\('batch-token-ownership\.js'\)/,
+        current: /require\('core\/batch-token-ownership\.js'\)/,
+        reason: 'the canonical-ownership helper moved into src/core/'
+      }
+    ],
+    reviewed_rewrites: [
+      {
+        id: 'S0_CANONICAL_LEDGER',
+        covers: 'ALL',
+        reason:
+          'S0 fixed a silent failure: the watcher read the legacy `batches/<ID>.json` ' +
+          '(`workers[]` rows) while the canonical ledger is `batch-ledgers/<ID>.json` ' +
+          '(`tasks[]` rows). Reading only the legacy layout produced a permanent ' +
+          'pending=0 and made the watcher useless. The repository copy reads the ' +
+          'canonical ledger first and falls back to the legacy layout only for ' +
+          'ledgers that have not been migrated.',
+        evidence: 'docs/PLAN_MULTIAGENT_LOOP.md §1.1 D11; tests/unit/long-running-watch.test.js'
+      }
+    ]
+  }
+];
+
+/**
+ * The service that owns a given pid file name.
+ * @param {string} pidFile
+ * @returns {object|null}
+ */
+function byPidFile(pidFile) {
+  return SERVICES.find((s) => s.pid_file === pidFile) || null;
+}
+
+/**
+ * The service with a given id.
+ * @param {string} id
+ * @returns {object|null}
+ */
+function byId(id) {
+  return SERVICES.find((s) => s.id === id) || null;
+}
+
+/**
+ * The record directories whose population must never shrink across a
+ * cutover. If a cutover reduces any of these, the canonical record
+ * 口径 changed, and the cutover is a regression.
+ */
+const CANONICAL_RECORD_DIRS = [
+  'batch-ledgers',
+  'envelopes',
+  'state',
+  'events',
+  'dispatches',
+  'reviews',
+  'collections',
+  'tasks'
+];
+
+module.exports = {
+  SERVICES,
+  CANONICAL_RECORD_DIRS,
+  byId,
+  byPidFile
+};

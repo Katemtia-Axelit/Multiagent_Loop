@@ -1,0 +1,77 @@
+<#
+.SYNOPSIS
+  Start the Multiagent_Loop runtime from THIS repository.
+
+.DESCRIPTION
+  Starts the four resident services from CODE_ROOT/src/... instead of the
+  legacy copies in the data root. This is the cutover.
+
+  The same DATA_ROOT is used before and after: the code moves, the state
+  does not.
+
+  The script is idempotent - a service that is already running from the
+  repository is reported as ALREADY_RUNNING and left alone.
+
+.PARAMETER DryRun
+  Report what would be done without starting anything.
+
+.PARAMETER Service
+  Start only the named service (repeatable via the pipeline).
+#>
+[CmdletBinding()]
+param(
+    [switch]$DryRun,
+    [string[]]$Service = @()
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'multiagent-runtime-common.ps1')
+
+$codeRoot = Get-MultiagentCodeRoot
+$dataRoot = Get-MultiagentDataRoot
+$registry = Get-MultiagentServiceRegistry
+
+if ($Service.Count -gt 0) {
+    $registry = @($registry | Where-Object { $Service -contains $_.id })
+    if ($registry.Count -eq 0) { throw 'NO_MATCHING_SERVICE' }
+}
+
+$results = @()
+foreach ($svc in $registry) {
+    $entryPoint = Join-Path $codeRoot $svc.source
+
+    # Already running from the repository? Leave it alone.
+    $proc = Get-MultiagentServiceProcess -Service $svc -DataRoot $dataRoot
+    if ($proc) {
+        $fromRepo = $proc.CommandLine -like ('*' + (Join-Path $codeRoot $svc.source) + '*')
+        if ($fromRepo) {
+            $results += [pscustomobject]@{ ok = $true; code = 'ALREADY_RUNNING_FROM_REPO'; service = $svc.id; pid = $proc.ProcessId }
+            continue
+        }
+        # Running from the legacy copy: replace it with the repository copy.
+        $stopped = Stop-MultiagentService -Service $svc -DataRoot $dataRoot
+        if (!$stopped.ok) {
+            $results += [pscustomobject]@{ ok = $false; code = 'STOP_FAILED'; service = $svc.id; pid = $proc.ProcessId }
+            continue
+        }
+        $results += [pscustomobject]@{ ok = $true; code = 'LEGACY_STOPPED'; service = $svc.id; pid = $proc.ProcessId }
+    }
+
+    if ($DryRun) {
+        $results += [pscustomobject]@{ ok = $true; code = 'WOULD_START'; service = $svc.id; path = $entryPoint }
+        continue
+    }
+
+    $results += Start-MultiagentService -Service $svc -EntryPoint $entryPoint -DataRoot $dataRoot -Arguments @($svc.args)
+}
+
+$failed = @($results | Where-Object { !$_.ok })
+[pscustomobject]@{
+    ok         = ($failed.Count -eq 0)
+    code       = $(if ($failed.Count -eq 0) { 'RUNTIME_STARTED' } else { 'RUNTIME_START_INCOMPLETE' })
+    code_root  = $codeRoot
+    data_root  = $dataRoot
+    services   = $results
+} | ConvertTo-Json -Depth 6 -Compress
+
+if ($failed.Count -gt 0) { exit 1 }
