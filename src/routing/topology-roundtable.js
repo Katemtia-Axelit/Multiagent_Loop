@@ -123,7 +123,10 @@ function seatTransition(current, next) {
   if (!SEAT_STATES.includes(current)) return { allowed: false, reason: 'UNKNOWN_SEAT_STATE' };
   if (!SEAT_STATES.includes(next)) return { allowed: false, reason: 'UNKNOWN_SEAT_STATE' };
   const edges = {
-    IDLE: ['THINKING'],
+    // A seat may stop without ever thinking (the agent was already gone),
+    // and it may time out without speaking. The runner does not poll for
+    // "THINKING", so a post may also arrive straight from IDLE.
+    IDLE: ['THINKING', 'POSTED', 'LATE', 'TIMED_OUT', 'STOPPED'],
     THINKING: ['POSTED', 'LATE', 'TIMED_OUT', 'STOPPED'],
     POSTED: [],
     LATE: [],

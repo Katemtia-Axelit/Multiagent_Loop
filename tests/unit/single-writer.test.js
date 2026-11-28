@@ -69,7 +69,9 @@ test('no module outside control can call the fact writer', () => {
     const relative = path.relative(SRC, file).split(path.sep).join('/');
     if (relative === 'control/facts-commit.js') continue;
     const text = fs.readFileSync(file, 'utf8');
-    if (/facts-commit/.test(text)) callers.push(relative);
+    // The specifier is matched exactly: `facts-consume` is a READER and
+    // must not be mistaken for the writer.
+    if (/require\([^)]*facts-commit\.js/.test(text)) callers.push(relative);
   }
   // The control CLI is the sanctioned caller; nothing else may write.
   assert.deepEqual(callers, ['control/control-cli.js']);

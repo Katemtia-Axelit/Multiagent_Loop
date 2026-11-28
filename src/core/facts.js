@@ -1,4 +1,8 @@
 'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+
 /**
  * facts.js
  * ---------------------------------------------------------------------------
@@ -36,6 +40,47 @@ const SOURCE_TYPES = ['file', 'task', 'collection', 'review', 'decision'];
 /** Admission limits. */
 const MAX_FACT_FILES = 500;
 const MAX_FACT_FILE_BYTES = 16 * 1024;
+
+/**
+ * The facts directory of a data root.
+ *
+ * The path lives here so that the reader, the writer and every consumer
+ * resolve it the same way. The directory is EXTERNAL to the repository.
+ *
+ * @param {string} dataRoot
+ * @returns {string}
+ */
+function factsDir(dataRoot) {
+  return path.join(dataRoot, 'facts');
+}
+
+/**
+ * Read every fact in a store. READ-ONLY.
+ *
+ * @param {string} dataRoot
+ * @returns {{facts:Array<object>, issues:string[]}}
+ */
+function readStore(dataRoot) {
+  const dir = factsDir(dataRoot);
+  const out = [];
+  const issues = [];
+  let entries = [];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (error) {
+    if (error.code === 'ENOENT') return { facts: [], issues: [] };
+    throw error;
+  }
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      out.push(JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')));
+    } catch {
+      issues.push('FACT_FILE_UNREADABLE:' + name);
+    }
+  }
+  return { facts: out, issues };
+}
 
 /**
  * A fact is admissible only when it is reusable across tasks.
@@ -271,5 +316,7 @@ module.exports = {
   adjudicate,
   buildFact,
   factFileName,
-  checkStoreLimits
+  checkStoreLimits,
+  readStore,
+  factsDir
 };
