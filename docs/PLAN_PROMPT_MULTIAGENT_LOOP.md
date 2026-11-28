@@ -6,7 +6,10 @@
 >
 > **先读**：`D:\Axelit\.工作\Multiagent_Loop\docs\MAIN_BRIEF_MULTIAGENT_LOOP.md`（Main 的事实基线与裁决，含五个主题的实测结论、已确认缺口、失败教训）。它已经替你做过侦察，**不要重复做同样的读取**；你只补 Plan 需要的部分。
 >
-> **⚠️ 版本（2026-11-28 20:15）**：**源码迁移已完成**。分层结构、路径真源、git 仓库、CI 门禁**均已就位**。本 prompt 已按新现状改写 —— 不要再把「新项目不是 git 仓库」「源码还在 controller-loop 根目录」当作前提。见 §2.1、§2.3、§2.3.1。
+> **⚠️ 版本（2026-11-28 20:15，21:50 修订）**：**源码迁移已完成**。分层结构、路径真源、git 仓库、CI 门禁**均已就位**。本 prompt 已按新现状改写 —— 不要再把「新项目不是 git 仓库」「源码还在 controller-loop 根目录」当作前提。见 §2.1、§2.3、§2.3.1。
+>
+> **⚠️ 修订（21:50）**：Plan 会话已对迁移后现状做实测复核，**推翻了本 prompt §2.3 与 BRIEF 中若干「源码已迁出」的表述**。实测结论：**`controller-loop` 根目录仍保留 193 个 `.js/.ps1`，是一份活的旧源码副本**；迁移是**复制**不是**移动**；**4 个后台进程命令行全部指向旧副本**，本仓库改动对在跑的服务零影响。
+> Plan 的完整复核表见 `C:\Users\wn\.cursor\plans\multiagent_loop_立项计划_ef2910fd.plan.md` §1.1（D1–D13）。**以 Plan 的实测为准。**
 
 ====
 
@@ -76,8 +79,9 @@
 - 四个后台进程存活：`visible-tab-relay`(30176) / `long-running-watch`(39876) / `controller-activity-watchdog`(13404) / `late-handoff-watch`(47272)
 - CDP 端口 9222 / 41383 / 41381 / 41382 **全部未监听**
 - `cursor-agent` CLI 在 PATH，`status` → **Not logged in**
-- **Git 状态已变**：**`Multiagent_Loop` 现在已是 git 仓库**（`df1f979` / `5a907a0` / `1dc60a8`，工作树干净，CI 已配置）。`controller-loop` **仍不是** git 仓库，但**现在只承担运行时数据根职责，源码已全部迁出**。
+- **Git 状态已变**：**`Multiagent_Loop` 现在已是 git 仓库**（`df1f979` / `5a907a0` / `1dc60a8` / `f6a42d9`，工作树干净，CI 已配置）。`controller-loop` **仍不是** git 仓库，且**仍是运行时数据根 + 一份活的旧源码副本**（实测 193 个根级 `.js/.ps1`）。
   → **这消解了 §4.1 和 §4.3 中「隔离协议怎么落」的前提问题**：worktree 隔离可以直接基于新仓库的 git 设计。**不要再把「新项目不是 git 仓库」当作待解问题。**
+- **⚠️ 双副本事实（Plan 实测）**：4 个后台进程的命令行**全部指向** `C:\Users\wn\.cursor\controller-loop\*.js`（旧副本），**不是**本仓库。本仓库的改动**对在跑的服务零影响**。两者目前**逻辑等价**（逐行 diff 差异全为路径重写），但**任一侧改动即分叉** → 已被 Plan 列为**最大风险 R1**，由 **S8 运行期切换**阶段解决。
 - **源码已分层迁入本仓库**：`src/` 下按 `core` / `transport` / `driver` / `dispatch` / `batch` / `collect` / `relay` / `watchers` / `bridge` / `dev-env` 分目录，依赖严格单向：`core → transport → driver → {dispatch,batch,collect,relay,watchers}`。
 - **代码根 / 数据根已分离**：`src/core/paths.js` 是唯一路径真源 —— `CODE_ROOT`（本仓库）与 `DATA_ROOT`（`~/.cursor/controller-loop`，可用 `CONTROLLER_LOOP_ROOT` 覆盖）。
 - `late-handoff-reconciler.test.js` SHA-256 = `55D6E762…F43797A3`（CIG 记录的 `854956A8…` 已失效 → CIG preflight 阻塞对象已变）

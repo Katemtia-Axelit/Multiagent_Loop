@@ -16,10 +16,11 @@
 | 新目录的 git 状态 | 「也还不是 git 仓库」 | **已是 git 仓库**，3 次提交：`df1f979`（迁移+文档）、`5a907a0`（产物门禁）、`1dc60a8`（基线文档）。工作树干净。 |
 | 源码位置 | 隐含在 `C:\Users\wn\.cursor\controller-loop` | 源码**已迁移**到 `D:\Axelit\.工作\Multiagent_Loop\src\`，按层分目录（`core`/`transport`/`driver`/`dispatch`/`batch`/`collect`/`relay`/`watchers`/`bridge`/`dev-env`）。`controller-loop` 现在**只**承担运行时数据根职责，无源码。 |
 | 代码根 / 数据根 | 未区分 | **已分离**。`src/core/paths.js` 是唯一路径真源：`CODE_ROOT`（本仓库）与 `DATA_ROOT`（`~/.cursor/controller-loop`，可用 `CONTROLLER_LOOP_ROOT` 覆盖）。 |
+| **源目录的源码副本** | 未提及 | **⚠️ 重要：`controller-loop` 根目录仍保留着 193 个 `.js/.ps1`，是一份活的旧源码副本。**迁移是**复制**不是**移动**。实测：`controller-loop.js` 逐行 diff 仅 10 行差异，**全部是路径重写** → 两者目前逻辑等价，但**任一侧改动即分叉**。**4 个后台进程命令行全部指向旧副本**，本仓库改动对在跑的服务零影响。 |
 | 运行时记录 | 在 `controller-loop/` 下 | **仍在** `~/.cursor/controller-loop`（未复制入库，3,359 文件 / 502.9 MB）。索引见 `docs/archive-index/ARCHIVE_INDEX.md`。 |
 | 隔离与合入门禁的落法 | 「在新项目不是 git 仓库的前提下」 | **前提已消解** —— 新项目已是 git 仓库，worktree 隔离协议可以直接基于 git 设计。`controller-loop` 侧已无源码需要隔离。 |
 | 硬边界「controller-loop 全程只读」 | 适用 | **仍然适用且已遵守**（4,901 文件数迁移前后不变）。但只读理由已变：不再是「防止破坏运行时」，而是「防止与运行时数据根产生分叉」。 |
-| 已完成的工程门禁 | 未提及 | 已存在 4 个可机械验证的门禁：`npm run check`（语法）、`check:requires`（依赖完整性）、`check:paths`（零硬编码路径）、`check:artifacts`（零运行时产物）。**Plan 的验收判据应复用这些，而不是另造一套。** |
+| 已完成的工程门禁 | 未提及 | 已存在 4 个可机械验证的门禁：`npm run check`（语法）、`check:requires`（依赖完整性）、`check:paths`（零硬编码路径）、`check:artifacts`（零运行时产物）。**Plan 的验收判据应复用这些，而不是另造一套。** ⚠️ 两个已知缺陷：(a) `npm test` 脚本本身在 Node 24 上报 `MODULE_NOT_FOUND`，CI 用的是 glob 形式才通过；(b) `check:paths` 只匹配 `C:\Users\`，`D:\` 类路径逃逸（`src/` 内仍有 5 处）。 |
 
 **迁移的实测结果（供 Plan 直接引用，无需重测）**：
 - 语法：173 JS + 43 PowerShell 全部通过；依赖：243 个相对 `require()` 全部可解析；硬编码路径：0。
