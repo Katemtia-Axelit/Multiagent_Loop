@@ -149,7 +149,7 @@ test('the routing input carries the capsule signals', () => {
 
 // --- contract synthesis ----------------------------------------------------
 
-function synthesized() {
+function synthesized(created_at = '2026-11-28T13:00:00.000Z') {
   const { capsule } = capsuleBuilder.buildCapsule(draft());
   return contractSynthesis.synthesizeContract({
     capsule,
@@ -164,10 +164,10 @@ function synthesized() {
       branch: 'task/ML_AR03_S12_TOKEN_0001',
       base_sha: 'a'.repeat(40)
     },
-    // The timestamp is pinned: the contract digest covers the whole
-    // envelope, so an unpinned clock would make the digest depend on
-    // whether two calls straddled a millisecond boundary.
-    provenance: { created_at: '2026-11-28T13:00:00.000Z', envelope_epoch: 'UNSPECIFIED' }
+    // The timestamp is pinned by default so the determinism test does not
+    // depend on two calls landing in the same millisecond. The digest must
+    // not depend on it at all, which the "stable across time" test proves.
+    provenance: { created_at, envelope_epoch: 'UNSPECIFIED' }
   });
 }
 
@@ -189,6 +189,22 @@ test('the synthesis is deterministic', () => {
   assert.equal(
     a.envelope.provenance.contract_sha256,
     b.envelope.provenance.contract_sha256
+  );
+});
+
+test('the contract digest is stable across time, not just within one millisecond', () => {
+  // The digest is an idempotency key. It must not depend on when the
+  // envelope happened to be produced. The existing determinism test pins
+  // the timestamp, so it cannot catch a digest that includes the clock;
+  // this one synthesizes with two different timestamps and requires the
+  // authorization digest to be equal.
+  const a = synthesized();
+  const b = synthesized('2099-01-01T00:00:00.000Z');
+  assert.notEqual(a.envelope.provenance.created_at, b.envelope.provenance.created_at);
+  assert.equal(
+    a.envelope.provenance.contract_sha256,
+    b.envelope.provenance.contract_sha256,
+    'the contract digest must cover the authorization only, not the creation time'
   );
 });
 

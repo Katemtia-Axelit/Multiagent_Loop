@@ -1,7 +1,11 @@
 'use strict';
 const assert=require('assert'),fs=require('fs'),os=require('os'),path=require('path');
 const t=require('../../src/transport/focus-free-transport.js');
-const dir=fs.mkdtempSync(path.join(t.ROOT,'lt-visible-dom-'));
+const {puppeteerReady}=require('./helpers/environment-capability.js');
+// The scratch tree is created lazily, inside the guarded block, so that a
+// machine without the pinned Puppeteer build does not fail on a temporary
+// directory it is never going to use.
+let dir=null;
 const url='https://chatgpt.com/g/offline-project/c/offline-chat';
 const markup=`<!doctype html><html><body>
 <div id="prompt-textarea" contenteditable="true" aria-label="ChatGPT input"></div>
@@ -18,6 +22,14 @@ document.querySelector('#send').addEventListener('click',()=>{
 });
 </script></body></html>`;
 (async()=>{
+ const capability=puppeteerReady();
+ if(!capability.ready){
+   // An unmet precondition is UNKNOWN, never a pass and never a failure.
+   console.log(JSON.stringify({ok:false,skipped:true,reason:capability.reason,
+     synthetic_only:true,no_real_chatgpt_network:true}));
+   return;
+ }
+ dir=fs.mkdtempSync(path.join(t.ROOT,'lt-visible-dom-'));
  const browser=await t.openBrowser({profile:path.join(dir,'profile'),headless:true});
  try{
  const page=await browser.newPage();
@@ -60,4 +72,4 @@ document.querySelector('#send').addEventListener('click',()=>{
   confirmations:result.confirm,synthetic_only:true,no_real_chatgpt_network:true}));
  }finally{await browser.close()}
 })().catch(e=>{console.error('VISIBLE_DOM_TEST_FAILED',String(e.stack||e));process.exitCode=1})
-.finally(()=>fs.rmSync(dir,{recursive:true,force:true}));
+.finally(()=>{if(dir)fs.rmSync(dir,{recursive:true,force:true})});

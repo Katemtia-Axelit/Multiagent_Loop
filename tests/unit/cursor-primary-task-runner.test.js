@@ -1,6 +1,24 @@
 'use strict';
 // Pure contract regression: no GUI, no filesystem mutations, no real submission.
+//
+// The replay guard must be checked against a record that belongs to THIS
+// test, not against whatever the machine happens to have in its runtime data
+// root. The historical token used to be proved only by a leftover record in
+// the legacy ~/.cursor/controller-loop tree, which made the assertion pass on
+// the author's machine and fail everywhere else.
 const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const os=require('node:os');
+const path=require('node:path');
+
+const fixtureRoot=fs.mkdtempSync(path.join(os.tmpdir(),'primary-task-runner-fixture-'));
+const historicalToken='LT_M1_5A_ASSET_SEAM_CONTRACT_20261012_M';
+fs.mkdirSync(path.join(fixtureRoot,'dispatches'),{recursive:true});
+fs.writeFileSync(path.join(fixtureRoot,'dispatches',historicalToken+'.json'),
+  JSON.stringify({task_token:historicalToken,task_id:'LT-M1-5A-ASSET-SEAM-CONTRACT',batch_id:'LEARNING_TOOL_M1_CORE_LOOP_20261011'})+'\n','utf8');
+// DATA_ROOT is read when the module loads, so the override must be set first.
+process.env.CONTROLLER_LOOP_ROOT=fixtureRoot;
+
 const R=require('../../src/driver/cursor-primary-task-runner.js');
 const t='LT_SYNTHETIC_RUNNER_CONTRACT_20261012_Z';
 const taskId='LT-SYNTHETIC-RUNNER-CONTRACT';
@@ -52,7 +70,7 @@ reject({task_token:'BAD'},'safe token');
 let batchRejected=false;try{R.gateBatch(sample)}catch{batchRejected=true}
 ok(batchRejected,'unregistered token refused by Batch gate');
 let priorRejected=false;
-try{R.noReuse('LT_M1_5A_ASSET_SEAM_CONTRACT_20261012_M')}catch{priorRejected=true}
+try{R.noReuse(historicalToken)}catch{priorRejected=true}
 ok(priorRejected,'historical M token cannot replay');
 ok(R.userQueryMatches(sample.prompt,sample.prompt),'raw exact prompt');
 const flattened=sample.prompt.replace(/\s+/g,'');
@@ -83,3 +101,4 @@ assert.throws(()=>R.buildReceipt(sample,{...confirmed,verified_mode:'Ask'},'',''
 assert.throws(()=>R.buildReceipt(sample,{...confirmed,task_token:'DIFFERENT_TOKEN'},'',''),/RECEIPT_IDENTITY_OR_MODE_MISMATCH/);checks++;
 assert.throws(()=>R.buildReceipt(sample,{...confirmed,state:'SUBMITTING'},'',''),/PROOF_MISSING/);checks++;
 console.log(JSON.stringify({ok:true,checks,synthetic_only:true,no_real_cursor:true,no_file_writes:true}));
+fs.rmSync(fixtureRoot,{recursive:true,force:true});

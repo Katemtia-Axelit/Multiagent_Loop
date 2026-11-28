@@ -438,11 +438,35 @@ function sortKeys(value) {
 
 /**
  * The authorization fingerprint of an envelope.
+ *
+ * The fingerprint covers the AUTHORIZATION, not the moment the envelope was
+ * produced. `provenance` is therefore excluded: it carries `created_at` and
+ * the digest fields themselves, so including it would make every synthesis
+ * of the same contract produce a different digest. That defeats the purpose
+ * of the digest as an idempotency key, and it made the "synthesis is
+ * deterministic" assertion pass only when two calls happened to land in the
+ * same millisecond.
+ *
  * @param {object} envelope
- * @returns {string} sha256 hex of the canonical form
+ * @returns {string} sha256 hex of the canonical authorization content
  */
 function deriveScopeDigest(envelope) {
-  return crypto.createHash('sha256').update(canonicalize(envelope)).digest('hex');
+  return crypto.createHash('sha256').update(canonicalizeAuthorization(envelope)).digest('hex');
+}
+
+/**
+ * Canonical serialization of the authorization content only.
+ *
+ * Identical to `canonicalize` except that `provenance` is removed, so the
+ * result is stable across time for the same contract.
+ *
+ * @param {object} envelope
+ * @returns {string}
+ */
+function canonicalizeAuthorization(envelope) {
+  if (!envelope || typeof envelope !== 'object') return JSON.stringify(sortKeys(envelope));
+  const { provenance, ...rest } = envelope;
+  return JSON.stringify(sortKeys(rest));
 }
 
 /**
@@ -658,6 +682,7 @@ module.exports = {
   validate,
   normalize,
   canonicalize,
+  canonicalizeAuthorization,
   deriveScopeDigest,
   buildPrompt,
   toV3,

@@ -2,6 +2,7 @@
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const assert=require('assert');
 const t=require('../../src/transport/focus-free-transport.js');
+const {puppeteerReady}=require('./helpers/environment-capability.js');
 const testDir=path.join(t.ROOT,'focus-free-offline-fixture-'+process.pid);
 const profile=path.join(testDir,'profile');
 const target='https://chatgpt.com/g/offline-fixture/c/synthetic-only';
@@ -29,6 +30,14 @@ function offlinePage(page){
    const value=p[k];return typeof value==='function'?value.bind(p):value}});
 }
 (async()=>{
+ const capability=puppeteerReady();
+ if(!capability.ready){
+   // An unmet precondition is UNKNOWN, never a pass and never a failure.
+   console.log(JSON.stringify({ok:false,skipped:true,reason:capability.reason,
+     tests:['domain-validation','send-confirmation','duplicate-suppression','ambiguous-no-retry','no-system-focus'],
+     source:'local synthetic HTML only',network_chatgpt_requests:0}));
+   return;
+ }
  assert.strictEqual(t.validateTarget(target).hostname,'chatgpt.com');
  assert.throws(()=>t.validateTarget('https://example.com/g/x/c/y'));
  assert.throws(()=>t.validateTarget('http://chatgpt.com/g/x/c/y'));

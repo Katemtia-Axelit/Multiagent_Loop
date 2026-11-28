@@ -115,8 +115,10 @@ function synthesizeContract(params) {
   const { envelope, issues } = envelopeV4.normalize(draft, { now: draft.provenance.created_at });
 
   // The prompt digest and the contract digest are computed over the
-  // envelope itself, so they are reproducible and cover the whole
-  // authorization, not just the prose.
+  // envelope, so they cover the whole authorization, not just the prose.
+  // The contract digest deliberately excludes `provenance`: it is an
+  // authorization fingerprint and must be stable across time for the
+  // same contract, so that it can serve as an idempotency key.
   envelope.provenance.prompt_sha256 = sha256(envelopeV4.buildPrompt(envelope));
   envelope.provenance.contract_sha256 = envelopeV4.deriveScopeDigest(envelope);
 

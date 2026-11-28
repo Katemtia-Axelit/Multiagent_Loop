@@ -40,6 +40,14 @@ btn.onclick=()=>{
 };
 </script></body></html>`;
 (async()=>{
+ const {puppeteerReady}=require('../unit/helpers/environment-capability.js');
+ const capability=puppeteerReady();
+ if(!capability.ready){
+   // An unmet precondition is UNKNOWN, never a pass and never a failure.
+   console.log(JSON.stringify({ok:false,skipped:true,reason:capability.reason,
+     offline:true,no_real_chatgpt_network:true}));
+   return;
+ }
  fs.mkdirSync(ext,{recursive:true});
  let replies=0,claims=0,submitsAllowed=0,confirmations=0,failures=0;let extensionOriginObserved=false;
  let activeTarget=TEST_URL,rebinds=0;

@@ -67,4 +67,29 @@ function directoryExists(dir) {
   }
 }
 
-module.exports = { portListening, isolatedCursorReady, directoryExists };
+/**
+ * Whether the pinned Puppeteer build is available locally.
+ *
+ * The browser-driving tests need a specific, audited Puppeteer release in the
+ * local npx cache. A CI runner does not have it, so these tests must report
+ * an EXPLICIT SKIP there rather than a failure or, worse, a pass.
+ *
+ * @returns {{ready:boolean, reason:string}}
+ */
+function puppeteerReady() {
+  const transport = require('../../../src/transport/focus-free-transport.js');
+  try {
+    transport.findPuppeteer();
+    return { ready: true, reason: 'pinned Puppeteer build available' };
+  } catch (error) {
+    return {
+      ready: false,
+      reason:
+        'PUPPETEER_NOT_AVAILABLE:' +
+        (error && error.message ? error.message : String(error)) +
+        '; this test drives a real browser via the pinned Puppeteer build'
+    };
+  }
+}
+
+module.exports = { portListening, isolatedCursorReady, directoryExists, puppeteerReady };
