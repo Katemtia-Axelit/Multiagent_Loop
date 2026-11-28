@@ -96,6 +96,21 @@ Get-Content "$env:USERPROFILE\.cursor\controller-loop\collections\<TOKEN>.json" 
 - **没有删除或移动**源目录中的任何内容（源目录文件数迁移前后均为 4,901）。
 - 本仓库中唯一涉及记录内容的文档是 `docs/history/`（历史叙述）与本索引（指向关系）。
 
+### 5.1 一个实测教训：浏览器 profile 会落到工作树里
+
+迁移后在**源目录**跑基线测试时，MV3 e2e 用例生成了一个浏览器 profile 目录
+`lt-mv3-e2e-aqzET3/`，**269 个文件**，落在 `controller-loop/` 根下。
+它不是运行时记录，却同样是机器本地状态，一旦在仓库内产生就有被提交的风险。
+
+处置：
+- 该目录已从源目录**移出**（隔离到系统临时目录，未删除），源目录文件数恢复为 4,901。
+- 已加入 `tools/ci/check-artifacts.js` 门禁：仓库内出现**填充过的**运行时记录目录、
+  浏览器 profile 形状（`Service Worker/`、`DawnWebGPUCache/` 等）或临时工作区即失败。
+- `.gitignore` 增加 `lt-mv3-e2e*/`。
+
+**规则**：测试与 CDP 驱动产生的 profile / scratch 目录**必须落在仓库之外**
+（用 `DATA_ROOT` 或系统临时目录）。空目录不构成违规（git 不跟踪空目录），仅作清理提示。
+
 ---
 
 ## 6. 未来若要把记录纳入版本控制
