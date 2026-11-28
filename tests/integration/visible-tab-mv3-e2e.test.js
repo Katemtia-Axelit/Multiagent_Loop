@@ -1,11 +1,16 @@
 'use strict';
 // True MV3 service worker + content script offline E2E in an isolated Edge profile.
 // No real ChatGPT network traffic. No modifications to normal Edge profile.
-const fs=require('fs'),path=require('path'),http=require('http'),assert=require('assert');
+const fs=require('fs'),path=require('path'),os=require('os'),http=require('http'),assert=require('assert');
 const t=require('../../src/transport/focus-free-transport.js');
 const TEST_URL='https://chatgpt.com/g/local-fixture/c/local-fixture';
 const NEXT_URL='https://chatgpt.com/g/local-fixture/c/new-controller-fixture';
-const root=fs.mkdtempSync(path.join(t.ROOT,'lt-mv3-e2e-'));
+// The scratch tree is a browser profile and must never be written into the
+// runtime data root: that tree holds canonical records, and a profile
+// dropped there is both invisible to the artifact gate and untraceable.
+// It also made this test fail on a clean machine, where the data root does
+// not exist at all.
+const root=fs.mkdtempSync(path.join(os.tmpdir(),'lt-mv3-e2e-'));
 const ext=path.join(root,'extension'),profile=path.join(root,'profile');
 const installed=path.join(require('../../src/core/paths.js').CODE_ROOT, 'extension', 'edge-visible');
 const msg='CONTROLLER_BRIDGE_EVENT_V1\nEVENT_TYPE: BATCH_TERMINAL\nEVENT_ID: OFFLINE_MV3_FIXTURE';

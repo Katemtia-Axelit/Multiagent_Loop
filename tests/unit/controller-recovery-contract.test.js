@@ -7,7 +7,22 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const crypto = require('node:crypto');
 
-const { DATA_ROOT: ROOT } = require('../../src/core/paths.js');
+const { CODE_ROOT, DATA_ROOT } = require('../../src/core/paths.js');
+
+// The script under test is CODE, so it is located in the repository. The
+// records it reads and writes are DATA, so they live in the fixture root.
+// DATA_ROOT is therefore only the fallback default and must not be used to
+// locate a script: doing so made this test depend on a legacy runtime copy
+// existing at ~/.cursor/controller-loop, which is false on a clean machine.
+const SCRIPT_ROOT = path.join(CODE_ROOT, 'src', 'collect');
+const BATCH_ROOT = path.join(CODE_ROOT, 'src', 'batch');
+const DEFAULT_DATA_ROOT = DATA_ROOT;
+
+// Scripts live in the layered repository, not in the runtime data root.
+const SCRIPT_DIRS = {
+  'controller-loop.js': SCRIPT_ROOT,
+  'batch-supervisor.js': BATCH_ROOT
+};
 
 function fixture() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'controller-recovery-contract-'));
@@ -46,8 +61,12 @@ function registerTask(f, { token, taskId, batchId, status = 'OPEN', resolution =
   return { taskId, batchId, prompt: exactPrompt };
 }
 function run(f, script, args) {
-  const result = cp.spawnSync(process.execPath, [path.join(ROOT, script), ...args], {
-    encoding: 'utf8', env: f.env, timeout: 10000
+  const scriptDir = SCRIPT_DIRS[script];
+  assert.ok(scriptDir, 'unknown script under test: ' + script);
+  const result = cp.spawnSync(process.execPath, [path.join(scriptDir, script), ...args], {
+    encoding: 'utf8',
+    env: { ...f.env, CONTROLLER_LOOP_ROOT: f.root, CONTROLLER_LOOP_DEFAULT_ROOT: DEFAULT_DATA_ROOT },
+    timeout: 10000
   });
   let output;
   try { output = JSON.parse(result.stdout.trim()); }
