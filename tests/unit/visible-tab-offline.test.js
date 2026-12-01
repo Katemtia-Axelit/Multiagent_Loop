@@ -29,7 +29,7 @@ document.querySelector('#send').addEventListener('click',()=>{
      synthetic_only:true,no_real_chatgpt_network:true}));
    return;
  }
- dir=fs.mkdtempSync(path.join(t.ROOT,'lt-visible-dom-'));
+ dir=fs.mkdtempSync(path.join(os.tmpdir(),'lt-visible-dom-'));
  const browser=await t.openBrowser({profile:path.join(dir,'profile'),headless:true});
  try{
  const page=await browser.newPage();

@@ -1,9 +1,9 @@
 'use strict';
-const fs=require('fs'),path=require('path'),crypto=require('crypto');
+const fs=require('fs'),os=require('os'),path=require('path'),crypto=require('crypto');
 const assert=require('assert');
 const t=require('../../src/transport/focus-free-transport.js');
 const {puppeteerReady}=require('./helpers/environment-capability.js');
-const testDir=path.join(t.ROOT,'focus-free-offline-fixture-'+process.pid);
+const testDir=path.join(os.tmpdir(),'focus-free-offline-fixture-'+process.pid);
 const profile=path.join(testDir,'profile');
 const target='https://chatgpt.com/g/offline-fixture/c/synthetic-only';
 const fixture=`<!doctype html><html><body>

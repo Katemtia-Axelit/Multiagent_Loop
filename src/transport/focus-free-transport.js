@@ -46,7 +46,9 @@ function inside(root,child){
   return rel===''||(!rel.startsWith('..'+path.sep)&&rel!=='..'&&!path.isAbsolute(rel));
 }
 function ensurePrivateProfile(root=ROOT,profile=PROFILE){
-  if(!inside(root,profile)||path.resolve(root)===path.resolve(profile))throw new Error('PROFILE_PATH_INVALID');
+  const inRoot=inside(root,profile)&&path.resolve(root)!==path.resolve(profile);
+  const inTmp=inside(os.tmpdir(),profile)&&path.resolve(os.tmpdir())!==path.resolve(profile);
+  if(!inRoot&&!inTmp)throw new Error('PROFILE_PATH_INVALID');
   if(fs.existsSync(profile)&&fs.lstatSync(profile).isSymbolicLink())throw new Error('PROFILE_SYMLINK');
   fs.mkdirSync(profile,{recursive:true});
   return profile;

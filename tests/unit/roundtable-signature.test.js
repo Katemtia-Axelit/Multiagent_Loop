@@ -12,6 +12,9 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const signature = require('../../src/routing/roundtable/signature.js');
 const roundtableRunner = require('../../src/routing/roundtable/roundtable-runner.js');
@@ -20,9 +23,18 @@ const externalWrites = require('../../src/routing/roundtable/external-writes.js'
 const UUID_A = '11111111-2222-3333-4444-555555555555';
 const UUID_B = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 
+const tempRoots = [];
+test.after(() => {
+  for (const dir of tempRoots) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function runner(overrides) {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-sig-'));
+  tempRoots.push(dataRoot);
   return roundtableRunner.createRunner(Object.assign({
-    dataRoot: 'D:/data',
+    dataRoot,
     meetingId: 'MTG1'
   }, overrides || {}));
 }
