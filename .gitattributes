@@ -1,0 +1,39 @@
+# 行尾符契约 —— 防止 CRLF 污染再次发生
+#
+# 背景：2026-12-01 有一次工具批量重写全仓，把一批文件从 LF 翻成 CRLF，
+# 产生 +3375/−3600 的假 diff。仓库有 .editorconfig（end_of_line = lf），
+# 但 .editorconfig 只约束编辑器，不约束 git 本身。core.autocrlf=false 时，
+# git 会原样提交 CRLF，于是污染一旦写入就永久留在版本库里。
+#
+# 本文件是 git 层的强制契约：
+#   text=auto        让 git 自动判断文本/二进制，并对文本做行尾规范化
+#   eol=lf           工作区与仓库统一使用 LF（Windows 上也不转 CRLF）
+#
+# 二进制文件必须显式标为 -text，否则行尾规范化会损坏它们。
+
+* text=auto eol=lf
+
+# ── 豁免区：保持字节原样，不做行尾规范化 ──
+#
+# AGENTS.md §6 / CONTRIBUTING.md §6 规定：`docs/history/` 与
+# `docs/transcripts/` 是原始材料，保持原样，不删改。它们与
+# `archive/`（已发布的历史快照）一并豁免，避免规范化动作本身
+# 变成对原始材料的「修改」。
+
+docs/history/** -text
+docs/transcripts/** -text
+archive/** -text
+
+# 二进制文件显式排除（当前仓库暂无二进制文件，此处为预防性声明）
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.exe binary
+*.dll binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
