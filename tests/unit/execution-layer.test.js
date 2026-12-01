@@ -81,6 +81,13 @@ test('the CDP adapter probes a closed port as closed', async () => {
   assert.equal(result.reason, 'CDP_PORT_CLOSED');
 });
 
+test('the CDP adapter aligns default port and canonical dispatch receipt path', () => {
+  assert.equal(cursorIdeCdp.DEFAULT_CDP_PORT, 41383);
+  const res = cursorIdeCdp.submit({ identity: { task_token: 'ML_TEST_20261201_001' } });
+  assert.equal(res.ok, true);
+  assert.equal(res.receipt_ref, 'dispatches/ML_TEST_20261201_001.json');
+});
+
 test('every adapter declares submit and collect', () => {
   for (const adapter of adapterAvailability.ADAPTERS) {
     assert.equal(adapter.CAPABILITIES.submit, true, adapter.ADAPTER_ID + ' can submit');

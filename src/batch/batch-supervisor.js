@@ -11,18 +11,9 @@ const {
 
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
 const DIR = path.join(ROOT, 'batch-ledgers');
-const RESOLUTIONS = new Set([
-  'ACCEPTED', 'ACCEPTED_FINAL', 'COMPLETED_WITH_FOLLOWUP', 'NEEDS_FOLLOWUP',
-  'REJECTED', 'REJECTED_FINAL', 'SUPERSEDED', 'SUPERSEDED_INVALID_SCOPE',
-  'DISPATCH_FAILED', 'DISPATCH_BLOCKED_INFRASTRUCTURE', 'CONTROLLER_ABORTED',
-  'INVALID_TRANSPORT', 'INTERRUPTED_UNVERIFIED'
-]);
-const REVIEW_DECISIONS = new Set(['ACCEPTED', 'REJECTED', 'NEEDS_FOLLOWUP']);
-const TERMINAL_STATES = new Set([
-  'CONTROLLER_READY', 'DISPATCH_FAILED', 'NO_HANDOFF', 'DUPLICATE_HANDOFF',
-  'TOKEN_MISMATCH', 'POLICY_VIOLATION_INTERNAL_SUBAGENT', 'TIMEOUT',
-  'DISPATCH_EVIDENCE_MISMATCH'
-]);
+const {
+  RESOLUTIONS, REVIEW_DECISIONS, TERMINAL_STATES
+} = require('../core/task-state-machine.js');
 const safe = value => String(value).replace(/[^A-Za-z0-9_.-]+/g, '_');
 const now = () => new Date().toISOString();
 const batchPath = (root, id) => path.join(root, 'batch-ledgers', safe(id) + '.json');

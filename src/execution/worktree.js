@@ -98,6 +98,21 @@ function headSha(repoRoot) {
 }
 
 /**
+ * Is `target` inside (or equal to) `repoRoot`?
+ * Normalized via `path.resolve` and case-insensitive on Windows.
+ */
+function isInsideRepository(target, repoRoot) {
+  const normTarget = path.resolve(target);
+  const normRepo = path.resolve(repoRoot);
+  if (process.platform === 'win32') {
+    const t = normTarget.toLowerCase();
+    const r = normRepo.toLowerCase();
+    return t === r || t.startsWith(r + path.sep);
+  }
+  return normTarget === normRepo || normTarget.startsWith(normRepo + path.sep);
+}
+
+/**
  * Create the isolation plan for a task.
  *
  * The plan is DATA, not an action: creating the worktree is a write, and
@@ -120,7 +135,7 @@ function plan(params) {
     repo_root: repoRoot,
     // The worktree MUST be outside the repository. If a caller ever asks
     // for one inside, the plan says so rather than silently doing it.
-    outside_repository: !target.startsWith(repoRoot + path.sep),
+    outside_repository: !isInsideRepository(target, repoRoot),
     exists: fs.existsSync(target)
   };
 }
@@ -138,7 +153,7 @@ function create(params) {
   const target = worktreePath(dataRoot, p.taskToken);
   const branch = branchFor(p.taskToken);
 
-  if (target.startsWith(repoRoot + path.sep)) {
+  if (isInsideRepository(target, repoRoot)) {
     return {
       ok: false,
       reason: 'WORKTREE_MUST_BE_OUTSIDE_THE_REPOSITORY',
@@ -195,8 +210,11 @@ function changedFiles(params) {
   }
   const base = p.baseSha || 'HEAD';
   try {
-    const out = git(p.worktreePath, ['diff', '--name-only', base]);
-    const files = out ? out.split(/\r?\n/).filter(Boolean) : [];
+    const trackedOut = git(p.worktreePath, ['diff', '--name-only', base]);
+    const untrackedOut = git(p.worktreePath, ['ls-files', '--others', '--exclude-standard']);
+    const tracked = trackedOut ? trackedOut.split(/\r?\n/).filter(Boolean) : [];
+    const untracked = untrackedOut ? untrackedOut.split(/\r?\n/).filter(Boolean) : [];
+    const files = [...new Set([...tracked, ...untracked])];
     return { ok: true, files, reason: 'DIFF_READ' };
   } catch (error) {
     return { ok: false, files: [], reason: 'DIFF_FAILED' };

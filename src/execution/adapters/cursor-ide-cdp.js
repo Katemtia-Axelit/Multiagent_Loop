@@ -36,8 +36,8 @@ const CAPABILITIES = {
   workspace_bind: true
 };
 
-/** The CDP port the primary Cursor instance listens on. */
-const DEFAULT_CDP_PORT = 41381;
+/** The CDP port the primary Cursor instance listens on (`PrimaryCursorCDPDriver`). */
+const DEFAULT_CDP_PORT = 41383;
 
 /**
  * Is something listening on a loopback port?
@@ -133,7 +133,7 @@ function submit(envelope, options = {}) {
   return {
     ok: true,
     external_id: e.identity.task_token,
-    receipt_ref: 'receipts/' + e.identity.task_token + '.json',
+    receipt_ref: 'dispatches/' + e.identity.task_token + '.json',
     runner
   };
 }
