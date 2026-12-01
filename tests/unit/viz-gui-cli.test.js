@@ -15,9 +15,25 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+// Point the data root at a scratch directory BEFORE paths.js is loaded.
+// paths.js reads CONTROLLER_LOOP_ROOT at module load time, so the override
+// has to be in place before the require below.
+//
+// This test asserts that the CLI does not create directories under the data
+// root, which requires the data root to EXIST. On a CI runner there is no
+// ~/.cursor/controller-loop, so reading the real data root would fail with
+// ENOENT. It would also read machine-local state, which CONTRIBUTING.md 5
+// forbids. A scratch root keeps the assertion honest and machine-independent.
+const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'viz-gui-cli-'));
+process.env.CONTROLLER_LOOP_ROOT = scratchRoot;
+
 const guiCli = require('../../src/viz/gui-cli.js');
 const guiSnapshot = require('../../src/viz/gui-snapshot.js');
 const { DATA_ROOT } = require('../../src/core/paths.js');
+
+test.after(() => {
+  fs.rmSync(scratchRoot, { recursive: true, force: true });
+});
 
 test('the CLI and the GUI produce the same snapshot', () => {
   const fromCli = guiCli.main([]);
