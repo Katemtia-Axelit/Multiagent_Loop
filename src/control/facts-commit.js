@@ -69,7 +69,7 @@ function loadFacts(dataRoot) {
  * @returns {object|null} the most authoritative VERIFIED fact for the subject
  */
 function findBySubject(records, subjectKey) {
-  const matches = records.filter((r) => r.subject_key === subjectKey && r.status !== 'SUPERSEDED');
+  const matches = records.filter((r) => r.subject_key === subjectKey && r.status === 'VERIFIED');
   if (!matches.length) return null;
   // The highest authority wins; ties go to the most recent.
   matches.sort((a, b) => {
@@ -129,6 +129,20 @@ function commitFact(params) {
     status: verdict.status
   });
 
+  // Enforce store file count and single-file size limits before writing
+  // (FACTS_GOVERNANCE.md §7).
+  const serialized = JSON.stringify(record, null, 2) + '\n';
+  const projectedFileCount = verdict.action === 'REPLACE'
+    ? loaded.facts.length
+    : loaded.facts.length + 1;
+  const limitCheck = facts.checkStoreLimits({
+    fileCount: projectedFileCount,
+    byteSize: Buffer.byteLength(serialized, 'utf8')
+  });
+  if (!limitCheck.ok) {
+    return { ok: false, reason: limitCheck.reason, fact: null, conflict: null, event: null };
+  }
+
   if (verdict.action === 'SUPERSEDE' && existing && existing.fact_id) {
     // The old fact is NOT deleted: it turns SUPERSEDED and keeps the audit
     // chain intact.
@@ -179,16 +193,25 @@ function adjudicateConflict(params) {
   const p = params || {};
   const adjudication = facts.adjudicate(p);
   const loaded = loadFacts(p.dataRoot);
+  const adjudicatedAt = adjudication.adjudicated_at || new Date().toISOString();
   for (const loser of adjudication.losers) {
     const record = loaded.facts.find((r) => r.fact_id === loser.fact_id);
     if (!record) continue;
-    const copy = Object.assign({}, record, { status: 'REJECTED', adjudicated_by: adjudication.adjudicated_by });
+    const copy = Object.assign({}, record, {
+      status: 'REJECTED',
+      adjudicated_by: adjudication.adjudicated_by,
+      adjudicated_at: adjudicatedAt
+    });
     delete copy._file;
     writeFact(p.dataRoot, copy);
   }
   const winner = loaded.facts.find((r) => r.fact_id === adjudication.winner.fact_id);
   if (winner) {
-    const copy = Object.assign({}, winner, { status: 'VERIFIED', adjudicated_by: adjudication.adjudicated_by });
+    const copy = Object.assign({}, winner, {
+      status: 'VERIFIED',
+      adjudicated_by: adjudication.adjudicated_by,
+      adjudicated_at: adjudicatedAt
+    });
     delete copy._file;
     writeFact(p.dataRoot, copy);
   }

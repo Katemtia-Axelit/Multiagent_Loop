@@ -110,9 +110,42 @@ function recordVerified(params) {
   return event;
 }
 
+/**
+ * Has a single-use authorization token already been consumed by an executed
+ * repair in `DATA_ROOT/events/`?
+ *
+ * @param {string} dataRoot
+ * @param {string} authorizationId
+ * @returns {boolean}
+ */
+function isAuthorizationConsumed(dataRoot, authorizationId) {
+  if (!dataRoot || !authorizationId) return false;
+  const dir = path.join(dataRoot, 'events');
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return false;
+  }
+  for (const name of entries) {
+    if (!name.startsWith('repair-') || !name.endsWith('.json')) continue;
+    try {
+      const ev = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      if (ev && ev.event_type === healthSemantics.EVENT_TYPES.REPAIR_EXECUTED &&
+          ev.authorization_id === authorizationId) {
+        return true;
+      }
+    } catch {
+      // Unreadable event file does not match.
+    }
+  }
+  return false;
+}
+
 module.exports = {
   writeEvent,
   recordUnauthorized,
   recordExecuted,
-  recordVerified
+  recordVerified,
+  isAuthorizationConsumed
 };

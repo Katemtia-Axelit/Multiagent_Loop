@@ -23,6 +23,7 @@
  */
 
 const healthSemantics = require('../core/health-semantics.js');
+const repairAudit = require('./repair-audit.js');
 
 /**
  * The actions that are never permitted, regardless of authorization.
@@ -103,6 +104,18 @@ function evaluateRepair(params) {
   }
   if (p.authorization.action !== action) {
     return deny('REPAIR_AUTHORIZATION_ACTION_MISMATCH');
+  }
+
+  // Enforce single-use replay protection when an audit store or used-id set
+  // is supplied.
+  if (p.authorization.single_use !== false && p.authorization.authorization_id) {
+    const id = p.authorization.authorization_id;
+    const usedSet = p.usedAuthorizationIds instanceof Set
+      ? p.usedAuthorizationIds
+      : Array.isArray(p.usedAuthorizationIds) ? new Set(p.usedAuthorizationIds) : null;
+    if ((usedSet && usedSet.has(id)) || (p.dataRoot && repairAudit.isAuthorizationConsumed(p.dataRoot, id))) {
+      return deny('REPAIR_AUTHORIZATION_ALREADY_USED');
+    }
   }
 
   return {
