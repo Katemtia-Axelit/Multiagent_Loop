@@ -20,6 +20,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const healthSemantics = require('../core/health-semantics.js');
+const taskStateMachine = require('../core/task-state-machine.js');
 
 /** The data sources the overview reads. */
 const SOURCES = ['events', 'state', 'dispatches', 'reviews', 'batch-ledgers'];
@@ -40,7 +41,8 @@ function overview(params) {
   const reviews = readReviews(dataRoot);
   const ledgers = readLedgers(dataRoot);
 
-  const health = healthSemantics.aggregate(readHealth(dataRoot));
+  const healthEntries = readHealth(dataRoot);
+  const health = healthSemantics.aggregate(healthEntries);
 
   const byState = {};
   for (const task of tasks) {
@@ -57,6 +59,8 @@ function overview(params) {
     data_root: dataRoot,
     sources: SOURCES,
     counts: {
+      // `tasks` counts TASK STATE RECORDS (DATA_ROOT/state/), not task
+      // envelopes. See readTasks() below.
       tasks: tasks.length,
       events: events.length,
       dispatches: dispatches.length,
@@ -68,7 +72,7 @@ function overview(params) {
     health: {
       overall: health.overall,
       dimension: health.overall_dimension,
-      components: readHealth(dataRoot).map((c) => ({
+      components: healthEntries.map((c) => ({
         component: c.component,
         state: c.state,
         dimension: c.dimension
@@ -83,8 +87,16 @@ function overview(params) {
   };
 }
 
-/** The terminal task states, mirroring core/task-state-machine.js. */
-const TERMINAL = new Set(['DONE', 'FAILED', 'BLOCKED', 'CANCELLED', 'SUPERSEDED']);
+/**
+ * The terminal task states.
+ *
+ * This is NOT a second copy of the truth: it IS the truth, imported from
+ * `core/task-state-machine.js`. The previous local literal set
+ * ('DONE','FAILED','BLOCKED','CANCELLED','SUPERSEDED') did not intersect
+ * the real terminal set at all, so every finished task was counted as
+ * open.
+ */
+const TERMINAL = taskStateMachine.TERMINAL_STATES;
 
 /**
  * Read the recorded health observations.
@@ -114,12 +126,19 @@ function readHealth(dataRoot) {
 }
 
 /**
- * Read the task records.
+ * Read the task STATE records.
+ *
+ * The fact source for "what state is this task in" is `DATA_ROOT/state/`,
+ * whose records are `{schema_version, task_token, state, updated_at}`.
+ * The envelopes in `DATA_ROOT/tasks/` carry no `state` field at all, so
+ * reading them yielded a 100% `UNKNOWN` distribution that read like a
+ * measurement but was an artefact of reading the wrong directory.
+ *
  * @param {string} dataRoot
  * @returns {Array<object>}
  */
 function readTasks(dataRoot) {
-  const dir = path.join(dataRoot, 'tasks');
+  const dir = path.join(dataRoot, 'state');
   return readJsonDir(dir).map((payload) => ({
     task_token: payload.task_token || payload.token || null,
     state: payload.state || payload.current_state || 'UNKNOWN',

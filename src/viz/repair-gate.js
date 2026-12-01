@@ -138,11 +138,15 @@ function buildRepairRequest(params) {
   const p = params || {};
   const state = p.state;
   const action = p.action;
-  if (!healthSemantics.ACTIONS.includes(action)) {
-    throw new Error('REPAIR_ACTION_NOT_ALLOWED:' + action);
-  }
+  // The forbidden check comes FIRST, so that a forbidden action is
+  // always reported as forbidden rather than as "not in the
+  // vocabulary". The two codes mean different things: one says "this
+  // is never a repair", the other says "this is not a repair action".
   if (FORBIDDEN_ACTIONS.includes(action)) {
     throw new Error('REPAIR_ACTION_FORBIDDEN:' + action);
+  }
+  if (!healthSemantics.ACTIONS.includes(action)) {
+    throw new Error('REPAIR_ACTION_NOT_ALLOWED:' + action);
   }
   if (!healthSemantics.allowedActions(state).includes('REPAIR_REQUEST')) {
     throw new Error('REPAIR_NOT_AUTHORIZED_FOR_STATE:' + state);

@@ -23,6 +23,13 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        # U-R11 (authorized 2026-11-29): the Electron GUI shell needs its
+        # devDependency installed so that the renderer-security assertions
+        # (A-25 / A-26) can actually run in CI.
+        run: npm ci
 
       - name: Syntax check (JS + PowerShell)
         shell: pwsh
@@ -57,6 +64,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
 
       - name: Integration tests
         shell: pwsh

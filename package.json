@@ -23,6 +23,10 @@
     "test:integration": "node --test \"tests/integration/*.test.js\"",
     "test:all": "node --test \"tests/unit/*.test.js\" \"tests/integration/*.test.js\"",
     "migrate:dry": "node tools/migration/migrate-from-controller-loop.cjs --dry-run",
-    "migrate": "node tools/migration/migrate-from-controller-loop.cjs"
+    "migrate": "node tools/migration/migrate-from-controller-loop.cjs",
+    "viz:gui": "electron src/viz/gui/main.js"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0"
   }
 }
