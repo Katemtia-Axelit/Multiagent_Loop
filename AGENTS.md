@@ -279,7 +279,7 @@ CI 配置见 `.github/workflows/ci.yml`；PR 规范见 `CONTRIBUTING.md` 与 `.g
 - 本仓库是 **`controller-loop` 的抽象化继任项目**，当前承载其已验证的派发链路与治理资产。
 - `controller-loop`（`~/.cursor/controller-loop`）仍是**运行时数据根**，在用户明确决定切换之前保持原样、只读。
 - 本仓库**不接管**上游治理台账（CGOV / CIG）的裁决权；相关文档在 `docs/governance/` 中作为参考归档。
-- 圆桌、可视化、跨平台适配器属于**待设计**能力，当前代码中不存在对应实现，不得当作既有功能引用。
+- 圆桌真实会话注入通道（R9）、可视化 GUI 外壳（V3）、第三方跨平台适配器受控准入、自动合入门禁仍属于**未验证/待实现**能力（契约骨架已落地于 `src/routing/`、`src/viz/`、`src/execution/`，但不得将骨架等同于已真机验收）。
 
 ---
 

@@ -47,7 +47,11 @@ Node 要求 `>= 22`（本机验证于 v24.16.0）。
 
 | 目录 | 内容 |
 |---|---|
-| `src/core/` | **唯一公共底座**。`paths.js` 是全仓库唯一的路径真源 |
+| `src/core/` | **唯一公共底座**。`paths.js` 是全仓库唯一的路径真源；承载 V4 信封、作用域、状态机、路由、健康八态、适配器与事实契约 |
+| `src/control/` | 职责轴：控制层（ContextCapsule、契约合成、审批门、事实单写） |
+| `src/routing/` | 职责轴：路由层（L0–L5 路由、DAG/双控/圆桌拓扑、预算账本） |
+| `src/execution/` | 职责轴：执行层（适配器探测、worktree 隔离、只读 diff 门禁） |
+| `src/viz/` | 健康可视化 V1 只读总览与 V2 受控修复门禁/审计 |
 | `src/transport/` | 事件投递与通道适配（focus-free / bridge / readonly） |
 | `src/driver/` | 设备与浏览器驱动（CDP / UIA / primary task runner） |
 | `src/dispatch/` | 派发编排（plan → prepare → preflight → send） |
@@ -103,15 +107,13 @@ Node 要求 `>= 22`（本机验证于 v24.16.0）。
 
 | 项 | 状态 |
 |---|---|
-| 迁移 | ✅ 完成（426 文件，323 处路径重写） |
-| 语法门禁 | ✅ 172 JS + 44 PowerShell 全部通过 |
-| 依赖完整性 | ✅ 243 个相对 `require` 全部可解析 |
-| 路径合规 | ✅ 零硬编码绝对路径 |
-| 测试 | ✅ **与迁移前基线完全一致**：44 tests / 40 pass / 4 fail |
-| 4 个失败 | ⚠️ **迁移前即失败**（3 个 CDP 用例需 41381 端口活浏览器，1 个需缺失的 AR03 worktree），非回归 |
-| 源目录 | ✅ `~/.cursor/controller-loop` **全程只读**，4,901 文件完整，4 个后台进程仍在运行 |
+| 迁移与 S0–S8 落地 | ✅ 源码迁移、双根分离及 `docs/PLAN_MULTIAGENT_LOOP.md` S0–S8 全部阶段已提交 |
+| 静态门禁 | ✅ `npm run verify`（语法 / 依赖与分层 / 路径合规 / 产物洁净）全绿 |
+| 单元测试 | ✅ 440+ 单元测试（环境依赖用例显式 `SKIP`，无本机污染） |
+| 运行期切换 | ⏸️ S8 切换/回滚脚本与 `RUNTIME_CUTOVER_RUNBOOK.md` 已就绪，实际 cutover 需显式授权执行 |
+| 路线图登记 | 📋 路线图计划见 [`docs/PLAN_ROADMAP_REGISTRATION.md`](docs/PLAN_ROADMAP_REGISTRATION.md)（M1–M5，登记 ≠ 授权开工） |
 
-**尚未实现的能力**（不要当作既有功能引用）：圆桌会议、可视化控制台、跨平台适配器、熔断/快照/恢复编排。这些在 `docs/decisions/` 中只有提案与讨论记录。
+**尚未实现或未验证的能力**（不要当作已验收功能引用）：可视化 GUI 外壳（V3）、圆桌真实会话注入通道（R9 未验证）、第三方跨平台适配器实测准入（恒返回 `UNVERIFIED_NO_EXPERIMENT`）、合入门禁自动合入流程。
 
 ---
 
