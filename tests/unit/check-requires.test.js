@@ -103,3 +103,11 @@ test('a genuine relative import alongside a literal require is still found', () 
   // The real import resolves, so the gate must not report a broken import.
   assert.doesNotMatch(out, /BROKEN IMPORTS/);
 });
+
+test('a double-quoted broken relative import is also caught', () => {
+  const out = gateOnRepoFile(
+    'const x = require("../../src/core/double-quoted-missing.js");\n'
+  );
+  assert.match(out, /zz-check-requires-probe\.cjs/);
+  assert.match(out, /BROKEN IMPORTS/);
+});

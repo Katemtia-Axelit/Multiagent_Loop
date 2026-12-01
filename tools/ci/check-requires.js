@@ -218,8 +218,8 @@ function violate(file, spec, reason) {
 for (const file of files) {
   const text = stripComments(fs.readFileSync(file, 'utf8'));
   const fromLayer = layerOf(file);
-  for (const m of text.matchAll(/require\(\s*'([^']+)'\s*\)/g)) {
-    const spec = m[1];
+  for (const m of text.matchAll(/require\(\s*(['"])([^'"]+)\1\s*\)/g)) {
+    const spec = m[2];
     if (!spec.startsWith('.')) continue; // node: builtins and package names
     checked++;
     const base = path.resolve(path.dirname(file), spec);
@@ -256,8 +256,13 @@ for (const file of files) {
       }
     }
 
-    // Rule 4: the engine axis flows in one direction only.
+    // Rule 4: the engine axis flows in one direction only, and may never
+    // depend on the responsibility axis.
     if (!RESPONSIBILITY_LAYERS.includes(fromLayer) && fromLayer !== 'core') {
+      if (RESPONSIBILITY_LAYERS.includes(toLayer)) {
+        violate(file, spec, 'ENGINE_LAYER_MUST_NOT_REQUIRE_RESPONSIBILITY_LAYER');
+        continue;
+      }
       const fromIndex = ENGINE_LAYERS.indexOf(fromLayer);
       const toIndex = ENGINE_LAYERS.indexOf(toLayer);
       if (fromIndex >= 0 && toIndex >= 0 && toIndex > fromIndex) {
