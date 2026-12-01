@@ -101,11 +101,16 @@ function classify(capsule) {
     return finish('L3', reasons, c, false);
   }
 
-  // Highly open work with no other discriminator lands on L4, but only if
-  // the coordination budget allows it. The budget check happens in
-  // `route`, which knows the predicted duration.
-  reasons.push('highly open work: candidate for a roundtable');
-  return finish('L4', reasons, c, false);
+  // Highly open work (unknown paths) lands on L4, subject to the 15%
+  // coordination budget check in `route`.
+  if (!knownPaths) {
+    reasons.push('highly open work: candidate for a roundtable');
+    return finish('L4', reasons, c, false);
+  }
+
+  // Insufficient information (e.g. empty capsule / unspecified scope) falls
+  // back conservatively to L2 rather than escalating to a roundtable.
+  return finish('L2', reasons, c, true);
 }
 
 /**
@@ -290,6 +295,18 @@ function route(envelope, options = {}) {
       perTurnMinutes: options.perTurnMinutes,
       synthesisMinutes: options.synthesisMinutes
     });
+    if (!budget.ok) {
+      reasons.push('downgraded L3 -> L2: ' + budget.reason);
+      tier = 'L2';
+      downgrade = true;
+      topology = topologyFor(capsule, tier);
+      budget = coordinationBudget(tier, classification.predictedMinutes, {
+        seats: topology.seats,
+        rounds: topology.rounds,
+        perTurnMinutes: options.perTurnMinutes,
+        synthesisMinutes: options.synthesisMinutes
+      });
+    }
   }
 
   const carrier = (e.execution && e.execution.carrier) || 'cursor-ide';

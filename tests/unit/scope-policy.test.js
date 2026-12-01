@@ -170,3 +170,39 @@ test('glob matching honours the supported forms',()=>{
  assert.equal(scope.globMatch('**','a/b/c.js','src'),true);
  assert.equal(scope.globMatch('legacy/**','legacy/old.js','src/core'),true);
 });
+
+test('a module scope never permits writes under a protected prefix',()=>{
+ const issues=scope.validateScope({kind:'module',modules:[{root:'src',include:['notes/**']}]},{mode:'ALLOW'});
+ assert.ok(issues.includes('PROTECTED_SCOPE'));
+ assert.equal(scope.moduleAllows({root:'src',include:['**']},'src/notes/secret.md'),false);
+ const root=makeRepo();
+ try{
+  const result=scope.diffAgainstScope({
+   scope:{kind:'module',modules:[{root:'src',include:['**']}]},
+   changedFiles:['src/notes/secret.md'],
+   repoRoot:root
+  });
+  assert.equal(result.ok,false);
+  assert.equal(result.violations[0].file,'src/notes/secret.md');
+ }finally{fs.rmSync(root,{recursive:true,force:true})}
+});
+
+test('a module diff gate accepts deleted or newly created files within the module',()=>{
+ const root=makeRepo();
+ try{
+  const result=scope.diffAgainstScope({
+   scope:{kind:'module',modules:[{root:'src/core'}]},
+   changedFiles:['src/core/deleted-or-new.js'],
+   repoRoot:root
+  });
+  assert.equal(result.ok,true);
+  assert.equal(result.violations.length,0);
+ }finally{fs.rmSync(root,{recursive:true,force:true})}
+});
+
+test('module deliverables outside the module or under protected prefixes are rejected',()=>{
+ const out=scope.checkDeliverables({kind:'module',modules:[{root:'src/core'}]},['src/web/page.js']);
+ assert.ok(out.includes('DELIVERABLE_NOT_IN_SCOPE'));
+ const prot=scope.checkDeliverables({kind:'module',modules:[{root:'src'}]},['src/notes/x.md']);
+ assert.ok(prot.includes('DELIVERABLE_NOT_IN_SCOPE'));
+});

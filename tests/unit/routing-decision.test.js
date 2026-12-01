@@ -147,3 +147,16 @@ test('the default reasoning effort rises with the tier',()=>{
  assert.equal(routing.defaultReasoning('L2'),'Low');
  assert.equal(routing.defaultReasoning('L3'),'High');
 });
+
+test('an empty capsule falls back conservatively to L2 rather than L4',()=>{
+ const r=routing.classify({});
+ assert.equal(r.tier,'L2');
+ assert.equal(r.fallback,true);
+ assert.ok(r.reasons.some((x)=>/conservative fallback/.test(x)));
+});
+
+test('unknown paths classify as L4 roundtable candidate',()=>{
+ const r=routing.classify({knownPaths:false,scopeSize:1,uncertainty:1});
+ assert.equal(r.tier,'L4');
+ assert.equal(r.fallback,false);
+});

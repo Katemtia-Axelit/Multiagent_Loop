@@ -138,7 +138,10 @@ function checkModuleRoot(entry) {
       if (typeof pattern !== 'string' || !pattern.trim()) return 'MODULE_SCOPE_GLOB_INVALID';
       if (pattern.includes('\\') || pattern.startsWith('/')) return 'MODULE_SCOPE_GLOB_INVALID';
       if (pattern.split('/').some((x) => x === '..')) return 'MODULE_SCOPE_GLOB_INVALID';
-      if (matchesProtected(pattern.replace(/\*+$/, ''))) return 'PROTECTED_SCOPE';
+      const stripped = pattern.replace(/\*+$/, '').replace(/\/+$/, '');
+      if (stripped && (matchesProtected(stripped) || matchesProtected(normalizeRepoPath(root) + '/' + stripped))) {
+        return 'PROTECTED_SCOPE';
+      }
     }
   }
   return true;
@@ -220,13 +223,15 @@ function walkRepo(repoRoot, root) {
  * `exclude` always wins over `include`.
  */
 function moduleAllows(entry, file) {
+  const normalizedFile = normalizeRepoPath(file);
+  if (matchesProtected(normalizedFile)) return false;
   const root = normalizeRepoPath(entry.root);
-  if (file !== root && !file.startsWith(root + '/')) return false;
+  if (normalizedFile !== root && !normalizedFile.startsWith(root + '/')) return false;
   const exclude = entry.exclude || [];
-  if (exclude.some((pattern) => globMatch(pattern, file, root))) return false;
+  if (exclude.some((pattern) => globMatch(pattern, normalizedFile, root))) return false;
   const include = entry.include;
   if (!include || include.length === 0) return true;
-  return include.some((pattern) => globMatch(pattern, file, root));
+  return include.some((pattern) => globMatch(pattern, normalizedFile, root));
 }
 
 /**
@@ -296,9 +301,22 @@ function diffAgainstScope(params) {
   const authorizedCount = resolved.allowed.size;
 
   const violations = [];
+  const isModuleScope = (scope && scope.kind) === 'module';
+  const validModules = isModuleScope
+    ? ((scope && scope.modules) || []).filter((entry) => checkModuleRoot(entry) === true)
+    : [];
+
   for (const raw of changedFiles) {
     const file = normalizeRepoPath(raw);
-    if (resolved.allowed.has(file)) continue;
+    if (matchesProtected(file)) {
+      violations.push({ file, code: 'SCOPE_VIOLATION' });
+      continue;
+    }
+    if (isModuleScope) {
+      if (validModules.some((entry) => moduleAllows(entry, file))) continue;
+    } else if (resolved.allowed.has(file)) {
+      continue;
+    }
     violations.push({ file, code: 'SCOPE_VIOLATION' });
   }
 
@@ -333,6 +351,16 @@ function checkDeliverables(scope, deliverables) {
     const files = (scope && scope.files) || [];
     for (const item of deliverables) {
       if (!files.includes(item)) issues.push('DELIVERABLE_NOT_IN_SCOPE');
+    }
+    return [...new Set(issues)];
+  }
+  if ((scope && scope.kind) === 'module') {
+    const validModules = ((scope && scope.modules) || []).filter((entry) => checkModuleRoot(entry) === true);
+    for (const item of deliverables) {
+      const normalized = normalizeRepoPath(item);
+      if (!validModules.some((entry) => moduleAllows(entry, normalized))) {
+        issues.push('DELIVERABLE_NOT_IN_SCOPE');
+      }
     }
     return [...new Set(issues)];
   }
