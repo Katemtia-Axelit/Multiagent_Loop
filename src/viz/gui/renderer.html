@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:;">
+  <title>Multiagent_Loop · 基础设施可视化</title>
+  <link rel="stylesheet" href="renderer.css">
+</head>
+<body>
+  <header>
+    <h1>基础设施可视化</h1>
+    <nav class="tabs">
+      <button class="tab active" data-view="V-COMP">组件健康</button>
+      <button class="tab" data-view="V-FLOW">派发链路</button>
+      <button class="tab" data-view="V-ABS">抽象层</button>
+      <button class="tab" data-view="V-DIAG">诊断与修复</button>
+    </nav>
+    <p id="stamp" class="subtitle"></p>
+  </header>
+  <main id="view"></main>
+  <script src="renderer.js"></script>
+</body>
+</html>

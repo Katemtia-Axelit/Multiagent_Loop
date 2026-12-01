@@ -28,6 +28,20 @@ const crypto = require('node:crypto');
 const healthSemantics = require('../core/health-semantics.js');
 
 /**
+ * The viz-layer event types.
+ *
+ * `core/health-semantics.js` defines five of them. The FAILED type is
+ * the one M3 needs but core does not declare (U-14). Adding it to
+ * `core` is outside this milestone's authorization, so it is declared
+ * HERE, in the viz layer that owns the repair trail. The name is
+ * identical to the one core would use, so promoting it later is a
+ * one-line move with no data migration.
+ */
+const EVENT_TYPES = Object.assign({}, healthSemantics.EVENT_TYPES, {
+  REPAIR_FAILED: 'BKL7_REPAIR_FAILED'
+});
+
+/**
  * Write an event to the canonical event stream.
  *
  * @param {string} dataRoot
@@ -53,7 +67,7 @@ function writeEvent(dataRoot, event) {
 function recordUnauthorized(params) {
   const p = params || {};
   const event = {
-    event_type: healthSemantics.EVENT_TYPES.REPAIR_WITHOUT_AUTHORIZATION,
+    event_type: EVENT_TYPES.REPAIR_WITHOUT_AUTHORIZATION,
     component: p.component || null,
     state: p.state || 'UNKNOWN',
     action: p.action || null,
@@ -74,7 +88,7 @@ function recordUnauthorized(params) {
 function recordExecuted(params) {
   const p = params || {};
   const event = {
-    event_type: healthSemantics.EVENT_TYPES.REPAIR_EXECUTED,
+    event_type: EVENT_TYPES.REPAIR_EXECUTED,
     component: p.component || null,
     state: p.state || 'UNKNOWN',
     action: p.action || null,
@@ -96,7 +110,7 @@ function recordExecuted(params) {
 function recordVerified(params) {
   const p = params || {};
   const event = {
-    event_type: healthSemantics.EVENT_TYPES.REPAIR_VERIFIED,
+    event_type: EVENT_TYPES.REPAIR_VERIFIED,
     component: p.component || null,
     state: p.state || 'UNKNOWN',
     action: p.action || null,
@@ -142,10 +156,38 @@ function isAuthorizationConsumed(dataRoot, authorizationId) {
   return false;
 }
 
+/**
+ * Record that a repair ran but did not restore the component.
+ *
+ * This is the terminal event of a failed recovery. The executor records
+ * it ONCE and stops: there is no retry chain, so there is never a
+ * second failure event for a single attempt.
+ *
+ * @param {object} params {dataRoot, component, state, action, authorization, result}
+ * @returns {object} the recorded event
+ */
+function recordFailed(params) {
+  const p = params || {};
+  const event = {
+    event_type: EVENT_TYPES.REPAIR_FAILED,
+    component: p.component || null,
+    state: p.state || 'UNKNOWN',
+    action: p.action || null,
+    authorization_id: p.authorization && p.authorization.authorization_id ? p.authorization.authorization_id : null,
+    result: p.result || 'NOT_RECOVERED',
+    created_at: new Date().toISOString(),
+    schema_version: 1
+  };
+  writeEvent(p.dataRoot, event);
+  return event;
+}
+
 module.exports = {
+  EVENT_TYPES,
   writeEvent,
   recordUnauthorized,
   recordExecuted,
   recordVerified,
-  isAuthorizationConsumed
+  isAuthorizationConsumed,
+  recordFailed
 };

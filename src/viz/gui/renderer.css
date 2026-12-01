@@ -1,0 +1,114 @@
+/* renderer.css — the M3 visualization front end styles. */
+
+:root {
+  --bg: #101418;
+  --panel: #171d23;
+  --line: #263039;
+  --text: #d9e1e8;
+  --muted: #8b98a5;
+  --accent: #4c9aff;
+  --warn: #e3a008;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+}
+
+header {
+  padding: 16px 24px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+h1 {
+  margin: 0 0 12px;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+h2 {
+  margin: 24px 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.tabs { display: flex; gap: 6px; }
+
+.tab {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  border-radius: 4px;
+  padding: 6px 14px;
+  cursor: pointer;
+  font: inherit;
+}
+
+.tab:hover { color: var(--text); }
+
+.tab.active {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.subtitle {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.warning {
+  margin: 10px 0;
+  color: var(--warn);
+  font-size: 12px;
+}
+
+main { padding: 16px 24px 40px; }
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+
+th, td {
+  border: 1px solid var(--line);
+  padding: 5px 9px;
+  text-align: left;
+  vertical-align: top;
+}
+
+th {
+  background: var(--panel);
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+td { word-break: break-word; }
+
+.dimensions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.dimension {
+  flex: 1 1 260px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 10px;
+}

@@ -37,9 +37,21 @@ dispatch-plans/<TOKEN>.json + dispatch-prompts/<TOKEN>.md
 npm run verify     # 语法 + 依赖完整性 + 路径合规（提交前必过）
 npm test           # 单元测试
 npm run migrate:dry   # 迁移脚本试运行（只读源目录）
+npm run viz:gui       # 启动 M3 可视化前端（Electron）
 ```
 
 Node 要求 `>= 22`（本机验证于 v24.16.0）。
+
+> `npm run viz:gui` 需要先 `npm install`（Electron 是 `devDependencies`）。
+> GUI 是**只读**的：它不启动、不重启、不探测任何组件，也不写入运行时状态。
+> 关掉窗口不损失任何可观测性——同样的数据随时可以从 CLI 取：
+>
+> ```bash
+> node src/viz/gui-cli.js comp --pretty   # V-COMP 组件健康
+> node src/viz/gui-cli.js flow --pretty   # V-FLOW 派发链路
+> node src/viz/gui-cli.js abs --pretty    # V-ABS  抽象层
+> node src/viz/gui-cli.js diag --pretty   # V-DIAG 诊断与修复
+> ```
 
 ---
 
@@ -59,6 +71,7 @@ Node 要求 `>= 22`（本机验证于 v24.16.0）。
 | `src/collect/` | 收集、评审、收件箱 |
 | `src/relay/` | 事件中继 |
 | `src/watchers/` | 后台观察者（**只读**，只告警不熔断） |
+| `src/viz/` | 只读诊断与受控修复（V1 总览 / V2 修复门 / V3 可视化前端） |
 | `src/bridge/` | ChatGPT 桥接 |
 | `src/dev-env/` | 一键开发环境 |
 | `scripts/` | 操作者启停入口（start-*/stop-*/rollback-*） |
@@ -113,7 +126,11 @@ Node 要求 `>= 22`（本机验证于 v24.16.0）。
 | 运行期切换 | ⏸️ S8 切换/回滚脚本与 `RUNTIME_CUTOVER_RUNBOOK.md` 已就绪，实际 cutover 需显式授权执行 |
 | 路线图登记 | 📋 路线图计划见 [`docs/PLAN_ROADMAP_REGISTRATION.md`](docs/PLAN_ROADMAP_REGISTRATION.md)（M1–M5，登记 ≠ 授权开工） |
 
-**尚未实现或未验证的能力**（不要当作已验收功能引用）：可视化 GUI 外壳（V3）、圆桌真实会话注入通道（R9 未验证）、第三方跨平台适配器实测准入（恒返回 `UNVERIFIED_NO_EXPERIMENT`）、合入门禁自动合入流程。
+**尚未实现或未验证的能力**（不要当作已验收功能引用）：圆桌真实会话注入通道（R9 未验证）、第三方跨平台适配器实测准入（恒返回 `UNVERIFIED_NO_EXPERIMENT`）、合入门禁自动合入流程。
+
+> **可视化前端（M3 / V3）已实现**：Electron GUI 位于 `src/viz/gui/`，只读消费 `src/viz/gui-snapshot.js` 产出的快照。
+> 选型裁决见 [`docs/decisions/M3_VISUALIZATION_STACK_DECISION.md`](docs/decisions/M3_VISUALIZATION_STACK_DECISION.md)。
+> 抽象层（`tier` / `topology` / `carrier` / 协调预算 / 席位家族 / 圆桌 / 多模型调用）**尚未实现**，GUI 中一律渲染为 `UNKNOWN` + 副标签——这是诚实呈现，不是缺陷。
 
 ---
 

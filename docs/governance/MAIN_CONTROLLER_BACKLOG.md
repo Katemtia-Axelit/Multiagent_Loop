@@ -222,3 +222,15 @@ This is a cross-system status index, not a replacement for the formal milestone 
 - G16 Free-card Owner migration — Separate future candidate, not started; scope must be frozen after G15.
 - Axelit Development Environment Manager / visual operations UI — Registered as BKL-007 only; not yet assigned a formal milestone ID or authorized for implementation.
 
+### GitHub roadmap registration — 2026-11-29 (append-only mapping)
+
+> 本节只**追加**登记映射，不改写上方任何历史条目。方向已在 GitHub 上登记为 Milestone + Issue；**登记 ≠ 授权开工**。
+> 完整登记说明与判据见 `docs/PLAN_ROADMAP_REGISTRATION.md`；Milestone 描述里逐条写明「本 milestone 不代表已授权开工」。
+
+- M1 · 派发链路可靠性与多目标协作 — #1 CL01 canonical 多 Worker 调度 · #2 Target Registry / controller_id / 目标级领取 / active lease / 去重 · #3 副控试点与 GitHub Issue/PR 协作 · #4 Git/GitHub 协作基线审计 · #5 合入门禁参考规格落地为可执行检查（不含自动合入）。
+- M2 · 圆桌会议正式化 — #6 跨模型席位配置 · #7 轮次收敛判定产品化 · #8 圆桌接入正式 Collection/Review 的衔接规范 · #9 注入通道可用性探针（实验）· #10 会议现场可观测性接口约定。
+- M3 · 基础设施可视化前端（V3）— #11 V3 GUI 外壳骨架 · #12 状态来源绑定映射表 · #13 受控修复授权 UI · #14 禁止动作在 UI 层的呈现与拦截 · #15 只读保证与演练/回滚机械断言。
+- M4 · 一键开发环境与多通道可靠接入 — #16 多通道能力矩阵与降级策略 · #17 通道故障四层归因 · #18 桌面入口与仓库内核边界收敛。
+- M5 · 抽象化剩余层与跨平台算力（探索，全部 research）— #19 事实准入率观测 · #20 额度单位语义调研 · #21 切片级裁判/继电器取舍 · #22 跨平台平台接入准入标准（仅标准）。
+- BKL 处置结论：22 条中 12 条仍 PARKED、2 条进候选池（证据不足）、8 条转为上述 22 条 Issue；**BKL-001 仍 PARKED，本轮未解除**。
+
