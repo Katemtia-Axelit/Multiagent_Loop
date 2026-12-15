@@ -19,6 +19,7 @@
  */
 
 const routingDecision = require('../core/routing-decision.js');
+const capsuleRoutingInput = require('../core/capsule-routing-input.js');
 const adapterRegistry = require('../core/adapter-registry.js');
 const topology = require('./topology.js');
 const topologyDual = require('./topology-dual.js');
@@ -62,8 +63,15 @@ function route(params) {
   const p = params || {};
   const envelope = p.envelope || {};
   const capsule = envelope.capsule || envelope;
+  let routingEnvelope = envelope;
+  if (capsuleRoutingInput.isBuilderCapsule(capsule)) {
+    const normalizedCapsule = { ...capsule, ...capsuleRoutingInput.toRoutingInput(capsule) };
+    routingEnvelope = envelope.capsule
+      ? { ...envelope, capsule: normalizedCapsule }
+      : normalizedCapsule;
+  }
 
-  const decision = routingDecision.route(envelope, {
+  const decision = routingDecision.route(routingEnvelope, {
     perTurnMinutes: p.perTurnMinutes,
     tierOverride: p.tierOverride,
     tierOverrideReason: p.tierOverrideReason,
