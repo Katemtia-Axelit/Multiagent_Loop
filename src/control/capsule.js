@@ -24,6 +24,7 @@ const crypto = require('node:crypto');
 
 const capsuleSchema = require('../core/capsule-schema.js');
 const scopePolicy = require('../core/scope-policy.js');
+const capsuleRoutingInput = require('../core/capsule-routing-input.js');
 
 /**
  * Build a capsule from a draft.
@@ -152,17 +153,7 @@ function buildCapsule(draft, options = {}) {
  * @returns {object} the capsule in the shape `routing-decision.classify` reads
  */
 function toRoutingInput(capsule) {
-  const c = capsule || {};
-  const s = c.signals || {};
-  return {
-    deterministic: s.deterministic === true,
-    knownPaths: s.known_paths !== false,
-    singleFile: s.single_file === true,
-    irreversible: s.irreversible === true,
-    scopeSize: Number.isInteger(s.scope_size) ? s.scope_size : 1,
-    uncertainty: Number.isInteger(s.uncertainty) ? s.uncertainty : 0,
-    predictedMinutes: c.budget && c.budget.expected_minutes
-  };
+  return capsuleRoutingInput.toRoutingInput(capsule);
 }
 
 /**
