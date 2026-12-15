@@ -76,6 +76,9 @@ function route(params) {
   // carries submit+collect may carry a formal worker.
   let adapter = null;
   let adapterReason = null;
+  // True ONLY when this turn actually degraded to read-only. It is NOT a
+  // write authorization: false covers both "normal" and "unavailable".
+  let degradedToReadOnly = false;
   if (p.registry) {
     const requested = p.requestedCarrier || decision.carrier;
     const selection = adapterRegistry.selectAdapter({
@@ -86,6 +89,7 @@ function route(params) {
     if (selection.ok) {
       adapter = selection.adapter;
       adapterReason = selection.reason;
+      degradedToReadOnly = selection.degradedToReadOnly === true;
       if (selection.degradedToReadOnly) reasons.push('adapter degraded to read-only: ' + selection.reason);
     } else {
       adapterReason = selection.reason;
@@ -114,6 +118,7 @@ function route(params) {
     downgrade: decision.downgrade,
     adapter: adapter,
     adapter_reason: adapterReason,
+    degradedToReadOnly,
     reasons
   };
 }
