@@ -42,6 +42,10 @@ Codex 发现未提交改动、落后主干或前置分支/PR 未合并时，记�
 
 **同日实测：** 学习工具原工作区中 11 个看似未提交的文件，按 Git 内容逐个证明与已合并的 PR 完全一致。保留可恢复的本地快照后，在原工作区快进至主干并读回零未提交改动，随后向原项目 Codex 发出收尾完成指令并确认其回合开始。此处为主控主动唤醒，不是 Cursor 完成事件自动唤醒的证据，也不等于待合并的 PR 已完成。
 
+### Codex 停点回执：评论先于结束回合
+
+派发时必须明确告知 Codex 已授权、已订阅的 GitHub 顶层评论目标和任务标记。每次计划送达、完成、失败、阻塞、等待输入等真实停点，Codex 要在结束回合之前发一条最小真实状态评论并读回链接，才算交接；只在本对话中反馈不算通知 Dot。按任务、阶段和结果去重；发送不明先读回，不双发。发布失败保留证据和精确原因，标回执未送达；补漏不能冒充真实事件。不得发布敏感内容或测试评论。 PR 评论写入与 Dot 实际收到事件分开验收；需要 Codex 发评论的 Stop 条件要与本轮授权从一开始同时交代，不能一边要求回执、一边禁用唯一已订阅的出口。若进程崩溃或权限失败来不及发送，保留未送达状态并用现有补漏处理，不捏造评论或补发成功。
+
 ## Safe task identity and event handling
 
 Before dispatch, bind the stable task ID, repository, exact checkout, base SHA, original Codex target, and reserved or already confirmed Cursor conversation UUID. Preflight must prove that the project listener is registered for this binding. Do not guess any generation. Attach the observed generation to its Plan or Build attempt as soon as Cursor provides attributable evidence; do not consider remote delivery or a terminal match confirmed while either identity is missing.
