@@ -48,6 +48,16 @@ Codex 发现未提交改动、落后主干或前置分支/PR 未合并时，记�
 
 **16:04 实测，GitHub 回执链通过。** 专用 Codex 写入 [学习工具 PR #135 的真实阻塞回执](https://github.com/Katemtia-Axelit/super-automation-learning-tool/pull/135#issuecomment-7763563427)，GitHub 读回同一顶层评论，Dot 在 16:04:57（北京时间）收到匹配的 `issue_comment.created` 事件。补发由主控主动调度，不计为 Cursor → Codex 自动唤醒或端到端验收。
 
+### 模型不可用提示：先区分网络、代理和模型
+
+界面显示“模型暂不可用”只是症状，不足以确认模型故障。先留存任务、阶段、发生时间、原会话的运行状态和脱敏错误。按顺序核对：本机连接 → 当前代理是否就绪并能到达服务 → 该服务是否返回明确的模型级错误。只读复用已授权的健康检查：本地端口在监听不等于上游节点可用，设备偶尔离线也不足以证明节点导致本次错误。证据不足标未知，不凭跨模型成功或失败单独归因。
+
+- 网络或代理异常时，保留原任务和会话，不自动换模型、换节点、改端口、开新对话或补发。先确认已有人工操作是否让同一会话继续跑。网络恢复、且确知原回合已停而没有在途“继续”时，才允许同会话一次续跑；结果不明或再失败就报告主控，不循环试错。
+- 只有网络已验证健康且证据指向该模型，才按已批准的替代模型接续；保留模型与阶段记录，不把临时切换改成默认。若 Codex 本身必须停下，走已订阅的真实 GitHub 停点回执；回执不可用按独立缺口记录。
+- 后续验收：用已有健康检查区分代理失联与模型拒绝；恢复后真实任务在原会话恰好继续一次，不出现新 Plan 或第二次 Build。可先用隔离故障样例验证分类，不主动断开用户正在使用的代理，也不把样例当成生产闭环实测。
+
+**2026-12-16 16:26 人工介入。** 学习工具 Plan 界面报模型暂不可用；用户在原会话切到 Neon High 并点“继续”，随后报告代理节点报错并切换了节点。两项改动相邻，暂定疑似代理，不认定 Opus 故障或代理已完全恢复；截图只证明已续跑、仍在等待，不证明 Plan 成功。
+
 ## Safe task identity and event handling
 
 Before dispatch, bind the stable task ID, repository, exact checkout, base SHA, original Codex target, and reserved or already confirmed Cursor conversation UUID. Preflight must prove that the project listener is registered for this binding. Do not guess any generation. Attach the observed generation to its Plan or Build attempt as soon as Cursor provides attributable evidence; do not consider remote delivery or a terminal match confirmed while either identity is missing.
