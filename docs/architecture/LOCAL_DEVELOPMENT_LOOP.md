@@ -46,6 +46,8 @@ Codex 发现未提交改动、落后主干或前置分支/PR 未合并时，记�
 
 派发时必须明确告知 Codex 已授权、已订阅的 GitHub 顶层评论目标和任务标记。每次计划送达、完成、失败、阻塞、等待输入等真实停点，Codex 要在结束回合之前发一条最小真实状态评论并读回链接，才算交接；只在本对话中反馈不算通知 Dot。按任务、阶段和结果去重；发送不明先读回，不双发。发布失败保留证据和精确原因，标回执未送达；补漏不能冒充真实事件。不得发布敏感内容或测试评论。 PR 评论写入与 Dot 实际收到事件分开验收；需要 Codex 发评论的 Stop 条件要与本轮授权从一开始同时交代，不能一边要求回执、一边禁用唯一已订阅的出口。若进程崩溃或权限失败来不及发送，保留未送达状态并用现有补漏处理，不捏造评论或补发成功。
 
+**16:04 实测，GitHub 回执链通过。** 专用 Codex 写入 [学习工具 PR #135 的真实阻塞回执](https://github.com/Katemtia-Axelit/super-automation-learning-tool/pull/135#issuecomment-7763563427)，GitHub 读回同一顶层评论，Dot 在 16:04:57（北京时间）收到匹配的 `issue_comment.created` 事件。补发由主控主动调度，不计为 Cursor → Codex 自动唤醒或端到端验收。
+
 ## Safe task identity and event handling
 
 Before dispatch, bind the stable task ID, repository, exact checkout, base SHA, original Codex target, and reserved or already confirmed Cursor conversation UUID. Preflight must prove that the project listener is registered for this binding. Do not guess any generation. Attach the observed generation to its Plan or Build attempt as soon as Cursor provides attributable evidence; do not consider remote delivery or a terminal match confirmed while either identity is missing.
