@@ -104,6 +104,10 @@ If a response event exists but no Codex turn is confirmed, do not replay it. Rec
 
 If step 3 remains blocked under the existing supported local permissions, document that exact failure and keep the automatic loop disabled. Do not replace the missing event wake with a PR webhook, silent polling, a scheduled check, or manual handoff.
 
+## Cursor background-event qualification (P0 candidate, not production)
+
+The [#32 signal qualification work package](https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/32) compares a read-only incremental transcript reader, existing Hooks, and Plan file notifications before choosing a primary and a fallback signal. Measure misses, false positives, duplicates, and P95 latency; exercise listener restart, file rotation, and concurrent sessions. Never treat `CreatePlan` or file creation alone as Plan ready, or `turn_ended: success` alone as Worker delivery. Emit a Plan-ready result only when the artifact is complete and the matching session is waiting for review; route failures and interruptions separately. Verify both Plan-ready and Worker-terminal wakes reach the original Codex thread and produce independently verified GitHub and Dot receipts. UIA/CU and scheduled reconciliation are logged fallbacks, not the production trigger or acceptance evidence.
+
 ## Real-task acceptance record
 
 Use one authorized, low-risk engineering task in an isolated checkout. Keep one task ID and one Cursor conversation throughout Plan and Build. The acceptance record must link four independent observations:
