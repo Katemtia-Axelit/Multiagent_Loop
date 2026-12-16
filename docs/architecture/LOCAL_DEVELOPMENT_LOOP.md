@@ -36,6 +36,12 @@ GitHub delivery is a separate hop. A PR event, a subscribed issue-comment event,
 
 **同日复验：工作区选择器能切到目标项目。** 复用已打开的 Agents 窗口，重新读取可见界面，打开工作区选择器并选择学习工具；这条路径不依赖离屏侧栏条目。随后从画面确认选中项目，但选择器打开的是带未提交改动的原 checkout，不是任务要求的干净基线。项目识别成功后仍须独立确认 checkout；不要把同名项目或 `main` 标签当作基线证据，也不要在用户改动的目录发送 Plan。直接设置搜索字段未成功，不把它列为已验证入口。
 
+### 工作区或前置 PR 未收尾：交主控并保留原任务
+
+Codex 发现未提交改动、落后主干或前置分支/PR 未合并时，记录原任务、工作区、已核基线、受影响内容和前置 PR，立即通知主控收尾。保留原 Codex/Cursor 的任务认领，不遍寻替代 checkout、不换工作区绕开前置、不重派。主控先做只读归因：已合并的同内容、真正独有的本地改动、未结算的既有 PR 分开处理。仅在已核证内容等价且能恢复时备份并正常快进；独有或不明改动原样保留，风险操作按授权办理；前置 PR 在原分支测试、审核并收口。主控核实原工作区状态和可继续的基线后，主动唤醒同一项目、同一任务的 Codex；Codex 再核目标和去重后恢复。不能用“以后再找个干净目录”结案。
+
+**同日实测：** 学习工具原工作区中 11 个看似未提交的文件，按 Git 内容逐个证明与已合并的 PR 完全一致。保留可恢复的本地快照后，在原工作区快进至主干并读回零未提交改动，随后向原项目 Codex 发出收尾完成指令并确认其回合开始。此处为主控主动唤醒，不是 Cursor 完成事件自动唤醒的证据，也不等于待合并的 PR 已完成。
+
 ## Safe task identity and event handling
 
 Before dispatch, bind the stable task ID, repository, exact checkout, base SHA, original Codex target, and reserved or already confirmed Cursor conversation UUID. Preflight must prove that the project listener is registered for this binding. Do not guess any generation. Attach the observed generation to its Plan or Build attempt as soon as Cursor provides attributable evidence; do not consider remote delivery or a terminal match confirmed while either identity is missing.
