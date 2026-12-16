@@ -8,9 +8,9 @@
 
 ## 这是什么
 
-一个把「把任务派发给 Cursor Worker、收集产出、评审、结算批次」这件事工程化的基础设施仓库。
+把决策者与生产者接在一起的控制层：让真实工作能在用户不持续待命时推进、验收和恢复。平台与模型可换，身份、授权和证据要能迁移。[架构与项目哲学](docs/architecture/PRODUCTION_CONTROL_PLANE.md) · [当前里程碑与 Issue](docs/PLAN_ROADMAP_REGISTRATION.md)。
 
-它包含一条**已经在真实环境验证过的正式派发链路**：
+以下是**已在真实环境验证过的既有 Cursor/CDP 派发路径**。当前 Dot → Codex → Cursor → 回执另见 [P0 #32](https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/32)，不能用此历史链路冒充本机原生自动回唤的证据：
 
 ```
 dispatch-plans/<TOKEN>.json + dispatch-prompts/<TOKEN>.md
