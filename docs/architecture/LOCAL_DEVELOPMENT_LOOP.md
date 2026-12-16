@@ -23,6 +23,17 @@ GitHub delivery is a separate hop. A PR event, a subscribed issue-comment event,
 | Native Codex app-server | Supported protocol includes thread resume and turn start | This machine's real initialization and delivery; previous initialization was denied before a response |
 | GitHub subscription | Task-scoped comment subscription can be registered | A comment is not proof of local wakeup; task-specific destination authorization still needs verification |
 
+## Windows Cursor 前置操作：启动、定位、核对
+
+这是正式派发的前置步骤，不把“窗口出现”“项目已选”“工作区确认”“任务送达”合并成一个成功状态。每个边界独立取证。
+
+1. **先枚举，再启动。** 用受支持的 Windows Computer Use 枚举真实应用与窗口，优先复用唯一且可确认的 Cursor Agents 窗口。没有目标窗口时先区分应用未运行、窗口不可操作和枚举失败；确认 Cursor 未运行且路径确实指向已安装的程序后，用文档支持的 `launch_app` 按应用标识或已核验的可执行文件路径启动一次，随后重新枚举并读回窗口。不要猜窗口标识、再开一份或让操作者先开应用。
+2. **从当前可见界面定位项目。** 启动后可能恢复上次项目，不能沿用它。先读回当前选中的项目。目标若出现在侧栏树但在视口之外，不能直接点击，也不能重放旧位置。应从新观察选择受支持的项目选择器、搜索或对正确侧栏容器滚动；一次操作后重新观察，只有目标在窗口内且唯一才点击。选中后再次读回项目。搜索或滚动是哪条路径能成功，须按当前版本实测后再记为可用。
+3. **验证实际工作区和会话。** 项目名不等于 checkout。对照任务要求确认真实仓库路径、HEAD、工作区状态、同一 Cursor 会话及任务认领；有用户修改、不确定送达或已有 Worker 时不覆盖、不双发。只定位窗口不等于 Plan 已发送；只发送 Plan 不等于启动 Build。
+4. **保留可复用的探索成果。** 每次找到受支持且可复现的步骤，补到本节：触发条件、操作入口、成功读回、失败边界与恢复。失败探索标为未证实或明确失败，归入 [P0 #32](https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/32) 的修补记录；原始轨迹、路径和会话标识留在本机或私有记录。锁屏、明确权限拒绝或操作者接管时停止，不以另一渠道绕行。
+
+**2026-12-16 实测。** Codex 已通过受支持的 Windows CU 启动已安装的 Cursor，并读回一个 Cursor Agents 窗口。启动继承上一项目；在离屏侧栏条目直接点选因坐标越界失败，未发送 Plan、未启动 Build。这证明了启动步骤，不证明隔离工作区定位或事件闭环。冷启动和错误项目起步的无人值守验收仍需在真实任务上分别验证。
+
 ## Safe task identity and event handling
 
 Before dispatch, bind the stable task ID, repository, exact checkout, base SHA, original Codex target, and reserved or already confirmed Cursor conversation UUID. Preflight must prove that the project listener is registered for this binding. Do not guess any generation. Attach the observed generation to its Plan or Build attempt as soon as Cursor provides attributable evidence; do not consider remote delivery or a terminal match confirmed while either identity is missing.
