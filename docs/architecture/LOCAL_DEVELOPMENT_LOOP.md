@@ -34,6 +34,8 @@ GitHub delivery is a separate hop. A PR event, a subscribed issue-comment event,
 
 **2026-12-16 实测。** Codex 已通过受支持的 Windows CU 启动已安装的 Cursor，并读回一个 Cursor Agents 窗口。启动继承上一项目；在离屏侧栏条目直接点选因坐标越界失败，未发送 Plan、未启动 Build。这证明了启动步骤，不证明隔离工作区定位或事件闭环。冷启动和错误项目起步的无人值守验收仍需在真实任务上分别验证。
 
+**同日复验：工作区选择器能切到目标项目。** 复用已打开的 Agents 窗口，重新读取可见界面，打开工作区选择器并选择学习工具；这条路径不依赖离屏侧栏条目。随后从画面确认选中项目，但选择器打开的是带未提交改动的原 checkout，不是任务要求的干净基线。项目识别成功后仍须独立确认 checkout；不要把同名项目或 `main` 标签当作基线证据，也不要在用户改动的目录发送 Plan。直接设置搜索字段未成功，不把它列为已验证入口。
+
 ## Safe task identity and event handling
 
 Before dispatch, bind the stable task ID, repository, exact checkout, base SHA, original Codex target, and reserved or already confirmed Cursor conversation UUID. Preflight must prove that the project listener is registered for this binding. Do not guess any generation. Attach the observed generation to its Plan or Build attempt as soon as Cursor provides attributable evidence; do not consider remote delivery or a terminal match confirmed while either identity is missing.
