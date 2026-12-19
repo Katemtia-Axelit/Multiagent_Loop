@@ -44,7 +44,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   let supervisorExitPromise=null;
   const startedAt=Date.now();
   const started=startSendWorker({task_token:token,task_id:task.task_id,mode:'Agent'},
-   {sha256:shaFile(taskFile)},{root,spawnFn:(exe,args,options)=>{
+   {sha256:shaFile(taskFile)},{root,workerScript:path.join(root,'controller-dispatch-worker.js'),spawnFn:(exe,args,options)=>{
     const child=cp.spawn(exe,args,options);
     supervisorExitPromise=new Promise(resolve=>child.once('exit',(code,signal)=>resolve({code,signal})));
     return child;

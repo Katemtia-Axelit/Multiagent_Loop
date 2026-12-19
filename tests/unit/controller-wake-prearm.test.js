@@ -6,7 +6,6 @@ const os=require('node:os');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const {CODE_ROOT}=require('../../src/core/paths.js');
-const {WORKSPACE}=require('../../src/driver/cursor-primary-task-runner.js');
 const batchSupervisor=require('../../src/batch/batch-supervisor.js');
 const {createDispatchReceiptEvidence}=require('../../src/transport/dispatch-receipt-evidence.js');
 const {preparePlanWakeBinding,armBuildWakeBinding,recordRecipientWakeReceipt,contract}=require('../../src/dispatch/controller-dispatch-task.js');
@@ -206,7 +205,7 @@ check('Plan contract injects the exact terminal token format required by the rec
  const m={task_id:'DOT-INFRA-36-PREARM-TEST-20261219-01',task_token:'DOT_INFRA_36_PREARM_TEST_20261219_01',
   plan_token:'PLAN_INFRA_36_PREARM_PLAN_20261219_01',batch_id:'DOT_INFRA_36_PREARM_BATCH_20261219_01',
   purpose:'Verify the deterministic Plan wake token contract.',mode:'Plan',mutation:'READ_ONLY',
-  model_profile:profile,workspace:WORKSPACE,allowed_write_files:[],deliverables:['A verified native Plan'],
+  model_profile:profile,workspace:CODE_ROOT,allowed_write_files:[],deliverables:['A verified native Plan'],
   max_tool_calls:8,max_debug_cycles:0};
  const body='Review the Plan wake pre-arm. Run the focused test and report its exact result. '.repeat(4);
  const envelope=contract(m,body);
@@ -506,15 +505,15 @@ check('BuildComplete binding for another generation cannot be reused',f=>{
 
 check('fixed-file arm-build CLI binds the observed Plan event and is idempotent',f=>{
  const x=planReadyFixture(f),task=x.m;
- x.e.workspace=WORKSPACE;
- x.binding.expected_workspace=WORKSPACE;
- x.claim.workspace=WORKSPACE;
+ x.e.workspace=CODE_ROOT;
+ x.binding.expected_workspace=CODE_ROOT;
+ x.claim.workspace=CODE_ROOT;
  fs.writeFileSync(f.bindingFile,JSON.stringify(x.binding));
  fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));
  const manifest={schema_version:1,task_token:task.task_token,task_id:task.task_id,
   batch_id:'DOT_INFRA_36_PREARM_BATCH_20261219_09',purpose:'Verify the fixed Build arming entry safely.',
   model_profile:profile,allowed_write_files:[],deliverables:['A verified Build wake binding'],
-  mutation:'READ_ONLY',max_tool_calls:8,max_debug_cycles:0,mode:'Plan',workspace:WORKSPACE,
+  mutation:'READ_ONLY',max_tool_calls:8,max_debug_cycles:0,mode:'Plan',workspace:CODE_ROOT,
   plan_token:task.plan_token};
  fs.mkdirSync(path.join(f.root,'dispatch-plans'),{recursive:true});
  fs.mkdirSync(path.join(f.root,'dispatch-prompts'),{recursive:true});
