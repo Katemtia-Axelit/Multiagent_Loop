@@ -34,7 +34,16 @@ function fixture(){
   receiver_exit_code:0,receiver_status:'UIA_WAKE_CONFIRMED',workspace,model:'claude-opus-5-5-xhigh-fast',conversation_id:conversation,
   generation_id:generation,event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,
    generation_id:generation}}));
- return {root,workspace,planFile,m:{...task},e:{mode:'Plan',workspace,model_profile:profile}};
+ const e={mode:'Plan',workspace,model_profile:profile};
+ const envelopeFile=path.join(root,'envelopes',task.task_token+'.json');
+ fs.mkdirSync(path.dirname(envelopeFile),{recursive:true});
+ const envelopeText=JSON.stringify(e,null,2)+'\n';fs.writeFileSync(envelopeFile,envelopeText);
+ const envelopeSha=crypto.createHash('sha256').update(envelopeText).digest('hex').toUpperCase();
+ const receiptFile=path.join(root,'dispatches',task.task_token+'.json');
+ fs.mkdirSync(path.dirname(receiptFile),{recursive:true});
+ fs.writeFileSync(receiptFile,JSON.stringify({task_id:task.task_id,task_token:task.task_token,
+  status:'SUBMITTED',envelope_sha256:envelopeSha}));
+ return {root,workspace,planFile,envelopeFile,receiptFile,m:{...task},e};
 }
 function makeDriver(f,behavior={}){
  return ()=>({
@@ -59,6 +68,23 @@ async function run(){
   assert.equal(behavior.calls[0].planFile,f.planFile);
   const intent=JSON.parse(fs.readFileSync(out.intent_file,'utf8'));
   assert.equal(intent.status,'BUILD_CLICK_SUBMITTED');assert.equal(intent.plan_generation_id,generation);
+  assert.equal(intent.build_mutation,'READ_ONLY');assert.deepEqual(intent.build_write_scope,[]);
+ });
+ await test('Build may use only the original task-bound phase write profile',async f=>{
+  f.e.phase_write_profiles={plan:{mutation:'READ_ONLY',write_scope:[]},
+   build:{mutation:'ALLOW',write_scope:['src/collect/controller-lifecycle-inspect.js']}};
+  const canonical=JSON.stringify(f.e,null,2)+'\n';fs.writeFileSync(f.envelopeFile,canonical);
+  const receipt=JSON.parse(fs.readFileSync(f.receiptFile,'utf8'));
+  receipt.envelope_sha256=crypto.createHash('sha256').update(canonical).digest('hex').toUpperCase();
+  fs.writeFileSync(f.receiptFile,JSON.stringify(receipt));
+  const behavior={};const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)});
+  const intent=JSON.parse(fs.readFileSync(out.intent_file,'utf8'));
+  assert.equal(intent.build_mutation,'ALLOW');
+  assert.deepEqual(intent.build_write_scope,['src/collect/controller-lifecycle-inspect.js']);
+  f.e.phase_write_profiles.build.write_scope.push('src/dispatch/controller-dispatch-task.js');
+  await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,{})}),/BUILD_ENVELOPE_BINDING_MISMATCH_NO_RETRY/);
  });
  await test('existing or uncertain click intent cannot be replayed',async f=>{
   const dir=path.join(f.root,'state','cursor-build-invocations');fs.mkdirSync(dir,{recursive:true});
