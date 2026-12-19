@@ -271,7 +271,8 @@ function writeRuntime(file,obj){
  fs.writeFileSync(tmp,JSON.stringify(obj,null,2)+'\n','utf8');
  fs.renameSync(tmp,file);
 }
-function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn}={}){
+function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
+ workerScript=path.join(CODE_ROOT,'src','dispatch','controller-dispatch-worker.js')}={}){
  const runtimeDir=path.join(root,'state','dispatch-auto-runtime');
  const runtimeFile=path.join(runtimeDir,m.task_token+'.json');
  const logDir=path.join(root,'logs','dispatch-workers');
@@ -284,7 +285,7 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn}={}){
  fs.writeFileSync(runtimeFile,JSON.stringify(initial,null,2)+'\n',{encoding:'utf8',flag:'wx'});
  const logFd=fs.openSync(logFile,'a');fs.closeSync(logFd);
  try{
-  const child=spawnFn(process.execPath,[path.join(CODE_ROOT,'src','dispatch','controller-dispatch-worker.js'),m.task_token],
+  const child=spawnFn(process.execPath,[workerScript,m.task_token],
    {cwd:CODE_ROOT,windowsHide:true,detached:true,stdio:'ignore',
     env:{...process.env,CONTROLLER_LOOP_ROOT:root}});
   child.once('spawn',()=>{child.unref?.()});
