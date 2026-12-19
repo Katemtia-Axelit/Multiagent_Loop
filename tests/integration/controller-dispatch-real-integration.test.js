@@ -2,6 +2,7 @@
 const assert=require('assert');
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),cp=require('child_process');
 const {startSendWorker}=require('../../src/dispatch/controller-dispatch-task.js');
+const {inspectToken}=require('../../src/collect/controller-lifecycle-inspect.js');
 const workerSource=path.join(__dirname, '../../src/dispatch/controller-dispatch-worker.js');
 const token='TEST_REAL_DETACHED_SUPERVISOR_20261116';
 const shaFile=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex').toUpperCase();
@@ -76,6 +77,31 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const exitInfo=await Promise.race([supervisorExitPromise,sleep(3000).then(()=>null)]);
   assert(exitInfo,'supervisor process must exit before Windows temp-folder cleanup');
   assert.strictEqual(exitInfo.code,0);
+  // Read-only lifecycle inspection over the same temp root: it must add no
+  // evidence, authorize no resend, and write nothing.
+  const treeSnapshot=dir=>{
+   const out=[];
+   const walk=(current,rel)=>{
+    for(const name of fs.readdirSync(current).sort()){
+     const abs=path.join(current,name),childRel=rel?rel+'/'+name:name;
+     if(fs.statSync(abs).isDirectory())walk(abs,childRel);
+     else out.push(childRel);
+    }
+   };
+   if(fs.existsSync(dir))walk(dir,'');
+   return out.join('\n');
+  };
+  const treeBeforeInspect=treeSnapshot(root);
+  const lifecycle=inspectToken(root,null,token);
+  assert.strictEqual(treeSnapshot(root),treeBeforeInspect,'lifecycle inspection must not write');
+  assert.strictEqual(lifecycle.handoff.stages.produced,'UNKNOWN');
+  assert.strictEqual(lifecycle.handoff.stages.sent,'UNKNOWN');
+  assert.strictEqual(lifecycle.handoff.stages.received,'UNKNOWN');
+  assert.strictEqual(lifecycle.handoff.stages.processed,'UNKNOWN');
+  assert.strictEqual(lifecycle.handoff.first_missing_stage,'produced');
+  assert.notStrictEqual(lifecycle.handoff.retry_disposition,'NO_ACTION_REQUIRED');
+  assert(!/RESEND|REPLAY_ONLY|SEND_AGAIN/.test(lifecycle.handoff.next_safe_action),
+   'inspection must not authorize a replay');
   finished=true;
   console.log(JSON.stringify({ok:true,return_ms:returnMs,supervisor_pid:supervisorPid,supervisor_exit_code:exitInfo.code,
    final_runtime_status:runtime.status,runner_exit_code:runtime.runner_exit_code,
