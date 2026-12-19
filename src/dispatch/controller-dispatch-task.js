@@ -45,6 +45,7 @@ const MANIFEST_FIELDS=new Set(['schema_version','task_token','task_id','batch_id
   'create_batch_if_missing','purpose','model_profile','plan_model_profile','build_model_profile',
   'allowed_write_files','deliverables',
   'mutation','max_tool_calls','max_debug_cycles','mode','workspace','plan_token',
+  'build_mutation','build_allowed_write_files',
   'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only']);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const shaFile=f=>sha(fs.readFileSync(f));
@@ -106,6 +107,16 @@ function parseManifest(raw,token){
  assert(m.mode===undefined||['Agent','Ask','Plan','Debug'].includes(m.mode),'UNSUPPORTED_CURSOR_MODE');
  assert((m.mode===undefined||m.mode==='Agent')||m.mutation==='READ_ONLY','NATIVE_MODE_REQUIRES_READ_ONLY');
  assert(Array.isArray(m.allowed_write_files),'WRITE_FILE_LIST_REQUIRED');
+ const hasBuildMutation=m.build_mutation!==undefined;
+ const hasBuildScope=m.build_allowed_write_files!==undefined;
+ assert(hasBuildMutation===hasBuildScope,'BUILD_WRITE_PROFILE_INCOMPLETE');
+ if(hasBuildMutation){
+  assert(m.mode==='Plan'&&m.mutation==='READ_ONLY'&&m.allowed_write_files.length===0,
+   'BUILD_WRITE_PROFILE_REQUIRES_READONLY_PLAN');
+  assert(m.build_mutation==='ALLOW'||m.build_mutation==='READ_ONLY','BUILD_MUTATION_INVALID');
+  assert(Array.isArray(m.build_allowed_write_files)&&m.build_allowed_write_files.length<=8,
+   'BUILD_WRITE_FILE_LIST_INVALID');
+ }
  assert(Array.isArray(m.deliverables),'DELIVERABLES_REQUIRED');
  assert(Number.isInteger(m.max_tool_calls)&&Number.isInteger(m.max_debug_cycles),
   'BUDGETS_MUST_BE_INTEGERS');
@@ -118,6 +129,9 @@ function contract(m,body){
  if((m.mode||'Agent')==='Plan')
   assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const scope=m.allowed_write_files;
+ const hasBuildMutation=m.build_mutation!==undefined;
+ const buildWriteProfile={mutation:m.build_mutation||'READ_ONLY',
+  write_scope:m.build_allowed_write_files||[]};
  const footer='TASK_TOKEN: '+m.task_token;
  const profiles=phaseProfiles(m);
  const planDirective=(m.mode==='Plan')?[
@@ -127,8 +141,12 @@ function contract(m,body){
   '本次 Plan 使用 '+JSON.stringify(profiles.plan)+'；后续 Build 由 Runner 切换并核验 '+
    JSON.stringify(profiles.build)+'，不要自行替换模型。'
  ].join('\n')+'\n':'';
+ const phasePermissionNotice=hasBuildMutation
+  ?'Plan 阶段为只读。仅当 Codex 审阅并调用 Build 后，Build 阶段才可按独立授权修改以下文件：'+
+   JSON.stringify(buildWriteProfile.write_scope)+'；Build mutation='+buildWriteProfile.mutation+'。'
+  :'任务执行硬约束：仅允许写入以下文件：'+JSON.stringify(scope)+'。';
  const protectedNotice=[
-  '任务执行硬约束：仅允许写入以下文件：'+JSON.stringify(scope)+'。',
+  phasePermissionNotice,
   '除此以外全部只读，尤其不得修改 src/notes/**、data/**、config/config.json、凭据、',
   '历史任务/Batch证据或 Controller 工具链。不得使用 git reset/clean。',
   '不得调用内部子代理。测试尽量使用 synthetic/tempfile，严格报告 PASS/FAIL/SKIP。',
@@ -147,7 +165,10 @@ function contract(m,body){
   execution_budget:{max_tool_calls:m.max_tool_calls,max_debug_cycles:m.max_debug_cycles},
   prompt
  };
- if(e.mode==='Plan')e.phase_model_profiles={plan:profiles.plan,build:profiles.build};
+ if(e.mode==='Plan'){
+  e.phase_model_profiles={plan:profiles.plan,build:profiles.build};
+  if(hasBuildMutation)e.phase_write_profiles={plan:{mutation:'READ_ONLY',write_scope:[]},build:buildWriteProfile};
+ }
  const issues=validateTask(e);
  assert(!issues.length,'INVALID_CONTRACT:'+issues.join(','));
  return e;
@@ -773,6 +794,17 @@ async function invokeBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>new 
  driverFactory=opts=>new PrimaryCursorCDPDriver(opts)}={}){
  assert(e.mode==='Plan','BUILD_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
+ const envelopeFile=path.join(root,'envelopes',m.task_token+'.json');
+ const dispatchReceipt=readMaybe(path.join(root,'dispatches',m.task_token+'.json'));
+ const envelopeDigest=fs.existsSync(envelopeFile)?shaFile(envelopeFile):null;
+ assert(envelopeDigest&&dispatchReceipt?.task_id===m.task_id&&dispatchReceipt.task_token===m.task_token&&
+  dispatchReceipt.status==='SUBMITTED'&&dispatchReceipt.envelope_sha256===envelopeDigest&&
+  sha(JSON.stringify(e,null,2)+'\n')===envelopeDigest,'BUILD_ENVELOPE_BINDING_MISMATCH_NO_RETRY');
+ const writeProfiles=e.phase_write_profiles||{
+  plan:{mutation:'READ_ONLY',write_scope:[]},build:{mutation:'READ_ONLY',write_scope:[]}};
+ assert(writeProfiles.plan?.mutation==='READ_ONLY'&&Array.isArray(writeProfiles.plan.write_scope)&&
+  !writeProfiles.plan.write_scope.length&&['ALLOW','READ_ONLY'].includes(writeProfiles.build?.mutation)&&
+  Array.isArray(writeProfiles.build.write_scope),'BUILD_WRITE_PROFILE_MISSING_NO_RETRY');
  const normalizedWorkspace=path.resolve(workspace),planExpectedModel=hookModelId(planProfile(m)),
   expectedModel=hookModelId(buildProfile(m));
  const bindingFile=path.join(root,'state','cursor-wake-binding.json'),binding=readMaybe(bindingFile);
@@ -841,6 +873,7 @@ async function invokeBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>new 
   status:'BUILD_CLICK_INTENT_NO_RETRY',no_retry:true,workspace:normalizedWorkspace,
   conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
   plan_expected_model:planExpectedModel,expected_model:expectedModel,
+  build_mutation:writeProfiles.build.mutation,build_write_scope:writeProfiles.build.write_scope,
   plan_file:planFiles[0],plan_sha256:planSha256,
   plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
@@ -904,6 +937,8 @@ async function main(argv){
   const profiles=phaseProfiles(m);
   return {ok:true,stage:'PLAN_ONLY_NO_MUTATIONS',token,model_profile:profiles.plan,
    plan_model_profile:profiles.plan,build_model_profile:profiles.build,
+   phase_write_profiles:e.phase_write_profiles||{
+    plan:{mutation:'READ_ONLY',write_scope:[]},build:{mutation:'READ_ONLY',write_scope:[]}},
    routing:routingAdvice(m,e),contract_sha256:sha(JSON.stringify(e,null,2)+'\n'),batch:m.batch_id,
    batch_state:state,write_scope:e.write_scope,deliverables:e.deliverables,
    tool_budget:e.execution_budget,prompt_chars:e.prompt.length};

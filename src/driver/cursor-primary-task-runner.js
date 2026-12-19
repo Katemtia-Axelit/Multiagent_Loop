@@ -52,6 +52,27 @@ function validateTask(e){
    if(!sameModelProfile(profiles.plan,e.model_profile))fail('PLAN_MODEL_PROFILE_MISMATCH');
   }catch(err){fail(err.message)}
  }
+ if(e?.phase_write_profiles!==undefined){
+  const profiles=e.phase_write_profiles;
+  if(!profiles||typeof profiles!=='object'||Array.isArray(profiles)||
+     Object.keys(profiles).sort().join(',')!=='build,plan'||e.mode!=='Plan'){
+   fail('PHASE_WRITE_PROFILES_INVALID');
+  }else{
+   const plan=profiles.plan,build=profiles.build;
+   if(!plan||Object.keys(plan).sort().join(',')!=='mutation,write_scope'||
+      plan.mutation!=='READ_ONLY'||!Array.isArray(plan.write_scope)||plan.write_scope.length)
+    fail('PLAN_WRITE_PROFILE_NOT_READ_ONLY');
+   if(!build||Object.keys(build).sort().join(',')!=='mutation,write_scope'||
+      !['ALLOW','READ_ONLY'].includes(build.mutation)||!Array.isArray(build.write_scope)||
+      build.write_scope.length>8)fail('BUILD_WRITE_PROFILE_INVALID');
+   else{
+    if(build.mutation==='ALLOW'&&!build.write_scope.length)fail('BUILD_WRITE_SCOPE_EMPTY');
+    if(build.mutation==='READ_ONLY'&&build.write_scope.length)fail('BUILD_READONLY_SCOPE_NOT_EMPTY');
+    for(const name of build.write_scope)try{boundedFile(name)}catch(err){fail(err.message)}
+    if(new Set(build.write_scope).size!==build.write_scope.length)fail('BUILD_WRITE_SCOPE_DUPLICATE');
+   }
+  }
+ }
  if(!TOKEN.test(e?.task_token||''))fail('SAFE_TOKEN_REQUIRED');
  if(!['Agent','Ask','Plan','Debug'].includes(e?.mode)||e?.chat!=='NEW')fail('NEW_CURSOR_CHAT_AND_SUPPORTED_MODE_REQUIRED');
  if(e?.mode!=='Agent'&&e?.mutation!=='READ_ONLY')fail('NATIVE_MODE_REQUIRES_READ_ONLY');
