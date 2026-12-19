@@ -8,7 +8,8 @@ const {spawnSync}=require('node:child_process');
 const {CODE_ROOT}=require('../../src/core/paths.js');
 const batchSupervisor=require('../../src/batch/batch-supervisor.js');
 const {createDispatchReceiptEvidence}=require('../../src/transport/dispatch-receipt-evidence.js');
-const {preparePlanWakeBinding,armBuildWakeBinding,recordRecipientWakeReceipt,contract}=require('../../src/dispatch/controller-dispatch-task.js');
+const {preparePlanWakeBinding,armBuildWakeBinding,recordRecipientWakeReceipt,inspectFailedBuild,
+ settleFailedBuild,contract}=require('../../src/dispatch/controller-dispatch-task.js');
 
 const profile={model:'Claude Opus 5.5',context:'1M',reasoning:'Extra High',fast:true};
 const prior={schema_version:1,state:'ARMED',no_retry:true,
@@ -70,6 +71,76 @@ function planReadyFixture(f){
  const claimFile=path.join(claimDir,'plan-ready.json');
  fs.writeFileSync(claimFile,JSON.stringify(claim));
  return {...x,binding,claim,claimFile};
+}
+function cursorWorkspacePath(value){
+ const match=value.match(/^([a-z]):[\\/](.*)$/i);
+ return match?'/'+match[1].toLowerCase()+':/'+match[2].replace(/[\\/]+/g,'/'):value;
+}
+function terminalBuildMismatchFixture(f,overrides={},workspace=f.workspace){
+ const taskId='DOT-INFRA-32-E2E-1219-2116',taskToken='DOT_INFRA_ML32_E2E_1219_2116',
+  planToken='DOT_INFRA_ML32_PLAN_1219_2116',batchId='DOT_INFRA_ML32_BATCH_1219_2116',
+  conversation='8171cfd9-a2e3-4974-8501-a7e352aa6ac9',planGeneration='367d7b45-063e-4408-b932-ce2c088259f9',
+  buildGeneration='1afb8def-6e7f-4f56-87ab-735ad2b3ccd6';
+ const planFile=path.join(f.template.plans_directory,'ml32.plan.md');
+ fs.writeFileSync(planFile,'TASK_ID: '+taskId+'\nTASK_TOKEN: '+taskToken+'\nPLAN_TOKEN: '+planToken+'\n');
+ const planSha=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
+ const binding={...f.template,expected_workspace:workspace,task_id:taskId,task_token:taskToken,plan_token:planToken,phase:'BuildComplete',
+  expected_model:'gemini-4-neon-high',plan_expected_model:'claude-opus-5-5-xhigh-fast',
+  build_expected_model:'gemini-4-neon-high',conversation_id:conversation,
+  build_armed_from_generation:planGeneration,build_plan_file:planFile,build_plan_sha256:planSha};
+ fs.writeFileSync(f.bindingFile,JSON.stringify(binding));
+ const task={schema_version:1,task_id:taskId,task_token:taskToken,batch_id:batchId,mode:'Plan',workspace};
+ fs.mkdirSync(path.join(f.root,'tasks'),{recursive:true});fs.writeFileSync(path.join(f.root,'tasks',taskToken+'.json'),JSON.stringify(task));
+ const state={schema_version:1,task_token:taskToken,state:'CONTROLLER_READY',collection_sha256:null,
+  collection_commit:{status:'COMMITTED',transaction_id:'tx-ml32',task_id:taskId,task_token:taskToken,
+   batch_id:batchId,collection_path:'collections/'+taskToken+'.json',collection_sha256:null,
+   conversation_id:conversation,generation_id:buildGeneration}};
+ const collection={schema_version:1,task_token:taskToken,collection_commit_transaction_id:'tx-ml32',
+  identity:{conversation_id:conversation,generation_id:buildGeneration,workspace:cursorWorkspacePath(workspace)},
+  response_evidence:{conversation_id:conversation,generation_id:buildGeneration,workspace_root:cursorWorkspacePath(workspace),
+   model:'claude-opus-5-5-xhigh-fast',final_response_text:'Verified terminal result.\nTASK_TOKEN: '+taskToken}};
+ fs.mkdirSync(path.join(f.root,'collections'),{recursive:true});
+ const collectionFile=path.join(f.root,'collections',taskToken+'.json');
+ fs.writeFileSync(collectionFile,JSON.stringify(collection,null,2)+'\n');
+ const collectionSha=crypto.createHash('sha256').update(fs.readFileSync(collectionFile)).digest('hex').toUpperCase();
+ state.collection_sha256=collectionSha;state.collection_commit.collection_sha256=collectionSha;
+ fs.mkdirSync(path.join(f.root,'state'),{recursive:true});fs.writeFileSync(path.join(f.root,'state',taskToken+'.json'),JSON.stringify(state));
+ const invocation={schema_version:1,no_retry:true,task_id:taskId,task_token:taskToken,plan_token:planToken,
+  expected_model:'gemini-4-neon-high',conversation_id:conversation,workspace,status:'BUILD_CLICK_SUBMITTED',
+  plan_file:planFile,plan_sha256:planSha};
+ fs.mkdirSync(path.join(f.root,'state','cursor-build-invocations'),{recursive:true});
+ fs.writeFileSync(path.join(f.root,'state','cursor-build-invocations',taskToken+'.json'),JSON.stringify(invocation));
+ const claim={schema_version:1,task_id:taskId,task_token:taskToken,phase:'PlanReady',status:'WAKE_CONFIRMED',
+  no_retry:true,receiver_exit_code:0,workspace,model:'claude-opus-5-5-xhigh-fast',
+  conversation_id:conversation,generation_id:planGeneration,
+  event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,generation_id:planGeneration}};
+ const claimsDir=path.join(f.root,'state','cursor-wake-event-claims');fs.mkdirSync(claimsDir,{recursive:true});
+ fs.writeFileSync(path.join(claimsDir,taskToken+'.PlanReady.json'),JSON.stringify(claim));
+ const row={sequence:1,task_token:taskToken,task_id:taskId,resolution:'COMPLETED_WITH_FOLLOWUP',
+  resolution_note:'Terminal Build model mismatch; preserve and do not replay.'};
+ const snapshot=[{task_token:taskToken,task_id:taskId,resolution:row.resolution,task_state:'CONTROLLER_READY',
+  current_collection_sha256:collectionSha}];
+ const ledger={schema_version:1,batch_id:batchId,status:'CLOSED',tasks:[row],closed_at:'2026-12-19T18:18:23.948Z',
+  closure_snapshot:snapshot,closure_digest:crypto.createHash('sha256').update(JSON.stringify(snapshot)).digest('hex').toUpperCase()};
+ fs.mkdirSync(path.join(f.root,'batch-ledgers'),{recursive:true});
+ fs.writeFileSync(path.join(f.root,'batch-ledgers',batchId+'.json'),JSON.stringify(ledger));
+ const result={binding,task,taskToken,planFile,planSha,collection,collectionSha,invocation,claim,ledger};
+ for(const [key,value] of Object.entries(overrides)){
+  if(key==='binding'){result.binding={...result.binding,...value};fs.writeFileSync(f.bindingFile,JSON.stringify(result.binding))}
+  else if(key==='collection'){result.collection={...result.collection,...value};fs.writeFileSync(collectionFile,JSON.stringify(result.collection,null,2)+'\n');
+   const newSha=crypto.createHash('sha256').update(fs.readFileSync(collectionFile)).digest('hex').toUpperCase();
+   result.collectionSha=newSha;const updated=JSON.parse(fs.readFileSync(path.join(f.root,'state',taskToken+'.json'),'utf8'));
+   updated.collection_sha256=newSha;updated.collection_commit.collection_sha256=newSha;
+   fs.writeFileSync(path.join(f.root,'state',taskToken+'.json'),JSON.stringify(updated));
+   result.ledger.closure_snapshot[0].current_collection_sha256=newSha;
+   result.ledger.closure_digest=crypto.createHash('sha256').update(JSON.stringify(result.ledger.closure_snapshot)).digest('hex').toUpperCase();
+   fs.writeFileSync(path.join(f.root,'batch-ledgers',batchId+'.json'),JSON.stringify(result.ledger));}
+  else if(key==='invocation'){result.invocation={...result.invocation,...value};
+   fs.writeFileSync(path.join(f.root,'state','cursor-build-invocations',taskToken+'.json'),JSON.stringify(result.invocation))}
+  else if(key==='claim'){result.claim={...result.claim,...value};
+   fs.writeFileSync(path.join(claimsDir,taskToken+'.PlanReady.json'),JSON.stringify(result.claim))}
+ }
+ return result;
 }
 function infrastructureSettledPlanFailure(f){
  const taskId='DOT-INFRA-RUNNER-SMOKE-20261219-01';
@@ -481,6 +552,114 @@ check('two valid task Plan artifacts fail closed',f=>{
   'TASK_ID: '+x.m.task_id+'\nTASK_TOKEN: '+x.m.task_token+'\nPLAN_TOKEN: '+x.m.plan_token+'\n');
  assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE/);
  assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('terminal wrong-model Build accepts Cursor /drive:/ workspace identity and settles once without sending',f=>{
+ const prior=terminalBuildMismatchFixture(f),before=fs.readFileSync(f.bindingFile,'utf8'),
+  m={task_id:prior.binding.task_id,task_token:prior.taskToken,plan_token:prior.binding.plan_token,
+   mode:'Plan',model_profile:profile,build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}},
+  e={mode:'Plan',workspace:f.workspace};
+ const inspected=inspectFailedBuild(m,e,{root:f.root});
+ assert.equal(inspected.stage,'TERMINAL_BUILD_MODEL_MISMATCH_READY');
+ assert.equal(inspected.expected_model,'gemini-4-neon-high');
+ assert.equal(inspected.observed_model,'claude-opus-5-5-xhigh-fast');
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+ const settled=settleFailedBuild(m,e,{root:f.root,now:()=>new Date('2026-12-20T00:00:00.000Z')});
+ assert.equal(settled.stage,'TERMINAL_BUILD_FAILURE_SETTLED');
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+ const record=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-failure-settlements',prior.taskToken+'.BuildComplete.json'),'utf8'));
+ assert.equal(record.status,'TERMINAL_BUILD_FAILED_MODEL_MISMATCH');assert.equal(record.no_retry,true);
+ assert.equal(settleFailedBuild(m,e,{root:f.root}).stage,'TERMINAL_BUILD_FAILURE_ALREADY_SETTLED');
+ assert.equal(fs.readFileSync(path.join(f.root,'state','cursor-wake-event-claims',prior.taskToken+'.PlanReady.json'),'utf8'),
+  JSON.stringify(prior.claim));
+ assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-event-claims',prior.taskToken+'.BuildComplete.json')),false);
+});
+
+for(const [name,overrides,expected] of [
+ ['correct model is not a failed Build', {collection:{response_evidence:{model:'gemini-4-neon-high'}}},'BUILD_FAILURE_TERMINAL_RESPONSE_NOT_PROVEN'],
+ ['wrong Cursor conversation is rejected', {collection:{identity:{conversation_id:'a1b2c3d4-1234-4234-8234-123456789abc'}}},'BUILD_FAILURE_TERMINAL_RESPONSE_NOT_PROVEN'],
+ ['response generation mismatch is rejected', {collection:{response_evidence:{generation_id:'a1b2c3d4-1234-4234-8234-123456789abc'}}},'BUILD_FAILURE_TERMINAL_RESPONSE_NOT_PROVEN'],
+ ['uncertain Build invocation is not terminal evidence', {invocation:{status:'BUILD_CLICK_UNCERTAIN_NO_RETRY'}},'BUILD_FAILURE_INVOCATION_NOT_CONFIRMED']
+])check(name,f=>{
+ const prior=terminalBuildMismatchFixture(f,overrides),m={task_id:prior.binding.task_id,task_token:prior.taskToken,
+  plan_token:prior.binding.plan_token,model_profile:profile,
+  mode:'Plan',build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}},
+  e={mode:'Plan',workspace:f.workspace},before=fs.readFileSync(f.bindingFile,'utf8');
+ assert.throws(()=>settleFailedBuild(m,e,{root:f.root}),new RegExp(expected));
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+ assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-failure-settlements',prior.taskToken+'.BuildComplete.json')),false);
+});
+
+check('wrong Plan session or generation and duplicate Build claim cannot settle',f=>{
+ const prior=terminalBuildMismatchFixture(f),m={task_id:prior.binding.task_id,task_token:prior.taskToken,
+  plan_token:prior.binding.plan_token,model_profile:profile,
+  mode:'Plan',build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}},
+  e={mode:'Plan',workspace:f.workspace};
+ const claimFile=path.join(f.root,'state','cursor-wake-event-claims',prior.taskToken+'.PlanReady.json');
+ const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));claim.conversation_id='a1b2c3d4-1234-4234-8234-123456789abc';
+ fs.writeFileSync(claimFile,JSON.stringify(claim));
+ assert.throws(()=>settleFailedBuild(m,e,{root:f.root}),/BUILD_FAILURE_PLAN_BINDING_MISMATCH/);
+ claim.conversation_id=prior.binding.conversation_id;claim.generation_id='a1b2c3d4-1234-4234-8234-123456789abc';
+ fs.writeFileSync(claimFile,JSON.stringify(claim));
+ assert.throws(()=>settleFailedBuild(m,e,{root:f.root}),/BUILD_FAILURE_PLAN_BINDING_MISMATCH/);
+ claim.generation_id=prior.binding.build_armed_from_generation;fs.writeFileSync(claimFile,JSON.stringify(claim));
+ fs.writeFileSync(path.join(path.dirname(claimFile),prior.taskToken+'.BuildComplete.json'),JSON.stringify({...claim,phase:'BuildComplete'}));
+ assert.throws(()=>settleFailedBuild(m,e,{root:f.root}),/BUILD_FAILURE_EVENT_CLAIMS_CONFLICT/);
+});
+
+check('next task requires exact prior-token reconciliation and archives the old binding before rotation',f=>{
+ const prior=terminalBuildMismatchFixture(f),m={task_id:prior.binding.task_id,task_token:prior.taskToken,
+  plan_token:prior.binding.plan_token,model_profile:profile,
+  mode:'Plan',build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}},
+  e={mode:'Plan',workspace:f.workspace};
+ settleFailedBuild(m,e,{root:f.root});
+ const x=request(f),before=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/PRIOR_BUILD_FAILURE_REVIEW_REQUIRED/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),JSON.stringify(before));
+ x.m.resolves_prior_task_token=prior.taskToken;
+ const result=preparePlanWakeBinding(x.m,x.e,x.options);
+ assert.equal(result.previous_task_disposition,'TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED');
+ const archive=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-binding-history',prior.taskToken+'.json'),'utf8'));
+ assert.equal(archive.task_token,prior.taskToken);assert.equal(archive.binding_sha256,
+  crypto.createHash('sha256').update(JSON.stringify(before)).digest('hex').toUpperCase());
+ assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).task_token,x.m.task_token);
+});
+
+check('evidence mutation after failure settlement blocks next-task binding replacement',f=>{
+ const prior=terminalBuildMismatchFixture(f),m={task_id:prior.binding.task_id,task_token:prior.taskToken,
+  plan_token:prior.binding.plan_token,mode:'Plan',model_profile:profile,
+  build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}},
+  e={mode:'Plan',workspace:f.workspace};
+ settleFailedBuild(m,e,{root:f.root});
+ const collectionFile=path.join(f.root,'collections',prior.taskToken+'.json'),collection=JSON.parse(fs.readFileSync(collectionFile,'utf8'));
+ collection.response_evidence.final_response_text='Mutated after settlement.';
+ fs.writeFileSync(collectionFile,JSON.stringify(collection,null,2)+'\n');
+ const x=request(f);x.m.resolves_prior_task_token=prior.taskToken;const before=fs.readFileSync(f.bindingFile,'utf8');
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/BUILD_FAILURE_COLLECTION_COMMIT_MISMATCH/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+ assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-binding-history',prior.taskToken+'.json')),false);
+});
+
+check('production CLI exposes read-only inspect and explicit one-shot failure settlement',f=>{
+ const prior=terminalBuildMismatchFixture(f,{},CODE_ROOT);
+ const task=prior.taskToken,taskId=prior.binding.task_id,planToken=prior.binding.plan_token;
+ const manifest={schema_version:1,task_token:task,task_id:taskId,batch_id:prior.task.batch_id,
+  purpose:'Verify explicit terminal Build failure recovery.',mode:'Plan',workspace:CODE_ROOT,mutation:'READ_ONLY',
+  allowed_write_files:[],deliverables:['Bound failure settlement'],max_tool_calls:8,max_debug_cycles:0,
+  plan_token:planToken,model_profile:profile,
+  build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}};
+ fs.mkdirSync(path.join(f.root,'dispatch-plans'),{recursive:true});fs.mkdirSync(path.join(f.root,'dispatch-prompts'),{recursive:true});
+ fs.writeFileSync(path.join(f.root,'dispatch-plans',task+'.json'),JSON.stringify(manifest));
+ fs.writeFileSync(path.join(f.root,'dispatch-prompts',task+'.md'),
+  'Inspect and settle this existing terminal wrong-model Build using only recorded evidence. '.repeat(3));
+ const script=path.join(CODE_ROOT,'src','dispatch','controller-dispatch-task.js'),
+  env={...process.env,CONTROLLER_LOOP_ROOT:f.root};
+ const run=action=>spawnSync(process.execPath,[script,action,task],{cwd:CODE_ROOT,encoding:'utf8',windowsHide:true,timeout:10000,env});
+ const inspect=run('inspect-failed-build');assert.equal(inspect.status,0,inspect.stderr||inspect.stdout);
+ assert.equal(JSON.parse(inspect.stdout).stage,'TERMINAL_BUILD_MODEL_MISMATCH_READY');
+ assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-failure-settlements',task+'.BuildComplete.json')),false);
+ const settle=run('settle-failed-build');assert.equal(settle.status,0,settle.stderr||settle.stdout);
+ assert.equal(JSON.parse(settle.stdout).stage,'TERMINAL_BUILD_FAILURE_SETTLED');
 });
 
 check('repeated arm-build is idempotent for the same PlanReady event',f=>{
