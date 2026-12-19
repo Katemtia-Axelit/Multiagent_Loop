@@ -9,7 +9,7 @@ const {CODE_ROOT}=require('../../src/core/paths.js');
 const batchSupervisor=require('../../src/batch/batch-supervisor.js');
 const {createDispatchReceiptEvidence}=require('../../src/transport/dispatch-receipt-evidence.js');
 const {preparePlanWakeBinding,armBuildWakeBinding,recordRecipientWakeReceipt,inspectFailedBuild,
- settleFailedBuild,contract}=require('../../src/dispatch/controller-dispatch-task.js');
+ settleFailedBuild,inspectPreSubmitFailure,settlePreSubmitFailure,contract}=require('../../src/dispatch/controller-dispatch-task.js');
 
 const profile={model:'Claude Opus 5.5',context:'1M',reasoning:'Extra High',fast:true};
 const prior={schema_version:1,state:'ARMED',no_retry:true,
@@ -177,6 +177,36 @@ function infrastructureSettledPlanFailure(f){
  const batchDir=path.join(f.root,'batch-ledgers');fs.mkdirSync(batchDir,{recursive:true});
  fs.writeFileSync(path.join(batchDir,ledger.batch_id+'.json'),JSON.stringify(ledger));
  return {binding,taskToken};
+}
+function preSubmitModelEditFailure(f){
+ const taskId='DOT-INFRA-38-RUNTIME-20261219-1852',taskToken='DOT_INFRA_38_RUNTIME_20261219_1852',
+  planToken='PLAN_INFRA_38_RUNTIME_20261219_1852',batchId='DOT_INFRA_38_RUNTIME_BATCH_20261219_1852';
+ const binding={...f.template,task_id:taskId,task_token:taskToken,plan_token:planToken,
+  phase:'PlanReady',conversation_id:null,expected_model:'claude-opus-5-5-xhigh-fast',
+  plan_expected_model:'claude-opus-5-5-xhigh-fast',build_expected_model:'gemini-4-neon-high',batch_id:batchId};
+ fs.writeFileSync(f.bindingFile,JSON.stringify(binding));
+ const task={schema_version:1,task_id:taskId,task_token:taskToken,batch_id:batchId,
+  workspace:f.workspace,mode:'Plan',prompt:'TASK_TOKEN: '+taskToken+'\nSynthetic fixture only.'};
+ const taskFile=path.join(f.root,'tasks');fs.mkdirSync(taskFile,{recursive:true});
+ fs.writeFileSync(path.join(taskFile,taskToken+'.json'),JSON.stringify(task));
+ const taskSha=crypto.createHash('sha256').update(fs.readFileSync(path.join(taskFile,taskToken+'.json'))).digest('hex').toUpperCase();
+ const intentDir=path.join(f.root,'state','dispatch-auto');fs.mkdirSync(intentDir,{recursive:true});
+ fs.writeFileSync(path.join(intentDir,taskToken+'.json'),JSON.stringify({task_token:taskToken,task_id:taskId,
+  status:'SEND_INTENT_NO_AUTO_RETRY',requested_mode:'Plan',envelope_sha256:taskSha,
+  created_at:'2026-12-19T18:56:39.000Z'}));
+ const runtimeDir=path.join(f.root,'state','dispatch-auto-runtime');fs.mkdirSync(runtimeDir,{recursive:true});
+ fs.writeFileSync(path.join(runtimeDir,taskToken+'.json'),JSON.stringify({task_token:taskToken,task_id:taskId,
+  status:'DECISION_REQUIRED',no_retry:true,envelope_sha256:taskSha,runner_exit_code:2,
+  runner_exited_at:'2026-12-19T19:05:55.353Z'}));
+ fs.writeFileSync(path.join(f.root,'state',taskToken+'.json'),JSON.stringify({task_token:taskToken,
+  state:'NEEDS_CONTROLLER_DECISION',detail:{reason:'PAUSED_NO_RETRY'}}));
+ const journalDir=path.join(f.root,'state','cursor-focus-free');fs.mkdirSync(journalDir,{recursive:true});
+ fs.writeFileSync(path.join(journalDir,taskToken+'.json'),JSON.stringify({task_token:taskToken,task_id:taskId,
+  state:'PAUSED_NO_RETRY',failed_from:'NEW_CHAT_INTENT',failure_code:'MODEL_EDIT_RETRIES_EXHAUSTED:Runtime.callFunctionOn timed out',
+  requested_mode:'Plan',verified_mode:null,prompt_hash:crypto.createHash('sha256').update(task.prompt).digest('hex').toUpperCase()}));
+ batchSupervisor.open(f.root,batchId,'pre-submit failure settlement fixture');
+ batchSupervisor.add(f.root,batchId,taskToken,taskId,'Synthetic no-retry dispatch failure.');
+ return {binding,task,taskId,taskToken,planToken,batchId};
 }
 function settledReceiptOnlyPlanPrior(f){
  const taskId='DOT-INFRA-RUNNER-SMOKE-20261219-07';
@@ -714,6 +744,55 @@ check('fixed-file arm-build CLI binds the observed Plan event and is idempotent'
  assert.equal(JSON.parse(second.stdout).stage,'BUILD_WAKE_ALREADY_ARMED');
  assert.equal(fs.readFileSync(f.bindingFile,'utf8'),armed);
  assert.equal(fs.existsSync(path.join(f.root,'state','dispatch-auto',task.task_token+'.json')),false);
+});
+
+check('pre-submit CDP failure requires closed no-retry Batch then releases only the exact prior binding',f=>{
+ const prior=preSubmitModelEditFailure(f);
+ const m={task_id:prior.taskId,task_token:prior.taskToken,plan_token:prior.planToken,model_profile:profile};
+ const e={mode:'Plan',workspace:f.workspace,model_profile:profile};
+ assert.equal(inspectPreSubmitFailure(m,e,{root:f.root}).stage,'PRE_SUBMIT_FAILURE_BATCH_OPEN');
+ assert.throws(()=>settlePreSubmitFailure(m,e,{root:f.root}),/PRE_SUBMIT_FAILURE_BATCH_MUST_BE_CLOSED/);
+ batchSupervisor.resolve(f.root,prior.batchId,prior.taskToken,'INTERRUPTED_UNVERIFIED',
+  'Runner exited before verified mode and composer write; no prompt send receipt; no-retry preserved.');
+ batchSupervisor.close(f.root,prior.batchId);
+ assert.equal(inspectPreSubmitFailure(m,e,{root:f.root}).stage,'PRE_SUBMIT_FAILURE_READY');
+ assert.equal(settlePreSubmitFailure(m,e,{root:f.root}).stage,'PRE_SUBMIT_FAILURE_SETTLED');
+ assert.equal(settlePreSubmitFailure(m,e,{root:f.root}).stage,'PRE_SUBMIT_FAILURE_ALREADY_SETTLED');
+ const next=request(f,{m:{task_id:'DOT-INFRA-38-RUNTIME-20261219-1852-NEXT',
+  task_token:'DOT_INFRA_38_RUNTIME_20261219_1852_NEXT',plan_token:'PLAN_INFRA_38_RUNTIME_20261219_1852_NEXT',
+  model_profile:profile,resolves_prior_task_token:prior.taskToken},
+  e:{mode:'Plan',workspace:f.workspace,model_profile:profile}});
+ assert.equal(preparePlanWakeBinding(next.m,next.e,next.options).previous_task_disposition,
+  'PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY');
+ assert.ok(fs.existsSync(path.join(f.root,'state','cursor-wake-binding-history',prior.taskToken+'.json')),
+  'prior binding is archived before a new task replaces it');
+});
+
+check('pre-submit failure settlement rejects send-stage, dispatch receipt, claim, and changed evidence',f=>{
+ const prior=preSubmitModelEditFailure(f),m={task_id:prior.taskId,task_token:prior.taskToken,
+  plan_token:prior.planToken,model_profile:profile},e={mode:'Plan',workspace:f.workspace,model_profile:profile};
+ const journal=path.join(f.root,'state','cursor-focus-free',prior.taskToken+'.json');
+ const before=JSON.parse(fs.readFileSync(journal,'utf8'));
+ fs.writeFileSync(journal,JSON.stringify({...before,failed_from:'SUBMITTING'}));
+ assert.throws(()=>inspectPreSubmitFailure(m,e,{root:f.root}),/PRE_SUBMIT_FAILURE_STAGE_NOT_PROVEN/);
+ fs.writeFileSync(journal,JSON.stringify(before));
+ const receipt=path.join(f.root,'dispatches',prior.taskToken+'.json');
+ fs.mkdirSync(path.dirname(receipt),{recursive:true});fs.writeFileSync(receipt,JSON.stringify({status:'SUBMITTED'}));
+ assert.throws(()=>inspectPreSubmitFailure(m,e,{root:f.root}),/PRE_SUBMIT_FAILURE_DISPATCH_RECEIPT_EXISTS/);
+ fs.rmSync(receipt);
+ const claims=path.join(f.root,'state','cursor-wake-event-claims');fs.mkdirSync(claims,{recursive:true});
+ fs.writeFileSync(path.join(claims,'conflict.json'),JSON.stringify({task_token:prior.taskToken}));
+ assert.throws(()=>inspectPreSubmitFailure(m,e,{root:f.root}),/PRE_SUBMIT_FAILURE_EVENT_CLAIM_EXISTS/);
+ fs.rmSync(path.join(claims,'conflict.json'));
+ batchSupervisor.resolve(f.root,prior.batchId,prior.taskToken,'INTERRUPTED_UNVERIFIED','No verified prompt submission.');
+ batchSupervisor.close(f.root,prior.batchId);
+ settlePreSubmitFailure(m,e,{root:f.root});
+ fs.writeFileSync(journal,JSON.stringify({...before,failure_code:'changed'}));
+ const next=request(f,{m:{task_id:'DOT-INFRA-38-RUNTIME-20261219-1852-NEXT',
+  task_token:'DOT_INFRA_38_RUNTIME_20261219_1852_NEXT',plan_token:'PLAN_INFRA_38_RUNTIME_20261219_1852_NEXT',
+  model_profile:profile,resolves_prior_task_token:prior.taskToken},
+  e:{mode:'Plan',workspace:f.workspace,model_profile:profile}});
+ assert.throws(()=>preparePlanWakeBinding(next.m,next.e,next.options),/PRE_SUBMIT_FAILURE_STAGE_NOT_PROVEN/);
 });
 
 console.log('RESULT: '+passed+' passed, 0 failed');

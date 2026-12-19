@@ -2,6 +2,11 @@
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),cp=require('child_process');
 const {findPuppeteer}=require('../transport/focus-free-transport.js');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
+// Puppeteer's default is 180 seconds; bound each command so repeated
+// post-New-Agent model edits cannot hold the shared UI lease for many minutes.
+const CDP_PROTOCOL_TIMEOUT_MS=30_000;
+const cdpConnectionOptions=port=>({browserURL:'http://127.0.0.1:'+port,
+ protocolTimeout:CDP_PROTOCOL_TIMEOUT_MS});
 const matchesDiagnosticReply=(txt,token)=>{
  if(typeof txt!=='string'||typeof token!=='string')return false;
  const lines=txt.trim().split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
@@ -48,7 +53,7 @@ class CursorIsolatedCDPDriver{
   return d;
  }
  async getPage(){
-  if(!this.browser)this.browser=await findPuppeteer().connect({browserURL:'http://127.0.0.1:'+this.port});
+  if(!this.browser)this.browser=await findPuppeteer().connect(cdpConnectionOptions(this.port));
   if(!this.page){
    const pages=await this.browser.pages();
    this.page=await selectTargetPage(pages,this.workspace);
@@ -192,4 +197,5 @@ class CursorIsolatedCDPDriver{
  }
  async close(){if(this.browser){this.browser.disconnect();this.browser=null;this.page=null}}
 }
-module.exports={CursorIsolatedCDPDriver,matchesDiagnosticReply,selectTargetPage};
+module.exports={CursorIsolatedCDPDriver,matchesDiagnosticReply,selectTargetPage,
+ CDP_PROTOCOL_TIMEOUT_MS,cdpConnectionOptions};

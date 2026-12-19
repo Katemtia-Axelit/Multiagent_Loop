@@ -123,6 +123,40 @@ function collectionEvidence(root, row, batch) {
     review_path: reviewExists ? reviewFile : null
   };
 }
+function hasVerifiedPreSubmitDispatchStop(root, batch, row, state) {
+  const token = rowToken(row);
+  if (!token || state?.detail?.reason !== 'PAUSED_NO_RETRY') return false;
+  const taskFile = path.join(root, 'tasks', token + '.json');
+  const intentFile = path.join(root, 'state', 'dispatch-auto', token + '.json');
+  const runtimeFile = path.join(root, 'state', 'dispatch-auto-runtime', token + '.json');
+  const journalFile = path.join(root, 'state', 'cursor-focus-free', token + '.json');
+  const task = maybe(taskFile), intent = maybe(intentFile), runtime = maybe(runtimeFile);
+  const journal = maybe(journalFile);
+  if (!(task?.task_token === token && task.task_id === (row.task_id || token) &&
+      task.batch_id === batch.batch_id && task.mode === 'Plan' &&
+      intent?.task_token === token && intent.task_id === task.task_id &&
+      intent.status === 'SEND_INTENT_NO_AUTO_RETRY' && intent.requested_mode === 'Plan' &&
+      intent.envelope_sha256 === sha256File(taskFile) &&
+      runtime?.task_token === token && runtime.task_id === task.task_id &&
+      runtime.status === 'DECISION_REQUIRED' && runtime.no_retry === true &&
+      runtime.runner_exit_code === 2 && runtime.envelope_sha256 === intent.envelope_sha256 &&
+      typeof runtime.runner_exited_at === 'string' && runtime.runner_exited_at &&
+      journal?.task_token === token && journal.task_id === task.task_id &&
+      journal.state === 'PAUSED_NO_RETRY' && journal.failed_from === 'NEW_CHAT_INTENT' &&
+      journal.requested_mode === 'Plan' && journal.verified_mode == null &&
+      !journal.submit_intent_at &&
+      String(journal.failure_code || '').startsWith('MODEL_EDIT_RETRIES_EXHAUSTED:') &&
+      !fs.existsSync(path.join(root, 'dispatches', token + '.json')))) return false;
+  const claimsDir = path.join(root, 'state', 'cursor-wake-event-claims');
+  if (!fs.existsSync(claimsDir)) return true;
+  return fs.readdirSync(claimsDir).filter(name => name.endsWith('.json')).every(name => {
+    try {
+      const file = path.join(claimsDir, name), stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024) return true;
+      return JSON.parse(fs.readFileSync(file, 'utf8')).task_token !== token;
+    } catch { return false; }
+  });
+}
 function validateResolutionEvidence(root, batch, row, resolution, note) {
   if (!RESOLUTIONS.has(resolution)) throw new Error('INVALID_RESOLUTION:' + String(resolution));
   const token = rowToken(row);
@@ -133,7 +167,15 @@ function validateResolutionEvidence(root, batch, row, resolution, note) {
   const hasReview = fs.existsSync(reviewFile);
   const noteText = String(note || '').trim();
 
-  if (!state || !TERMINAL_STATES.has(state.state)) {
+  // A Controller-decision task is normally still recoverable. Permit an
+  // explicit INTERRUPTED_UNVERIFIED disposition to close its Batch, but do
+  // not treat NEEDS_CONTROLLER_DECISION as a generally terminal state. Once
+  // this durable Batch disposition is written, the normal state writer also
+  // blocks later transitions because the Batch is closed.
+  const explicitInterruptedDecision = resolution === 'INTERRUPTED_UNVERIFIED' &&
+    state?.state === 'NEEDS_CONTROLLER_DECISION' &&
+    hasVerifiedPreSubmitDispatchStop(root, batch, row, state);
+  if (!state || (!TERMINAL_STATES.has(state.state) && !explicitInterruptedDecision)) {
     throw new Error('TASK_NOT_TERMINAL:' + String(state?.state));
   }
   if (state.task_token !== token) throw new Error('TASK_STATE_TOKEN_MISMATCH');
@@ -306,7 +348,13 @@ function check(root, id) {
   const batch = load(root, id);
   const rows = snapshot(root, batch);
   const unresolved = rows.filter(row => !row.resolution);
-  const active = rows.filter(row => !TERMINAL_STATES.has(row.state));
+  const active = rows.filter(row => {
+    if (TERMINAL_STATES.has(row.state)) return false;
+    if (row.state === 'NEEDS_CONTROLLER_DECISION' && row.resolution === 'INTERRUPTED_UNVERIFIED') {
+      return !hasVerifiedPreSubmitDispatchStop(root, batch, row, maybe(statePath(root, row.task_token)));
+    }
+    return true;
+  });
   return {
     batch, rows, unresolved, active,
     closable: batch.status === 'OPEN' && unresolved.length === 0 && active.length === 0

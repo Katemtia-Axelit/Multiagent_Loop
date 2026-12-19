@@ -118,6 +118,17 @@ async function main(){
   expectError(()=>supervisor.resolve(root,batch,token,'SUPERSEDED_INVALID_SCOPE','not authorized'),
    'INVALID_SCOPE_DISPOSITION_NOTE_REQUIRED');
  }
+ // A Controller-decision task cannot be closed as interrupted without the
+ // complete no-retry, pre-submit evidence consumed by the Runner settlement path.
+ {
+  const batch='BATCH_INTERRUPTED_CONTROLLER_DECISION',token='TOKEN_INTERRUPTED_CONTROLLER_DECISION';
+  supervisor.open(root,batch,batch);addTask(batch,token);writeState(token,'NEEDS_CONTROLLER_DECISION',{reason:'PAUSED_NO_RETRY'});
+  expectError(()=>supervisor.resolve(root,batch,token,'REJECTED','not a terminal worker result'),
+   'TASK_NOT_TERMINAL:NEEDS_CONTROLLER_DECISION');
+  expectError(()=>supervisor.resolve(root,batch,token,'INTERRUPTED_UNVERIFIED',
+   'No durable process-exit or pre-submit proof.'),'TASK_NOT_TERMINAL:NEEDS_CONTROLLER_DECISION');
+  assert.equal(supervisor.check(root,batch).closable,false);
+ }
  // Review SHA is revalidated at settlement; stale Review cannot settle a changed Collection.
  {
   const batch='BATCH_STALE_REVIEW',token='TOKEN_STALE_REVIEW',taskId='TASK_STALE_REVIEW';

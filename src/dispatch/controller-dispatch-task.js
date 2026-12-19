@@ -34,7 +34,8 @@ const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const BATCH=/^[A-Z0-9_]{10,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
- 'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build']);
+ 'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
+ 'inspect-pre-submit-failure','settle-pre-submit-failure']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -509,6 +510,108 @@ function verifyFailedBuildSettlement(root,prior,resolvesPriorTaskToken){
   'PRIOR_BUILD_FAILURE_EVIDENCE_CHANGED');
  return 'TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED';
 }
+function preSubmitDispatchFailureEvidence(root,binding){
+ const token=binding?.task_token;
+ assert(TOKEN.test(token||'')&&binding?.phase==='PlanReady'&&binding?.state==='ARMED'&&
+  binding.no_retry===true&&binding.conversation_id==null,'PRE_SUBMIT_FAILURE_BINDING_INVALID');
+ const taskFile=path.join(root,'tasks',token+'.json');
+ const intentFile=path.join(root,'state','dispatch-auto',token+'.json');
+ const runtimeFile=path.join(root,'state','dispatch-auto-runtime',token+'.json');
+ const stateFile=path.join(root,'state',token+'.json');
+ const journalFile=path.join(root,'state','cursor-focus-free',token+'.json');
+ const receiptFile=path.join(root,'dispatches',token+'.json');
+ const task=readMaybe(taskFile),intent=readMaybe(intentFile),runtime=readMaybe(runtimeFile);
+ const state=readMaybe(stateFile),journal=readMaybe(journalFile);
+ assert(task?.task_token===token&&task.task_id===binding.task_id&&task.mode==='Plan'&&
+  path.resolve(task.workspace||'').toLowerCase()===path.resolve(binding.expected_workspace||'').toLowerCase(),
+  'PRE_SUBMIT_FAILURE_TASK_IDENTITY_MISMATCH');
+ const envelopeSha=shaFile(taskFile);
+ assert(intent?.task_token===token&&intent.task_id===task.task_id&&intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&
+  intent.requested_mode==='Plan'&&intent.envelope_sha256===envelopeSha,
+  'PRE_SUBMIT_FAILURE_INTENT_MISMATCH');
+ assert(runtime?.task_token===token&&runtime.task_id===task.task_id&&runtime.status==='DECISION_REQUIRED'&&
+  runtime.no_retry===true&&runtime.envelope_sha256===envelopeSha&&runtime.runner_exit_code===2&&
+  typeof runtime.runner_exited_at==='string'&&runtime.runner_exited_at,
+  'PRE_SUBMIT_FAILURE_RUNNER_EXIT_UNCONFIRMED');
+ assert(state?.task_token===token&&state.state==='NEEDS_CONTROLLER_DECISION'&&
+  state.detail?.reason==='PAUSED_NO_RETRY','PRE_SUBMIT_FAILURE_CONTROLLER_STATE_MISMATCH');
+ assert(journal?.task_token===token&&journal.task_id===task.task_id&&journal.state==='PAUSED_NO_RETRY'&&
+  journal.failed_from==='NEW_CHAT_INTENT'&&journal.requested_mode==='Plan'&&journal.verified_mode==null&&
+  !journal.submit_intent_at&&String(journal.failure_code||'').startsWith('MODEL_EDIT_RETRIES_EXHAUSTED:'),
+  'PRE_SUBMIT_FAILURE_STAGE_NOT_PROVEN');
+ assert(!fs.existsSync(receiptFile),'PRE_SUBMIT_FAILURE_DISPATCH_RECEIPT_EXISTS');
+ assert(claimRows(root,token).length===0,'PRE_SUBMIT_FAILURE_EVENT_CLAIM_EXISTS');
+ const memberships=findCanonicalMembership(root,token);
+ assert(memberships.length===1&&memberships[0].batch_id===task.batch_id&&
+  memberships[0].row.task_id===task.task_id,'PRE_SUBMIT_FAILURE_BATCH_MEMBERSHIP_MISMATCH');
+ const batch=memberships[0].ledger,row=memberships[0].row;
+ if(batch.status==='CLOSED'){
+  assert(row.resolution==='INTERRUPTED_UNVERIFIED'&&Array.isArray(batch.closure_snapshot)&&
+   batch.closure_digest===sha(JSON.stringify(batch.closure_snapshot)),
+   'PRE_SUBMIT_FAILURE_BATCH_CLOSURE_MISMATCH');
+  const snap=batch.closure_snapshot.filter(x=>x.task_token===token);
+  assert(snap.length===1&&snap[0].task_id===task.task_id&&
+   snap[0].resolution==='INTERRUPTED_UNVERIFIED'&&snap[0].task_state==='NEEDS_CONTROLLER_DECISION',
+   'PRE_SUBMIT_FAILURE_BATCH_CLOSURE_EVIDENCE_MISMATCH');
+ }else assert(batch.status==='OPEN'&&!row.resolution,'PRE_SUBMIT_FAILURE_BATCH_NOT_SETTLEABLE');
+ const proof={schema_version:1,kind:'PRE_SUBMIT_DISPATCH_FAILURE',no_retry:true,
+  task_id:task.task_id,task_token:token,plan_token:binding.plan_token,
+  workspace:path.resolve(binding.expected_workspace),failure_stage:journal.failed_from,
+  failure_code:'MODEL_EDIT_RETRIES_EXHAUSTED',batch_id:task.batch_id,
+  batch_resolution:row.resolution||null,batch_closure_digest:batch.closure_digest||null,
+  source_sha256:{binding:sha(JSON.stringify(binding)),task:shaFile(taskFile),intent:shaFile(intentFile),
+   runtime:shaFile(runtimeFile),state:shaFile(stateFile),journal:shaFile(journalFile),
+   batch:sha(JSON.stringify(batch))}};
+ return {proof,evidence_sha256:sha(JSON.stringify(proof)),batch_status:batch.status};
+}
+function inspectPreSubmitFailure(m,e,{root=ROOT,workspace=e.workspace}={}){
+ assert(e.mode==='Plan','PRE_SUBMIT_FAILURE_MODE_INVALID');
+ const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ assert(binding?.task_token===m.task_token&&binding.task_id===m.task_id&&
+  binding.plan_token===m.plan_token&&path.resolve(binding.expected_workspace||'').toLowerCase()===
+  path.resolve(workspace).toLowerCase()&&hookModelId(planProfile(m))===
+  (binding.plan_expected_model||binding.expected_model),'PRE_SUBMIT_FAILURE_BINDING_MISMATCH');
+ const evidence=preSubmitDispatchFailureEvidence(root,binding);
+ const file=path.join(root,'state','dispatch-failure-settlements',m.task_token+'.PreSubmit.json');
+ const existing=readMaybe(file);
+ if(existing)assert(existing.status==='PRE_SUBMIT_DISPATCH_FAILURE_SETTLED'&&existing.no_retry===true&&
+  existing.evidence_sha256===evidence.evidence_sha256&&
+  JSON.stringify(existing.evidence)===JSON.stringify(evidence.proof),
+  'PRE_SUBMIT_FAILURE_SETTLEMENT_EVIDENCE_CHANGED');
+ return {stage:existing?'PRE_SUBMIT_FAILURE_ALREADY_SETTLED':
+  evidence.batch_status==='OPEN'?'PRE_SUBMIT_FAILURE_BATCH_OPEN':'PRE_SUBMIT_FAILURE_READY',
+  task_token:m.task_token,task_id:m.task_id,failure_stage:evidence.proof.failure_stage,
+  failure_code:evidence.proof.failure_code,batch_id:evidence.proof.batch_id,
+  batch_resolution:evidence.proof.batch_resolution,evidence_sha256:evidence.evidence_sha256,no_retry:true};
+}
+function settlePreSubmitFailure(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
+ const inspected=inspectPreSubmitFailure(m,e,{root,workspace});
+ assert(inspected.stage!=='PRE_SUBMIT_FAILURE_BATCH_OPEN','PRE_SUBMIT_FAILURE_BATCH_MUST_BE_CLOSED');
+ const file=path.join(root,'state','dispatch-failure-settlements',m.task_token+'.PreSubmit.json');
+ if(inspected.stage==='PRE_SUBMIT_FAILURE_ALREADY_SETTLED')return inspected;
+ const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ const evidence=preSubmitDispatchFailureEvidence(root,binding);
+ const record={schema_version:1,status:'PRE_SUBMIT_DISPATCH_FAILURE_SETTLED',no_retry:true,
+  settled_at:now().toISOString(),evidence:evidence.proof,evidence_sha256:evidence.evidence_sha256};
+ fs.mkdirSync(path.dirname(file),{recursive:true});
+ let fd;
+ try{fd=fs.openSync(file,'wx');fs.writeFileSync(fd,JSON.stringify(record,null,2)+'\n','utf8');fs.fsyncSync(fd)}
+ catch(error){if(error.code==='EEXIST')return inspectPreSubmitFailure(m,e,{root,workspace});throw error}
+ finally{if(fd!==undefined)fs.closeSync(fd)}
+ return {...inspected,stage:'PRE_SUBMIT_FAILURE_SETTLED',settled_at:record.settled_at};
+}
+function verifyPreSubmitFailureSettlement(root,prior,resolvesPriorTaskToken){
+ assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_PRE_SUBMIT_FAILURE_REVIEW_REQUIRED');
+ const file=path.join(root,'state','dispatch-failure-settlements',prior.task_token+'.PreSubmit.json');
+ const record=readMaybe(file);
+ assert(record?.schema_version===1&&record.status==='PRE_SUBMIT_DISPATCH_FAILURE_SETTLED'&&
+  record.no_retry===true&&typeof record.settled_at==='string','PRIOR_PRE_SUBMIT_FAILURE_SETTLEMENT_MISSING');
+ const current=preSubmitDispatchFailureEvidence(root,prior);
+ assert(record.evidence_sha256===current.evidence_sha256&&
+  JSON.stringify(record.evidence)===JSON.stringify(current.proof),
+  'PRIOR_PRE_SUBMIT_FAILURE_EVIDENCE_CHANGED');
+ return 'PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY';
+}
 function archiveSettledBinding(root,prior){
  const file=path.join(root,'state','cursor-wake-binding-history',prior.task_token+'.json');
  const bindingFile=path.join(root,'state','cursor-wake-binding.json');
@@ -699,6 +802,11 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
 }
 function previousBindingSettled(root,prior,resolvesPriorTaskToken){
  const claims=claimRows(root,prior.task_token);
+ const preSubmitSettlement=path.join(root,'state','dispatch-failure-settlements',prior.task_token+'.PreSubmit.json');
+ if(fs.existsSync(preSubmitSettlement)){
+  assert(claims.length===0,'PRIOR_PRE_SUBMIT_FAILURE_EVENT_CLAIM_CONFLICT');
+  return verifyPreSubmitFailureSettlement(root,prior,resolvesPriorTaskToken);
+ }
  if(claims.length){
   assert(claims.every(x=>x.no_retry===true&&x.status!=='WAKE_RECEIVER_RUNNING_NO_RETRY'),
    'PRIOR_WAKE_CLAIM_UNSETTLED_NO_RETRY');
@@ -860,7 +968,8 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
    prior_task_resolution_token:m.resolves_prior_task_token||null
   }};
  fs.mkdirSync(path.dirname(bindingFile),{recursive:true});
- if(priorDisposition==='TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED')archiveSettledBinding(root,prior);
+ if(['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
+    .includes(priorDisposition))archiveSettledBinding(root,prior);
  writeRuntime(bindingFile,next);
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
@@ -1095,10 +1204,12 @@ async function main(argv){
    turnStartedAt:argv[8],payloadVariant:argv[9]})};
  }
   assert(ACTIONS.has(action)&&action!=='guide'&&TOKEN.test(token)&&argv.length===2,
-   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build|inspect-failed-build|settle-failed-build TOKEN');
+   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build|inspect-failed-build|settle-failed-build|inspect-pre-submit-failure|settle-pre-submit-failure TOKEN');
  const {m,e}=load(token);
  if(action==='inspect-failed-build')return {ok:true,token,...inspectFailedBuild(m,e)};
  if(action==='settle-failed-build')return {ok:true,token,...settleFailedBuild(m,e)};
+ if(action==='inspect-pre-submit-failure')return {ok:true,token,...inspectPreSubmitFailure(m,e)};
+ if(action==='settle-pre-submit-failure')return {ok:true,token,...settlePreSubmitFailure(m,e)};
  if(action==='plan'){
   const state=checkBatch(m,true);
   const profiles=phaseProfiles(m);
@@ -1126,4 +1237,5 @@ if(require.main===module){
 module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,
  invokeBuildOnce,hookModelId,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
+ inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
  terminalBuildModelMismatchEvidence,previousBindingSettled};
