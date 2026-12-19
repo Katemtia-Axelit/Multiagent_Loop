@@ -102,7 +102,13 @@ class CursorModelProfileController{
   const triggers=await p.evaluate(()=>[...document.querySelectorAll('.composer-bar-input-buttons button')]
    .filter(x=>x.querySelector('.vscode-model-picker__trigger-text')&&x.getBoundingClientRect().width>0).length);
   if(triggers!==1)throw Error('MODEL_PICKER_TRIGGER_NOT_UNIQUE:'+triggers);
-  await p.click('.composer-bar-input-buttons button:has(.vscode-model-picker__trigger-text)',{timeout:3000});
+  await p.evaluate(()=>{
+   const buttons=[...document.querySelectorAll('.composer-bar-input-buttons button')]
+    .filter(x=>x.querySelector('.vscode-model-picker__trigger-text')&&
+      x.getBoundingClientRect().width>0&&x.getBoundingClientRect().height>0);
+   if(buttons.length!==1)throw Error('MODEL_PICKER_TRIGGER_NOT_UNIQUE:'+buttons.length);
+   buttons[0].click();
+  });
   await wait(280);
   if(await isVisible('.vscode-model-picker__max-confirm-back')){
    await p.click('.vscode-model-picker__max-confirm-back',{timeout:3000});
@@ -141,7 +147,9 @@ class CursorModelProfileController{
  async readMenu(profile){
   const p=await this.driver.getPage();
   return p.evaluate(menuName=>{
-   const ms=[...document.querySelectorAll('[role="menu"]')].filter(x=>x.getBoundingClientRect().width>0&&x.innerText.includes(menuName));
+   const ms=[...document.querySelectorAll('[role="menu"]')].filter(x=>
+    x.getBoundingClientRect().width>0&&
+    (x.getAttribute('aria-label')===menuName||(x.innerText||'').includes(menuName)));
    const m=ms.at(-1);
    if(!m)throw Error('MODEL_PARAMETER_MENU_NOT_VISIBLE');
    const selected=[...m.querySelectorAll('li[role="menuitem"]')].filter(x=>x.querySelector('.ui-model-picker__param-check')).map(x=>x.innerText.trim());
