@@ -87,6 +87,15 @@ class CursorModelProfileController{
    throw Error('MODEL_PROFILE_COMPOSER_NOT_SAFE:'+JSON.stringify(s));
   return s;
  }
+ async clickUniqueVisible(selector,errorCode){
+  const p=await this.driver.getPage();
+  await p.evaluate(({selector,errorCode})=>{
+   const controls=[...document.querySelectorAll(selector)].filter(x=>
+    x.getBoundingClientRect().width>0&&x.getBoundingClientRect().height>0);
+   if(controls.length!==1)throw Error(errorCode+':'+controls.length);
+   controls[0].click();
+  },{selector,errorCode});
+ }
  async menu(){
   const p=await this.driver.getPage();
   const isVisible=selector=>p.$eval(selector,e=>!!e.getBoundingClientRect().width).catch(()=>false);
@@ -95,23 +104,18 @@ class CursorModelProfileController{
   // confirmation dialog. Escape does not dismiss this nested dialog; use its
   // explicit Go back control to return to the actual model list.
   if(await isVisible('.vscode-model-picker__max-confirm-back')){
-   await p.click('.vscode-model-picker__max-confirm-back',{timeout:3000});
+   await this.clickUniqueVisible('.vscode-model-picker__max-confirm-back','MODEL_MAX_CONFIRM_BACK_NOT_UNIQUE');
    await wait(180);
   }
   if(await isRow())return;
   const triggers=await p.evaluate(()=>[...document.querySelectorAll('.composer-bar-input-buttons button')]
    .filter(x=>x.querySelector('.vscode-model-picker__trigger-text')&&x.getBoundingClientRect().width>0).length);
   if(triggers!==1)throw Error('MODEL_PICKER_TRIGGER_NOT_UNIQUE:'+triggers);
-  await p.evaluate(()=>{
-   const buttons=[...document.querySelectorAll('.composer-bar-input-buttons button')]
-    .filter(x=>x.querySelector('.vscode-model-picker__trigger-text')&&
-      x.getBoundingClientRect().width>0&&x.getBoundingClientRect().height>0);
-   if(buttons.length!==1)throw Error('MODEL_PICKER_TRIGGER_NOT_UNIQUE:'+buttons.length);
-   buttons[0].click();
-  });
+  await this.clickUniqueVisible('.composer-bar-input-buttons button:has(.vscode-model-picker__trigger-text)',
+   'MODEL_PICKER_TRIGGER_NOT_UNIQUE');
   await wait(280);
   if(await isVisible('.vscode-model-picker__max-confirm-back')){
-   await p.click('.vscode-model-picker__max-confirm-back',{timeout:3000});
+   await this.clickUniqueVisible('.vscode-model-picker__max-confirm-back','MODEL_MAX_CONFIRM_BACK_NOT_UNIQUE');
    await wait(180);
   }
   if(!await isRow())throw Error('MODEL_MENU_UNAVAILABLE');
@@ -187,7 +191,7 @@ class CursorModelProfileController{
    await wait(260);
    const maxModeGate=await p.$eval('.vscode-model-picker__max-confirm-back',e=>!!e.getBoundingClientRect().width).catch(()=>false);
    if(maxModeGate){
-    await p.click('.vscode-model-picker__max-confirm-back',{timeout:3000});
+    await this.clickUniqueVisible('.vscode-model-picker__max-confirm-back','MODEL_MAX_CONFIRM_BACK_NOT_UNIQUE');
     await wait(160);
     throw Error('MODEL_PROFILE_MAX_MODE_REQUIRED');
    }
@@ -235,7 +239,7 @@ class CursorModelProfileController{
    const p=await this.driver.getPage();
    const checked=await p.evaluate(()=>document.querySelector('li[data-testid="auto-mode-toggle"]')?.getAttribute('aria-checked'));
    if(checked!=='true'&&checked!=='false')throw Error('AUTO_TOGGLE_NOT_VERIFIABLE');
-   if(checked==='false')await p.click('li[data-testid="auto-mode-toggle"]',{timeout:3000});
+   if(checked==='false')await this.clickUniqueVisible('li[data-testid="auto-mode-toggle"]','AUTO_TOGGLE_NOT_UNIQUE');
    await this.close();
    const state=await this.safe();
    if(state.model[0]!=='Auto')throw Error('AUTO_MODE_NOT_CONFIRMED');

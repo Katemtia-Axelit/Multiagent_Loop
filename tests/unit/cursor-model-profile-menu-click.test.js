@@ -13,7 +13,7 @@ test('model picker menu uses its unique visible DOM control without Puppeteer mo
  const row={getBoundingClientRect:()=>({width:1,height:1})};
  const previous=global.document;
  global.document={querySelectorAll(selector){
-  if(selector==='.composer-bar-input-buttons button')return [trigger];
+  if(selector.startsWith('.composer-bar-input-buttons button'))return [trigger];
   if(selector==='li[data-testid^="model-item-"]')return menuOpen?[row]:[];
   return [];
  }};
@@ -27,6 +27,22 @@ test('model picker menu uses its unique visible DOM control without Puppeteer mo
   await controller.menu();
   assert.equal(domClicks,1,'the unique visible model picker control was clicked');
   assert.equal(mouseClicks,0,'the hanging Puppeteer mouse-click path was avoided');
+ }finally{
+  if(previous===undefined)delete global.document;else global.document=previous;
+ }
+});
+
+test('model control click fails closed when the target is ambiguous',async()=>{
+ let clicks=0;
+ const control={getBoundingClientRect:()=>({width:1,height:1}),click(){clicks++}};
+ const previous=global.document;
+ global.document={querySelectorAll:()=>[control,control]};
+ const page={evaluate:async(fn,...args)=>fn(...args)};
+ try{
+  const controller=new CursorModelProfileController({getPage:async()=>page});
+  await assert.rejects(()=>controller.clickUniqueVisible('.model-control','MODEL_CONTROL_NOT_UNIQUE'),
+   /MODEL_CONTROL_NOT_UNIQUE:2/);
+  assert.equal(clicks,0,'ambiguous controls are never clicked');
  }finally{
   if(previous===undefined)delete global.document;else global.document=previous;
  }
