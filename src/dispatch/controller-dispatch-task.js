@@ -14,6 +14,8 @@
  *   node controller-dispatch-task.js preflight TOKEN
  *   node controller-dispatch-task.js run TOKEN
  *   node controller-dispatch-task.js arm-build TOKEN
+ *   node controller-dispatch-task.js inspect-failed-build TOKEN
+ *   node controller-dispatch-task.js settle-failed-build TOKEN
  *
  * run = prepare -> validate -> preflight -> durable SEND_INTENT -> send.
  * arm-build binds the confirmed PlanReady event before a separate Build UI action.
@@ -32,7 +34,7 @@ const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const BATCH=/^[A-Z0-9_]{10,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
- 'ack-manual-plan-ready','record-recipient-wake']);
+ 'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -361,6 +363,163 @@ function claimRows(root,taskToken){
   }catch{return []}
  });
 }
+function terminalBuildModelMismatchEvidence(root,prior){
+ assert(prior?.phase==='BuildComplete'&&prior.state==='ARMED'&&prior.no_retry===true&&
+  safePlanToken(prior.task_token)&&typeof prior.task_id==='string'&&
+  UUID.test(prior.conversation_id||'')&&UUID.test(prior.codex_thread_id||''),
+  'BUILD_FAILURE_BINDING_INVALID');
+ const expectedModel=prior.build_expected_model||prior.expected_model;
+ assert(typeof expectedModel==='string'&&expectedModel,'BUILD_FAILURE_EXPECTED_MODEL_MISSING');
+ const taskFile=path.join(root,'tasks',prior.task_token+'.json');
+ const stateFile=path.join(root,'state',prior.task_token+'.json');
+ const collectionFile=path.join(root,'collections',prior.task_token+'.json');
+ const invocationFile=path.join(root,'state','cursor-build-invocations',prior.task_token+'.json');
+ const task=readMaybe(taskFile),state=readMaybe(stateFile),collection=readMaybe(collectionFile),invocation=readMaybe(invocationFile);
+ assert(task?.task_id===prior.task_id&&task.task_token===prior.task_token&&task.mode==='Plan'&&
+  path.resolve(task.workspace||'').toLowerCase()===path.resolve(prior.expected_workspace||'').toLowerCase(),
+  'BUILD_FAILURE_TASK_BINDING_MISMATCH');
+ assert(state?.task_token===prior.task_token&&state.state==='CONTROLLER_READY'&&
+  state.collection_commit?.status==='COMMITTED'&&state.collection_commit.task_id===prior.task_id&&
+  state.collection_commit.task_token===prior.task_token&&state.collection_commit.batch_id===task.batch_id,
+  'BUILD_FAILURE_COLLECTION_NOT_COMMITTED');
+ const canonicalCollection=path.resolve(collectionFile);
+ assert(path.resolve(root,state.collection_commit.collection_path||'')===canonicalCollection&&
+  state.collection_commit.collection_sha256===shaFile(collectionFile)&&
+  state.collection_sha256===state.collection_commit.collection_sha256&&
+  collection?.collection_commit_transaction_id===state.collection_commit.transaction_id&&
+  collection.task_token===prior.task_token,
+  'BUILD_FAILURE_COLLECTION_COMMIT_MISMATCH');
+ const identity=collection.identity||{},response=collection.response_evidence||{};
+ const observedModel=response.model;
+ const canonicalWorkspace=value=>{
+  if(typeof value!=='string'||!value.trim())return null;
+  const cursorDrivePath=value.match(/^\/([a-z]):[\\/](.*)$/i);
+  const normalized=cursorDrivePath
+   ?cursorDrivePath[1]+':\\'+cursorDrivePath[2].replace(/[\\/]+/g,'\\')
+   :value;
+  return path.resolve(normalized).toLowerCase();
+ };
+ const workspaceMatches=value=>canonicalWorkspace(value)===canonicalWorkspace(prior.expected_workspace);
+ assert(identity.conversation_id===prior.conversation_id&&UUID.test(identity.generation_id||'')&&
+  response.conversation_id===identity.conversation_id&&response.generation_id===identity.generation_id&&
+  workspaceMatches(identity.workspace)&&workspaceMatches(response.workspace_root)&&
+  typeof observedModel==='string'&&observedModel&&observedModel!==expectedModel&&
+  typeof response.final_response_text==='string'&&
+  response.final_response_text.trimEnd().split(/\r?\n/).at(-1)==='TASK_TOKEN: '+prior.task_token,
+  'BUILD_FAILURE_TERMINAL_RESPONSE_NOT_PROVEN');
+ assert(invocation?.schema_version===1&&invocation.no_retry===true&&
+  invocation.status==='BUILD_CLICK_SUBMITTED'&&invocation.task_id===prior.task_id&&
+  invocation.task_token===prior.task_token&&invocation.plan_token===prior.plan_token&&
+  invocation.expected_model===expectedModel&&invocation.conversation_id===prior.conversation_id&&
+  workspaceMatches(invocation.workspace)&&invocation.plan_sha256===prior.build_plan_sha256&&
+  path.resolve(invocation.plan_file||'')===path.resolve(prior.build_plan_file||''),
+  'BUILD_FAILURE_INVOCATION_NOT_CONFIRMED');
+ const planFile=prior.build_plan_file;
+ assert(typeof planFile==='string'&&fs.existsSync(planFile),'BUILD_FAILURE_PLAN_ARTIFACT_MISSING');
+ const planStat=fs.lstatSync(planFile);
+ assert(planStat.isFile()&&!planStat.isSymbolicLink()&&planStat.size>0&&planStat.size<=200000&&
+  shaFile(planFile)===prior.build_plan_sha256,'BUILD_FAILURE_PLAN_ARTIFACT_CHANGED');
+ const planText=fs.readFileSync(planFile,'utf8');
+ assert(planText.includes(prior.task_id)&&planText.includes(prior.task_token)&&
+  planText.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+prior.plan_token,
+  'BUILD_FAILURE_PLAN_ARTIFACT_IDENTITY_MISMATCH');
+ const claims=claimRows(root,prior.task_token),planClaims=claims.filter(x=>x.phase==='PlanReady'),
+  buildClaims=claims.filter(x=>x.phase==='BuildComplete');
+ assert(claims.length===1&&planClaims.length===1&&buildClaims.length===0,
+  'BUILD_FAILURE_EVENT_CLAIMS_CONFLICT');
+ const plan=planClaims[0],planModel=prior.plan_expected_model||prior.expected_model;
+ assert(plan.status==='WAKE_CONFIRMED'&&plan.no_retry===true&&plan.receiver_exit_code===0&&
+  plan.task_id===prior.task_id&&plan.task_token===prior.task_token&&plan.conversation_id===prior.conversation_id&&
+  plan.generation_id===prior.build_armed_from_generation&&plan.model===planModel&&
+  workspaceMatches(plan.workspace)&&plan.event?.hook_event_name==='afterAgentResponse'&&
+  plan.event.conversation_id===plan.conversation_id&&plan.event.generation_id===plan.generation_id,
+  'BUILD_FAILURE_PLAN_BINDING_MISMATCH');
+ assert(!readMaybe(path.join(root,'state','cursor-wake-recipient-receipts',prior.task_token+'.BuildComplete.json')),
+  'BUILD_FAILURE_RECIPIENT_RECEIPT_CONFLICT');
+ const memberships=findCanonicalMembership(root,prior.task_token);
+ assert(memberships.length===1&&memberships[0].batch_id===task.batch_id&&
+  memberships[0].ledger.status==='CLOSED'&&memberships[0].row.task_id===prior.task_id&&
+  ['COMPLETED_WITH_FOLLOWUP','NEEDS_FOLLOWUP'].includes(memberships[0].row.resolution)&&
+  Array.isArray(memberships[0].ledger.closure_snapshot)&&
+  memberships[0].ledger.closure_digest===sha(JSON.stringify(memberships[0].ledger.closure_snapshot)),
+  'BUILD_FAILURE_TASK_NOT_TERMINALLY_CLOSED');
+ const snapshot=memberships[0].ledger.closure_snapshot.filter(x=>x.task_token===prior.task_token);
+ assert(snapshot.length===1&&snapshot[0].task_id===prior.task_id&&
+  snapshot[0].current_collection_sha256===state.collection_sha256&&
+  snapshot[0].task_state==='CONTROLLER_READY',
+  'BUILD_FAILURE_CLOSURE_EVIDENCE_MISMATCH');
+ const proof={schema_version:1,kind:'TERMINAL_BUILD_MODEL_MISMATCH',no_retry:true,
+  task_id:prior.task_id,task_token:prior.task_token,plan_token:prior.plan_token,
+  workspace:path.resolve(prior.expected_workspace),conversation_id:prior.conversation_id,
+  plan_generation_id:plan.generation_id,build_generation_id:identity.generation_id,
+  expected_model:expectedModel,observed_model:observedModel,batch_id:task.batch_id,
+  collection_sha256:state.collection_sha256,build_plan_sha256:prior.build_plan_sha256,
+  source_sha256:{binding:shaFile(path.join(root,'state','cursor-wake-binding.json')),
+   task:shaFile(taskFile),state:shaFile(stateFile),collection:shaFile(collectionFile),
+   build_invocation:shaFile(invocationFile),plan_claim:sha(JSON.stringify(plan)),
+   batch:sha(JSON.stringify(memberships[0].ledger))}};
+ return {proof,evidence_sha256:sha(JSON.stringify(proof))};
+}
+function inspectFailedBuild(m,e,{root=ROOT,workspace=e.workspace}={}){
+ assert(e.mode==='Plan','BUILD_FAILURE_MODE_INVALID');
+ const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ assert(binding?.task_token===m.task_token&&binding.task_id===m.task_id&&
+  binding.plan_token===m.plan_token&&
+  path.resolve(binding.expected_workspace||'').toLowerCase()===path.resolve(workspace).toLowerCase()&&
+  hookModelId(planProfile(m))===(binding.plan_expected_model||binding.expected_model)&&
+  hookModelId(buildProfile(m))===(binding.build_expected_model||binding.expected_model),
+  'BUILD_FAILURE_BINDING_MISMATCH');
+ const evidence=terminalBuildModelMismatchEvidence(root,binding);
+ const settlementFile=path.join(root,'state','cursor-wake-failure-settlements',m.task_token+'.BuildComplete.json');
+ const existing=readMaybe(settlementFile);
+ if(existing)assert(existing.evidence_sha256===evidence.evidence_sha256&&
+  JSON.stringify(existing.evidence)===JSON.stringify(evidence.proof),
+  'BUILD_FAILURE_SETTLEMENT_EVIDENCE_CHANGED');
+ return {stage:existing?'TERMINAL_BUILD_FAILURE_ALREADY_SETTLED':'TERMINAL_BUILD_MODEL_MISMATCH_READY',
+  task_token:m.task_token,task_id:m.task_id,expected_model:evidence.proof.expected_model,
+  observed_model:evidence.proof.observed_model,conversation_id:evidence.proof.conversation_id,
+  build_generation_id:evidence.proof.build_generation_id,evidence_sha256:evidence.evidence_sha256,
+  no_retry:true};
+}
+function settleFailedBuild(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
+ const inspected=inspectFailedBuild(m,e,{root,workspace});
+ const file=path.join(root,'state','cursor-wake-failure-settlements',m.task_token+'.BuildComplete.json');
+ const existing=readMaybe(file);
+ if(existing)return {...inspected,stage:'TERMINAL_BUILD_FAILURE_ALREADY_SETTLED'};
+ fs.mkdirSync(path.dirname(file),{recursive:true});
+ const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ const evidence=terminalBuildModelMismatchEvidence(root,binding);
+ const record={schema_version:1,status:'TERMINAL_BUILD_FAILED_MODEL_MISMATCH',no_retry:true,
+  settled_at:now().toISOString(),evidence:evidence.proof,evidence_sha256:evidence.evidence_sha256};
+ let fd;
+ try{fd=fs.openSync(file,'wx');fs.writeFileSync(fd,JSON.stringify(record,null,2)+'\n','utf8');fs.fsyncSync(fd)}
+ catch(error){if(error.code==='EEXIST')return {...inspectFailedBuild(m,e,{root,workspace}),stage:'TERMINAL_BUILD_FAILURE_ALREADY_SETTLED'};throw error}
+ finally{if(fd!==undefined)fs.closeSync(fd)}
+ return {...inspected,stage:'TERMINAL_BUILD_FAILURE_SETTLED',settled_at:record.settled_at};
+}
+function verifyFailedBuildSettlement(root,prior,resolvesPriorTaskToken){
+ assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_BUILD_FAILURE_REVIEW_REQUIRED');
+ const file=path.join(root,'state','cursor-wake-failure-settlements',prior.task_token+'.BuildComplete.json');
+ const record=readMaybe(file);
+ assert(record?.schema_version===1&&record.status==='TERMINAL_BUILD_FAILED_MODEL_MISMATCH'&&
+  record.no_retry===true&&typeof record.settled_at==='string','PRIOR_BUILD_FAILURE_SETTLEMENT_MISSING');
+ const current=terminalBuildModelMismatchEvidence(root,prior);
+ assert(record.evidence_sha256===current.evidence_sha256&&
+  JSON.stringify(record.evidence)===JSON.stringify(current.proof),
+  'PRIOR_BUILD_FAILURE_EVIDENCE_CHANGED');
+ return 'TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED';
+}
+function archiveSettledBinding(root,prior){
+ const file=path.join(root,'state','cursor-wake-binding-history',prior.task_token+'.json');
+ const bindingFile=path.join(root,'state','cursor-wake-binding.json');
+ const record={schema_version:1,task_token:prior.task_token,binding_sha256:shaFile(bindingFile),
+  archived_at:new Date().toISOString(),binding:prior};
+ fs.mkdirSync(path.dirname(file),{recursive:true});
+ try{const fd=fs.openSync(file,'wx');try{fs.writeFileSync(fd,JSON.stringify(record,null,2)+'\n','utf8');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}}
+ catch(error){if(error.code!=='EEXIST')throw error;
+  const old=readMaybe(file);assert(old?.task_token===prior.task_token&&old.binding_sha256===record.binding_sha256&&
+   JSON.stringify(old.binding)===JSON.stringify(prior),'PRIOR_BINDING_ARCHIVE_CONFLICT');}
+}
 function settledPlanWakeMismatch(root,prior,claim,resolvesPriorTaskToken){
  assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_PLAN_FAILURE_REVIEW_REQUIRED');
  assert(claim.task_id===prior.task_id&&claim.task_token===prior.task_token&&claim.phase==='PlanReady'&&
@@ -574,6 +733,11 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
    return 'PLAN_READY_RECEIPT_SETTLED';
   }
   if(prior.phase==='BuildComplete'){
+   const failureSettlement=path.join(root,'state','cursor-wake-failure-settlements',prior.task_token+'.BuildComplete.json');
+   if(fs.existsSync(failureSettlement)){
+    assert(claims.length===1&&claims[0].phase==='PlanReady','BUILD_FAILURE_EVENT_CLAIMS_CONFLICT');
+    return verifyFailedBuildSettlement(root,prior,resolvesPriorTaskToken);
+   }
    const planClaims=claims.filter(x=>x.phase==='PlanReady'),buildClaims=claims.filter(x=>x.phase==='BuildComplete');
    assert(planClaims.length===1&&buildClaims.length===1,'PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE');
    const plan=planClaims[0],build=buildClaims[0];
@@ -696,6 +860,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
    prior_task_resolution_token:m.resolves_prior_task_token||null
   }};
  fs.mkdirSync(path.dirname(bindingFile),{recursive:true});
+ if(priorDisposition==='TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED')archiveSettledBinding(root,prior);
  writeRuntime(bindingFile,next);
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
@@ -930,8 +1095,10 @@ async function main(argv){
    turnStartedAt:argv[8],payloadVariant:argv[9]})};
  }
   assert(ACTIONS.has(action)&&action!=='guide'&&TOKEN.test(token)&&argv.length===2,
-   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build TOKEN');
+   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build|inspect-failed-build|settle-failed-build TOKEN');
  const {m,e}=load(token);
+ if(action==='inspect-failed-build')return {ok:true,token,...inspectFailedBuild(m,e)};
+ if(action==='settle-failed-build')return {ok:true,token,...settleFailedBuild(m,e)};
  if(action==='plan'){
   const state=checkBatch(m,true);
   const profiles=phaseProfiles(m);
@@ -958,4 +1125,5 @@ if(require.main===module){
 }
 module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,
- invokeBuildOnce,hookModelId,verifyWakeHook};
+ invokeBuildOnce,hookModelId,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
+ terminalBuildModelMismatchEvidence,previousBindingSettled};

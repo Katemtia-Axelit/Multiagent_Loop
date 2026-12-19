@@ -347,3 +347,16 @@ For receipt settlement, mark the exact phase (`PlanReady` or `BuildComplete`), t
 For a sender-confirmed PlanReady receipt, the production sequence is `controller-loop.js mark <TOKEN> DISPATCH_RECEIPT_CONFIRMED '{"phase":"PlanReady"}'`, then resolve with the same resolution and close the Batch. For a recipient-confirmed but sender-uncertain event, use `mark <TOKEN> RECIPIENT_RECEIPT_CONFIRMED '{"phase":"PlanReady"}'` and resolve as `RECIPIENT_CONFIRMED_SENDER_UNCERTAIN`; this path requires the separately recorded Codex app readback receipt and explicitly preserves `sender_attribution=UNKNOWN`. Do not use either receipt outcome when a code Collection exists; complete the normal independent Review path instead.
 
 The original task 07 smoke batch was then settled through the production entries: `controller-loop.js mark DOT_INFRA_RUNNER_SMOKE_20261219_07 DISPATCH_RECEIPT_CONFIRMED '{"phase":"PlanReady"}'` → `batch-supervisor.js resolve DOT_INFRA_RUNNER_SMOKE_BATCH_20261219_07 DOT_INFRA_RUNNER_SMOKE_20261219_07 DISPATCH_RECEIPT_CONFIRMED <note>` → `batch-supervisor.js close DOT_INFRA_RUNNER_SMOKE_BATCH_20261219_07`. The final closure snapshot binds the verified claim SHA `9B4A508C…4C9C8B` to conversation `RUN-ID-35`, generation `RUN-ID-36`, and test thread `RUN-ID-34`; batch status is `CLOSED`, with no Collection or Review because this was only a receipt probe. Node syntax checks passed for the modified runtime files. Unit suites were not run in this pass; their bounded-resolution expectations were updated, and a full regression run remains outstanding.
+
+### Settling a terminal Build model mismatch
+
+When the bound Build response is conclusively collected but its actual model differs from the manifest, the Hook consumer must reject the event and must not send a success wake. The missing `BuildComplete` claim can otherwise leave the global binding stuck. Use the Runner's read-only inspection first, then its explicit one-shot failure settlement:
+
+```text
+node src/dispatch/controller-dispatch-task.js inspect-failed-build <TASK_TOKEN>
+node src/dispatch/controller-dispatch-task.js settle-failed-build <TASK_TOKEN>
+```
+
+Both actions require the existing Plan manifest. Inspection verifies the armed task/workspace/conversation, the confirmed Plan claim and actual Plan generation, the immutable Build invocation and Plan hash, the committed Collection and terminal task token, and a closed Batch snapshot. It accepts only an observed model mismatch and no competing Build claim or recipient receipt. Settlement writes a task-scoped `no_retry` failure record with hashes of those canonical sources; it does not alter the old binding or send a message. Repeating settlement is idempotent only while every source still matches.
+
+The next task may rotate the binding only when its manifest explicitly sets `resolves_prior_task_token` to that exact old token. Preflight revalidates the same evidence and archives the old binding before replacing it. Missing, changed, duplicate, wrong-session, wrong-generation, correct-model, uncertain-invocation, or unclosed evidence remains blocked. A terminal wrong-model Build is a failure disposition, never an accepted Build or proof of a successful Codex wake.
