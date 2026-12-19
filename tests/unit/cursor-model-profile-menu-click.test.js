@@ -1,0 +1,68 @@
+'use strict';
+
+const test=require('node:test'),assert=require('node:assert/strict');
+const {CursorModelProfileController}=require('../../src/core/cursor-model-profile.js');
+
+test('model picker menu uses its unique visible DOM control without Puppeteer mouse click',async()=>{
+ let menuOpen=false,domClicks=0,mouseClicks=0;
+ const trigger={
+  querySelector:()=>({}),
+  getBoundingClientRect:()=>({width:1,height:1}),
+  click(){domClicks++;menuOpen=true;}
+ };
+ const row={getBoundingClientRect:()=>({width:1,height:1})};
+ const previous=global.document;
+ global.document={querySelectorAll(selector){
+  if(selector.startsWith('.composer-bar-input-buttons button'))return [trigger];
+  if(selector==='li[data-testid^="model-item-"]')return menuOpen?[row]:[];
+  return [];
+ }};
+ const page={
+  $eval:async()=>{throw Error('not visible')},
+  evaluate:async(fn,...args)=>fn(...args),
+  click:async()=>{mouseClicks++;throw Error('PUPPETEER_MOUSE_CLICK_USED')}
+ };
+ try{
+  const controller=new CursorModelProfileController({getPage:async()=>page});
+  await controller.menu();
+  assert.equal(domClicks,1,'the unique visible model picker control was clicked');
+  assert.equal(mouseClicks,0,'the hanging Puppeteer mouse-click path was avoided');
+ }finally{
+  if(previous===undefined)delete global.document;else global.document=previous;
+ }
+});
+
+test('model control click fails closed when the target is ambiguous',async()=>{
+ let clicks=0;
+ const control={getBoundingClientRect:()=>({width:1,height:1}),click(){clicks++}};
+ const previous=global.document;
+ global.document={querySelectorAll:()=>[control,control]};
+ const page={evaluate:async(fn,...args)=>fn(...args)};
+ try{
+  const controller=new CursorModelProfileController({getPage:async()=>page});
+  await assert.rejects(()=>controller.clickUniqueVisible('.model-control','MODEL_CONTROL_NOT_UNIQUE'),
+   /MODEL_CONTROL_NOT_UNIQUE:2/);
+  assert.equal(clicks,0,'ambiguous controls are never clicked');
+ }finally{
+  if(previous===undefined)delete global.document;else global.document=previous;
+ }
+});
+
+test('model parameter submenu is found by its accessible label',async()=>{
+ const parameterMenu={
+  innerText:'Context\n300K\n1M\nEffort\nLow\nMedium\nHigh\nExtra High\nMax\nOptions\nFast',
+  getAttribute:name=>name==='aria-label'?'claude-opus-5-5 parameters':null,
+  getBoundingClientRect:()=>({width:1}),
+  querySelectorAll:selector=>selector==='li[role="menuitem"]'?[]:[]
+ };
+ const previous=global.document;
+ global.document={querySelectorAll:selector=>selector==='[role="menu"]'?[parameterMenu]:[]};
+ const page={evaluate:async(fn,...args)=>fn(...args)};
+ try{
+  const controller=new CursorModelProfileController({getPage:async()=>page});
+  const menu=await controller.readMenu({model:'Claude Opus 5.5'});
+  assert.deepEqual(menu,{selected:[],checkboxes:{},hasContext:true});
+ }finally{
+  if(previous===undefined)delete global.document;else global.document=previous;
+ }
+});
