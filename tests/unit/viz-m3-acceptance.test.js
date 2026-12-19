@@ -215,9 +215,13 @@ test('the core contract files this milestone touches are unchanged', () => {
   ]);
 });
 
-test('the terminal states are the eight the plan names', () => {
+test('the terminal task states include the original outcomes and receipt settlements', () => {
   const { TERMINAL_STATES } = require('../../src/core/task-state-machine.js');
-  assert.strictEqual(TERMINAL_STATES.size, 8);
-  assert.ok(TERMINAL_STATES.has('CONTROLLER_READY'));
-  assert.ok(TERMINAL_STATES.has('DISPATCH_FAILED'));
+  assert.strictEqual(TERMINAL_STATES.size, 10);
+  for (const state of [
+    'CONTROLLER_READY', 'DISPATCH_FAILED', 'NO_HANDOFF', 'DUPLICATE_HANDOFF',
+    'TOKEN_MISMATCH', 'POLICY_VIOLATION_INTERNAL_SUBAGENT', 'TIMEOUT',
+    'DISPATCH_EVIDENCE_MISMATCH', 'DISPATCH_RECEIPT_CONFIRMED',
+    'RECIPIENT_RECEIPT_CONFIRMED'
+  ]) assert.ok(TERMINAL_STATES.has(state), state + ' is terminal');
 });

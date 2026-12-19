@@ -1,0 +1,164 @@
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const os=require('node:os');
+const crypto=require('node:crypto');
+const {invokeBuildOnce,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding}=require('../../src/dispatch/controller-dispatch-task.js');
+
+const profile={model:'Claude Opus 5.5',context:'1M',reasoning:'Extra High',fast:true};
+const task={task_id:'DOT-INFRA-36-BUILD-INVOKE-TEST-20261219-01',
+ task_token:'DOT_INFRA_36_BUILD_INVOKE_TEST_20261219_01',
+ plan_token:'PLAN_INFRA_36_BUILD_INVOKE_TEST_20261219_01',model_profile:profile};
+const conversation='a1b2c3d4-1234-4234-8234-123456789abc';
+const generation='b1b2c3d4-1234-4234-8234-123456789abc';
+function fixture(){
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-build-invoke-'));
+ const workspace=path.join(root,'workspace'),plans=path.join(root,'plans');
+ fs.mkdirSync(plans,{recursive:true});
+ const planFile=path.join(plans,'task.plan.md');
+ fs.writeFileSync(planFile,'TASK_ID: '+task.task_id+'\nTASK_TOKEN: '+task.task_token+
+  '\nPLAN_TOKEN: '+task.plan_token+'\n');
+ const planSha=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
+ const binding={schema_version:1,state:'ARMED',no_retry:true,task_id:task.task_id,
+  task_token:task.task_token,plan_token:task.plan_token,phase:'BuildComplete',
+  expected_workspace:workspace,expected_model:'claude-opus-5-5-xhigh-fast',
+  codex_thread_id:'e9f00000-0000-4000-8000-000000000001',plans_directory:plans,
+  build_plan_file:planFile,build_plan_sha256:planSha,plan_ready_confirmation:'AUTOMATIC_WAKE_CONFIRMED',
+  conversation_id:conversation,build_armed_from_generation:generation};
+ fs.mkdirSync(path.join(root,'state'),{recursive:true});
+ fs.writeFileSync(path.join(root,'state','cursor-wake-binding.json'),JSON.stringify(binding));
+ const claimDir=path.join(root,'state','cursor-wake-event-claims');fs.mkdirSync(claimDir,{recursive:true});
+ fs.writeFileSync(path.join(claimDir,'plan.json'),JSON.stringify({task_id:task.task_id,
+  task_token:task.task_token,phase:'PlanReady',status:'WAKE_CONFIRMED',no_retry:true,
+  receiver_exit_code:0,receiver_status:'UIA_WAKE_CONFIRMED',workspace,model:'claude-opus-5-5-xhigh-fast',conversation_id:conversation,
+  generation_id:generation,event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,
+   generation_id:generation}}));
+ return {root,workspace,planFile,m:{...task},e:{mode:'Plan',workspace,model_profile:profile}};
+}
+function makeDriver(f,behavior={}){
+ return ()=>({
+  async inspectPlanBuild(args){behavior.inspections=(behavior.inspections||[]).concat([args]);
+   if(behavior.notReady)throw Error('fixture target unavailable');return {ready:true,clicked:false,
+    conversation_id:args.conversationId,plan_name:path.basename(args.planFile),task_id:args.taskId}},
+  async invokePlanBuild(args){behavior.calls=(behavior.calls||[]).concat([args]);
+   if(behavior.error)throw Error('fixture uncertain');return {clicked:true,conversation_id:args.conversationId}},
+  async close(){behavior.closed=(behavior.closed||0)+1}
+ });
+}
+async function run(){
+ let passed=0;
+ const test=async(name,fn)=>{const f=fixture();try{await fn(f);passed++;console.log('PASS '+name)}finally{fs.rmSync(f.root,{recursive:true,force:true})}};
+ await test('invokes one Build only after exact PlanReady binding and writes durable intent',async f=>{
+  const behavior={};const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior),now:()=>new Date('2026-12-19T12:00:00.000Z')});
+  assert.equal(out.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');assert.equal(out.build_event_pending,true);
+  assert.equal(behavior.calls.length,1);assert.equal(behavior.closed,1);
+  assert.equal(behavior.inspections.length,1);
+  assert.equal(behavior.calls[0].conversationId,conversation);
+  assert.equal(behavior.calls[0].planFile,f.planFile);
+  const intent=JSON.parse(fs.readFileSync(out.intent_file,'utf8'));
+  assert.equal(intent.status,'BUILD_CLICK_SUBMITTED');assert.equal(intent.plan_generation_id,generation);
+ });
+ await test('existing or uncertain click intent cannot be replayed',async f=>{
+  const dir=path.join(f.root,'state','cursor-build-invocations');fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,f.m.task_token+'.json'),JSON.stringify({status:'BUILD_CLICK_UNCERTAIN_NO_RETRY'}));
+  const behavior={};await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)}),/BUILD_CLICK_ALREADY_CLAIMED_NO_RETRY/);
+  assert.equal((behavior.calls||[]).length,0);
+ });
+ await test('wrong session generation fails before intent and before the driver',async f=>{
+  const binding=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-binding.json'),'utf8'));
+  binding.conversation_id='c1b2c3d4-1234-4234-8234-123456789abc';
+  fs.writeFileSync(path.join(f.root,'state','cursor-wake-binding.json'),JSON.stringify(binding));
+  const behavior={};await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)}),/BUILD_PLAN_READY_EVENT_MISMATCH_NO_RETRY/);
+  assert.equal((behavior.calls||[]).length,0);
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')),false);
+ });
+ await test('ambiguous Plan artifact fails before click',async f=>{
+  fs.writeFileSync(path.join(path.dirname(f.planFile),'duplicate.plan.md'),fs.readFileSync(f.planFile));
+  const behavior={};await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)}),/TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE/);
+  assert.equal((behavior.calls||[]).length,0);
+ });
+ await test('changed Plan artifact fails against the reviewed Build binding',async f=>{
+  const original=fs.readFileSync(f.planFile,'utf8');
+  fs.writeFileSync(f.planFile,original.replace('TASK_TOKEN: '+f.m.task_token,
+   'POST_REVIEW_CHANGE\nTASK_TOKEN: '+f.m.task_token));const behavior={};
+  await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)}),/BUILD_PLAN_ARTIFACT_CHANGED_NO_RETRY/);
+  assert.equal((behavior.calls||[]).length,0);
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')),false);
+ });
+ await test('missing live Build control fails before durable click intent',async f=>{
+  const behavior={notReady:true};
+  await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)}),/fixture target unavailable/);
+  assert.equal((behavior.calls||[]).length,0);assert.equal(behavior.closed,1);
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')),false);
+ });
+ await test('uncertain driver result is durable and prohibits a second click',async f=>{
+  const behavior={error:true};await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)}),/BUILD_CLICK_UNCERTAIN_NO_RETRY/);
+  assert.equal(behavior.calls.length,1);assert.equal(behavior.closed,1);
+  const p=path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json');
+  assert.equal(JSON.parse(fs.readFileSync(p,'utf8')).status,'BUILD_CLICK_UNCERTAIN_NO_RETRY');
+  behavior.error=false;await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)}),/BUILD_CLICK_ALREADY_CLAIMED_NO_RETRY/);
+  assert.equal(behavior.calls.length,1);
+ });
+ await test('manual PlanReady message is separately recorded without rewriting the failed auto claim',async f=>{
+  const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');
+  const binding=JSON.parse(fs.readFileSync(bindingFile,'utf8'));
+  binding.phase='PlanReady';binding.conversation_id=null;
+  delete binding.build_armed_from_generation;delete binding.build_plan_file;delete binding.build_plan_sha256;
+  delete binding.plan_ready_confirmation;fs.writeFileSync(bindingFile,JSON.stringify(binding));
+  const claimFile=path.join(f.root,'state','cursor-wake-event-claims','plan.json');
+  const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+  claim.status='SEND_UNCERTAIN_NO_RETRY';claim.receiver_status='SEND_UNCERTAIN_NO_RETRY';
+  claim.receiver_exit_code=5;claim.receiver_ok=false;fs.writeFileSync(claimFile,JSON.stringify(claim));
+  const before=fs.readFileSync(claimFile,'utf8');
+  const ack=recordManualPlanReadyAck(f.m,f.e,{root:f.root,workspace:f.workspace,
+   conversationId:conversation,generationId:generation,now:()=>new Date('2026-12-19T12:00:00.000Z')});
+  assert.equal(ack.stage,'MANUAL_PLAN_READY_ACKNOWLEDGED_NO_RETRY');
+  assert.equal(fs.readFileSync(claimFile,'utf8'),before);
+  const armed=armBuildWakeBinding(f.m,f.e,{root:f.root,workspace:f.workspace,
+   now:()=>new Date('2026-12-19T12:01:00.000Z')});
+  assert.equal(armed.plan_ready_confirmation,'MANUAL_USER_MESSAGE');
+  const behavior={};const built=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)});
+  assert.equal(built.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');
+  assert.equal(JSON.parse(fs.readFileSync(claimFile,'utf8')).status,'SEND_UNCERTAIN_NO_RETRY');
+  assert.equal(JSON.parse(fs.readFileSync(built.intent_file,'utf8')).plan_ready_confirmation,'MANUAL_USER_MESSAGE');
+ });
+ await test('recipient-thread PlanReady evidence permits one Build while preserving uncertain sender claim',async f=>{
+  const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');
+  const binding=JSON.parse(fs.readFileSync(bindingFile,'utf8'));
+  binding.phase='PlanReady';binding.conversation_id=null;
+  delete binding.build_armed_from_generation;delete binding.build_plan_file;delete binding.build_plan_sha256;
+  delete binding.plan_ready_confirmation;fs.writeFileSync(bindingFile,JSON.stringify(binding));
+  const claimFile=path.join(f.root,'state','cursor-wake-event-claims','plan.json');
+  const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+  claim.status='SEND_UNCERTAIN_NO_RETRY';claim.receiver_exit_code=5;claim.receiver_ok=false;
+  claim.receiver_status='SEND_UNCERTAIN_NO_RETRY';claim.receiver_send_method='UIA_INVOKE_NO_FOCUS';
+  claim.receiver_focus_was_changed=false;claim.claimed_at='2026-12-19T12:00:00.000Z';
+  claim.completed_at='2026-12-19T12:03:00.000Z';fs.writeFileSync(claimFile,JSON.stringify(claim));
+  const before=fs.readFileSync(claimFile,'utf8');
+  recordRecipientWakeReceipt(f.m,f.e,{root:f.root,workspace:f.workspace,phase:'PlanReady',
+   conversationId:claim.conversation_id,generationId:claim.generation_id,
+   codexThreadId:binding.codex_thread_id,turnId:'c1b2c3d4-1234-4234-8234-123456789abc',
+   userMessageId:'d1b2c3d4-1234-4234-8234-123456789abc',turnStartedAt:'2026-12-19T12:02:00.000Z',
+   payloadVariant:'LITERAL_BACKSLASH_LINES'});
+  const armed=armBuildWakeBinding(f.m,f.e,{root:f.root,workspace:f.workspace});
+  assert.equal(armed.plan_ready_confirmation,'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN');
+  const behavior={};const built=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)});
+  assert.equal(built.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');assert.equal(behavior.calls.length,1);
+  assert.equal(fs.readFileSync(claimFile,'utf8'),before);
+  assert.equal(JSON.parse(fs.readFileSync(built.intent_file,'utf8')).plan_ready_confirmation,
+   'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN');
+ });
+ console.log('RESULT: '+passed+' passed, 0 failed');
+}
+run().catch(error=>{console.error(error.stack||error);process.exitCode=1});

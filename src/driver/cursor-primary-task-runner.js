@@ -22,6 +22,9 @@ const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').toUpperCase();
 const exists=(dir,token)=>fs.existsSync(path.join(ROOT,dir,token+'.json'));
 function check(ok,code){if(!ok)throw Error(code)}
+function sameModelProfile(a,b){
+ return !!a&&!!b&&['model','context','reasoning','fast','thinking'].every(key=>a[key]===b[key]);
+}
 function withTimeout(promise,ms,code){
  let timer;
  return Promise.race([Promise.resolve(promise),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(code)),ms)})])
@@ -40,6 +43,15 @@ function validateTask(e){
  const fail=code=>problems.push(code);
  if(e?.contract_version!==3)fail('CONTRACT_VERSION_3_REQUIRED');
  if(e?.model_profile!==undefined)try{checkProfile(e.model_profile)}catch(err){fail(err.message)}
+ if(e?.phase_model_profiles!==undefined){
+  const profiles=e.phase_model_profiles;
+  if(!profiles||typeof profiles!=='object'||Array.isArray(profiles)||
+     Object.keys(profiles).sort().join(',')!=='build,plan'||e.mode!=='Plan')fail('PHASE_MODEL_PROFILES_INVALID');
+  else try{
+   checkProfile(profiles.plan);checkProfile(profiles.build);
+   if(!sameModelProfile(profiles.plan,e.model_profile))fail('PLAN_MODEL_PROFILE_MISMATCH');
+  }catch(err){fail(err.message)}
+ }
  if(!TOKEN.test(e?.task_token||''))fail('SAFE_TOKEN_REQUIRED');
  if(!['Agent','Ask','Plan','Debug'].includes(e?.mode)||e?.chat!=='NEW')fail('NEW_CURSOR_CHAT_AND_SUPPORTED_MODE_REQUIRED');
  if(e?.mode!=='Agent'&&e?.mutation!=='READ_ONLY')fail('NATIVE_MODE_REQUIRES_READ_ONLY');
@@ -95,9 +107,26 @@ function gateBatch(e){
  check(rowToken(rows.at(-1))===e.task_token,'TOKEN_NOT_BATCH_TAIL');
  return {batch_id:b.batch_id,sequence:matching[0].sequence,legacy_token:membership.legacy_token};
 }
-function noReuse(token,e){
- for(const dir of ['dispatches','collections','reviews','state/cursor-focus-free','state/dispatch-auto'])
+function noReuse(token,e,{allowMatchingDispatchIntent=false,envelopeSha256=null}={}){
+ for(const dir of ['dispatches','collections','reviews','state/cursor-focus-free'])
   check(!exists(dir,token),'TOKEN_PREVIOUSLY_USED_NO_RETRY:'+dir);
+ const intentFile=path.join(ROOT,'state','dispatch-auto',token+'.json');
+ if(fs.existsSync(intentFile)){
+  const intentStat=fs.lstatSync(intentFile);
+  check(intentStat.isFile()&&!intentStat.isSymbolicLink(),'DISPATCH_INTENT_NOT_REGULAR');
+  const intent=JSON.parse(fs.readFileSync(intentFile,'utf8'));
+  check(allowMatchingDispatchIntent&&intent.task_token===token&&intent.task_id===e?.task_id&&
+   intent.envelope_sha256===envelopeSha256&&intent.requested_mode===e?.mode&&
+   intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&
+   JSON.stringify(intent.requested_model_profile||null)===JSON.stringify(e?.model_profile||null),
+   'DISPATCH_INTENT_CONTRACT_MISMATCH');
+  const runtimeFile=path.join(ROOT,'state','dispatch-auto-runtime',token+'.json');
+  let runtime=null;try{runtime=JSON.parse(fs.readFileSync(runtimeFile,'utf8'))}catch{}
+  check(runtime?.task_token===token&&runtime.task_id===e?.task_id&&
+   runtime.envelope_sha256===envelopeSha256&&runtime.requested_mode===e?.mode&&
+   runtime.status==='RUNNER_RUNNING'&&runtime.runner_pid===process.pid&&runtime.no_retry===true,
+   'DISPATCH_WORKER_IDENTITY_NOT_OWNED');
+ }
  const taskFile=path.join(ROOT,'tasks',token+'.json');
  if(fs.existsSync(taskFile)){
   const prior=JSON.parse(fs.readFileSync(taskFile,'utf8'));
@@ -221,12 +250,13 @@ function buildReceipt(e,j,digest,journalPath){
   conversation_binding_pending:!j.evidence.conversation_id,
   final_handoff_pending:true,no_retry:true,
   model_profile:e.model_profile||null,model_label:e.model_profile?label(e.model_profile):null,
+  phase_model_profiles:e.phase_model_profiles||{plan:e.model_profile||null,build:e.model_profile||null},
   updated_at:new Date().toISOString()};
 }
 async function run(action,token){
  check(['validate','preflight','send'].includes(action),'USAGE: validate|preflight|send TASK_TOKEN');
  const {file,e,digest}=readInput(token);
- gateBatch(e);noReuse(token,e);
+ gateBatch(e);noReuse(token,e,{allowMatchingDispatchIntent:action==='send',envelopeSha256:digest});
  if(action==='validate')return {ok:true,stage:'VALIDATED',task_token:token,sha256:digest};
  const driver=new PrimaryProvenDriver({root:ROOT,workspace:e.workspace,modelProfile:e.model_profile||null});
  driver.expectedToken=token;driver.expectedTaskId=e.task_id;driver.expectedPrompt=e.prompt;

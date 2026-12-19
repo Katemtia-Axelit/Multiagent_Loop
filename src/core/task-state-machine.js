@@ -9,8 +9,9 @@
  * (`src/collect/controller-loop.js` STATE_EDGES and
  * `src/batch/batch-supervisor.js` RESOLUTIONS) so that the control,
  * routing and execution layers all read one declaration instead of
- * scattering copies. The VALUES ARE UNCHANGED - this is an extraction,
- * not a redesign. See PLAN_MULTIAGENT_LOOP.md §3.3.4.
+ * scattering copies. The original task and Review values were retained at
+ * extraction. Receipt-only terminal outcomes were added later; see
+ * PLAN_MULTIAGENT_LOOP.md §3.3.4.
  *
  * This module is `core`: it has no I/O and no dependencies.
  */
@@ -19,7 +20,8 @@
 const TERMINAL_STATES = new Set([
   'CONTROLLER_READY', 'DISPATCH_FAILED', 'NO_HANDOFF', 'DUPLICATE_HANDOFF',
   'TOKEN_MISMATCH', 'POLICY_VIOLATION_INTERNAL_SUBAGENT', 'TIMEOUT',
-  'DISPATCH_EVIDENCE_MISMATCH'
+  'DISPATCH_EVIDENCE_MISMATCH', 'DISPATCH_RECEIPT_CONFIRMED',
+  'RECIPIENT_RECEIPT_CONFIRMED'
 ]);
 
 /**
@@ -28,12 +30,14 @@ const TERMINAL_STATES = new Set([
  */
 const STATE_EDGES = {
   READY: new Set(['DISPATCHED', 'RUNNING', 'NEEDS_CONTROLLER_DECISION', 'DISPATCH_FAILED']),
-  DISPATCHED: new Set(['RUNNING', 'NEEDS_CONTROLLER_DECISION', 'TIMEOUT', 'DISPATCH_FAILED']),
   RUNNING: new Set([
     'NEEDS_CONTROLLER_DECISION', 'HANDOFF_FOUND', 'NO_HANDOFF',
     'DUPLICATE_HANDOFF', 'TOKEN_MISMATCH', 'DISPATCH_EVIDENCE_MISMATCH',
-    'POLICY_VIOLATION_INTERNAL_SUBAGENT', 'DISPATCH_FAILED', 'TIMEOUT'
+    'POLICY_VIOLATION_INTERNAL_SUBAGENT', 'DISPATCH_FAILED', 'TIMEOUT',
+    'DISPATCH_RECEIPT_CONFIRMED', 'RECIPIENT_RECEIPT_CONFIRMED'
   ]),
+  DISPATCHED: new Set(['RUNNING', 'NEEDS_CONTROLLER_DECISION', 'TIMEOUT', 'DISPATCH_FAILED',
+    'DISPATCH_RECEIPT_CONFIRMED', 'RECIPIENT_RECEIPT_CONFIRMED']),
   NEEDS_CONTROLLER_DECISION: new Set(['RUNNING']),
   HANDOFF_FOUND: new Set(['CONTROLLER_READY'])
 };
@@ -52,19 +56,23 @@ const RESOLUTIONS = new Set([
   'ACCEPTED', 'ACCEPTED_FINAL', 'COMPLETED_WITH_FOLLOWUP', 'NEEDS_FOLLOWUP',
   'REJECTED', 'REJECTED_FINAL', 'SUPERSEDED', 'SUPERSEDED_INVALID_SCOPE',
   'DISPATCH_FAILED', 'DISPATCH_BLOCKED_INFRASTRUCTURE', 'CONTROLLER_ABORTED',
-  'INVALID_TRANSPORT', 'INTERRUPTED_UNVERIFIED'
+  'INVALID_TRANSPORT', 'INTERRUPTED_UNVERIFIED', 'DISPATCH_RECEIPT_CONFIRMED',
+  'RECIPIENT_CONFIRMED_SENDER_UNCERTAIN'
+]);
+
+/** No-code-artifact terminal outcomes backed by a durable dispatch receipt. */
+const RECEIPT_RESOLUTIONS = new Set([
+  'DISPATCH_RECEIPT_CONFIRMED', 'RECIPIENT_CONFIRMED_SENDER_UNCERTAIN'
 ]);
 
 /** The bounded set of legal review decisions. */
 const REVIEW_DECISIONS = new Set(['ACCEPTED', 'REJECTED', 'NEEDS_FOLLOWUP']);
 
-/**
- * Resolutions that assert the task never produced a usable artifact.
- * A batch that holds a Collection cannot settle on one of these.
- */
+/** Resolutions that may not coexist with a code Collection. */
 const NO_COLLECTION_RESOLUTIONS = new Set([
   'DISPATCH_FAILED', 'DISPATCH_BLOCKED_INFRASTRUCTURE', 'INVALID_TRANSPORT',
-  'INTERRUPTED_UNVERIFIED'
+  'INTERRUPTED_UNVERIFIED', 'DISPATCH_RECEIPT_CONFIRMED',
+  'RECIPIENT_CONFIRMED_SENDER_UNCERTAIN'
 ]);
 
 /**
@@ -122,6 +130,8 @@ function isTerminal(state) {
  */
 function impliedResolution(state) {
   const map = {
+    DISPATCH_RECEIPT_CONFIRMED: 'DISPATCH_RECEIPT_CONFIRMED',
+    RECIPIENT_RECEIPT_CONFIRMED: 'RECIPIENT_CONFIRMED_SENDER_UNCERTAIN',
     DISPATCH_FAILED: 'DISPATCH_FAILED',
     NO_HANDOFF: 'INVALID_TRANSPORT',
     DUPLICATE_HANDOFF: 'INVALID_TRANSPORT',
@@ -138,6 +148,7 @@ module.exports = {
   STATE_EDGES,
   STATES,
   RESOLUTIONS,
+  RECEIPT_RESOLUTIONS,
   REVIEW_DECISIONS,
   NO_COLLECTION_RESOLUTIONS,
   transitionAllowed,

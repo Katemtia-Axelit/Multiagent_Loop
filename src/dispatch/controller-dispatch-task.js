@@ -13,20 +13,26 @@
  *   node controller-dispatch-task.js prepare TOKEN
  *   node controller-dispatch-task.js preflight TOKEN
  *   node controller-dispatch-task.js run TOKEN
+ *   node controller-dispatch-task.js arm-build TOKEN
  *
  * run = prepare -> validate -> preflight -> durable SEND_INTENT -> send.
+ * arm-build binds the confirmed PlanReady event before a separate Build UI action.
  * Optional manifest mode=Ask|Plan|Debug|Agent (default Agent).
  * Native non-Agent modes are READ_ONLY and still require Batch/Token if using run.
  * A failed or uncertain SEND must NEVER be automatically replayed.
  */
 const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=require('crypto');
-const { DATA_ROOT: ROOT } = require('../core/paths.js');
+const { DATA_ROOT: ROOT, CODE_ROOT } = require('../core/paths.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
+const {PrimaryCursorCDPDriver}=require('../driver/cursor-primary-cdp-driver.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
 const {checkProfile}=require('../core/cursor-model-profile.js');
+const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const BATCH=/^[A-Z0-9_]{10,110}$/;
-const ACTIONS=new Set(['guide','plan','prepare','preflight','run']);
+const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
+ 'ack-manual-plan-ready','record-recipient-wake']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -36,12 +42,28 @@ const GUIDE={
  Agent:'Use Agent for scoped implementation or formal audited deliverables. Prefer None/Low when the contract is precise; upgrade effort for uncertain/high-impact changes.'
 };
 const MANIFEST_FIELDS=new Set(['schema_version','task_token','task_id','batch_id','batch_title',
-  'create_batch_if_missing','purpose','model_profile','allowed_write_files','deliverables',
-  'mutation','max_tool_calls','max_debug_cycles','mode','workspace']);
+  'create_batch_if_missing','purpose','model_profile','plan_model_profile','build_model_profile',
+  'allowed_write_files','deliverables',
+  'mutation','max_tool_calls','max_debug_cycles','mode','workspace','plan_token',
+  'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only']);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const shaFile=f=>sha(fs.readFileSync(f));
 function fail(code){throw Error(code)}
 function assert(b,code){if(!b)fail(code)}
+// Legacy manifests keep using model_profile for both phases. Plan tasks may
+// override either phase explicitly; the Plan profile remains the task envelope
+// profile because it is the model used by the initial, one-shot submission.
+function phaseProfiles(m){
+ const plan=m.plan_model_profile||m.model_profile||m.build_model_profile;
+ const build=m.build_model_profile||m.model_profile||m.plan_model_profile;
+ assert(plan&&build,'MODEL_PROFILE_REQUIRED');
+ checkProfile(plan);checkProfile(build);
+ if(m.mode!=='Plan')assert(!m.plan_model_profile&&!m.build_model_profile,
+  'PHASE_MODEL_PROFILES_REQUIRE_PLAN_MODE');
+ return {plan,build};
+}
+function planProfile(m){return phaseProfiles(m).plan}
+function buildProfile(m){return phaseProfiles(m).build}
 function filename(dir,token,ext){
  assert(TOKEN.test(token),'INVALID_TOKEN');
  return path.join(ROOT,dir,token+ext);
@@ -65,6 +87,17 @@ function parseManifest(raw,token){
   'INVALID_CREATE_BATCH_FLAG');
  assert(m.workspace===undefined||(typeof m.workspace==='string'&&m.workspace.trim().length>0),
   'INVALID_WORKSPACE');
+ assert(m.resolves_prior_task_token===undefined||safePlanToken(m.resolves_prior_task_token),
+  'INVALID_PRIOR_TASK_RESOLUTION_TOKEN');
+ const hasCodexThreadId=m.codex_thread_id!==undefined;
+ const hasCodexThreadTitle=m.codex_thread_title!==undefined;
+ assert(hasCodexThreadId===hasCodexThreadTitle&&(!hasCodexThreadId||
+  (UUID.test(m.codex_thread_id)&&typeof m.codex_thread_title==='string'&&
+   m.codex_thread_title.trim().length>0&&m.codex_thread_title.length<=180)),
+  'INVALID_CODEX_WAKE_TARGET_OVERRIDE');
+ assert(m.codex_wake_receipt_only===undefined||typeof m.codex_wake_receipt_only==='boolean',
+  'INVALID_CODEX_WAKE_RECEIPT_ONLY');
+ assert(m.codex_wake_receipt_only!==true||hasCodexThreadId,'RECEIPT_ONLY_REQUIRES_EXPLICIT_CODEX_TARGET');
  if(m.create_batch_if_missing){
   assert(typeof m.batch_title==='string'&&m.batch_title.length>=12&&m.batch_title.length<=200,
     'BATCH_TITLE_REQUIRED');
@@ -76,14 +109,24 @@ function parseManifest(raw,token){
  assert(Array.isArray(m.deliverables),'DELIVERABLES_REQUIRED');
  assert(Number.isInteger(m.max_tool_calls)&&Number.isInteger(m.max_debug_cycles),
   'BUDGETS_MUST_BE_INTEGERS');
- checkProfile(m.model_profile);
+ phaseProfiles(m);
  return m;
 }
 function contract(m,body){
  assert(typeof body==='string'&&body.trim().length>=160,'PROMPT_BODY_TOO_SHORT');
  assert(!body.includes('TASK_TOKEN: '+m.task_token),'BODY_MUST_NOT_CONTAIN_TASK_TOKEN_MARKER');
+ if((m.mode||'Agent')==='Plan')
+  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const scope=m.allowed_write_files;
  const footer='TASK_TOKEN: '+m.task_token;
+ const profiles=phaseProfiles(m);
+ const planDirective=(m.mode==='Plan')?[
+  '原生 Plan 文件必须包含本任务 TASK_ID 与 TASK_TOKEN。',
+  'Plan 文件最后一行必须严格为：PLAN_TOKEN: '+m.plan_token,
+  '最后一行之外不得改写、拆分或重复该 PLAN_TOKEN。',
+  '本次 Plan 使用 '+JSON.stringify(profiles.plan)+'；后续 Build 由 Runner 切换并核验 '+
+   JSON.stringify(profiles.build)+'，不要自行替换模型。'
+ ].join('\n')+'\n':'';
  const protectedNotice=[
   '任务执行硬约束：仅允许写入以下文件：'+JSON.stringify(scope)+'。',
   '除此以外全部只读，尤其不得修改 src/notes/**、data/**、config/config.json、凭据、',
@@ -92,17 +135,19 @@ function contract(m,body){
   '最终 Historical Handoff 必须列出实际修改文件、测试证据、工具调用数、',
   '未完成事项与风险；最后一行严格写原始 TASK_TOKEN。'
  ].join('\n');
- const prompt='TASK_TOKEN: '+m.task_token+'\nTASK_ID: '+m.task_id+'\n\n'+
+ const prompt='TASK_TOKEN: '+m.task_token+'\nTASK_ID: '+m.task_id+'\n'+
+  (m.mode==='Plan'?'PLAN_TOKEN: '+m.plan_token+'\n':'')+'\n'+planDirective+
   protectedNotice+'\n\n'+body.trim()+'\n\n'+footer;
  const e={
   schema_version:1,contract_version:3,task_id:m.task_id,task_token:m.task_token,
   workspace:m.workspace===undefined?WORKSPACE:m.workspace,mode:m.mode||'Agent',chat:'NEW',mutation:m.mutation,
   subagent_policy:'DENY_INTERNAL',handoff_policy:'HISTORICAL_BY_TASK_TOKEN',
-  batch_id:m.batch_id,purpose:m.purpose,model_profile:m.model_profile,
+  batch_id:m.batch_id,purpose:m.purpose,model_profile:profiles.plan,
   deliverables:m.deliverables,write_scope:scope,
   execution_budget:{max_tool_calls:m.max_tool_calls,max_debug_cycles:m.max_debug_cycles},
   prompt
  };
+ if(e.mode==='Plan')e.phase_model_profiles={plan:profiles.plan,build:profiles.build};
  const issues=validateTask(e);
  assert(!issues.length,'INVALID_CONTRACT:'+issues.join(','));
  return e;
@@ -117,8 +162,8 @@ function jsonFile(dir,token){
 }
 function readMaybe(file){try{return JSON.parse(fs.readFileSync(file,'utf8'))}
  catch(err){if(err.code==='ENOENT')return null;throw err}}
-function readBatch(id){
- const f=path.join(ROOT,'batch-ledgers',id+'.json');
+function readBatch(id,root=ROOT){
+ const f=path.join(root,'batch-ledgers',id+'.json');
  return readMaybe(f);
 }
 function guardUnused(token,e){
@@ -164,9 +209,9 @@ function checkBatch(m,allowAbsent){
  return {needsCreate:false,taskRegistered:own.length===1};
 }
 function invoke(script,args){
- const child=cp.spawnSync(process.execPath,[path.join(ROOT,script),...args],{
+ const child=cp.spawnSync(process.execPath,[siblingScript(script),...args],{
   encoding:'utf8',windowsHide:true,timeout:90000,maxBuffer:2*1024*1024,
-  cwd: require('../core/paths.js').CODE_ROOT,env:process.env
+  cwd:CODE_ROOT,env:{...process.env,CONTROLLER_LOOP_ROOT:ROOT}
  });
  assert(!child.error,'CHILD_FAILED:'+String(child.error?.message));
  assert(child.status===0,'CHILD_NONZERO:'+script+':'+String(child.stdout||child.stderr).slice(0,850));
@@ -174,6 +219,14 @@ function invoke(script,args){
  try{result=JSON.parse(child.stdout)}catch{fail('CHILD_JSON_INVALID:'+script)}
  assert(result.ok===true,'CHILD_NOT_OK:'+script+':'+JSON.stringify(result).slice(0,650));
  return result;
+}
+function siblingScript(script,dataRoot=ROOT){
+ // Runtime records live outside the repository, but dispatch behavior must
+ // come from this checkout's reviewed source. The installed legacy runner in
+ // DATA_ROOT can have a stale workspace allowlist and diverge from this repo.
+ if(script==='cursor-primary-task-runner.js')
+  return path.join(CODE_ROOT,'src','driver',script);
+ return path.join(dataRoot,script);
 }
 function ensureEnvelope(e){
  const f=jsonFile('envelopes',e.task_token);
@@ -231,8 +284,9 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn}={}){
  fs.writeFileSync(runtimeFile,JSON.stringify(initial,null,2)+'\n',{encoding:'utf8',flag:'wx'});
  const logFd=fs.openSync(logFile,'a');fs.closeSync(logFd);
  try{
-  const child=spawnFn(process.execPath,[path.join(root,'controller-dispatch-worker.js'),m.task_token],
-   {cwd:root,windowsHide:true,detached:true,stdio:'ignore',env:process.env});
+  const child=spawnFn(process.execPath,[path.join(CODE_ROOT,'src','dispatch','controller-dispatch-worker.js'),m.task_token],
+   {cwd:CODE_ROOT,windowsHide:true,detached:true,stdio:'ignore',
+    env:{...process.env,CONTROLLER_LOOP_ROOT:root}});
   child.once('spawn',()=>{child.unref?.()});
   child.once('error',err=>writeRuntime(runtimeFile,{...initial,status:'SPAWN_FAILED_NO_RETRY',
    error:String(err?.message||err).slice(0,500),failed_at:new Date().toISOString()}));
@@ -247,51 +301,625 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn}={}){
 }
 function run(m,e){
  const ready=preflight(m,e);
+ if(e.mode==='Plan')preparePlanWakeBinding(m,e);
  // Persist intent BEFORE the official primary runner can alter the GUI.
  const intent=jsonFile('state/dispatch-auto',m.task_token);
  fs.mkdirSync(path.dirname(intent),{recursive:true});
  fs.writeFileSync(intent,JSON.stringify({
   schema_version:1,task_token:m.task_token,task_id:m.task_id,
-  envelope_sha256:ready.sha256,requested_mode:e.mode,requested_model_profile:m.model_profile,
+  envelope_sha256:ready.sha256,requested_mode:e.mode,
+  requested_model_profile:planProfile(m),requested_plan_model_profile:planProfile(m),
+  requested_build_model_profile:buildProfile(m),
   status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
  },null,2)+'\n',{encoding:'utf8',flag:'wx'});
  return startSendWorker(m,ready);
 }
+const HOOK_MODEL_PREFIX={
+ 'Claude Opus 5.5':'claude-opus-5-5','Gemini 4 Argon':'gemini-4-argon',
+ 'Gemini 4 Neon':'gemini-4-neon',
+ 'GPT-5.6 Sol':'gpt-5-6-sol','Grok 4.7':'grok-4-7','Muse Wonder':'muse-wonder-1-0',
+ 'GPT-6 Astra':'gpt-6-astra','Auto':'auto'
+};
+function hookModelId(profile){
+ checkProfile(profile);
+ const prefix=HOOK_MODEL_PREFIX[profile.model];
+ assert(prefix,'WAKE_MODEL_ID_UNMAPPED');
+ const effort={'Extra High':'xhigh'}[profile.reasoning]||profile.reasoning.toLowerCase().replace(/[^a-z0-9]+/g,'-');
+ return prefix+(profile.model==='Auto'?'':'-'+effort)+(profile.fast?'-fast':'');
+}
+function claimRows(root,taskToken){
+ const dir=path.join(root,'state','cursor-wake-event-claims');
+ if(!fs.existsSync(dir))return [];
+ return fs.readdirSync(dir).filter(name=>name.endsWith('.json')).flatMap(name=>{
+  try{
+   const file=path.join(dir,name),st=fs.lstatSync(file);
+   if(!st.isFile()||st.isSymbolicLink()||st.size>64*1024)return [];
+   const value=JSON.parse(fs.readFileSync(file,'utf8'));
+   return value?.task_token===taskToken?[value]:[];
+  }catch{return []}
+ });
+}
+function settledPlanWakeMismatch(root,prior,claim,resolvesPriorTaskToken){
+ assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_PLAN_FAILURE_REVIEW_REQUIRED');
+ assert(claim.task_id===prior.task_id&&claim.task_token===prior.task_token&&claim.phase==='PlanReady'&&
+  claim.status==='TARGET_THREAD_OR_MODE_MISMATCH'&&claim.no_retry===true&&
+  claim.receiver_exit_code===4&&claim.receiver_ok===false&&
+  claim.receiver_send_method==null&&claim.receiver_focus_was_changed==null&&
+  UUID.test(claim.conversation_id||'')&&UUID.test(claim.generation_id||'')&&
+  path.resolve(claim.workspace||'').toLowerCase()===path.resolve(prior.expected_workspace||'').toLowerCase()&&
+  claim.model===(prior.plan_expected_model||prior.expected_model)&&claim.event?.hook_event_name==='afterAgentResponse'&&
+  claim.event.conversation_id===claim.conversation_id&&claim.event.generation_id===claim.generation_id,
+  'PRIOR_PLAN_FAILURE_NOT_CONFIRMED_NO_SEND');
+ const stages=Array.isArray(claim.receiver_stages)?claim.receiver_stages:[];
+ const prohibitedStages=new Set(['draft_written','draft_readback_verified','enter_sent',
+  'uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified']);
+ const readbackStage=stages.at(-1);
+ const preSendReadbackStages=new Set(['initial_control_tree_read','target_selection_readback_complete',
+  'target_thread_idle_readback_complete','post_idle_target_reselect_returned']);
+ assert(preSendReadbackStages.has(readbackStage)&&claim.receiver_diagnostics?.title_matches===true&&
+  !stages.some(stage=>prohibitedStages.has(stage)),'PRIOR_PLAN_FAILURE_SEND_STAGE_PRESENT');
+ const stateFile=path.join(root,'state',prior.task_token+'.json');
+ const taskState=readMaybe(stateFile);
+ assert(taskState?.task_token===prior.task_token&&taskState.state==='DISPATCH_FAILED'&&
+  taskState.detail?.failure_code==='PLANREADY_TARGET_THREAD_OR_MODE_MISMATCH',
+  'PRIOR_PLAN_FAILURE_STATE_NOT_CLOSED');
+ const memberships=findCanonicalMembership(root,prior.task_token);
+ assert(memberships.length===1&&memberships[0].row.task_id===prior.task_id,
+  'PRIOR_PLAN_FAILURE_BATCH_MEMBERSHIP_INVALID');
+ const {ledger,row}=memberships[0];
+ assert(ledger.status==='CLOSED'&&typeof ledger.closed_at==='string'&&
+  row.resolution==='DISPATCH_BLOCKED_INFRASTRUCTURE'&&
+  Array.isArray(ledger.closure_snapshot)&&
+  ledger.closure_digest===sha(JSON.stringify(ledger.closure_snapshot)),
+  'PRIOR_PLAN_FAILURE_BATCH_NOT_CLOSED');
+ const evidence=ledger.closure_snapshot.filter(item=>item.task_token===prior.task_token);
+ assert(evidence.length===1&&evidence[0].task_id===prior.task_id&&
+  evidence[0].resolution==='DISPATCH_BLOCKED_INFRASTRUCTURE'&&
+  evidence[0].task_state==='DISPATCH_FAILED'&&evidence[0].resolution_note===row.resolution_note,
+  'PRIOR_PLAN_FAILURE_CLOSURE_EVIDENCE_MISMATCH');
+ const matchingPlans=[];
+ for(const name of fs.readdirSync(prior.plans_directory).filter(x=>x.endsWith('.plan.md'))){
+  const file=path.join(prior.plans_directory,name),stat=fs.lstatSync(file);
+  if(!stat.isFile()||stat.isSymbolicLink()||stat.size>200000)continue;
+  const text=fs.readFileSync(file,'utf8');
+  if(text.includes(prior.task_id)&&text.includes(prior.task_token)&&
+   text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+prior.plan_token)matchingPlans.push(file);
+ }
+ assert(matchingPlans.length===1,'PRIOR_PLAN_FAILURE_ARTIFACT_NOT_UNIQUE');
+ assert(!readMaybe(path.join(root,'collections',prior.task_token+'.json'))&&
+  !readMaybe(path.join(root,'reviews',prior.task_token+'.json')),
+  'PRIOR_PLAN_FAILURE_HAS_DOWNSTREAM_WORK');
+ return 'PLAN_WAKE_FAILURE_INFRASTRUCTURE_SETTLED';
+}
+function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversationId,generationId,
+ now=()=>new Date()}={}){
+ assert(e.mode==='Plan','MANUAL_PLAN_ACK_MODE_REQUIRED');
+ assert(UUID.test(conversationId||'')&&UUID.test(generationId||''),'MANUAL_PLAN_ACK_EVENT_ID_REQUIRED');
+ const normalizedWorkspace=path.resolve(workspace),expectedModel=hookModelId(planProfile(m));
+ const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ assert(binding&&binding.state==='ARMED'&&binding.no_retry===true&&binding.phase==='PlanReady'&&
+  binding.task_id===m.task_id&&binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
+  binding.expected_model===expectedModel&&path.resolve(binding.expected_workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&
+  UUID.test(binding.codex_thread_id||''),'MANUAL_PLAN_ACK_BINDING_MISMATCH');
+ const claims=claimRows(root,m.task_token);
+ assert(claims.length===1,'MANUAL_PLAN_ACK_CLAIM_NOT_UNIQUE');
+ const claim=claims[0];
+ assert(claim.phase==='PlanReady'&&claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5&&
+  claim.receiver_ok===false&&claim.no_retry===true&&claim.task_id===m.task_id&&
+  claim.conversation_id===conversationId&&claim.generation_id===generationId&&
+  path.resolve(claim.workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&claim.model===expectedModel&&
+  claim.event?.hook_event_name==='afterAgentResponse'&&claim.event.conversation_id===conversationId&&
+  claim.event.generation_id===generationId,'MANUAL_PLAN_ACK_EVENT_MISMATCH');
+ const plans=[];
+ for(const name of fs.readdirSync(binding.plans_directory).filter(x=>x.endsWith('.plan.md'))){
+  const file=path.join(binding.plans_directory,name),st=fs.lstatSync(file);
+  if(!st.isFile()||st.isSymbolicLink()||st.size>200000)continue;
+  const text=fs.readFileSync(file,'utf8');
+  if(text.includes(m.task_id)&&text.includes(m.task_token)&&
+   text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)plans.push(file);
+ }
+ assert(plans.length===1,'MANUAL_PLAN_ACK_ARTIFACT_NOT_UNIQUE');
+ const file=path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json');
+ fs.mkdirSync(path.dirname(file),{recursive:true});
+ const receipt={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
+  status:'MANUAL_PLAN_READY_ACKNOWLEDGED',no_retry:true,source:'CURRENT_CODEX_USER_MESSAGE',
+  conversation_id:conversationId,generation_id:generationId,workspace:normalizedWorkspace,
+  model:expectedModel,plan_file:plans[0],plan_sha256:shaFile(plans[0]),
+  auto_receiver_status:claim.status,auto_receiver_exit_code:claim.receiver_exit_code,
+  acknowledged_at:now().toISOString()};
+ let fd;
+ try{fd=fs.openSync(file,'wx');fs.writeFileSync(fd,JSON.stringify(receipt,null,2)+'\n','utf8');fs.fsyncSync(fd)}
+ catch(error){if(error.code==='EEXIST')throw Error('MANUAL_PLAN_ACK_ALREADY_RECORDED_NO_OVERWRITE');throw error}
+ finally{if(fd!==undefined)fs.closeSync(fd)}
+ return {stage:'MANUAL_PLAN_READY_ACKNOWLEDGED_NO_RETRY',task_token:m.task_token,
+  conversation_id:conversationId,generation_id:generationId,receipt_file:file};
+}
+function recordRecipientWakeReceipt(m,e,{root=ROOT,workspace=e.workspace,phase,conversationId,generationId,
+ codexThreadId,turnId,userMessageId,turnStartedAt,payloadVariant,now=()=>new Date()}={}){
+ assert(['PlanReady','BuildComplete'].includes(phase),'RECIPIENT_WAKE_PHASE_INVALID');
+ for(const [value,code] of [[conversationId,'RECIPIENT_WAKE_CONVERSATION_INVALID'],
+   [generationId,'RECIPIENT_WAKE_GENERATION_INVALID'],[codexThreadId,'RECIPIENT_WAKE_THREAD_INVALID'],
+   [turnId,'RECIPIENT_WAKE_TURN_INVALID'],[userMessageId,'RECIPIENT_WAKE_MESSAGE_INVALID']])
+  assert(UUID.test(value||''),code);
+ assert(['GENERATED_NEWLINES','LITERAL_BACKSLASH_LINES'].includes(payloadVariant),
+  'RECIPIENT_WAKE_PAYLOAD_VARIANT_INVALID');
+ const started=Date.parse(turnStartedAt||'');
+ assert(Number.isFinite(started)&&new Date(started).toISOString()===turnStartedAt,
+  'RECIPIENT_WAKE_TIMESTAMP_INVALID');
+ const normalizedWorkspace=path.resolve(workspace),expectedModel=hookModelId(phase==='PlanReady'?planProfile(m):buildProfile(m));
+ const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ assert(binding&&binding.state==='ARMED'&&binding.no_retry===true&&binding.phase===phase&&
+  binding.task_id===m.task_id&&binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
+  binding.expected_model===expectedModel&&path.resolve(binding.expected_workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&
+  binding.codex_thread_id===codexThreadId&&UUID.test(binding.codex_thread_id||''),
+  'RECIPIENT_WAKE_BINDING_MISMATCH');
+ const claims=claimRows(root,m.task_token),matches=claims.filter(x=>x.phase===phase);
+ assert(matches.length===1,'RECIPIENT_WAKE_CLAIM_NOT_UNIQUE');
+ const claim=matches[0];
+ assert(claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5&&claim.receiver_ok===false&&
+  claim.no_retry===true&&claim.task_id===m.task_id&&claim.conversation_id===conversationId&&
+  claim.generation_id===generationId&&path.resolve(claim.workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&
+  claim.model===expectedModel&&claim.event?.hook_event_name==='afterAgentResponse'&&
+  claim.event.conversation_id===conversationId&&claim.event.generation_id===generationId&&
+  claim.receiver_send_method==='UIA_INVOKE_NO_FOCUS'&&claim.receiver_focus_was_changed===false,
+  'RECIPIENT_WAKE_EVENT_MISMATCH');
+ const claimed=Date.parse(claim.claimed_at||''),completed=Date.parse(claim.completed_at||'');
+ assert(Number.isFinite(claimed)&&Number.isFinite(completed)&&started>=claimed&&started<=completed,
+  'RECIPIENT_WAKE_TURN_OUTSIDE_SEND_WINDOW');
+ const file=path.join(root,'state','cursor-wake-recipient-receipts',m.task_token+'.'+phase+'.json');
+ fs.mkdirSync(path.dirname(file),{recursive:true});
+ const receipt={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
+  phase,status:'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',no_retry:true,
+  source:'CODEX_APP_READ_THREAD',sender_attribution:'UNKNOWN',payload_variant:payloadVariant,
+  conversation_id:conversationId,generation_id:generationId,codex_thread_id:codexThreadId,
+  turn_id:turnId,user_message_id:userMessageId,turn_started_at:turnStartedAt,
+  workspace:normalizedWorkspace,model:expectedModel,receiver_status:claim.status,
+  receiver_exit_code:claim.receiver_exit_code,receiver_send_method:claim.receiver_send_method,
+  receiver_focus_was_changed:claim.receiver_focus_was_changed,recorded_at:now().toISOString()};
+ let fd;
+ try{fd=fs.openSync(file,'wx');fs.writeFileSync(fd,JSON.stringify(receipt,null,2)+'\n','utf8');fs.fsyncSync(fd)}
+ catch(error){if(error.code==='EEXIST')throw Error('RECIPIENT_WAKE_RECEIPT_ALREADY_EXISTS_NO_OVERWRITE');throw error}
+ finally{if(fd!==undefined)fs.closeSync(fd)}
+ return {stage:'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN_NO_RETRY',task_token:m.task_token,
+  phase,conversation_id:conversationId,generation_id:generationId,turn_id:turnId,
+  user_message_id:userMessageId,receipt_file:file};
+}
+function recipientReceiptMatches(root,taskToken,phase,claim,binding,workspace,model){
+ const receipt=readMaybe(path.join(root,'state','cursor-wake-recipient-receipts',taskToken+'.'+phase+'.json'));
+ if(!receipt||claim.status!=='SEND_UNCERTAIN_NO_RETRY'||claim.receiver_exit_code!==5||
+  claim.no_retry!==true||claim.receiver_send_method!=='UIA_INVOKE_NO_FOCUS'||
+  claim.receiver_focus_was_changed!==false)return null;
+ const started=Date.parse(receipt.turn_started_at||''),claimed=Date.parse(claim.claimed_at||''),completed=Date.parse(claim.completed_at||'');
+ const valid=receipt.schema_version===1&&receipt.status==='RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN'&&
+  receipt.no_retry===true&&receipt.source==='CODEX_APP_READ_THREAD'&&receipt.sender_attribution==='UNKNOWN'&&
+  receipt.task_id===claim.task_id&&receipt.task_token===taskToken&&receipt.phase===phase&&
+  receipt.conversation_id===claim.conversation_id&&receipt.generation_id===claim.generation_id&&
+  receipt.codex_thread_id===binding.codex_thread_id&&UUID.test(receipt.turn_id||'')&&
+  UUID.test(receipt.user_message_id||'')&&Number.isFinite(started)&&new Date(started).toISOString()===receipt.turn_started_at&&
+  Number.isFinite(claimed)&&Number.isFinite(completed)&&started>=claimed&&started<=completed&&
+  receipt.workspace===workspace&&receipt.model===model&&receipt.receiver_exit_code===claim.receiver_exit_code&&
+  receipt.receiver_send_method===claim.receiver_send_method&&receipt.receiver_focus_was_changed===false;
+ return valid?receipt:null;
+}
+function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
+ const hooksFile=path.join(workspace,'.cursor','hooks.json');
+ let config;
+ try{config=JSON.parse(fs.readFileSync(hooksFile,'utf8'))}catch{fail('WAKE_HOOK_CONFIG_UNAVAILABLE')}
+ const entries=config?.hooks?.afterAgentResponse;
+ assert(Array.isArray(entries)&&entries.some(x=>x?.command==='node src/watchers/cursor-hook-wake-consumer.js'&&
+  Number.isInteger(x.timeout)&&x.timeout>=720),'WAKE_HOOK_NOT_REGISTERED');
+ const consumer=path.join(codeRoot,'src','watchers','cursor-hook-wake-consumer.js');
+ const receiver=path.join(codeRoot,'tools','probes','codex-uia-event-waker-once.ps1');
+ for(const file of [consumer,receiver]){
+  const st=fs.lstatSync(file);
+  assert(st.isFile()&&!st.isSymbolicLink(),'WAKE_RECEIVER_UNAVAILABLE');
+ }
+ return {hooks_file:hooksFile,consumer,receiver};
+}
+function previousBindingSettled(root,prior,resolvesPriorTaskToken){
+ const claims=claimRows(root,prior.task_token);
+ if(claims.length){
+  assert(claims.every(x=>x.no_retry===true&&x.status!=='WAKE_RECEIVER_RUNNING_NO_RETRY'),
+   'PRIOR_WAKE_CLAIM_UNSETTLED_NO_RETRY');
+  if(prior.phase==='PlanReady'&&prior.codex_wake_receipt_only===true&&claims.length===1&&
+     claims[0].phase==='PlanReady'&&claims[0].status==='WAKE_CONFIRMED'){
+   assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_PLAN_RECEIPT_REVIEW_REQUIRED');
+   const task=readMaybe(path.join(root,'tasks',prior.task_token+'.json'));
+   const state=readMaybe(path.join(root,'state',prior.task_token+'.json'));
+   assert(task?.task_id===prior.task_id&&task.task_token===prior.task_token&&
+    path.resolve(task.workspace||'').toLowerCase()===path.resolve(prior.expected_workspace).toLowerCase(),
+    'PRIOR_PLAN_RECEIPT_TASK_MISMATCH');
+   assert(state?.state==='DISPATCH_RECEIPT_CONFIRMED'&&state.task_token===prior.task_token,
+    'PRIOR_PLAN_RECEIPT_NOT_SETTLED');
+   const batch=readBatch(task.batch_id,root);
+   const membership=findCanonicalMembership(root,prior.task_token);
+   assert(batch?.status==='CLOSED'&&membership.length===1&&membership[0].batch_id===task.batch_id,
+    'PRIOR_PLAN_RECEIPT_BATCH_NOT_CLOSED');
+   const row=batch.tasks?.find(x=>rowToken(x)===prior.task_token);
+   assert(row?.task_id===prior.task_id&&row.resolution==='DISPATCH_RECEIPT_CONFIRMED',
+    'PRIOR_PLAN_RECEIPT_BATCH_RESOLUTION_MISMATCH');
+   assert(Array.isArray(batch.closure_snapshot)&&batch.closure_digest===sha(JSON.stringify(batch.closure_snapshot)),
+    'PRIOR_PLAN_RECEIPT_CLOSURE_DIGEST_INVALID');
+   const proof=verifyStoredDispatchReceiptEvidence(root,prior.task_token,state,'DISPATCH_RECEIPT_CONFIRMED');
+   const snapshotRow=batch.closure_snapshot.find(x=>rowToken(x)===prior.task_token);
+   assert(proof.phase==='PlanReady','PRIOR_PLAN_RECEIPT_PHASE_MISMATCH');
+   assert(proof.conversation_id===claims[0].conversation_id&&proof.generation_id===claims[0].generation_id&&
+    proof.codex_thread_id===prior.codex_thread_id,'PRIOR_PLAN_RECEIPT_BINDING_MISMATCH');
+   assert(snapshotRow?.receipt_evidence?.phase===proof.phase&&
+    snapshotRow?.receipt_evidence?.claim_sha256===proof.claim_sha256&&
+    snapshotRow?.receipt_evidence?.codex_thread_id===proof.codex_thread_id,
+    'PRIOR_PLAN_RECEIPT_CLOSURE_EVIDENCE_MISMATCH');
+   return 'PLAN_READY_RECEIPT_SETTLED';
+  }
+  if(prior.phase==='BuildComplete'){
+   const planClaims=claims.filter(x=>x.phase==='PlanReady'),buildClaims=claims.filter(x=>x.phase==='BuildComplete');
+   assert(planClaims.length===1&&buildClaims.length===1,'PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE');
+   const plan=planClaims[0],build=buildClaims[0];
+   assert(plan.task_id===prior.task_id&&build.task_id===prior.task_id&&
+    path.resolve(plan.workspace||'').toLowerCase()===path.resolve(prior.expected_workspace||'').toLowerCase()&&
+    path.resolve(build.workspace||'').toLowerCase()===path.resolve(prior.expected_workspace||'').toLowerCase()&&
+    plan.model===(prior.plan_expected_model||prior.expected_model)&&
+    build.model===(prior.build_expected_model||prior.expected_model)&&
+    plan.conversation_id===build.conversation_id&&plan.conversation_id===prior.conversation_id,
+    'PRIOR_WAKE_PHASE_MODEL_OR_SESSION_MISMATCH');
+   const manualPlan=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',prior.task_token+'.json'));
+   const planFile=manualPlan?.plan_file;
+   const manualPlanValid=plan.status==='SEND_UNCERTAIN_NO_RETRY'&&manualPlan?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&
+    manualPlan.no_retry===true&&manualPlan.source==='CURRENT_CODEX_USER_MESSAGE'&&
+    manualPlan.task_id===prior.task_id&&manualPlan.task_token===prior.task_token&&
+    manualPlan.conversation_id===plan.conversation_id&&manualPlan.generation_id===plan.generation_id&&
+    manualPlan.workspace===prior.expected_workspace&&manualPlan.model===(prior.plan_expected_model||prior.expected_model)&&
+    typeof planFile==='string'&&fs.existsSync(planFile)&&shaFile(planFile)===manualPlan.plan_sha256;
+   const planRecipientReceipt=recipientReceiptMatches(root,prior.task_token,'PlanReady',plan,prior,
+    prior.expected_workspace,prior.plan_expected_model||prior.expected_model);
+   let recipientPlanValid=false;
+   if(planRecipientReceipt&&planRecipientReceipt.plan_token===prior.plan_token){
+    const matchingPlans=[];
+    for(const name of fs.readdirSync(prior.plans_directory).filter(x=>x.endsWith('.plan.md'))){
+     const file=path.join(prior.plans_directory,name),st=fs.lstatSync(file);
+     if(!st.isFile()||st.isSymbolicLink()||st.size>200000)continue;
+     const text=fs.readFileSync(file,'utf8');
+     if(text.includes(prior.task_id)&&text.includes(prior.task_token)&&
+      text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+prior.plan_token)matchingPlans.push(file);
+    }
+    recipientPlanValid=matchingPlans.length===1;
+   }
+   const planResolved=(plan.status==='WAKE_CONFIRMED'&&plan.receiver_exit_code===0)||manualPlanValid||recipientPlanValid;
+   const receipt=readMaybe(path.join(root,'state','cursor-wake-recipient-receipts',prior.task_token+'.BuildComplete.json'));
+   const buildResolved=(build.status==='WAKE_CONFIRMED'&&build.receiver_exit_code===0)||
+    (build.status==='SEND_UNCERTAIN_NO_RETRY'&&receipt?.status==='RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN'&&
+     receipt.no_retry===true&&receipt.source==='CODEX_APP_READ_THREAD'&&receipt.sender_attribution==='UNKNOWN'&&
+     receipt.task_id===prior.task_id&&receipt.task_token===prior.task_token&&receipt.phase==='BuildComplete'&&
+     receipt.conversation_id===build.conversation_id&&receipt.generation_id===build.generation_id&&
+     receipt.codex_thread_id===prior.codex_thread_id&&receipt.workspace===prior.expected_workspace&&
+     receipt.model===(prior.build_expected_model||prior.expected_model)&&receipt.receiver_exit_code===build.receiver_exit_code&&
+     receipt.receiver_focus_was_changed===false);
+   assert(planResolved&&buildResolved,'PRIOR_BUILD_WAKE_NOT_CONFIRMED');
+   if(manualPlanValid||recipientPlanValid||build.status!=='WAKE_CONFIRMED')
+    assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_RECIPIENT_RECEIPT_REVIEW_REQUIRED');
+   return manualPlanValid||recipientPlanValid||build.status!=='WAKE_CONFIRMED'?
+    'RECIPIENT_TURN_RECONCILED_SENDER_UNCERTAIN':'BUILD_WAKE_CONFIRMED';
+  }
+  if(prior.phase==='PlanReady'&&claims.length===1&&
+     claims[0].status==='TARGET_THREAD_OR_MODE_MISMATCH'){
+   return settledPlanWakeMismatch(root,prior,claims[0],resolvesPriorTaskToken);
+  }
+  const terminalPlanFailure=claims.length===1&&claims[0].phase==='PlanReady'&&
+   claims[0].status==='EXPECTED_GENERATION_PLAN_BINDING_MISSING';
+  assert(terminalPlanFailure&&prior.phase==='PlanReady',
+   'PRIOR_BUILD_WAKE_NOT_CONFIRMED');
+  assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_PLAN_FAILURE_REVIEW_REQUIRED');
+  const plans=fs.readdirSync(prior.plans_directory).filter(name=>name.endsWith('.plan.md'));
+  let validBoundPlan=false;
+  for(const name of plans){
+   const file=path.join(prior.plans_directory,name),stat=fs.lstatSync(file);
+   if(!stat.isFile()||stat.isSymbolicLink()||stat.size>200000)continue;
+   const text=fs.readFileSync(file,'utf8');
+   if(text.includes(prior.task_token)&&
+      text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+prior.plan_token)
+    validBoundPlan=true;
+  }
+  assert(!validBoundPlan,'PRIOR_VALID_PLAN_REQUIRES_REVIEW');
+  return 'PLAN_WAKE_FAILURE_REVIEWED_BY_NEXT_TASK';
+ }
+ for(const relative of [
+  path.join('state','dispatch-auto',prior.task_token+'.json'),
+  path.join('state','dispatch-auto-runtime',prior.task_token+'.json'),
+  path.join('dispatches',prior.task_token+'.json')
+ ])assert(!fs.existsSync(path.join(root,relative)),'PRIOR_TASK_OUTCOME_UNKNOWN_NO_RETRY');
+ return 'PREVIOUS_BINDING_UNSTARTED';
+}
+function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CODE_ROOT,now=()=>new Date()}={}){
+ assert(e.mode==='Plan','WAKE_BINDING_PLAN_MODE_REQUIRED');
+ assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
+ const hasCodexThreadId=m.codex_thread_id!==undefined;
+ const hasCodexThreadTitle=m.codex_thread_title!==undefined;
+ assert(hasCodexThreadId===hasCodexThreadTitle&&(!hasCodexThreadId||
+  (UUID.test(m.codex_thread_id)&&typeof m.codex_thread_title==='string'&&
+   m.codex_thread_title.trim().length>0&&m.codex_thread_title.length<=180)),
+  'INVALID_CODEX_WAKE_TARGET_OVERRIDE');
+ assert(m.codex_wake_receipt_only===undefined||typeof m.codex_wake_receipt_only==='boolean',
+  'INVALID_CODEX_WAKE_RECEIPT_ONLY');
+ assert(m.codex_wake_receipt_only!==true||hasCodexThreadId,'RECEIPT_ONLY_REQUIRES_EXPLICIT_CODEX_TARGET');
+ const normalizedWorkspace=path.resolve(workspace);
+ const hook=verifyWakeHook(normalizedWorkspace,codeRoot);
+ const bindingFile=path.join(root,'state','cursor-wake-binding.json');
+ const prior=readMaybe(bindingFile);
+ assert(prior&&prior.schema_version===1&&prior.state==='ARMED'&&prior.no_retry===true&&
+  ['BuildComplete','PlanReady'].includes(prior.phase)&&
+  (prior.conversation_id==null||UUID.test(prior.conversation_id))&&
+  UUID.test(prior.codex_thread_id||'')&&typeof prior.codex_thread_title==='string'&&
+  prior.codex_thread_title.trim()&&typeof prior.plans_directory==='string'&&prior.plans_directory.trim(),
+  'WAKE_TARGET_BINDING_UNAVAILABLE');
+ assert(typeof prior.expected_workspace==='string'&&prior.expected_workspace.trim(),
+  'WAKE_TARGET_WORKSPACE_MISMATCH');
+ assert(path.resolve(prior.expected_workspace).toLowerCase()===normalizedWorkspace.toLowerCase(),
+  'WAKE_TARGET_WORKSPACE_MISMATCH');
+ const priorDisposition=previousBindingSettled(root,prior,m.resolves_prior_task_token);
+ assert(claimRows(root,m.task_token).length===0,'WAKE_TASK_ALREADY_CLAIMED_NO_RETRY');
+ const expectedModel=hookModelId(planProfile(m));
+ const codexThreadId=hasCodexThreadId?m.codex_thread_id:prior.codex_thread_id;
+ const codexThreadTitle=hasCodexThreadTitle?m.codex_thread_title:prior.codex_thread_title;
+ const next={schema_version:1,state:'ARMED',no_retry:true,task_id:m.task_id,
+  task_token:m.task_token,plan_token:m.plan_token,phase:'PlanReady',
+  expected_workspace:normalizedWorkspace,expected_model:expectedModel,
+  plan_expected_model:expectedModel,build_expected_model:hookModelId(buildProfile(m)),
+  codex_thread_id:codexThreadId,codex_thread_title:codexThreadTitle,
+  codex_wake_receipt_only:m.codex_wake_receipt_only===true,
+  plans_directory:prior.plans_directory,conversation_id:null,
+  task_started_utc:now().toISOString(),preflight:{
+   hook_config:hook.hooks_file,consumer:hook.consumer,receiver:hook.receiver,
+   prior_task_id:prior.task_id,prior_disposition:priorDisposition,
+   codex_wake_target_source:hasCodexThreadId?'MANIFEST_OVERRIDE':'INHERITED_BINDING',
+   prior_task_resolution_token:m.resolves_prior_task_token||null
+  }};
+ fs.mkdirSync(path.dirname(bindingFile),{recursive:true});
+ writeRuntime(bindingFile,next);
+ return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
+  expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
+}
+function armBuildWakeBinding(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
+ assert(e.mode==='Plan','BUILD_WAKE_PLAN_MODE_REQUIRED');
+ assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
+ const normalizedWorkspace=path.resolve(workspace);
+ const planExpectedModel=hookModelId(planProfile(m)),buildExpectedModel=hookModelId(buildProfile(m));
+ const bindingFile=path.join(root,'state','cursor-wake-binding.json');
+ const binding=readMaybe(bindingFile);
+ assert(binding&&binding.schema_version===1&&binding.state==='ARMED'&&binding.no_retry===true&&
+  ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.task_id===m.task_id&&binding.task_token===m.task_token&&
+  binding.plan_token===m.plan_token&&typeof binding.expected_workspace==='string'&&
+  path.resolve(binding.expected_workspace).toLowerCase()===normalizedWorkspace.toLowerCase()&&
+  typeof binding.plans_directory==='string'&&binding.plans_directory.trim()&&
+  (binding.expected_model===planExpectedModel||
+   (binding.phase==='BuildComplete'&&binding.expected_model===buildExpectedModel))&&
+  (binding.plan_expected_model||binding.expected_model)===planExpectedModel&&
+  (binding.build_expected_model||binding.expected_model)===buildExpectedModel&&UUID.test(binding.codex_thread_id||''),
+  'PLAN_READY_BINDING_MISMATCH_NO_RETRY');
+ const claims=claimRows(root,m.task_token);
+ const planClaims=claims.filter(x=>x.phase==='PlanReady');
+ assert(planClaims.length===1,'PLAN_READY_CLAIM_NOT_UNIQUE_NO_RETRY');
+ const claim=planClaims[0];
+ const manualReceiptFile=path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json');
+ const manualReceipt=readMaybe(manualReceiptFile);
+ const claimIdentity=claim.task_id===m.task_id&&claim.task_token===m.task_token&&claim.no_retry===true&&
+  UUID.test(claim.conversation_id||'')&&UUID.test(claim.generation_id||'')&&
+  path.resolve(claim.workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&claim.model===planExpectedModel&&
+  claim.event?.hook_event_name==='afterAgentResponse'&&claim.event.conversation_id===claim.conversation_id&&
+  claim.event.generation_id===claim.generation_id;
+ assert(claimIdentity,'PLAN_READY_EVENT_IDENTITY_MISMATCH');
+ const autoConfirmed=claimIdentity&&claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
+  claim.receiver_status==='UIA_WAKE_CONFIRMED';
+ const manualConfirmed=claimIdentity&&claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5&&
+  manualReceipt?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&manualReceipt.no_retry===true&&
+  manualReceipt.source==='CURRENT_CODEX_USER_MESSAGE'&&manualReceipt.task_id===m.task_id&&
+  manualReceipt.task_token===m.task_token&&manualReceipt.conversation_id===claim.conversation_id&&
+  manualReceipt.generation_id===claim.generation_id&&manualReceipt.workspace===normalizedWorkspace&&
+  manualReceipt.model===planExpectedModel;
+ const recipientReceipt=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,
+  normalizedWorkspace,planExpectedModel);
+ const recipientConfirmed=!!recipientReceipt;
+ assert(autoConfirmed||manualConfirmed||recipientConfirmed,'PLAN_READY_WAKE_NOT_CONFIRMED');
+ assert(binding.conversation_id==null||binding.conversation_id===claim.conversation_id,
+  'PLAN_READY_CONVERSATION_MISMATCH_NO_RETRY');
+ const plans=[];
+ for(const name of fs.readdirSync(binding.plans_directory).filter(x=>x.endsWith('.plan.md'))){
+  const file=path.join(binding.plans_directory,name),st=fs.lstatSync(file);
+  if(!st.isFile()||st.isSymbolicLink()||st.size>200000)continue;
+  const text=fs.readFileSync(file,'utf8');
+  if(text.includes(m.task_id)&&text.includes(m.task_token)&&
+   text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)plans.push(file);
+ }
+ assert(plans.length===1,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ const planSha256=shaFile(plans[0]);
+ if(manualConfirmed)assert(manualReceipt.plan_file===plans[0]&&manualReceipt.plan_sha256===planSha256,
+  'MANUAL_PLAN_ACK_ARTIFACT_CHANGED_NO_RETRY');
+ if(recipientConfirmed)assert(recipientReceipt.phase==='PlanReady'&&recipientReceipt.plan_token===m.plan_token,
+  'RECIPIENT_PLAN_READY_ARTIFACT_BINDING_MISMATCH');
+ if(binding.phase==='BuildComplete'){
+  const armedFromGeneration=binding.build_armed_from_generation||
+   binding.preflight?.build_armed_from_generation;
+  assert(binding.conversation_id===claim.conversation_id&&
+   armedFromGeneration===claim.generation_id,'BUILD_WAKE_BINDING_CONFLICT_NO_RETRY');
+  assert(claims.length<=2&&claims.every(x=>x.phase==='PlanReady'||
+   (x.phase==='BuildComplete'&&x.conversation_id===binding.conversation_id)),
+   'BUILD_WAKE_CLAIM_CONFLICT_NO_RETRY');
+  return {stage:'BUILD_WAKE_ALREADY_ARMED',task_token:m.task_token,
+   conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,binding_file:bindingFile,
+   plan_sha256:binding.build_plan_sha256||null,plan_sha256_verified:binding.build_plan_sha256===planSha256};
+ }
+ assert(claims.length===1,'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
+ const armedAt=now().toISOString();
+ const next={...binding,phase:'BuildComplete',conversation_id:claim.conversation_id,
+  expected_model:buildExpectedModel,plan_expected_model:planExpectedModel,
+  build_expected_model:buildExpectedModel,
+  task_started_utc:armedAt,build_armed_from_generation:claim.generation_id,build_armed_at:armedAt,
+  build_plan_file:plans[0],build_plan_sha256:planSha256,
+  plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+   'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
+  preflight:{...(binding.preflight||{}),plan_ready_generation:claim.generation_id,build_armed_at:armedAt,
+   plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
+   manual_receipt_file:manualConfirmed?manualReceiptFile:null,
+   recipient_receipt_file:recipientConfirmed?path.join(root,'state','cursor-wake-recipient-receipts',
+    m.task_token+'.PlanReady.json'):null}};
+ writeRuntime(bindingFile,next);
+ return {stage:'BUILD_WAKE_ARMED',task_token:m.task_token,conversation_id:claim.conversation_id,
+  plan_generation_id:claim.generation_id,binding_file:bindingFile,build_started_utc:armedAt,
+  plan_sha256:planSha256,plan_ready_confirmation:next.plan_ready_confirmation,
+  next_action:'Invoke the matching Cursor Build control once; do not replay on uncertain delivery.'};
+}
+async function invokeBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
+ driverFactory=opts=>new PrimaryCursorCDPDriver(opts)}={}){
+ assert(e.mode==='Plan','BUILD_MODE_REQUIRED');
+ assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
+ const normalizedWorkspace=path.resolve(workspace),planExpectedModel=hookModelId(planProfile(m)),
+  expectedModel=hookModelId(buildProfile(m));
+ const bindingFile=path.join(root,'state','cursor-wake-binding.json'),binding=readMaybe(bindingFile);
+ const armedGeneration=binding?.build_armed_from_generation||binding?.preflight?.build_armed_from_generation;
+ assert(binding&&binding.schema_version===1&&binding.state==='ARMED'&&binding.no_retry===true&&
+  binding.phase==='BuildComplete'&&binding.task_id===m.task_id&&binding.task_token===m.task_token&&
+  binding.plan_token===m.plan_token&&binding.expected_model===expectedModel&&
+  (binding.plan_expected_model||binding.expected_model)===planExpectedModel&&
+  (binding.build_expected_model||binding.expected_model)===expectedModel&&
+  path.resolve(binding.expected_workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&
+  armedGeneration&&UUID.test(binding.conversation_id||'')&&
+  UUID.test(binding.codex_thread_id||''),'BUILD_BINDING_MISMATCH_NO_RETRY');
+ const claims=claimRows(root,m.task_token),planClaims=claims.filter(x=>x.phase==='PlanReady');
+ assert(planClaims.length===1&&claims.length===1,'BUILD_EVENT_ALREADY_EXISTS_NO_RETRY');
+ const claim=planClaims[0];
+ const manualReceipt=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
+ const autoConfirmed=claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
+  claim.receiver_status==='UIA_WAKE_CONFIRMED';
+ const manualConfirmed=claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5&&
+  manualReceipt?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&manualReceipt.no_retry===true&&
+  manualReceipt.source==='CURRENT_CODEX_USER_MESSAGE'&&manualReceipt.task_id===m.task_id&&
+  manualReceipt.task_token===m.task_token&&manualReceipt.conversation_id===claim.conversation_id&&
+  manualReceipt.generation_id===claim.generation_id&&manualReceipt.workspace===normalizedWorkspace&&
+  manualReceipt.model===planExpectedModel;
+ const recipientReceipt=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,
+  normalizedWorkspace,planExpectedModel);
+ const recipientConfirmed=!!recipientReceipt;
+ assert(claim.no_retry===true&&claim.task_id===m.task_id&&claim.workspace&&
+  path.resolve(claim.workspace).toLowerCase()===normalizedWorkspace.toLowerCase()&&
+  claim.model===planExpectedModel&&claim.conversation_id===binding.conversation_id&&
+  claim.generation_id===armedGeneration&&claim.event?.hook_event_name==='afterAgentResponse'&&
+  claim.event.conversation_id===claim.conversation_id&&claim.event.generation_id===claim.generation_id&&
+  (autoConfirmed||manualConfirmed||recipientConfirmed)&&binding.plan_ready_confirmation===
+   (autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN'),
+  'BUILD_PLAN_READY_EVENT_MISMATCH_NO_RETRY');
+ const planFiles=[];
+ for(const name of fs.readdirSync(binding.plans_directory).filter(x=>x.endsWith('.plan.md'))){
+  const file=path.join(binding.plans_directory,name),st=fs.lstatSync(file);
+  if(!st.isFile()||st.isSymbolicLink()||st.size>200000)continue;
+  const text=fs.readFileSync(file,'utf8');
+  if(text.includes(m.task_id)&&text.includes(m.task_token)&&
+   text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)planFiles.push(file);
+ }
+ assert(planFiles.length===1,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ const planSha256=shaFile(planFiles[0]);
+ assert(binding.build_plan_sha256===planSha256&&path.resolve(binding.build_plan_file||'')===path.resolve(planFiles[0]),
+  'BUILD_PLAN_ARTIFACT_CHANGED_NO_RETRY');
+ if(manualConfirmed)assert(manualReceipt.plan_file===planFiles[0]&&manualReceipt.plan_sha256===planSha256,
+  'BUILD_MANUAL_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
+ if(recipientConfirmed)assert(recipientReceipt.phase==='PlanReady'&&recipientReceipt.plan_token===m.plan_token,
+  'BUILD_RECIPIENT_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
+ const driver=driverFactory({workspace:normalizedWorkspace,root,modelProfile:buildProfile(m)});
+ let targetCheck;
+ try{
+  if(typeof driver.configureModelProfile==='function')await driver.configureModelProfile();
+  else assert(JSON.stringify(buildProfile(m))===JSON.stringify(planProfile(m)),
+   'BUILD_MODEL_SWITCH_UNSUPPORTED');
+  targetCheck=await driver.inspectPlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
+   planSha256,taskId:m.task_id});
+  assert(targetCheck?.ready===true&&targetCheck.clicked===false,'BUILD_TARGET_NOT_READY');
+ }catch(error){try{await driver?.close?.()}catch{};throw error}
+ const intentFile=path.join(root,'state','cursor-build-invocations',m.task_token+'.json');
+ fs.mkdirSync(path.dirname(intentFile),{recursive:true});
+ const intent={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
+  status:'BUILD_CLICK_INTENT_NO_RETRY',no_retry:true,workspace:normalizedWorkspace,
+  conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
+  plan_expected_model:planExpectedModel,expected_model:expectedModel,
+  plan_file:planFiles[0],plan_sha256:planSha256,
+  plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+   'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
+  created_at:now().toISOString()};
+ let fd;
+ try{fd=fs.openSync(intentFile,'wx');fs.writeFileSync(fd,JSON.stringify(intent,null,2)+'\n','utf8');fs.fsyncSync(fd)}
+ catch(error){if(error.code==='EEXIST')throw Error('BUILD_CLICK_ALREADY_CLAIMED_NO_RETRY');throw error}
+ finally{if(fd!==undefined)fs.closeSync(fd)}
+ try{
+  const result=await driver.invokePlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
+   planSha256,taskId:m.task_id});
+  writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_SUBMITTED',submitted_at:now().toISOString(),
+   target_check:targetCheck,click_evidence:result});
+  return {stage:'BUILD_CLICK_SUBMITTED_NO_RETRY',task_token:m.task_token,
+   conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
+   build_event_pending:true,no_retry:true,intent_file:intentFile};
+ }catch(error){
+  writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_UNCERTAIN_NO_RETRY',failed_at:now().toISOString(),
+   error:String(error?.message||error).slice(0,240)});
+  throw Error('BUILD_CLICK_UNCERTAIN_NO_RETRY');
+ }finally{try{await driver?.close?.()}catch{}}
+}
+function safePlanToken(value){return typeof value==='string'&&TOKEN.test(value)}
 function routingAdvice(m,e){
+ const profiles=phaseProfiles(m);
  const cautions=[];
  if(e.mode==='Agent'&&e.mutation==='READ_ONLY')
   cautions.push('READ_ONLY Agent is NOT native Ask. Prefer Ask for evidence-gathering or Plan for architecture; use audited Agent only if formal lifecycle is justified.');
- if(e.mode==='Plan'&&!['Extra High','Max'].includes(m.model_profile.reasoning))
+ if(e.mode==='Plan'&&!['Extra High','Max'].includes(profiles.plan.reasoning))
   cautions.push('For consequential architecture planning, consider Extra High or Max; High remains valid for bounded evidence gathering.');
  if(e.mode!=='Agent')
   cautions.push('Native '+e.mode+' dispatched through run still creates a formal Token/Batch and needs Handoff/Collection/Review. For informal exploration use the verified Cursor native mode without a formal task.');
- return {selected_mode:e.mode,effort:m.model_profile.reasoning,model:m.model_profile.model,
-  context:m.model_profile.context,fast:m.model_profile.fast,why:GUIDE[e.mode],cautions};
+ return {selected_mode:e.mode,model_profile:profiles.plan,plan_model_profile:profiles.plan,
+  build_model_profile:profiles.build,effort:profiles.plan.reasoning,model:profiles.plan.model,
+  context:profiles.plan.context,fast:profiles.plan.fast,why:GUIDE[e.mode],cautions};
 }
-function main(argv){
+async function main(argv){
  const [action,token]=argv;
  if(action==='guide'&&argv.length===1)return {ok:true,stage:'READ_ONLY_MODE_GUIDE',modes:GUIDE,
   effort:'None/Low for small specified edits; Medium for genuine mid-level uncertainty; High for deep bounded research; Extra High/Max for consequential high-uncertainty decisions.',
   dimensions:'Cursor mode, model, reasoning effort, context (e.g. 300K vs 1M), and Fast are independent.',
   dispatch:'Use mode in manifest only for a task needing formal Batch/Token; omit mode for legacy Agent. Do not submit example tokens.'};
- assert(ACTIONS.has(action)&&action!=='guide'&&TOKEN.test(token)&&argv.length===2,
-  'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run TOKEN');
+ if(action==='ack-manual-plan-ready'){
+  assert(TOKEN.test(token||'')&&argv.length===4,'USAGE: ack-manual-plan-ready TOKEN CONVERSATION_UUID GENERATION_UUID');
+  const {m,e}=load(token);
+  return {ok:true,token,...recordManualPlanReadyAck(m,e,{conversationId:argv[2],generationId:argv[3]})};
+ }
+ if(action==='record-recipient-wake'){
+  assert(TOKEN.test(token||'')&&argv.length===10,
+   'USAGE: record-recipient-wake TOKEN PHASE CONVERSATION_UUID GENERATION_UUID CODEX_THREAD_UUID TURN_UUID MESSAGE_UUID TURN_STARTED_UTC PAYLOAD_VARIANT');
+  const {m,e}=load(token);
+  return {ok:true,token,...recordRecipientWakeReceipt(m,e,{phase:argv[2],conversationId:argv[3],
+   generationId:argv[4],codexThreadId:argv[5],turnId:argv[6],userMessageId:argv[7],
+   turnStartedAt:argv[8],payloadVariant:argv[9]})};
+ }
+  assert(ACTIONS.has(action)&&action!=='guide'&&TOKEN.test(token)&&argv.length===2,
+   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build TOKEN');
  const {m,e}=load(token);
  if(action==='plan'){
   const state=checkBatch(m,true);
-  return {ok:true,stage:'PLAN_ONLY_NO_MUTATIONS',token,model_profile:m.model_profile,
+  const profiles=phaseProfiles(m);
+  return {ok:true,stage:'PLAN_ONLY_NO_MUTATIONS',token,model_profile:profiles.plan,
+   plan_model_profile:profiles.plan,build_model_profile:profiles.build,
    routing:routingAdvice(m,e),contract_sha256:sha(JSON.stringify(e,null,2)+'\n'),batch:m.batch_id,
    batch_state:state,write_scope:e.write_scope,deliverables:e.deliverables,
    tool_budget:e.execution_budget,prompt_chars:e.prompt.length};
  }
- const outcome=action==='prepare'?prepare(m,e):
-  action==='preflight'?preflight(m,e):run(m,e);
+  const outcome=action==='prepare'?prepare(m,e):
+   action==='preflight'?preflight(m,e):
+   action==='arm-build'?armBuildWakeBinding(m,e):
+   action==='invoke-build'?await invokeBuildOnce(m,e):run(m,e);
  if(outcome.stage==='SUBMISSION_NOT_STARTED')return {ok:false,token,...outcome};
   return {ok:true,token,...outcome};
 }
 if(require.main===module){
- try{const result=main(process.argv.slice(2));console.log(JSON.stringify(result,null,2));if(result?.ok===false)process.exitCode=1}
- catch(err){console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
-  no_retry:process.argv[2]==='run'}));process.exitCode=1}
+ Promise.resolve().then(()=>main(process.argv.slice(2))).then(result=>{
+  console.log(JSON.stringify(result,null,2));if(result?.ok===false)process.exitCode=1;
+ }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
+  no_retry:['run','invoke-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker};
+module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+ preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,
+ invokeBuildOnce,hookModelId,verifyWakeHook};

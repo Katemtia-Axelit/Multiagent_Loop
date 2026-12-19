@@ -22,6 +22,8 @@ const {
 } = require('../core/batch-token-ownership.js');
 
 const { TERMINAL_STATES, STATE_EDGES } = require('../core/task-state-machine.js');
+const { createDispatchReceiptEvidence, verifyStoredDispatchReceiptEvidence } =
+  require('../transport/dispatch-receipt-evidence.js');
 
 for (const p of [ROOT, TASKS_DIR, COLLECTIONS_DIR, STATE_DIR, DISPATCHES_DIR, REVIEWS_DIR, EVENTS_DIR]) {
   fs.mkdirSync(p, { recursive: true });
@@ -209,7 +211,8 @@ function atomicWriteJsonStrict(target, obj) {
 function transitionAllowed(from, to, context = {}) {
   if (!from) return to === 'READY';
   if (from === to) return ['READY', 'DISPATCHED', 'RUNNING',
-    'NEEDS_CONTROLLER_DECISION', 'HANDOFF_FOUND', 'CONTROLLER_READY'].includes(to);
+    'NEEDS_CONTROLLER_DECISION', 'HANDOFF_FOUND', 'CONTROLLER_READY',
+    'DISPATCH_RECEIPT_CONFIRMED', 'RECIPIENT_RECEIPT_CONFIRMED'].includes(to);
   if (to === 'RUNNING' && ['TIMEOUT', 'NO_HANDOFF'].includes(from))
     return context.kind === 'LATE_HANDOFF_RECOVERY' && context.evidence_verified === true;
   if (from === 'DISPATCH_FAILED' && to === 'RUNNING')
@@ -228,6 +231,11 @@ function writeStateUnlocked(token, state, detail, context = {}) {
   const prior = readStateIfExists(token);
   const from = prior?.state || null;
   if (prior && prior.task_token !== token) throw new Error('TASK_STATE_TOKEN_MISMATCH');
+  if (state === 'DISPATCH_RECEIPT_CONFIRMED' || state === 'RECIPIENT_RECEIPT_CONFIRMED') {
+    const resolution = state === 'DISPATCH_RECEIPT_CONFIRMED'
+      ? 'DISPATCH_RECEIPT_CONFIRMED' : 'RECIPIENT_CONFIRMED_SENDER_UNCERTAIN';
+    verifyStoredDispatchReceiptEvidence(ROOT, token, { state, detail }, resolution);
+  }
   if (state === 'DISPATCH_FAILED') {
     const failure = detail && typeof detail === 'object' ? detail : {};
     if (!(failure.reason || failure.code || failure.failure_code)) {
@@ -1807,14 +1815,30 @@ function markState(token, state, detailText) {
     'DISPATCH_FAILED',
     'RUNNING',
     'NEEDS_CONTROLLER_DECISION',
-    'TIMEOUT'
+    'TIMEOUT',
+    'DISPATCH_RECEIPT_CONFIRMED',
+    'RECIPIENT_RECEIPT_CONFIRMED'
   ]);
   if (!allowed.has(state)) return fail('INVALID_STATE', 'mark only accepts dispatcher/runtime states', { state });
   let detail = null;
   if (detailText) {
     try { detail = JSON.parse(detailText); } catch (_) { detail = { note: detailText }; }
   }
+  if (state === 'DISPATCH_RECEIPT_CONFIRMED' || state === 'RECIPIENT_RECEIPT_CONFIRMED') {
+    const resolution = state === 'DISPATCH_RECEIPT_CONFIRMED'
+      ? 'DISPATCH_RECEIPT_CONFIRMED' : 'RECIPIENT_CONFIRMED_SENDER_UNCERTAIN';
+    const phase = detail?.phase;
+    if (typeof phase !== 'string') return fail('RECEIPT_PHASE_REQUIRED', 'receipt settlement needs phase=PlanReady or BuildComplete');
+    let receiptEvidence;
+    try { receiptEvidence = createDispatchReceiptEvidence(ROOT, token, resolution, phase); }
+    catch (error) { return fail('RECEIPT_EVIDENCE_REJECTED', String(error.message || error)); }
+    if (detail?.receipt_evidence && JSON.stringify(detail.receipt_evidence) !== JSON.stringify(receiptEvidence)) {
+      return fail('RECEIPT_EVIDENCE_INPUT_MISMATCH', 'supplied receipt proof differs from the canonical evidence');
+    }
+    detail = Object.assign({}, detail || {}, { receipt_evidence: receiptEvidence });
+  }
   let dispatchEvent=null;
+  let receiptEvent=null;
   if(state==='DISPATCHED'){
     try{dispatchEvent=ensureDispatchEvent(token)}
     catch(e){return fail('DISPATCH_EVENT_ENSURE_FAILED','valid receipt is required before DISPATCHED',{reason:String(e.message||e)})}
@@ -1830,7 +1854,15 @@ function markState(token, state, detailText) {
   }
   if(state==='DISPATCH_FAILED')updateDispatchRuntime(token,{status:'DISPATCH_FAILED',failure_detail:detail||null});
   if(state==='TIMEOUT')updateDispatchRuntime(token,{status:'TIMEOUT',timeout_detail:detail||null});
-  ok({ code: 'STATE_UPDATED', state: written, event:dispatchEvent?.path||null });
+  if(state==='DISPATCH_RECEIPT_CONFIRMED'||state==='RECIPIENT_RECEIPT_CONFIRMED'){
+    const eventType=state==='DISPATCH_RECEIPT_CONFIRMED'
+      ?'TASK_DISPATCH_RECEIPT_CONFIRMED':'TASK_RECIPIENT_RECEIPT_CONFIRMED';
+    const membership=canonicalBatchMembership(token);
+    const evidence=detail.receipt_evidence;
+    receiptEvent=emitEventOnce(eventType,token,membership?.batch_id||null,{receipt_evidence:evidence},evidence.claim_sha256);
+    updateDispatchRuntime(token,{status:state,receipt_evidence:evidence,receipt_event:receiptEvent});
+  }
+  ok({ code: 'STATE_UPDATED', state: written, event:dispatchEvent?.path||receiptEvent||null });
 }
 
 function sleepMs(ms) {

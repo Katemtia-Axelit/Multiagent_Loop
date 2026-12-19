@@ -7,10 +7,13 @@ const { DATA_ROOT: ROOT } = require('../core/paths.js');
 const TOKEN=/^[A-Za-z0-9_.:-]{8,110}$/;
 const BATCH=/^[A-Za-z0-9_.-]{8,120}$/;
 const terminal=new Set(['CONTROLLER_READY','DISPATCH_FAILED','NO_HANDOFF','DUPLICATE_HANDOFF',
-  'TOKEN_MISMATCH','POLICY_VIOLATION_INTERNAL_SUBAGENT','TIMEOUT','DISPATCH_EVIDENCE_MISMATCH']);
+  'TOKEN_MISMATCH','POLICY_VIOLATION_INTERNAL_SUBAGENT','TIMEOUT','DISPATCH_EVIDENCE_MISMATCH',
+  'DISPATCH_RECEIPT_CONFIRMED','RECIPIENT_RECEIPT_CONFIRMED']);
 const resolutions=new Set(['ACCEPTED','ACCEPTED_FINAL','COMPLETED_WITH_FOLLOWUP','NEEDS_FOLLOWUP',
   'REJECTED','REJECTED_FINAL','SUPERSEDED','SUPERSEDED_INVALID_SCOPE','DISPATCH_FAILED',
-  'DISPATCH_BLOCKED_INFRASTRUCTURE','CONTROLLER_ABORTED','INVALID_TRANSPORT','INTERRUPTED_UNVERIFIED']);
+  'DISPATCH_BLOCKED_INFRASTRUCTURE','CONTROLLER_ABORTED','INVALID_TRANSPORT','INTERRUPTED_UNVERIFIED',
+  'DISPATCH_RECEIPT_CONFIRMED','RECIPIENT_CONFIRMED_SENDER_UNCERTAIN']);
+const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
 const {rowToken,findCanonicalMembership,canonicalBatchFiles}=require('../core/batch-token-ownership.js');
 const read=p=>{try{return JSON.parse(fs.readFileSync(p,'utf8'))}catch{return null}};
 const file=(root,dir,key)=>path.join(root,dir,key.replace(/:/g,'_')+'.json');
@@ -65,6 +68,16 @@ function evaluate({root=null,row=null,envelope=null,task=null,state=null,journal
   if(!review.collection_sha256||review.collection_sha256!==collectionSha)add('REVIEW_COLLECTION_SHA_MISMATCH');
   if(!['ACCEPTED','REJECTED','NEEDS_FOLLOWUP'].includes(review.decision))add('REVIEW_DECISION_INVALID');
  }
+ if(state?.state==='DISPATCH_RECEIPT_CONFIRMED'||state?.state==='RECIPIENT_RECEIPT_CONFIRMED'){
+  const expectedResolution=state.state==='DISPATCH_RECEIPT_CONFIRMED'
+   ?'DISPATCH_RECEIPT_CONFIRMED':'RECIPIENT_CONFIRMED_SENDER_UNCERTAIN';
+  try{verifyStoredDispatchReceiptEvidence(root,token,state,expectedResolution)}
+  catch{add('DISPATCH_RECEIPT_EVIDENCE_INVALID')}
+  if(row?.resolution&&row.resolution!==expectedResolution)add('DISPATCH_RECEIPT_RESOLUTION_MISMATCH');
+ }
+ if(['DISPATCH_RECEIPT_CONFIRMED','RECIPIENT_CONFIRMED_SENDER_UNCERTAIN'].includes(row?.resolution)&&
+  !['DISPATCH_RECEIPT_CONFIRMED','RECIPIENT_RECEIPT_CONFIRMED'].includes(state?.state))
+  add('DISPATCH_RECEIPT_RESOLUTION_WITHOUT_TERMINAL_STATE');
  // INTERRUPTED_UNVERIFIED remains a Controller-only disposition; legacy result
  // values are reported separately and are never promoted to current resolution.
  if(receipt?.status==='SUBMITTED'&&journal&&journal.state!=='CONFIRMED')add('SUBMITTED_RECEIPT_WITHOUT_CONFIRMED_JOURNAL');
@@ -80,6 +93,8 @@ function evaluate({root=null,row=null,envelope=null,task=null,state=null,journal
  }else if(state?.state==='CONTROLLER_READY'){
   stage=review?'REVIEWED_AWAITING_BATCH_RESOLUTION':'CONTROLLER_REVIEW_REQUIRED';
   action=review?'VERIFY_REVIEW_BEFORE_RESOLUTION':'INDEPENDENT_COLLECTION_REVIEW';
+ }else if(state?.state==='DISPATCH_RECEIPT_CONFIRMED'||state?.state==='RECIPIENT_RECEIPT_CONFIRMED'){
+  stage='DISPATCH_RECEIPT_REQUIRES_BATCH_SETTLEMENT';action='VERIFY_RECEIPT_THEN_RESOLVE_BATCH';
  }else if(state&&terminal.has(state.state)){stage='TERMINAL_REQUIRES_CONTROLLER_TRIAGE';action='INSPECT_TERMINAL_EVIDENCE'}
  else if(state?.state==='DISPATCHED'||receipt||journal?.state==='CONFIRMED'){
   stage=receipt&&journal?.state==='CONFIRMED'?'DISPATCHED_AWAITING_HANDOFF':'DISPATCH_EVIDENCE_INCOMPLETE';

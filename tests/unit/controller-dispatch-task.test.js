@@ -1,7 +1,8 @@
 'use strict';
 const assert=require('assert'),fs=require('fs'),path=require('path'),os=require('os');
 const EventEmitter=require('events');
-const {startSendWorker}=require('../../src/dispatch/controller-dispatch-task.js');
+const {CODE_ROOT}=require('../../src/core/paths.js');
+const {startSendWorker,siblingScript}=require('../../src/dispatch/controller-dispatch-task.js');
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 (async()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-worker-async-'));
@@ -24,9 +25,16 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   assert.strictEqual(captured.options.detached,true);
   assert.strictEqual(captured.options.windowsHide,true);
   assert.strictEqual(captured.options.stdio,'ignore');
+  assert.strictEqual(captured.args[0],path.join(CODE_ROOT,'src','dispatch','controller-dispatch-worker.js'));
+  assert.strictEqual(captured.options.cwd,CODE_ROOT);
+  assert.strictEqual(captured.options.env.CONTROLLER_LOOP_ROOT,root);
   assert.strictEqual(child.unrefed,true);
   assert.strictEqual(fs.existsSync(started.log_file),true);
   assert.strictEqual(runtime.supervisor_pid,null);
+  assert.strictEqual(siblingScript('cursor-primary-task-runner.js'),
+   path.join(CODE_ROOT,'src','driver','cursor-primary-task-runner.js'));
+  assert.strictEqual(siblingScript('batch-supervisor.js',root),
+   path.join(root,'batch-supervisor.js'));
 
   const failedChild=new EventEmitter();
   const failed=startSendWorker(make('TEST_DISPATCH_ASYNC_ERROR'),ready,{

@@ -1,0 +1,168 @@
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const os=require('node:os');
+const cp=require('node:child_process');
+const {execPath}=require('node:process');
+const {bindingPath,consume,runClaim,summarizeReceiverStages,traceRootForWorkspace}=require('../../src/watchers/cursor-hook-wake-consumer.js');
+const consumerPath=require.resolve('../../src/watchers/cursor-hook-wake-consumer.js');
+
+const uuidA='e9f00000-0000-4000-8000-000000000004';
+const uuidB='e9f00000-0000-4000-8000-000000000005';
+const uuidC='e9f00000-0000-4000-8000-000000000006';
+const root=fs.mkdtempSync(path.join(os.tmpdir(),'cursor-hook-wake-consumer-'));
+const waker=path.join(root,'waker.ps1');
+fs.writeFileSync(waker,'# fixture\n');
+const baseBinding={schema_version:1,state:'ARMED',no_retry:true,
+  task_id:'DOT-INFRA-HOOK-TEST-20261218',task_token:'DOT_INFRA_HOOK_TEST_20261218',
+  plan_token:'PLAN_INFRA_HOOK_TEST_20261218',phase:'BuildComplete',
+  expected_workspace:'D:\\Axelit\\.工作\\Multiagent_Loop',expected_model:'claude-opus-5-5-xhigh-fast',
+  codex_thread_id:'e9f00000-0000-4000-8000-000000000001',
+  codex_thread_title:'Multiagent Loop｜基础设施专用 Codex',
+  plans_directory:path.join(root,'plans'),conversation_id:uuidA,
+  task_started_utc:'2026-12-18T00:00:00.000Z'};
+const event={hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+  model:'claude-opus-5-5-xhigh-fast',workspace_roots:['/d:/Axelit/.工作/Multiagent_Loop'],
+  text:'private response content must not be included in the claim'};
+function setup(binding=baseBinding){
+  const dataRoot=path.join(root,Math.random().toString(16).slice(2));
+  fs.mkdirSync(path.dirname(bindingPath(dataRoot)),{recursive:true});
+  if(binding)fs.writeFileSync(bindingPath(dataRoot),JSON.stringify(binding));
+  return dataRoot;
+}
+function fakeReceiver(result={status:0,stdout:'{"code":"VALIDATED_NO_SEND","ok":true}\n',stderr:'UIA_WAKE_STAGE:target_thread_and_composer_verified\nUIA_WAKE_STAGE:enter_sent\nUIA_WAKE_STAGE:message_marker_readback_verified\n'}){
+  const calls=[];
+  const spawnSyncFn=(exe,args,options)=>{calls.push({exe,args,options});return result};
+  return {calls,spawnSyncFn};
+}
+function countClaims(dataRoot){
+  const directory=path.join(dataRoot,'state','cursor-wake-event-claims');
+  return fs.existsSync(directory)?fs.readdirSync(directory).filter(x=>x.endsWith('.json')).length:0;
+}
+function run(){
+  let passed=0;
+  function check(name,fn){fn();passed++;console.log('PASS '+name)}
+  check('missing binding is a no-op',()=>{
+    const dataRoot=setup(null),fake=fakeReceiver();
+    assert.equal(consume(event,{dataRoot,wakerPath:waker,runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}}).status,'NO_ACTIVE_WAKE_BINDING');
+    assert.equal(fake.calls.length,0);
+  });
+  for(const [name,change,expected] of [
+    ['wrong project',e=>({...e,workspace_roots:['D:\\Other\\Repo']}),'EVENT_WORKSPACE_MISMATCH'],
+    ['wrong model',e=>({...e,model:'gemini-4-neon-high'}),'EVENT_MODEL_MISMATCH'],
+    ['wrong conversation',e=>({...e,conversation_id:uuidB}),'EVENT_CONVERSATION_MISMATCH'],
+    ['wrong hook event',e=>({...e,hook_event_name:'beforeSubmitPrompt'}),'IGNORED_EVENT']
+  ])check(name+' fails closed',()=>{
+    const dataRoot=setup(),fake=fakeReceiver();
+    assert.equal(consume(change(event),{dataRoot,wakerPath:waker,runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}}).status,expected);
+    assert.equal(fake.calls.length,0);assert.equal(countClaims(dataRoot),0);
+  });
+  check('matching generation runs the existing receiver synchronously with exact binding',()=>{
+    const dataRoot=setup(),fake=fakeReceiver();
+    const result=consume(event,{dataRoot,wakerPath:waker,runClaimOptions:{spawnSyncFn:fake.spawnSyncFn},
+      now:()=>new Date('2026-12-18T12:00:00.000Z')});
+    assert.equal(result.status,'VALIDATED_NO_SEND');assert.equal(fake.calls.length,1);
+    const call=fake.calls[0];assert.equal(call.exe,'powershell.exe');
+    assert.ok(call.args.includes('-ExpectedGenerationId'));assert.ok(call.args.includes(uuidC));
+    assert.ok(call.args.includes('-DiagnosticLog'));
+    assert.equal(call.args[call.args.indexOf('-TraceDirectory')+1],
+      traceRootForWorkspace(baseBinding.expected_workspace));
+    assert.equal(call.args[call.args.indexOf('-IdleWaitSeconds')+1],'600');
+    const claim=JSON.parse(fs.readFileSync(result.claim_file,'utf8'));
+    assert.equal(claim.status,'VALIDATED_NO_SEND');assert.equal(claim.no_retry,true);
+    assert.deepEqual(claim.receiver_stages,['target_thread_and_composer_verified','enter_sent','message_marker_readback_verified']);
+    assert.equal(Object.hasOwn(claim,'text'),false);
+    assert.equal(Object.hasOwn(claim.event,'text'),false);
+    assert.equal(claim.event.generation_id,uuidC);
+    assert.equal(call.options.windowsHide,true);
+    assert.equal(call.options.timeout,720000);
+  });
+  check('receipt-only binding passes an explicit no-action mode to the receiver',()=>{
+    const dataRoot=setup({...baseBinding,codex_wake_receipt_only:true}),fake=fakeReceiver();
+    const result=consume(event,{dataRoot,wakerPath:waker,runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}});
+    assert.equal(result.status,'VALIDATED_NO_SEND');
+    assert.ok(fake.calls[0].args.includes('-ReceiptOnly'));
+  });
+  check('duplicate generation is never launched twice',()=>{
+    const dataRoot=setup(),fake=fakeReceiver();
+    assert.equal(consume(event,{dataRoot,wakerPath:waker,runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}}).status,'VALIDATED_NO_SEND');
+    assert.equal(consume(event,{dataRoot,wakerPath:waker,runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}}).status,'DUPLICATE_EVENT_NO_RETRY');
+    assert.equal(fake.calls.length,1);assert.equal(countClaims(dataRoot),1);
+  });
+  check('workspace-scoped trace root follows the recorder project directory',()=>{
+    assert.equal(traceRootForWorkspace('D:\\Axelit\\.工作\\Multiagent_Loop',path.join(root,'traces')),
+      path.join(root,'traces','Multiagent_Loop'));
+  });
+  check('missing receiver records a permanent no-retry failure',()=>{
+    const dataRoot=setup(),fake=fakeReceiver();
+    const result=consume(event,{dataRoot,wakerPath:path.join(root,'absent.ps1'),runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}});
+    assert.equal(result.status,'RECEIVER_LAUNCH_FAILED_NO_RETRY');assert.equal(fake.calls.length,0);
+    const claim=JSON.parse(fs.readFileSync(result.claim_file,'utf8'));
+    assert.equal(claim.status,'RECEIVER_LAUNCH_FAILED_NO_RETRY');assert.equal(claim.no_retry,true);
+  });
+  check('receiver supervisor records confirmed terminal result without raw output',()=>{
+    const claimFile=path.join(root,'claim-run.json');
+    const claim={schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',no_retry:true,
+      task_token:baseBinding.task_token,phase:'PlanReady',binding:baseBinding,
+      event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}};
+    fs.writeFileSync(claimFile,JSON.stringify(claim));
+    const completed=runClaim(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:0,stdout:'{"code":"UIA_WAKE_CONFIRMED","ok":true,"send_method":"UIA_INVOKE_NO_FOCUS","focus_was_changed":false}\nprivate output',stderr:'UIA_WAKE_STAGE:uia_send_button_invoke_start\nUIA_WAKE_STAGE:uia_send_button_invoke_returned\nUIA_WAKE_STAGE:message_marker_readback_verified\n'})});
+    assert.equal(completed.status,'WAKE_CONFIRMED');
+    assert.equal(completed.receiver_status,'UIA_WAKE_CONFIRMED');
+    assert.equal(completed.receiver_send_method,'UIA_INVOKE_NO_FOCUS');
+    assert.equal(completed.receiver_focus_was_changed,false);
+    assert.deepEqual(completed.receiver_stages,['uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified']);
+    assert.equal(fs.existsSync(claimFile.replace(/\.json$/i,'.log')),false);
+  });
+  check('receiver diagnostic summary preserves the send result after a long busy wait',()=>{
+    const claimFile=path.join(root,'claim-long-busy.json');
+    fs.writeFileSync(claimFile,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',
+      no_retry:true,task_token:baseBinding.task_token,phase:'BuildComplete',binding:baseBinding,
+      event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
+    const stderr=Array.from({length:100},()=> 'UIA_WAKE_STAGE:target_thread_busy_waiting').concat([
+      'UIA_WAKE_STAGE:uia_send_button_invoke_start','UIA_WAKE_STAGE:uia_send_button_invoke_returned'
+    ]).join('\n');
+    const completed=runClaim(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:5,
+      stdout:'{"code":"SEND_UNCERTAIN_NO_RETRY","ok":false,"send_method":"UIA_INVOKE_NO_FOCUS","focus_was_changed":false,"composer_empty_after_send":true}\n',stderr})});
+    assert.equal(completed.status,'SEND_UNCERTAIN_NO_RETRY');
+    assert.equal(completed.receiver_composer_empty_after_send,true);
+    assert.equal(completed.receiver_stage_counts.target_thread_busy_waiting,100);
+    assert.deepEqual(completed.receiver_stages,[
+      'target_thread_busy_waiting','uia_send_button_invoke_start','uia_send_button_invoke_returned'
+    ]);
+    assert.equal(completed.receiver_stages.at(-1),'uia_send_button_invoke_returned');
+    assert.equal(JSON.parse(fs.readFileSync(claimFile,'utf8')).receiver_composer_empty_after_send,true);
+  });
+  check('nonzero receiver exit cannot be marked confirmed',()=>{
+    const claimFile=path.join(root,'claim-nonzero.json');
+    fs.writeFileSync(claimFile,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',
+      no_retry:true,task_token:baseBinding.task_token,phase:'PlanReady',binding:baseBinding,
+      event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
+    const completed=runClaim(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:5,stdout:'{"code":"UIA_WAKE_CONFIRMED","ok":true}',stderr:''})});
+    assert.notEqual(completed.status,'WAKE_CONFIRMED');
+  });
+  check('production CLI validates a matching hook event without launching UIA',()=>{
+    const dataRoot=setup();
+    const result=cp.spawnSync(execPath,[consumerPath,'--validate-only'],{
+      input:JSON.stringify(event),encoding:'utf8',windowsHide:true,timeout:5000,
+      env:{...process.env,CONTROLLER_LOOP_ROOT:dataRoot}
+    });
+    assert.equal(result.status,0);assert.equal(JSON.parse(result.stdout).status,'VALIDATED_NO_SEND');
+    assert.equal(countClaims(dataRoot),0);
+  });
+  check('production CLI rejects the wrong session without launching UIA',()=>{
+    const dataRoot=setup(),wrong={...event,conversation_id:uuidB};
+    const result=cp.spawnSync(execPath,[consumerPath,'--validate-only'],{
+      input:JSON.stringify(wrong),encoding:'utf8',windowsHide:true,timeout:5000,
+      env:{...process.env,CONTROLLER_LOOP_ROOT:dataRoot}
+    });
+    assert.equal(result.status,0);assert.equal(JSON.parse(result.stdout).status,'EVENT_CONVERSATION_MISMATCH');
+    assert.equal(countClaims(dataRoot),0);
+  });
+  console.log('RESULT: '+passed+' passed, 0 failed');
+}
+try{run()}finally{fs.rmSync(root,{recursive:true,force:true})}

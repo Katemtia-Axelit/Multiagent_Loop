@@ -11,6 +11,21 @@ const matchesDiagnosticReply=(txt,token)=>{
    lines.filter(x=>x===tokenLine).length>=1&&
    lines.every(x=>x===resultLine||x===tokenLine);
 };
+async function selectTargetPage(pages,workspace){
+ const candidates=[];
+ const basename=path.basename(workspace).toLowerCase();
+ for(const page of pages){
+  if(!page.url().startsWith('vscode-file://'))continue;
+  if(!(await page.title()).toLowerCase().includes(basename))continue;
+  const shape=await page.evaluate(()=>({
+   composer_count:document.querySelectorAll('.aislash-editor-input').length,
+   mode_control_count:document.querySelectorAll('.composer-unified-dropdown[data-mode]').length
+  }));
+  if(shape.composer_count===1&&shape.mode_control_count===1)candidates.push(page);
+ }
+ if(candidates.length!==1)throw Error('CURSOR_TARGET_NOT_UNIQUE_'+candidates.length);
+ return candidates[0];
+}
 class CursorIsolatedCDPDriver{
  constructor({workspace,root,port=41381,profilePath}){
   this.workspace=path.resolve(workspace);this.root=root;this.port=port;
@@ -36,9 +51,7 @@ class CursorIsolatedCDPDriver{
   if(!this.browser)this.browser=await findPuppeteer().connect({browserURL:'http://127.0.0.1:'+this.port});
   if(!this.page){
    const pages=await this.browser.pages();
-   if(pages.length!==1||!pages[0].url().startsWith('vscode-file://'))throw Error('CURSOR_TARGET_NOT_UNIQUE');
-   if(!(await pages[0].title()).includes(path.basename(this.workspace)))throw Error('WRONG_WORKSPACE_TITLE');
-   this.page=pages[0];
+   this.page=await selectTargetPage(pages,this.workspace);
   }
   return this.page;
  }
@@ -179,4 +192,4 @@ class CursorIsolatedCDPDriver{
  }
  async close(){if(this.browser){this.browser.disconnect();this.browser=null;this.page=null}}
 }
-module.exports={CursorIsolatedCDPDriver,matchesDiagnosticReply};
+module.exports={CursorIsolatedCDPDriver,matchesDiagnosticReply,selectTargetPage};

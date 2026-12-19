@@ -24,6 +24,7 @@
 | 结果收集 | `late-handoff-reconciler.js` + `controller-loop.js collect` | 唯一绑定 Conversation/Generation、历史 Handoff 和回复 | `collections/<TOKEN>.json` / CONTROLLER_READY 事件 | 尾行 Token 缺失只发人工决策通知，不自动接受 |
 | 独立 Review | `controller-loop.js review` | Collection、写入范围和测试证据实审 | `reviews/<TOKEN>.json` | 接受/追踪/拒绝按证据决定 |
 | Batch 结算 | `batch-supervisor.js resolve` | terminal 状态、Resolution 与 Review 一致 | ledger resolution 与时间戳 | 不把 INTERRUPTED_UNVERIFIED 当 ACCEPTED |
+| 无代码回执结算 | `controller-loop.js mark <TOKEN> DISPATCH_RECEIPT_CONFIRMED|RECIPIENT_RECEIPT_CONFIRMED` + `batch-supervisor.js resolve` | 唯一匹配的任务/工作区/Cursor 会话/generation；发送已确认，或收件读回且发送归因明确为 UNKNOWN | State 中固定化相对证据路径、SHA256、阶段及两端标识；closure snapshot 复核同一哈希 | 只证明消息/唤醒回执，不代表 Worker 产物通过；歧义必须保持未核实、不重发 |
 | 唤醒 | `visible-tab-relay.js` + Edge 扩展 | 页面空闲、会话心跳、新事件 | 事件被送达 / 去重 | relay 不推断任务成功，不制造 Review |
 
 特别注意：`batch-supervisor.js` 的 `add` 是写操作；固定 Runner `send` 无权绕过 Batch 门控。`task-envelope.schema.json` 是历史旧版，仅靠它无法提供完整 v3 检查；`cursor-cdp-formal-dispatch.js` 是历史只读测试入口，不能直接解除它的 ALLOW 限制。

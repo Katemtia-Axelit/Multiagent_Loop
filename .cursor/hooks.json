@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "hooks": {
+    "afterAgentResponse": [
+      {
+        "command": "node src/watchers/cursor-hook-wake-consumer.js",
+        "timeout": 900
+      }
+    ]
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "multiagent-loop-cursor-command-probe",
+  "displayName": "Multiagent Loop Cursor Command Probe",
+  "description": "Read-only inventory of Cursor/VS Code extension commands.",
+  "version": "0.1.0",
+  "publisher": "multiagent-loop-local",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:multiagentLoopCursorProbe.enumerateCommands"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "multiagentLoopCursorProbe.enumerateCommands",
+        "title": "Multiagent Loop: Enumerate Cursor Commands (Read Only)"
+      }
+    ]
+  }
+}

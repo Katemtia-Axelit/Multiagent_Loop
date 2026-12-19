@@ -83,6 +83,31 @@ ok(batchRejected,'unregistered token refused by Batch gate');
 let priorRejected=false;
 try{R.noReuse(historicalToken)}catch{priorRejected=true}
 ok(priorRejected,'historical M token cannot replay');
+const intentToken='LT_MATCHING_DISPATCH_INTENT_20261217_A';
+const intentTaskId='LT-MATCHING-DISPATCH-INTENT';
+const intentSha='A'.repeat(64);
+const intentEnvelope={...sample,task_token:intentToken,task_id:intentTaskId};
+const intentDir=path.join(fixtureRoot,'state','dispatch-auto');
+const runtimeDir=path.join(fixtureRoot,'state','dispatch-auto-runtime');
+fs.mkdirSync(intentDir,{recursive:true});fs.mkdirSync(runtimeDir,{recursive:true});
+fs.writeFileSync(path.join(intentDir,intentToken+'.json'),JSON.stringify({
+ task_token:intentToken,task_id:intentTaskId,envelope_sha256:intentSha,requested_mode:intentEnvelope.mode,
+ requested_model_profile:null,status:'SEND_INTENT_NO_AUTO_RETRY'
+}));
+const matchingRuntime={task_token:intentToken,task_id:intentTaskId,envelope_sha256:intentSha,
+ requested_mode:intentEnvelope.mode,status:'RUNNER_RUNNING',runner_pid:process.pid,no_retry:true};
+fs.writeFileSync(path.join(runtimeDir,intentToken+'.json'),JSON.stringify(matchingRuntime));
+R.noReuse(intentToken,intentEnvelope,{allowMatchingDispatchIntent:true,envelopeSha256:intentSha});
+checks++;
+fs.writeFileSync(path.join(runtimeDir,intentToken+'.json'),JSON.stringify({...matchingRuntime,runner_pid:process.pid+1}));
+let unownedWorkerRejected=false;
+try{R.noReuse(intentToken,intentEnvelope,{allowMatchingDispatchIntent:true,envelopeSha256:intentSha})}
+catch(e){unownedWorkerRejected=e.message==='DISPATCH_WORKER_IDENTITY_NOT_OWNED'}
+ok(unownedWorkerRejected,'matching intent is accepted only by its recorded active worker PID');
+let mismatchedIntentRejected=false;
+try{R.noReuse(intentToken,intentEnvelope,{allowMatchingDispatchIntent:true,envelopeSha256:'B'.repeat(64)})}
+catch(e){mismatchedIntentRejected=e.message==='DISPATCH_INTENT_CONTRACT_MISMATCH'}
+ok(mismatchedIntentRejected,'intent envelope mismatch remains fail closed');
 ok(R.userQueryMatches(sample.prompt,sample.prompt),'raw exact prompt');
 const flattened=sample.prompt.replace(/\s+/g,'');
 ok(R.userQueryMatches('<timestamp>TEST</timestamp>\n<user_query>\n'+flattened+'\n</user_query>',sample.prompt),'Cursor flattened multiline prompt');

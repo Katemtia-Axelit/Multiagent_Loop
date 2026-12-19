@@ -274,6 +274,12 @@ CI 配置见 `.github/workflows/ci.yml`；PR 规范见 `CONTRIBUTING.md` 与 `.g
 
 ## 7. Agent 工作纪律
 
+### 正式派发必须先走固定文件 Runner
+
+需要正式派发 Cursor Worker 时，默认入口是本仓 `src/dispatch/controller-dispatch-task.js`，由标准任务清单和 Prompt 文件承载每次派发参数；不要先手动枚举、切换或点击 Cursor 窗口。先用项目 MCP 工具 `controller_dispatch_plan` / `controller_dispatch_preflight` 检查任务，再按返回状态调用 `controller_dispatch_run`；Plan 审查通过后，Build 阶段使用 `controller_dispatch_arm_build` 和 `controller_dispatch_invoke_build`。如果当前 Codex 会话未加载本仓项目 MCP，使用同一 Runner 的 Node 入口，不调用 Cursor CLI：`node src/dispatch/controller-dispatch-task.js <action> <TOKEN>`。任务文件位于运行时 `DATA_ROOT/dispatch-plans/<TOKEN>.json` 与 `DATA_ROOT/dispatch-prompts/<TOKEN>.md`，路径及字段以 Runner 的 `guide` 和现行任务样例为准。
+
+Runner 的 `preflight` 负责验证目标 Cursor/工作区和发送前条件；只有 Runner 明确返回不匹配或无法验证时，才按故障诊断文档检查窗口/控件，并先修复 Runner 适配。不得把人工窗口发现当成派发前的常规步骤，也不得绕过 Runner 直接提交同一任务。发送结果不确定时遵循持久认领与 no-retry 规则，先对账，不重发。
+
 1. **先读后写**：改动前先读目标文件与它的依赖。
 2. **一次改动一件事**：不夹带无关重构、格式化、依赖升级。
 3. **不扩大授权范围**：只改被明确授权的文件。发现需要改别的文件时，先说明并请求授权。

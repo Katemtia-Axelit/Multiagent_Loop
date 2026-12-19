@@ -447,7 +447,7 @@ rt:v2 meeting:<meeting_id> seat:<seat_id> round:<n>
 
 - **谁定义**：`core/task-state-machine.js` 是**唯一真源**，导出 `STATE_EDGES`（从 `controller-loop.js:29` 提取）、`TERMINAL_STATES`、`RESOLUTIONS`（从 `batch-supervisor.js:14` 提取）、`REVIEW_DECISIONS`。
 - **谁强制**：`collect/controller-loop.js` 的 `transitionAllowed()` 与 `batch/batch-supervisor.js` 的 `resolve()` 均改为从 `core/task-state-machine.js` 读取；`core` 不反向依赖任何层（满足 §2.2 规则 1）。
-- **Resolution 枚举有界**：14 值保持不变（`ACCEPTED / ACCEPTED_FINAL / COMPLETED_WITH_FOLLOWUP / NEEDS_FOLLOWUP / REJECTED / REJECTED_FINAL / SUPERSEDED / SUPERSEDED_INVALID_SCOPE / DISPATCH_FAILED / DISPATCH_BLOCKED_INFRASTRUCTURE / CONTROLLER_ABORTED / INVALID_TRANSPORT / INTERRUPTED_UNVERIFIED`）——**已存在，不需新设计**；提取只是消除「定义散落」。
+- **Resolution 枚举有界（2026-12-19 增补）**：原 13 个结果保留；新增 `DISPATCH_RECEIPT_CONFIRMED`（发送端凭唯一 task/session/generation 的持久 Hook/UIA claim 确认收到回执）和 `RECIPIENT_CONFIRMED_SENDER_UNCERTAIN`（收件端原生读回确认，但发送归因未知）。这两类是无代码 Collection 的传输结算，不代表 Worker 产物已接受；分别需要 claim 或 claim+收件回执哈希，仍受 no-retry 约束。已有 `DISPATCH_FAILED`、`DISPATCH_BLOCKED_INFRASTRUCTURE`、`INTERRUPTED_UNVERIFIED` 继续表达失败、基础设施阻塞和未核实终态；未知/矛盾证据不得结算成成功.
 - **Review 强绑定 Collection SHA-256**：**已实现**（`batch-supervisor.js` `collectionEvidence()`）。S1 的动作是**加一条测试锁住它**，不是重写。
 - **遗留修复**：`watchers/long-running-watch.js` 改读 canonical `batch-ledgers/*.json` 的 `tasks` 结构（当前读 `batches/` 的 `workers` → 恒为 pending=0）。
 

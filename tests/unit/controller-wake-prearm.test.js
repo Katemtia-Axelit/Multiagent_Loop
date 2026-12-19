@@ -1,0 +1,541 @@
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const os=require('node:os');
+const crypto=require('node:crypto');
+const {spawnSync}=require('node:child_process');
+const {CODE_ROOT}=require('../../src/core/paths.js');
+const {WORKSPACE}=require('../../src/driver/cursor-primary-task-runner.js');
+const batchSupervisor=require('../../src/batch/batch-supervisor.js');
+const {createDispatchReceiptEvidence}=require('../../src/transport/dispatch-receipt-evidence.js');
+const {preparePlanWakeBinding,armBuildWakeBinding,recordRecipientWakeReceipt,contract}=require('../../src/dispatch/controller-dispatch-task.js');
+
+const profile={model:'Claude Opus 5.5',context:'1M',reasoning:'Extra High',fast:true};
+const prior={schema_version:1,state:'ARMED',no_retry:true,
+ task_id:'DOT-INFRA-36-UIA-READBACK-20261219-07',
+ task_token:'DOT_INFRA_36_UIA_READBACK_20261219_07',
+ plan_token:'PLAN_INFRA_36_UIA_READBACK_20261219_07',phase:'BuildComplete',
+ expected_workspace:'',expected_model:'claude-opus-5-5-xhigh-fast',
+ codex_thread_id:'e9f00000-0000-4000-8000-000000000001',
+ codex_thread_title:'Multiagent Loop Infrastructure Codex',
+ plans_directory:'C:\\cursor\\plans',
+ conversation_id:'e9f00000-0000-4000-8000-000000000002',
+ task_started_utc:'2026-12-18T20:46:30.253Z'};
+
+function fixture({hook=true,existingBinding=true,previousClaims=true}={}){
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-wake-prearm-'));
+ const workspace=path.join(root,'workspace');
+ fs.mkdirSync(path.join(workspace,'.cursor'),{recursive:true});
+ if(hook)fs.writeFileSync(path.join(workspace,'.cursor','hooks.json'),JSON.stringify({
+  version:1,hooks:{afterAgentResponse:[{command:'node src/watchers/cursor-hook-wake-consumer.js',timeout:900}]}
+ }));
+ fs.mkdirSync(path.join(root,'state'),{recursive:true});
+ const plansDirectory=path.join(root,'plans');fs.mkdirSync(plansDirectory,{recursive:true});
+ const template={...prior,expected_workspace:workspace,plans_directory:plansDirectory};
+ const bindingFile=path.join(root,'state','cursor-wake-binding.json');
+ if(existingBinding)fs.writeFileSync(bindingFile,JSON.stringify(template));
+ if(previousClaims){
+  const dir=path.join(root,'state','cursor-wake-event-claims');fs.mkdirSync(dir,{recursive:true});
+  const base={task_id:template.task_id,task_token:template.task_token,workspace,
+   model:template.expected_model,conversation_id:template.conversation_id,
+   status:'WAKE_CONFIRMED',no_retry:true,receiver_exit_code:0};
+  fs.writeFileSync(path.join(dir,'prior-plan.json'),JSON.stringify({...base,phase:'PlanReady'}));
+  fs.writeFileSync(path.join(dir,'prior-build.json'),JSON.stringify({...base,phase:'BuildComplete'}));
+ }
+ return {root,workspace,bindingFile,template};
+}
+function request(f,overrides={}){
+ return {root:f.root,workspace:f.workspace,template:f.template,bindingFile:f.bindingFile,m:{task_id:'DOT-INFRA-36-PREARM-TEST-20261219-01',
+   task_token:'DOT_INFRA_36_PREARM_TEST_20261219_01',
+   plan_token:'PLAN_INFRA_36_PREARM_TEST_20261219_01',model_profile:profile},
+  e:{mode:'Plan',workspace:f.workspace,model_profile:profile},
+  options:{root:f.root,workspace:f.workspace,codeRoot:CODE_ROOT,
+   now:()=>new Date('2026-12-19T12:00:00.000Z')},...overrides};
+}
+function call(f,overrides){const x=request(f,overrides);return preparePlanWakeBinding(x.m,x.e,x.options)}
+function planReadyFixture(f){
+ const x=request(f),binding={...f.template,task_id:x.m.task_id,task_token:x.m.task_token,
+  plan_token:x.m.plan_token,phase:'PlanReady',conversation_id:null,
+  expected_model:'claude-opus-5-5-xhigh-fast'};
+ fs.writeFileSync(f.bindingFile,JSON.stringify(binding));
+ fs.writeFileSync(path.join(f.template.plans_directory,'verified.plan.md'),
+  'TASK_ID: '+x.m.task_id+'\nTASK_TOKEN: '+x.m.task_token+'\nPLAN_TOKEN: '+x.m.plan_token+'\n');
+ const claimDir=path.join(f.root,'state','cursor-wake-event-claims');
+ fs.mkdirSync(claimDir,{recursive:true});
+ const claim={task_id:x.m.task_id,task_token:x.m.task_token,phase:'PlanReady',status:'WAKE_CONFIRMED',no_retry:true,
+  receiver_exit_code:0,receiver_status:'UIA_WAKE_CONFIRMED',conversation_id:'a1b2c3d4-1234-4234-8234-123456789abc',
+  generation_id:'b1b2c3d4-1234-4234-8234-123456789abc',workspace:f.workspace,model:'claude-opus-5-5-xhigh-fast',
+  event:{hook_event_name:'afterAgentResponse',conversation_id:'a1b2c3d4-1234-4234-8234-123456789abc',
+   generation_id:'b1b2c3d4-1234-4234-8234-123456789abc'}};
+ const claimFile=path.join(claimDir,'plan-ready.json');
+ fs.writeFileSync(claimFile,JSON.stringify(claim));
+ return {...x,binding,claim,claimFile};
+}
+function infrastructureSettledPlanFailure(f){
+ const taskId='DOT-INFRA-RUNNER-SMOKE-20261219-01';
+ const taskToken='DOT_INFRA_RUNNER_SMOKE_20261219_01';
+ const planToken='PLAN_INFRA_RUNNER_SMOKE_20261219_01';
+ const binding={...f.template,task_id:taskId,task_token:taskToken,plan_token:planToken,
+  phase:'PlanReady',conversation_id:null};
+ fs.writeFileSync(f.bindingFile,JSON.stringify(binding));
+ fs.writeFileSync(path.join(f.template.plans_directory,'prior.plan.md'),
+  'TASK_ID: '+taskId+'\nTASK_TOKEN: '+taskToken+'\nPLAN_TOKEN: '+planToken+'\n');
+ const claimDir=path.join(f.root,'state','cursor-wake-event-claims');
+ fs.mkdirSync(claimDir,{recursive:true});
+ fs.writeFileSync(path.join(claimDir,'prior-mismatch.json'),JSON.stringify({
+  task_id:taskId,task_token:taskToken,phase:'PlanReady',status:'TARGET_THREAD_OR_MODE_MISMATCH',
+  no_retry:true,receiver_exit_code:4,receiver_ok:false,receiver_send_method:null,
+  receiver_focus_was_changed:null,workspace:f.workspace,model:binding.expected_model,
+  conversation_id:'a1b2c3d4-1234-4234-8234-123456789abc',
+  generation_id:'b1b2c3d4-1234-4234-8234-123456789abc',
+  event:{hook_event_name:'afterAgentResponse',conversation_id:'a1b2c3d4-1234-4234-8234-123456789abc',
+   generation_id:'b1b2c3d4-1234-4234-8234-123456789abc'},
+  receiver_stages:['script_started','initial_control_tree_read'],
+  receiver_diagnostics:{title_matches:true,mode_matches:false,composer_count:0}
+ }));
+ fs.writeFileSync(path.join(f.root,'state',taskToken+'.json'),JSON.stringify({task_token:taskToken,
+  state:'DISPATCH_FAILED',detail:{failure_code:'PLANREADY_TARGET_THREAD_OR_MODE_MISMATCH'}}));
+ const row={sequence:1,task_token:taskToken,task_id:taskId,resolution:'DISPATCH_BLOCKED_INFRASTRUCTURE',
+  resolution_note:'PlanReady receiver exited before send; preserve as consumed.'};
+ const snapshot=[{task_token:taskToken,task_id:taskId,resolution:row.resolution,
+  resolution_note:row.resolution_note,task_state:'DISPATCH_FAILED',current_collection_sha256:null,
+  review_decision:null,review_file_sha256:null,review_collection_sha256:null,collection_path:null,review_path:null}];
+ const ledger={schema_version:1,batch_id:'DOT_INFRA_RUNNER_SMOKE_BATCH_20261219_01',status:'CLOSED',
+  tasks:[row],closed_at:'2026-12-19T03:54:16.294Z',closure_snapshot:snapshot,
+  closure_digest:crypto.createHash('sha256').update(JSON.stringify(snapshot)).digest('hex').toUpperCase()};
+ const batchDir=path.join(f.root,'batch-ledgers');fs.mkdirSync(batchDir,{recursive:true});
+ fs.writeFileSync(path.join(batchDir,ledger.batch_id+'.json'),JSON.stringify(ledger));
+ return {binding,taskToken};
+}
+function settledReceiptOnlyPlanPrior(f){
+ const taskId='DOT-INFRA-RUNNER-SMOKE-20261219-07';
+ const taskToken='DOT_INFRA_RUNNER_SMOKE_20261219_07';
+ const planToken='PLAN_INFRA_RUNNER_SMOKE_20261219_07';
+ const batchId='DOT_INFRA_RUNNER_SMOKE_BATCH_20261219_07';
+ const conversation='a1b2c3d4-1234-4234-8234-123456789abc';
+ const generation='b1b2c3d4-1234-4234-8234-123456789abc';
+ const binding={...f.template,task_id:taskId,task_token:taskToken,plan_token:planToken,
+  phase:'PlanReady',conversation_id:null,codex_wake_receipt_only:true,batch_id:batchId};
+ fs.writeFileSync(f.bindingFile,JSON.stringify(binding));
+ const tasks=path.join(f.root,'tasks');fs.mkdirSync(tasks,{recursive:true});
+ fs.writeFileSync(path.join(tasks,taskToken+'.json'),JSON.stringify({task_id:taskId,task_token:taskToken,
+  batch_id:batchId,workspace:f.workspace}));
+ const claimDir=path.join(f.root,'state','cursor-wake-event-claims');fs.mkdirSync(claimDir,{recursive:true});
+ const claim={task_id:taskId,task_token:taskToken,phase:'PlanReady',status:'WAKE_CONFIRMED',no_retry:true,
+  receiver_ok:true,receiver_status:'UIA_WAKE_CONFIRMED',receiver_exit_code:0,
+  receiver_send_method:'UIA_INVOKE_NO_FOCUS',receiver_focus_was_changed:false,
+  receiver_composer_empty_after_send:true,receiver_stages:['session_binding_verified','transcript_success_verified',
+   'plan_binding_verified','target_thread_and_composer_verified','uia_send_button_invoke_returned',
+   'message_marker_readback_verified'],
+  conversation_id:conversation,generation_id:generation,workspace:f.workspace,model:binding.expected_model,
+  claimed_at:'2026-12-19T12:01:00.000Z',completed_at:'2026-12-19T12:02:00.000Z',
+  binding:{task_id:taskId,task_token:taskToken,expected_workspace:f.workspace,expected_model:binding.expected_model,
+   codex_thread_id:binding.codex_thread_id,codex_thread_title:binding.codex_thread_title},
+  event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,generation_id:generation,
+   workspace_roots:[f.workspace],model:binding.expected_model}};
+ fs.writeFileSync(path.join(claimDir,'receipt-only-plan.json'),JSON.stringify(claim));
+ const state={task_token:taskToken,state:'DISPATCH_RECEIPT_CONFIRMED',detail:{}};
+ state.detail.receipt_evidence=createDispatchReceiptEvidence(f.root,taskToken,'DISPATCH_RECEIPT_CONFIRMED','PlanReady');
+ fs.writeFileSync(path.join(f.root,'state',taskToken+'.json'),JSON.stringify(state));
+ batchSupervisor.open(f.root,batchId,'settled receipt-only Plan fixture');
+ batchSupervisor.add(f.root,batchId,taskToken,taskId,'Verify an explicitly settled receipt-only Plan.');
+ batchSupervisor.resolve(f.root,batchId,taskToken,'DISPATCH_RECEIPT_CONFIRMED','PlanReady readback confirmed.');
+ batchSupervisor.close(f.root,batchId);
+ return {binding,taskToken};
+}
+function armBuild(f,overrides={}){
+ const x=planReadyFixture(f);
+ return {x,result:armBuildWakeBinding(x.m,x.e,{...x.options,...overrides})};
+}
+function uncertainPriorForReceipt(f){
+ const planFile=path.join(f.template.plans_directory,'prior.plan.md');
+ fs.writeFileSync(planFile,'TASK_ID: '+f.template.task_id+'\nTASK_TOKEN: '+f.template.task_token+
+  '\nPLAN_TOKEN: '+f.template.plan_token+'\n');
+ const manualFile=path.join(f.root,'state','cursor-wake-manual-receipts',f.template.task_token+'.json');
+ fs.mkdirSync(path.dirname(manualFile),{recursive:true});
+ const planGeneration='a1b2c3d4-1234-4234-8234-123456789abc';
+ const buildGeneration='b1b2c3d4-1234-4234-8234-123456789abc';
+ const conversation=f.template.conversation_id;
+ fs.writeFileSync(manualFile,JSON.stringify({status:'MANUAL_PLAN_READY_ACKNOWLEDGED',no_retry:true,
+  source:'CURRENT_CODEX_USER_MESSAGE',task_id:f.template.task_id,task_token:f.template.task_token,
+  conversation_id:conversation,generation_id:planGeneration,workspace:f.workspace,
+  model:f.template.expected_model,plan_file:planFile,plan_sha256:require('crypto').createHash('sha256')
+   .update(fs.readFileSync(planFile)).digest('hex').toUpperCase()}));
+ const dir=path.join(f.root,'state','cursor-wake-event-claims');fs.mkdirSync(dir,{recursive:true});
+ const base={task_id:f.template.task_id,task_token:f.template.task_token,no_retry:true,
+  conversation_id:conversation,workspace:f.workspace,model:f.template.expected_model};
+ fs.writeFileSync(path.join(dir,'prior-plan.json'),JSON.stringify({...base,phase:'PlanReady',
+  status:'SEND_UNCERTAIN_NO_RETRY',receiver_exit_code:5,receiver_ok:false,
+  receiver_send_method:'UIA_INVOKE_NO_FOCUS',receiver_focus_was_changed:false,
+  claimed_at:'2026-12-19T12:00:00.000Z',completed_at:'2026-12-19T12:03:00.000Z',
+  generation_id:planGeneration,event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,
+   generation_id:planGeneration}}));
+ fs.writeFileSync(path.join(dir,'prior-build.json'),JSON.stringify({...base,phase:'BuildComplete',
+  status:'SEND_UNCERTAIN_NO_RETRY',receiver_exit_code:5,receiver_ok:false,
+  receiver_send_method:'UIA_INVOKE_NO_FOCUS',receiver_focus_was_changed:false,
+  generation_id:buildGeneration,claimed_at:'2026-12-19T12:00:00.000Z',completed_at:'2026-12-19T12:03:00.000Z',
+  event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,generation_id:buildGeneration}}));
+ const m={task_id:f.template.task_id,task_token:f.template.task_token,plan_token:f.template.plan_token,
+  model_profile:profile};
+ const e={mode:'Plan',workspace:f.workspace,model_profile:profile};
+ return {m,e,conversation,planGeneration,buildGeneration,turnId:'d1b2c3d4-1234-4234-8234-123456789abc',
+  messageId:'e1b2c3d4-1234-4234-8234-123456789abc'};
+}
+
+let passed=0;
+function check(name,fn){
+ const f=fixture();
+ try{fn(f);passed++;console.log('PASS '+name)}finally{fs.rmSync(f.root,{recursive:true,force:true})}
+}
+
+check('valid Plan preflight arms exact task token and inherits the settled project Codex target',f=>{
+ const result=call(f);
+ const binding=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
+ assert.equal(result.listener_verified,true);
+ assert.equal(result.previous_task_disposition,'BUILD_WAKE_CONFIRMED');
+ assert.equal(binding.task_id,'DOT-INFRA-36-PREARM-TEST-20261219-01');
+ assert.equal(binding.plan_token,'PLAN_INFRA_36_PREARM_TEST_20261219_01');
+ assert.equal(binding.phase,'PlanReady');assert.equal(binding.conversation_id,null);
+ assert.equal(binding.expected_model,'claude-opus-5-5-xhigh-fast');
+ assert.equal(binding.codex_thread_id,f.template.codex_thread_id);
+ assert.equal(binding.task_started_utc,'2026-12-19T12:00:00.000Z');
+});
+
+check('Plan contract injects the exact terminal token format required by the receiver',f=>{
+ const m={task_id:'DOT-INFRA-36-PREARM-TEST-20261219-01',task_token:'DOT_INFRA_36_PREARM_TEST_20261219_01',
+  plan_token:'PLAN_INFRA_36_PREARM_PLAN_20261219_01',batch_id:'DOT_INFRA_36_PREARM_BATCH_20261219_01',
+  purpose:'Verify the deterministic Plan wake token contract.',mode:'Plan',mutation:'READ_ONLY',
+  model_profile:profile,workspace:WORKSPACE,allowed_write_files:[],deliverables:['A verified native Plan'],
+  max_tool_calls:8,max_debug_cycles:0};
+ const body='Review the Plan wake pre-arm. Run the focused test and report its exact result. '.repeat(4);
+ const envelope=contract(m,body);
+ assert.ok(envelope.prompt.includes('PLAN_TOKEN: '+m.plan_token));
+ assert.ok(envelope.prompt.includes('Plan 文件最后一行必须严格为：PLAN_TOKEN: '+m.plan_token));
+ assert.equal(envelope.prompt.trimEnd().split(/\r?\n/).at(-1),'TASK_TOKEN: '+m.task_token);
+ assert.throws(()=>contract({...m,plan_token:undefined},body),/PLAN_TOKEN_REQUIRED/);
+});
+
+for(const [name,opts,requestChange,expected] of [
+ ['missing Hook registration',{hook:false},null,'WAKE_HOOK_CONFIG_UNAVAILABLE'],
+ ['missing prior authorized Codex target',{existingBinding:false},null,'WAKE_TARGET_BINDING_UNAVAILABLE'],
+ ['prior task lacks terminal Build wake',{previousClaims:false},x=>{
+  const dir=path.join(x.root,'state','cursor-wake-event-claims');fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,'prior-plan.json'),JSON.stringify({task_token:x.template.task_token,
+   phase:'PlanReady',status:'WAKE_CONFIRMED',no_retry:true}));
+  },'PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE'],
+ ['explicit terminal Plan binding failure with no Plan artifact can be reconciled',
+  {previousClaims:false},x=>{
+   x.template.phase='PlanReady';x.template.conversation_id=null;
+   fs.writeFileSync(x.bindingFile,JSON.stringify(x.template));
+   x.m.resolves_prior_task_token=x.template.task_token;
+   const dir=path.join(x.root,'state','cursor-wake-event-claims');fs.mkdirSync(dir,{recursive:true});
+   fs.writeFileSync(path.join(dir,'prior-plan-failed.json'),JSON.stringify({task_token:x.template.task_token,
+    phase:'PlanReady',status:'EXPECTED_GENERATION_PLAN_BINDING_MISSING',no_retry:true}));
+  },''],
+ ['missing terminal Plan token',{},x=>{x.m.plan_token=undefined},'PLAN_TOKEN_REQUIRED'],
+ ['wrong project binding',{},x=>{x.options.workspace=path.join(x.workspace,'other')},'WAKE_HOOK_CONFIG_UNAVAILABLE']
+]){
+ const f=fixture(opts);
+ try{
+ const x=request(f);if(requestChange)requestChange(x);
+  if(expected)assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),new RegExp(expected));
+  else assert.equal(preparePlanWakeBinding(x.m,x.e,x.options).previous_task_disposition,
+   'PLAN_WAKE_FAILURE_REVIEWED_BY_NEXT_TASK');
+  if(opts.existingBinding===false)assert.equal(fs.existsSync(f.bindingFile),false);
+  else assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).task_token,
+   expected?f.template.task_token:'DOT_INFRA_36_PREARM_TEST_20261219_01');
+ assert.equal(fs.existsSync(path.join(f.root,'state','dispatch-auto')) ,false);
+   passed++;console.log('PASS '+name+(expected?' fails before replacing the binding':' is explicitly reconciled'));
+ }finally{fs.rmSync(f.root,{recursive:true,force:true})}
+}
+
+check('a prior running claim cannot be replaced',f=>{
+ const dir=path.join(f.root,'state','cursor-wake-event-claims');
+ fs.writeFileSync(path.join(dir,'prior-plan.json'),JSON.stringify({
+  task_token:f.template.task_token,phase:'PlanReady',status:'WAKE_RECEIVER_RUNNING_NO_RETRY',no_retry:true
+ }));
+ assert.throws(()=>call(f),/PRIOR_WAKE_CLAIM_UNSETTLED_NO_RETRY/);
+ assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).task_token,f.template.task_token);
+});
+
+check('a task may route its wake receipt to one explicitly bound Codex test thread',f=>{
+ const x=request(f);x.m.codex_thread_id='e9f00000-0000-4000-8000-000000000003';
+ x.m.codex_thread_title='保持测试会话静默';x.m.codex_wake_receipt_only=true;
+ const result=preparePlanWakeBinding(x.m,x.e,x.options);
+ const binding=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
+ assert.equal(result.listener_verified,true);
+ assert.equal(binding.codex_thread_id,x.m.codex_thread_id);
+ assert.equal(binding.codex_thread_title,x.m.codex_thread_title);
+ assert.equal(binding.codex_wake_receipt_only,true);
+ assert.equal(binding.preflight.codex_wake_target_source,'MANIFEST_OVERRIDE');
+});
+
+check('a partial or malformed Codex wake target override fails before changing the binding',f=>{
+ const before=fs.readFileSync(f.bindingFile,'utf8'),x=request(f);
+ x.m.codex_thread_id='e9f00000-0000-4000-8000-000000000003';
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/INVALID_CODEX_WAKE_TARGET_OVERRIDE/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+ x.m.codex_thread_title='保持测试会话静默';x.m.codex_thread_id='bad';
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/INVALID_CODEX_WAKE_TARGET_OVERRIDE/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+ x.m.codex_thread_id=undefined;x.m.codex_thread_title=undefined;x.m.codex_wake_receipt_only=true;
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/RECEIPT_ONLY_REQUIRES_EXPLICIT_CODEX_TARGET/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('a malformed prior Plan is blocked until its exact task token is explicitly reviewed',f=>{
+ f.template.phase='PlanReady';f.template.conversation_id=null;
+ fs.writeFileSync(f.bindingFile,JSON.stringify(f.template));
+ const dir=path.join(f.root,'state','cursor-wake-event-claims');
+ fs.rmSync(path.join(dir,'prior-build.json'),{force:true});
+ fs.rmSync(path.join(dir,'prior-plan.json'),{force:true});
+ fs.writeFileSync(path.join(dir,'prior-plan-failed.json'),JSON.stringify({
+  task_token:f.template.task_token,phase:'PlanReady',status:'EXPECTED_GENERATION_PLAN_BINDING_MISSING',no_retry:true
+ }));
+ fs.writeFileSync(path.join(f.template.plans_directory,'malformed.plan.md'),
+  'Contains '+f.template.plan_token+' but omits the task token.\n'+f.template.plan_token+'\n');
+ assert.throws(()=>call(f),/PRIOR_PLAN_FAILURE_REVIEW_REQUIRED/);
+ const x=request(f);x.m.resolves_prior_task_token=f.template.task_token;
+ assert.equal(preparePlanWakeBinding(x.m,x.e,x.options).previous_task_disposition,
+  'PLAN_WAKE_FAILURE_REVIEWED_BY_NEXT_TASK');
+});
+
+check('a closed, proven pre-send PlanReady infrastructure failure can be settled only by exact prior token',f=>{
+ const prior=infrastructureSettledPlanFailure(f),before=fs.readFileSync(f.bindingFile,'utf8');
+ assert.throws(()=>call(f),/PRIOR_PLAN_FAILURE_REVIEW_REQUIRED/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+ const x=request(f);x.m.resolves_prior_task_token=prior.taskToken;
+ const result=preparePlanWakeBinding(x.m,x.e,x.options);
+ assert.equal(result.previous_task_disposition,'PLAN_WAKE_FAILURE_INFRASTRUCTURE_SETTLED');
+ const next=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
+ assert.equal(next.preflight.prior_task_resolution_token,prior.taskToken);
+ assert.equal(next.task_token,x.m.task_token);
+});
+
+check('a post-idle thread reselect failure remains explicitly reconcilable when the title matched',f=>{
+ const prior=infrastructureSettledPlanFailure(f),claimFile=path.join(f.root,'state','cursor-wake-event-claims','prior-mismatch.json');
+ const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+ claim.receiver_stages=['script_started','chatgpt_window_found','target_thread_busy_waiting',
+  'target_thread_idle_readback_complete','post_idle_target_reselect_returned'];
+ fs.writeFileSync(claimFile,JSON.stringify(claim));
+ const x=request(f);x.m.resolves_prior_task_token=prior.taskToken;
+ assert.equal(preparePlanWakeBinding(x.m,x.e,x.options).previous_task_disposition,
+  'PLAN_WAKE_FAILURE_INFRASTRUCTURE_SETTLED');
+});
+
+check('PlanReady infrastructure settlement rejects send-stage evidence and corrupt closure',f=>{
+ const prior=infrastructureSettledPlanFailure(f),x=request(f);
+ x.m.resolves_prior_task_token=prior.taskToken;
+ const claimFile=path.join(f.root,'state','cursor-wake-event-claims','prior-mismatch.json');
+ const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+ claim.receiver_stages.push('uia_send_button_invoke_start');fs.writeFileSync(claimFile,JSON.stringify(claim));
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/PRIOR_PLAN_FAILURE_SEND_STAGE_PRESENT/);
+ claim.receiver_stages=['target_selection_readback_complete'];fs.writeFileSync(claimFile,JSON.stringify(claim));
+ const batchFile=path.join(f.root,'batch-ledgers','DOT_INFRA_RUNNER_SMOKE_BATCH_20261219_01.json');
+ const ledger=JSON.parse(fs.readFileSync(batchFile,'utf8'));ledger.closure_digest='BAD';
+ fs.writeFileSync(batchFile,JSON.stringify(ledger));
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/PRIOR_PLAN_FAILURE_BATCH_NOT_CLOSED/);
+ assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).task_token,prior.taskToken);
+});
+
+check('Build wake binds only after a confirmed PlanReady claim and unique task Plan',f=>{
+ const {x,result}=armBuild(f,{now:()=>new Date('2026-12-19T12:05:00.000Z')});
+ const binding=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
+ assert.equal(result.stage,'BUILD_WAKE_ARMED');
+ assert.equal(result.conversation_id,x.claim.conversation_id);
+ assert.equal(binding.phase,'BuildComplete');
+ assert.equal(binding.conversation_id,x.claim.conversation_id);
+ assert.equal(binding.build_armed_from_generation,x.claim.generation_id);
+ assert.equal(binding.task_started_utc,'2026-12-19T12:05:00.000Z');
+});
+
+check('uncertain no-focus sender can be reconciled by a time-bound native recipient turn without rewriting its claim',f=>{
+ const priorClaim=uncertainPriorForReceipt(f),dir=path.join(f.root,'state','cursor-wake-event-claims');
+ const before=fs.readFileSync(path.join(dir,'prior-build.json'),'utf8');
+ const receipt=recordRecipientWakeReceipt(priorClaim.m,priorClaim.e,{root:f.root,workspace:f.workspace,
+  phase:'BuildComplete',conversationId:priorClaim.conversation,generationId:priorClaim.buildGeneration,
+  codexThreadId:f.template.codex_thread_id,turnId:priorClaim.turnId,userMessageId:priorClaim.messageId,
+  turnStartedAt:'2026-12-19T12:02:00.000Z',payloadVariant:'LITERAL_BACKSLASH_LINES',
+  now:()=>new Date('2026-12-19T12:04:00.000Z')});
+ assert.equal(receipt.stage,'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN_NO_RETRY');
+ assert.equal(fs.readFileSync(path.join(dir,'prior-build.json'),'utf8'),before);
+ const x=request(f);x.m.resolves_prior_task_token=f.template.task_token;
+ const next=preparePlanWakeBinding(x.m,x.e,x.options);
+ assert.equal(next.previous_task_disposition,'RECIPIENT_TURN_RECONCILED_SENDER_UNCERTAIN');
+ assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).preflight.prior_task_resolution_token,
+  f.template.task_token);
+});
+
+check('next Plan preflight settles a recipient-confirmed PlanReady plus confirmed BuildComplete pair',f=>{
+ const p=uncertainPriorForReceipt(f),dir=path.join(f.root,'state','cursor-wake-event-claims');
+ fs.rmSync(path.join(f.root,'state','cursor-wake-manual-receipts',f.template.task_token+'.json'),{force:true});
+ const bindingFile=path.join(f.root,'state','cursor-wake-binding.json'),binding=JSON.parse(fs.readFileSync(bindingFile,'utf8'));
+ binding.phase='PlanReady';binding.conversation_id=null;fs.writeFileSync(bindingFile,JSON.stringify(binding));
+ const buildFile=path.join(dir,'prior-build.json'),build=JSON.parse(fs.readFileSync(buildFile,'utf8'));
+ build.status='WAKE_CONFIRMED';build.receiver_status='UIA_WAKE_CONFIRMED';build.receiver_exit_code=0;
+ fs.writeFileSync(buildFile,JSON.stringify(build));
+ recordRecipientWakeReceipt(p.m,p.e,{root:f.root,workspace:f.workspace,phase:'PlanReady',
+  conversationId:p.conversation,generationId:p.planGeneration,codexThreadId:f.template.codex_thread_id,
+  turnId:p.turnId,userMessageId:p.messageId,turnStartedAt:'2026-12-19T12:02:00.000Z',
+  payloadVariant:'LITERAL_BACKSLASH_LINES'});
+ binding.phase='BuildComplete';binding.conversation_id=p.conversation;
+ binding.build_armed_from_generation=p.planGeneration;fs.writeFileSync(bindingFile,JSON.stringify(binding));
+ const next=request(f);next.m.resolves_prior_task_token=f.template.task_token;
+ const result=preparePlanWakeBinding(next.m,next.e,next.options);
+ assert.equal(result.previous_task_disposition,'RECIPIENT_TURN_RECONCILED_SENDER_UNCERTAIN');
+ assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).preflight.prior_task_resolution_token,
+  f.template.task_token);
+});
+
+check('PlanReady recipient-thread evidence arms Build while preserving uncertain sender attribution',f=>{
+ const x=planReadyFixture(f);
+ x.claim.status='SEND_UNCERTAIN_NO_RETRY';x.claim.receiver_exit_code=5;x.claim.receiver_ok=false;
+ x.claim.receiver_send_method='UIA_INVOKE_NO_FOCUS';x.claim.receiver_focus_was_changed=false;
+ x.claim.claimed_at='2026-12-19T12:00:00.000Z';x.claim.completed_at='2026-12-19T12:03:00.000Z';
+ fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));
+ const before=fs.readFileSync(x.claimFile,'utf8');
+ recordRecipientWakeReceipt(x.m,x.e,{root:f.root,workspace:f.workspace,phase:'PlanReady',
+  conversationId:x.claim.conversation_id,generationId:x.claim.generation_id,
+  codexThreadId:f.template.codex_thread_id,turnId:'c1b2c3d4-1234-4234-8234-123456789abc',
+  userMessageId:'d1b2c3d4-1234-4234-8234-123456789abc',turnStartedAt:'2026-12-19T12:02:00.000Z',
+  payloadVariant:'LITERAL_BACKSLASH_LINES'});
+ const armed=armBuildWakeBinding(x.m,x.e,x.options);
+ assert.equal(armed.plan_ready_confirmation,'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN');
+ assert.equal(fs.readFileSync(x.claimFile,'utf8'),before);
+ assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).phase,'BuildComplete');
+});
+
+check('recipient receipt rejects a turn outside the uncertain sender window',f=>{
+ const p=uncertainPriorForReceipt(f);
+ assert.throws(()=>recordRecipientWakeReceipt(p.m,p.e,{root:f.root,workspace:f.workspace,
+  phase:'BuildComplete',conversationId:p.conversation,generationId:p.buildGeneration,
+  codexThreadId:f.template.codex_thread_id,turnId:p.turnId,userMessageId:p.messageId,
+  turnStartedAt:'2026-12-19T12:04:00.000Z',payloadVariant:'LITERAL_BACKSLASH_LINES'}),
+  /RECIPIENT_WAKE_TURN_OUTSIDE_SEND_WINDOW/);
+ assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-recipient-receipts',
+  f.template.task_token+'.BuildComplete.json')),false);
+});
+
+check('unconfirmed PlanReady claim fails before changing the binding',f=>{
+ const x=planReadyFixture(f),before=fs.readFileSync(f.bindingFile,'utf8');
+ x.claim.status='WAKE_RECEIVER_RUNNING_NO_RETRY';fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));
+ assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/PLAN_READY_WAKE_NOT_CONFIRMED/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('a closed receipt-only PlanReady binding is replaced only after exact prior-token reconciliation',f=>{
+ const prior=settledReceiptOnlyPlanPrior(f),before=fs.readFileSync(f.bindingFile,'utf8');
+ const x=request(f);
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/PRIOR_PLAN_RECEIPT_REVIEW_REQUIRED/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+ x.m.resolves_prior_task_token=prior.taskToken;
+ const result=preparePlanWakeBinding(x.m,x.e,x.options);
+ assert.equal(result.previous_task_disposition,'PLAN_READY_RECEIPT_SETTLED');
+ assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).preflight.prior_task_resolution_token,prior.taskToken);
+});
+
+check('receipt-only PlanReady prior with mutated claim evidence remains blocked',f=>{
+ const prior=settledReceiptOnlyPlanPrior(f),x=request(f),before=fs.readFileSync(f.bindingFile,'utf8');
+ x.m.resolves_prior_task_token=prior.taskToken;
+ const claimFile=path.join(f.root,'state','cursor-wake-event-claims','receipt-only-plan.json');
+ const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));claim.completed_at='2026-12-19T12:02:30.000Z';
+ fs.writeFileSync(claimFile,JSON.stringify(claim));
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/RECEIPT_EVIDENCE_CHANGED_AFTER_SETTLEMENT/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('wrong event generation fails before changing the binding',f=>{
+ const x=planReadyFixture(f),before=fs.readFileSync(f.bindingFile,'utf8');
+ x.claim.event.generation_id='c1b2c3d4-1234-4234-8234-123456789abc';
+ fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));
+ assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/PLAN_READY_EVENT_IDENTITY_MISMATCH/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('wrong conversation fails before changing the binding',f=>{
+ const x=planReadyFixture(f),before=fs.readFileSync(f.bindingFile,'utf8');
+ x.claim.conversation_id='c1b2c3d4-1234-4234-8234-123456789abc';
+ fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));
+ assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/PLAN_READY_EVENT_IDENTITY_MISMATCH/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('wrong PlanReady model fails before changing the binding',f=>{
+ const x=planReadyFixture(f),before=fs.readFileSync(f.bindingFile,'utf8');
+ x.claim.model='gemini-4-neon-high';fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));
+ assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/PLAN_READY_EVENT_IDENTITY_MISMATCH/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('missing task-bound Plan token fails before changing the binding',f=>{
+ const x=planReadyFixture(f),before=fs.readFileSync(f.bindingFile,'utf8');
+ fs.writeFileSync(path.join(f.template.plans_directory,'verified.plan.md'),
+  'TASK_ID: '+x.m.task_id+'\nPLAN_TOKEN: '+x.m.plan_token+'\n');
+ assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('two valid task Plan artifacts fail closed',f=>{
+ const x=planReadyFixture(f),before=fs.readFileSync(f.bindingFile,'utf8');
+ fs.writeFileSync(path.join(f.template.plans_directory,'duplicate.plan.md'),
+  'TASK_ID: '+x.m.task_id+'\nTASK_TOKEN: '+x.m.task_token+'\nPLAN_TOKEN: '+x.m.plan_token+'\n');
+ assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('repeated arm-build is idempotent for the same PlanReady event',f=>{
+ const {x}=armBuild(f),legacy=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
+ legacy.preflight.build_armed_from_generation=legacy.build_armed_from_generation;
+ delete legacy.build_armed_from_generation;
+ fs.writeFileSync(f.bindingFile,JSON.stringify(legacy));
+ const before=fs.readFileSync(f.bindingFile,'utf8');
+ const again=armBuildWakeBinding(x.m,x.e,x.options);
+ assert.equal(again.stage,'BUILD_WAKE_ALREADY_ARMED');
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('BuildComplete binding for another generation cannot be reused',f=>{
+ const {x}=armBuild(f),before=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
+ before.build_armed_from_generation='c1b2c3d4-1234-4234-8234-123456789abc';
+ fs.writeFileSync(f.bindingFile,JSON.stringify(before));
+ const mismatched=fs.readFileSync(f.bindingFile,'utf8');
+ assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/BUILD_WAKE_BINDING_CONFLICT_NO_RETRY/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),mismatched);
+});
+
+check('fixed-file arm-build CLI binds the observed Plan event and is idempotent',f=>{
+ const x=planReadyFixture(f),task=x.m;
+ x.e.workspace=WORKSPACE;
+ x.binding.expected_workspace=WORKSPACE;
+ x.claim.workspace=WORKSPACE;
+ fs.writeFileSync(f.bindingFile,JSON.stringify(x.binding));
+ fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));
+ const manifest={schema_version:1,task_token:task.task_token,task_id:task.task_id,
+  batch_id:'DOT_INFRA_36_PREARM_BATCH_20261219_09',purpose:'Verify the fixed Build arming entry safely.',
+  model_profile:profile,allowed_write_files:[],deliverables:['A verified Build wake binding'],
+  mutation:'READ_ONLY',max_tool_calls:8,max_debug_cycles:0,mode:'Plan',workspace:WORKSPACE,
+  plan_token:task.plan_token};
+ fs.mkdirSync(path.join(f.root,'dispatch-plans'),{recursive:true});
+ fs.mkdirSync(path.join(f.root,'dispatch-prompts'),{recursive:true});
+ fs.writeFileSync(path.join(f.root,'dispatch-plans',task.task_token+'.json'),JSON.stringify(manifest));
+ fs.writeFileSync(path.join(f.root,'dispatch-prompts',task.task_token+'.md'),
+  'Run this bounded read-only verification of the already confirmed Plan event. Do not edit files or invoke Build. '.repeat(3));
+ const script=path.join(CODE_ROOT,'src','dispatch','controller-dispatch-task.js');
+ const env={...process.env,CONTROLLER_LOOP_ROOT:f.root};
+ const run=()=>spawnSync(process.execPath,[script,'arm-build',task.task_token],
+  {cwd:CODE_ROOT,encoding:'utf8',windowsHide:true,timeout:10000,env});
+ const first=run();
+ assert.equal(first.status,0,first.stderr||first.stdout);
+ assert.equal(JSON.parse(first.stdout).stage,'BUILD_WAKE_ARMED');
+ const armed=fs.readFileSync(f.bindingFile,'utf8');
+ assert.equal(JSON.parse(armed).conversation_id,x.claim.conversation_id);
+ assert.equal(JSON.parse(armed).build_armed_from_generation,x.claim.generation_id);
+ const second=run();
+ assert.equal(second.status,0,second.stderr||second.stdout);
+ assert.equal(JSON.parse(second.stdout).stage,'BUILD_WAKE_ALREADY_ARMED');
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),armed);
+ assert.equal(fs.existsSync(path.join(f.root,'state','dispatch-auto',task.task_token+'.json')),false);
+});
+
+console.log('RESULT: '+passed+' passed, 0 failed');

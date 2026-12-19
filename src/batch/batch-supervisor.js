@@ -12,8 +12,9 @@ const {
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
 const DIR = path.join(ROOT, 'batch-ledgers');
 const {
-  RESOLUTIONS, REVIEW_DECISIONS, TERMINAL_STATES
+  RESOLUTIONS, RECEIPT_RESOLUTIONS, NO_COLLECTION_RESOLUTIONS, REVIEW_DECISIONS, TERMINAL_STATES
 } = require('../core/task-state-machine.js');
+const { verifyStoredDispatchReceiptEvidence } = require('../transport/dispatch-receipt-evidence.js');
 const safe = value => String(value).replace(/[^A-Za-z0-9_.-]+/g, '_');
 const now = () => new Date().toISOString();
 const batchPath = (root, id) => path.join(root, 'batch-ledgers', safe(id) + '.json');
@@ -137,12 +138,29 @@ function validateResolutionEvidence(root, batch, row, resolution, note) {
   }
   if (state.task_token !== token) throw new Error('TASK_STATE_TOKEN_MISMATCH');
   if (state.collection_commit?.status === 'PREPARED') throw new Error('COLLECTION_COMMIT_PENDING');
+  if (RECEIPT_RESOLUTIONS.has(resolution)) {
+    if (hasCollection || hasReview) throw new Error('RECEIPT_SETTLEMENT_CANNOT_BYPASS_COLLECTION_REVIEW');
+    const receiptState = resolution === 'DISPATCH_RECEIPT_CONFIRMED'
+      ? 'DISPATCH_RECEIPT_CONFIRMED' : 'RECIPIENT_RECEIPT_CONFIRMED';
+    if (state.state !== receiptState) throw new Error('RECEIPT_SETTLEMENT_STATE_MISMATCH');
+    const receiptEvidence = verifyStoredDispatchReceiptEvidence(root, token, state, resolution);
+    return {
+      task_token: token, task_id: row.task_id || null, resolution,
+      resolution_note: String(note || '').trim() || null,
+      task_state: state.state, receipt_evidence: receiptEvidence,
+      current_collection_sha256: null, review_decision: null,
+      review_file_sha256: null, review_collection_sha256: null,
+      collection_path: null, review_path: null
+    };
+  }
+  if (state.state === 'DISPATCH_RECEIPT_CONFIRMED' || state.state === 'RECIPIENT_RECEIPT_CONFIRMED') {
+    throw new Error('RECEIPT_STATE_REQUIRES_MATCHING_RECEIPT_RESOLUTION');
+  }
   if (resolution === 'SUPERSEDED_INVALID_SCOPE' && !/(scope|范围)/i.test(noteText)) {
     throw new Error('INVALID_SCOPE_DISPOSITION_NOTE_REQUIRED');
   }
   if (hasCollection) {
-    if (['DISPATCH_FAILED', 'DISPATCH_BLOCKED_INFRASTRUCTURE', 'INVALID_TRANSPORT',
-      'INTERRUPTED_UNVERIFIED'].includes(resolution)) {
+    if (NO_COLLECTION_RESOLUTIONS.has(resolution)) {
       throw new Error('DISPATCH_OR_TRANSPORT_DISPOSITION_CANNOT_USE_COLLECTION');
     }
     const evidence = collectionEvidence(root, row, batch);
@@ -297,7 +315,19 @@ function check(root, id) {
 function close(root, id) {
   return withLock(root, 'BATCH_CLOSE', id, null, () => {
     const result = check(root, id);
-    if (result.batch.status === 'CLOSED') return result;
+    if (result.batch.status === 'CLOSED') {
+      if (result.batch.tasks.some(row => RECEIPT_RESOLUTIONS.has(row.resolution))) {
+        const currentEvidence = result.batch.tasks.map(row =>
+          validateResolutionEvidence(root, result.batch, row, row.resolution, row.resolution_note));
+        const currentDigest = digest(currentEvidence);
+        if (!Array.isArray(result.batch.closure_snapshot) ||
+            digest(result.batch.closure_snapshot) !== result.batch.closure_digest ||
+            currentDigest !== result.batch.closure_digest) {
+          throw new Error('CLOSED_RECEIPT_SETTLEMENT_EVIDENCE_DRIFT');
+        }
+      }
+      return result;
+    }
     if (!result.closable) return result;
     const evidenceRows = [];
     for (const row of result.batch.tasks) {

@@ -69,13 +69,16 @@ async function main(){
   'ACCEPTED','ACCEPTED_FINAL','COMPLETED_WITH_FOLLOWUP','NEEDS_FOLLOWUP',
   'REJECTED','REJECTED_FINAL','SUPERSEDED','SUPERSEDED_INVALID_SCOPE',
   'DISPATCH_FAILED','DISPATCH_BLOCKED_INFRASTRUCTURE','CONTROLLER_ABORTED',
-  'INVALID_TRANSPORT','INTERRUPTED_UNVERIFIED'
+  'INVALID_TRANSPORT','INTERRUPTED_UNVERIFIED','DISPATCH_RECEIPT_CONFIRMED',
+  'RECIPIENT_CONFIRMED_SENDER_UNCERTAIN'
  ];
- assert.equal(supervisor.RESOLUTIONS.size,13);
+ assert.equal(supervisor.RESOLUTIONS.size,15);
  assert.deepEqual([...supervisor.RESOLUTIONS].sort(),expected.slice().sort());
 
  // Every historical resolution remains accepted when its required evidence exists.
  for(const resolution of expected){
+  // Receipt-only outcomes are bound to durable task claims, not generic fixtures.
+  if(['DISPATCH_RECEIPT_CONFIRMED','RECIPIENT_CONFIRMED_SENDER_UNCERTAIN'].includes(resolution))continue;
   const batch='BATCH_RES_'+resolution,token='TOKEN_RES_'+resolution,taskId='TASK_'+resolution;
   supervisor.open(root,batch,batch);addTask(batch,token,taskId);
   if(['ACCEPTED','ACCEPTED_FINAL','COMPLETED_WITH_FOLLOWUP'].includes(resolution)){

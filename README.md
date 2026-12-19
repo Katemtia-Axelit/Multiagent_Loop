@@ -1,5 +1,7 @@
 # Multiagent_Loop
 
+**当前方案：** [Multiagent Loop 基础设施升级设计纲要（2026-12-19）](docs/architecture/INFRASTRUCTURE_UPGRADE_PLAN_20261219.md)，含确认版、现行 GitHub 里程碑与讨论原文。
+
 > **控制层 / 路由层 / 执行层** —— 多 Agent 派发与评审基础设施
 >
 > Status: **已迁移并规范化** · 建立 2026-11-28 · 源自 `controller-loop`
