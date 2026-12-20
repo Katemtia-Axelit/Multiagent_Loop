@@ -24,6 +24,104 @@ const { CODE_ROOT, DATA_ROOT } = require('../../src/core/paths.js');
 const runtimeServices = require('../../src/core/runtime-services.js');
 const runtimeEquivalence = require('../../src/core/runtime-equivalence.js');
 const runtimeRecords = require('../../src/core/runtime-records.js');
+const runtimePathScope = require('../../src/core/runtime-path-scope.js');
+
+test('runtime path scope allows only configured project and runtime roots', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-scope-fixture-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const codeRoot = path.join(root, 'repo');
+  const dataRoot = path.join(root, 'runtime');
+  const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
+  fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  const services = [{ id: 'fixture', source: 'src/watchers/fixture.js', legacy: 'fixture.js', pid_file: 'fixture.pid' }];
+  const report = runtimePathScope.inspectRuntimePathScope({
+    codeRoot, dataRoot, traceRoot: path.join(root, 'traces'), projectsRoot: path.join(root, 'projects'),
+    hookFile, services, binding: null
+  });
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.errors, []);
+  assert.equal(report.roots.runtime_data.access, 'READ_WRITE');
+  assert.equal(report.roots.cursor_traces.access, 'READ_ONLY');
+  assert.match(report.limitation, /not operating-system syscall tracing/);
+});
+
+test('runtime path scope fails closed for escaped service paths and hook commands', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-scope-negative-fixture-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const codeRoot = path.join(root, 'repo');
+  const dataRoot = path.join(root, 'runtime');
+  const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
+  fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node ..\\outside.js' }] } }));
+  const report = runtimePathScope.inspectRuntimePathScope({
+    codeRoot, dataRoot, traceRoot: path.join(root, 'traces'), projectsRoot: path.join(root, 'projects'),
+    hookFile, binding: null,
+    services: [{ id: 'fixture', source: '..\\outside.js', legacy: '..\\outside.js', pid_file: '..\\outside.pid' }]
+  });
+  assert.equal(report.ok, false);
+  assert.ok(report.errors.some((error) => error.startsWith('SERVICE_SOURCE_OUTSIDE_CODE_ROOT')));
+  assert.ok(report.errors.some((error) => error.startsWith('LEGACY_ENTRY_OUTSIDE_DATA_ROOT')));
+  assert.ok(report.errors.includes('CURSOR_HOOK_ENTRY_OUTSIDE_APPROVED_CODE_ROOT'));
+});
+
+test('runtime path scope fails closed on unverified root overrides', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-scope-override-fixture-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const codeRoot = path.join(root, 'repo');
+  const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
+  fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  const report = runtimePathScope.inspectRuntimePathScope({
+    codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
+    projectsRoot: path.join(root, 'projects'), hookFile, services: [], binding: null,
+    env: { CONTROLLER_LOOP_ROOT: path.join(root, 'unreviewed-runtime') }
+  });
+  assert.equal(report.ok, false);
+  assert.ok(report.errors.includes('UNVERIFIED_ROOT_OVERRIDE:CONTROLLER_LOOP_ROOT'));
+});
+
+test('the current repository runtime and Hook configuration have a bounded path scope', () => {
+  const report = runtimePathScope.inspectRuntimePathScope({ binding: null });
+  assert.equal(report.ok, true, JSON.stringify(report.errors));
+  assert.equal(report.services.length, 4);
+  assert.equal(report.roots.code.access, 'READ_ONLY_DURING_SWITCH');
+});
+
+test('runtime scope blocks an armed binding without conversation identity', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-scope-binding-fixture-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const codeRoot = path.join(root, 'repo');
+  const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
+  fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  const report = runtimePathScope.inspectRuntimePathScope({
+    codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
+    projectsRoot: path.join(root, 'projects'), hookFile, services: [],
+    binding: { state: 'ARMED', phase: 'PlanReady', task_id: 'TASK', task_token: 'TOKEN', expected_workspace: codeRoot, conversation_id: null, generation_id: null }
+  });
+  assert.equal(report.ok, false);
+  assert.ok(report.errors.includes('ACTIVE_BINDING_IDENTITY_INCOMPLETE'));
+  assert.equal(report.active_binding.workspace_matches_code_root, true);
+  assert.equal(report.active_binding.conversation_bound, false);
+});
+
+test('PlanReady scope does not require a generation that only exists after the event', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-scope-plan-generation-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const codeRoot = path.join(root, 'repo');
+  const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
+  fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  const report = runtimePathScope.inspectRuntimePathScope({
+    codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
+    projectsRoot: path.join(root, 'projects'), hookFile, services: [],
+    binding: { state: 'ARMED', phase: 'PlanReady', task_id: 'TASK', task_token: 'TOKEN', expected_workspace: codeRoot, conversation_id: '123e4567-e89b-12d3-a456-426614174000', generation_id: null }
+  });
+  assert.equal(report.ok, true);
+  assert.equal(report.active_binding.conversation_bound, true);
+  assert.equal(report.active_binding.generation_bound, false);
+});
 
 test('whole-region runtime review is bound to exact source hashes', () => {
   const legacy = 'legacy behavior\n';
@@ -262,6 +360,33 @@ test('start cutover DryRun never stops an existing legacy service', { skip: proc
   assert.strictEqual(fs.existsSync(stopMarker), false);
 });
 
+test('start cutover refuses an unverified path scope before stopping a legacy service', { skip: process.platform !== 'win32' }, (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'runtime-cutover-scope-block-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const script = path.join(root, 'start-multiagent-runtime.ps1');
+  const common = path.join(root, 'multiagent-runtime-common.ps1');
+  const scopeCli = path.join(root, 'src', 'core', 'cutover-cli.js');
+  const stopMarker = path.join(root, 'stop-called.txt');
+  fs.mkdirSync(path.dirname(scopeCli), { recursive: true });
+  fs.copyFileSync(path.join(CODE_ROOT, 'scripts', 'start-multiagent-runtime.ps1'), script);
+  fs.writeFileSync(scopeCli, "process.stdout.write(JSON.stringify({ok:false,errors:['ACTIVE_BINDING_IDENTITY_INCOMPLETE']}));process.exitCode=1;\n");
+  fs.writeFileSync(common, [
+    'function Get-MultiagentCodeRoot { return $PSScriptRoot }',
+    'function Get-MultiagentDataRoot { return $env:TEST_DATA_ROOT }',
+    "function Get-MultiagentServiceRegistry { return @([pscustomobject]@{ id='demo'; source='src\\demo.js'; legacy='demo.js'; pid_file='demo.pid'; args=@() }) }",
+    "function Get-MultiagentServiceProcess { return [pscustomobject]@{ ProcessId=123; CommandLine='node C:\\legacy\\demo.js' } }",
+    `function Stop-MultiagentService { param($Service,$DataRoot); Set-Content -LiteralPath '${stopMarker.replace(/'/g, "''")}' -Value 'called'; return [pscustomobject]@{ ok=$true } }`,
+    "function Start-MultiagentService { param($Service,$EntryPoint,$DataRoot,$Arguments); throw 'CUTOVER_STARTED_SERVICE' }"
+  ].join('\n'));
+  const result = spawnSync('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-File', script,
+    '-Service', 'demo'
+  ], { encoding: 'utf8', env: { ...process.env, TEST_DATA_ROOT: root } });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout + result.stderr, /ACTIVE_BINDING_IDENTITY_INCOMPLETE/);
+  assert.equal(fs.existsSync(stopMarker), false);
+});
+
 test('the cutover scripts never hardcode an absolute path', () => {
   for (const name of [
     'start-multiagent-runtime.ps1',
@@ -277,6 +402,10 @@ test('the cutover scripts never hardcode an absolute path', () => {
 test('the runbook exists', () => {
   const abs = path.join(CODE_ROOT, 'docs', 'operations', 'RUNTIME_CUTOVER_RUNBOOK.md');
   assert.ok(fs.existsSync(abs), 'RUNTIME_CUTOVER_RUNBOOK.md is missing');
+  const text = fs.readFileSync(abs, 'utf8');
+  assert.match(text, /cutover-cli\.js scope/);
+  assert.match(text, /training-tmp-guard\.cjs historical-check/);
+  assert.doesNotMatch(text, /training-tmp-guard\.cjs (?:snapshot|verify)/);
 });
 
 test('the project-scoped afterAgentResponse hook routes to the repository consumer', () => {

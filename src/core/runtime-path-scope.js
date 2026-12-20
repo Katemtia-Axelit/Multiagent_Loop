@@ -1,0 +1,131 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const paths = require('./paths.js');
+const runtimeServices = require('./runtime-services.js');
+
+function isWithin(root, candidate) {
+  const relative = path.relative(path.resolve(root), path.resolve(candidate));
+  return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
+}
+
+function inspectRuntimePathScope(options = {}) {
+  const codeRoot = path.resolve(options.codeRoot || paths.CODE_ROOT);
+  const dataRoot = path.resolve(options.dataRoot || paths.DATA_ROOT);
+  const traceRoot = path.resolve(options.traceRoot || paths.TRACE_ROOT);
+  const projectsRoot = path.resolve(options.projectsRoot || paths.PROJECTS_ROOT);
+  const services = options.services || runtimeServices.SERVICES;
+  const hookFile = options.hookFile || path.join(codeRoot, '.cursor', 'hooks.json');
+  const errors = [];
+  const serviceScopes = [];
+
+  if (!options.allowConfiguredRootOverrides) {
+    const defaults = {
+      CONTROLLER_LOOP_ROOT: path.join(os.homedir(), '.cursor', 'controller-loop'),
+      CONTROLLER_LOOP_TRACE_ROOT: path.join(os.homedir(), '.cursor', 'agent-traces'),
+      CONTROLLER_LOOP_PROJECTS_ROOT: path.join(os.homedir(), '.cursor', 'projects')
+    };
+    for (const [name, expected] of Object.entries(defaults)) {
+      const value = (options.env || process.env)[name];
+      if (value && path.resolve(value) !== path.resolve(expected)) errors.push(`UNVERIFIED_ROOT_OVERRIDE:${name}`);
+    }
+  }
+
+  if (codeRoot === dataRoot || isWithin(codeRoot, dataRoot) || isWithin(dataRoot, codeRoot)) {
+    errors.push('CODE_AND_DATA_ROOT_MUST_BE_SEPARATE');
+  }
+  const externalRoots = [traceRoot, projectsRoot];
+  if (externalRoots.some((root) => isWithin(codeRoot, root) || isWithin(root, codeRoot) ||
+      isWithin(dataRoot, root) || isWithin(root, dataRoot))) {
+    errors.push('CURSOR_ROOT_OVERLAPS_PROJECT_OR_RUNTIME_ROOT');
+  }
+
+  for (const service of services) {
+    const source = path.resolve(codeRoot, service.source);
+    const legacy = path.resolve(dataRoot, service.legacy);
+    const pidFile = path.resolve(dataRoot, service.pid_file);
+    if (!isWithin(codeRoot, source)) errors.push(`SERVICE_SOURCE_OUTSIDE_CODE_ROOT:${service.id}`);
+    if (!isWithin(dataRoot, legacy)) errors.push(`LEGACY_ENTRY_OUTSIDE_DATA_ROOT:${service.id}`);
+    if (!isWithin(dataRoot, pidFile)) errors.push(`PID_FILE_OUTSIDE_DATA_ROOT:${service.id}`);
+    serviceScopes.push({
+      id: service.id,
+      repository_entry: source,
+      legacy_entry: legacy,
+      pid_file: pidFile,
+      log_root: path.join(dataRoot, 'logs')
+    });
+  }
+
+  let hook;
+  try {
+    hook = JSON.parse(fs.readFileSync(hookFile, 'utf8'));
+  } catch {
+    errors.push('CURSOR_HOOK_CONFIG_UNREADABLE');
+  }
+  const hookRows = hook?.hooks?.afterAgentResponse;
+  if (!Array.isArray(hookRows) || hookRows.length !== 1) {
+    errors.push('CURSOR_HOOK_ENTRY_NOT_EXACTLY_ONE');
+  } else {
+    const command = String(hookRows[0]?.command || '').trim().replace(/\s+/g, ' ');
+    const match = command.match(/^(?:node|node\.exe)\s+(.+)$/i);
+    if (!match) {
+      errors.push('CURSOR_HOOK_COMMAND_UNSUPPORTED');
+    } else {
+      const hookEntry = path.resolve(codeRoot, match[1].replace(/^"|"$/g, ''));
+      if (!isWithin(codeRoot, hookEntry) || hookEntry !== path.join(codeRoot, 'src', 'watchers', 'cursor-hook-wake-consumer.js')) {
+        errors.push('CURSOR_HOOK_ENTRY_OUTSIDE_APPROVED_CODE_ROOT');
+      }
+    }
+  }
+
+  let binding = options.binding;
+  if (!Object.prototype.hasOwnProperty.call(options, 'binding')) {
+    const bindingFile = path.join(dataRoot, 'state', 'cursor-wake-binding.json');
+    try {
+      const stat = fs.lstatSync(bindingFile);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024) throw new Error('BINDING_FILE_INVALID');
+      binding = JSON.parse(fs.readFileSync(bindingFile, 'utf8'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') errors.push('ACTIVE_BINDING_UNREADABLE');
+      binding = null;
+    }
+  }
+  const activeBinding = binding?.state === 'ARMED';
+  if (activeBinding && path.resolve(String(binding.expected_workspace || '')) !== codeRoot) {
+    errors.push('ACTIVE_BINDING_WORKSPACE_OUTSIDE_PROJECT_ROOT');
+  }
+  if (activeBinding && (!binding.task_id || !binding.task_token || !binding.conversation_id ||
+      (binding.phase === 'BuildComplete' && !binding.generation_id))) {
+    errors.push('ACTIVE_BINDING_IDENTITY_INCOMPLETE');
+  }
+
+  return {
+    ok: errors.length === 0,
+    method: 'REGISTERED_RUNTIME_PATHS_AND_PROJECT_HOOK_CONFIGURATION',
+    limitation: 'This checks configured entry points and declared roots; it is not operating-system syscall tracing.',
+    roots: {
+      code: { path: codeRoot, access: 'READ_ONLY_DURING_SWITCH' },
+      runtime_data: { path: dataRoot, access: 'READ_WRITE' },
+      cursor_traces: { path: traceRoot, access: 'READ_ONLY' },
+      cursor_projects: { path: projectsRoot, access: 'READ_ONLY_DIRECTORY_DISCOVERY_AND_BOUND_TRANSCRIPT' }
+    },
+    hook_file: hookFile,
+    active_binding: activeBinding ? {
+      state: 'ARMED',
+      workspace_matches_code_root: path.resolve(String(binding.expected_workspace || '')) === codeRoot,
+      task_bound: !!binding.task_id && !!binding.task_token,
+      conversation_bound: !!binding.conversation_id,
+      generation_bound: !!binding.generation_id
+    } : { state: binding ? 'NON_ARMED' : 'ABSENT' },
+    operations: [
+      { component: 'start/rollback scripts', reads: ['CODE_ROOT configuration', 'DATA_ROOT PID and legacy entries'], writes: ['DATA_ROOT PID and logs'], process_control: true },
+      { component: 'watchdogs and hook consumer', reads: ['DATA_ROOT task/binding records', 'TRACE_ROOT trace/handoff candidates (read-only; task filters apply where identity is available)', 'PROJECTS_ROOT directory discovery and exact transcript lookup'], writes: ['DATA_ROOT records only'], process_control: false }
+    ],
+    services: serviceScopes,
+    errors
+  };
+}
+
+module.exports = { isWithin, inspectRuntimePathScope };

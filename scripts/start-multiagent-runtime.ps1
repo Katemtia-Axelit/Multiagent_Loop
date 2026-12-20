@@ -31,6 +31,19 @@ $codeRoot = Get-MultiagentCodeRoot
 $dataRoot = Get-MultiagentDataRoot
 $registry = Get-MultiagentServiceRegistry
 
+# A non-dry-run cutover must prove its configured path scope and current task
+# identity before the first legacy process can be stopped. DryRun remains a
+# read-only preview so it can report the intended replacement safely.
+if (!$DryRun) {
+    $scopeCli = Join-Path $codeRoot 'src\core\cutover-cli.js'
+    $scopeOutput = & node $scopeCli scope 2>&1
+    $scopeExit = $LASTEXITCODE
+    if ($scopeExit -ne 0) {
+        $scopeOutput | ForEach-Object { Write-Output $_ }
+        throw 'RUNTIME_PATH_SCOPE_BLOCKED'
+    }
+}
+
 if ($Service.Count -gt 0) {
     $registry = @($registry | Where-Object { $Service -contains $_.id })
     if ($registry.Count -eq 0) { throw 'NO_MATCHING_SERVICE' }
