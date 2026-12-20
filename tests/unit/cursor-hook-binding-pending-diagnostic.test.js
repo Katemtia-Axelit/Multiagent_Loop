@@ -22,10 +22,10 @@ try{
  const ingress=readRecords(unboundRoot);assert.equal(ingress.length,1);assert.equal(ingress[0].reason_code,'NO_ACTIVE_WAKE_BINDING');
  assert.equal(JSON.stringify(ingress).includes(privateText),false);assert.equal(JSON.stringify(ingress).includes(conversation),false);
  assert.equal(fs.existsSync(path.join(unboundRoot,'state','cursor-wake-event-claims')),false);
- const mismatchRoot=root({...bound,task_id:'OTHER-TASK',task_token:'OTHER_TASK_BINDING_20261220',plan_token:'PLAN_OTHER_TASK_BINDING_20261220'});
- result=consume(event(),{dataRoot:mismatchRoot});assert.equal(result.status,'CONVERSATION_BINDING_PENDING');
+ const mismatchRoot=root(bound);
+ result=consume(event({model:'gemini-4-neon-high'}),{dataRoot:mismatchRoot});assert.equal(result.status,'EVENT_MODEL_MISMATCH');
  assert.equal(inspectPhaseOutcome(mismatchRoot,token,'PlanReady').status,'NO_EVENT_OBSERVED');
- assert.equal(inspectPhaseOutcome(mismatchRoot,'OTHER_TASK_BINDING_20261220','PlanReady').status,'NO_EVENT_OBSERVED');
+ assert.equal(readRecords(mismatchRoot)[0].reason_code,'EVENT_MODEL_MISMATCH');
  assert.equal(readRecords(mismatchRoot)[0].task_token,undefined);
  assert.equal(fs.existsSync(path.join(mismatchRoot,'state','cursor-wake-event-claims')),false);
  const capRoot=root();
@@ -36,15 +36,32 @@ try{
  }
  assert.equal(capped.status,'UNBOUND_EVENT_AUDIT_CAP_REACHED_NO_SEND');
  assert.equal(fs.readdirSync(path.join(capRoot,'state','cursor-wake-event-rejections')).filter(n=>n.startsWith('unbound.')&&n.endsWith('.json')).length,65);
- assert.equal(fs.existsSync(path.join(capRoot,'state','cursor-wake-event-claims')),false); const pendingRoot=root(bound);
- result=consume(event(),{dataRoot:pendingRoot,now:()=>new Date('2026-12-20T01:31:00.000Z')});
- assert.equal(result.status,'CONVERSATION_BINDING_PENDING');assert.equal(result.ingress_recorded,true);
- const pendingRecords=readRecords(pendingRoot);assert.equal(pendingRecords.length,1);assert.equal(pendingRecords[0].reason_code,'CONVERSATION_BINDING_PENDING');assert.equal(pendingRecords[0].task_token,undefined);
- assert.equal(inspectPhaseOutcome(pendingRoot,token,'PlanReady').status,'NO_EVENT_OBSERVED');
- result=consume(event(),{dataRoot:pendingRoot});assert.equal(result.status,'CONVERSATION_BINDING_PENDING');assert.equal(result.duplicate_ingress,true);
- assert.equal(fs.existsSync(path.join(pendingRoot,'state','cursor-wake-event-claims')),false);
- result=consume(event({model:'gemini-4-neon-high'}),{dataRoot:pendingRoot});assert.equal(result.status,'CONVERSATION_BINDING_PENDING');
- assert.ok(readRecords(pendingRoot).some(x=>x.model_match===false));
- assert.equal(inspectPhaseOutcome(pendingRoot,token,'PlanReady').status,'NO_EVENT_OBSERVED');
- console.log(JSON.stringify({ok:true,tests:['unbound Hook ingress is bounded and redacted','conversation-pending event persists UNKNOWN and never claims','duplicates and mismatched models remain unassigned without waking']},null,2));
+ assert.equal(fs.existsSync(path.join(capRoot,'state','cursor-wake-event-claims')),false); const pendingRoot=root(bound),calls=[];
+ const wakerPath=path.join(pendingRoot,'fixture-waker.ps1');fs.writeFileSync(wakerPath,'# fixture');
+ const firstHop=consume(event(),{dataRoot:pendingRoot,wakerPath,
+  runClaimOptions:{spawnSyncFn:(exe,args)=>{calls.push({exe,args});return {status:0,stdout:'{"code":"VALIDATED_NO_SEND","ok":true}\n',stderr:''}}},
+  now:()=>new Date('2026-12-20T01:31:00.000Z')});
+ assert.equal(firstHop.status,'VALIDATED_NO_SEND');assert.equal(calls.length,1);
+ const forwarded=calls[0].args;
+ for(const [flag,value] of [['-TaskId',bound.task_id],['-TaskToken',bound.task_token],['-PlanToken',bound.plan_token],
+  ['-ExpectedWorkspace',bound.expected_workspace],['-ExpectedModel',bound.expected_model],['-ConversationId',conversation],['-ExpectedGenerationId',generation]])
+  assert.equal(forwarded[forwarded.indexOf(flag)+1],value);
+ const firstClaim=JSON.parse(fs.readFileSync(firstHop.claim_file,'utf8'));
+ assert.equal(firstClaim.binding.conversation_id,null);assert.equal(firstClaim.event.conversation_id,conversation);
+ assert.equal(firstClaim.event.generation_id,generation);assert.equal(Object.hasOwn(firstClaim.event,'text'),false);
+ assert.equal(inspectPhaseOutcome(pendingRoot,token,'PlanReady').status,'UNKNOWN');
+ assert.equal(consume(event(),{dataRoot:pendingRoot,runClaimOptions:{spawnSyncFn:()=>{throw Error('duplicate must not send')}}}).status,'DUPLICATE_EVENT_NO_RETRY');
+ assert.equal(calls.length,1);
+ const wrongRoot=root(bound),wrongCalls=[];
+ result=consume(event({model:'gemini-4-neon-high'}),{dataRoot:wrongRoot,
+  runClaimOptions:{spawnSyncFn:(...args)=>{wrongCalls.push(args);return {status:0,stdout:'{"code":"UIA_WAKE_CONFIRMED","ok":true}\n',stderr:''}}}});
+ assert.equal(result.status,'EVENT_MODEL_MISMATCH');assert.equal(wrongCalls.length,0);
+ assert.equal(fs.existsSync(path.join(wrongRoot,'state','cursor-wake-event-claims')),false);
+ const wrongRecord=readRecords(wrongRoot)[0];assert.equal(wrongRecord.reason_code,'EVENT_MODEL_MISMATCH');
+ assert.equal(wrongRecord.model_match,false);assert.equal(wrongRecord.task_token,undefined);
+ const invalidRoot=root(bound);
+ result=consume(event({generation_id:'missing'}),{dataRoot:invalidRoot,runClaimOptions:{spawnSyncFn:()=>{throw Error('invalid identity must not send')}}});
+ assert.equal(result.status,'INVALID_EVENT_IDENTITY');
+ assert.equal(fs.existsSync(path.join(invalidRoot,'state','cursor-wake-event-claims')),false);
+ console.log(JSON.stringify({ok:true,tests:['unbound Hook ingress is bounded and redacted','Plan-prearmed null-conversation binding reaches the existing receiver with exact task/Plan identity','wrong model and invalid identity remain unassigned and never wake','duplicate first-hop event is not sent twice']},null,2));
 }finally{for(const p of roots){if(!path.resolve(p).startsWith(path.resolve(os.tmpdir())+path.sep))throw Error('unsafe cleanup');fs.rmSync(p,{recursive:true,force:true});}}

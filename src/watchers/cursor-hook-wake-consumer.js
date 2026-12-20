@@ -278,18 +278,27 @@ function consume(raw,options={}){
   const root=options.dataRoot||DATA_ROOT;
   const event=parseEvent(raw);
   const binding=loadBinding(root);
-  if(!binding||!binding.conversation_id){
+  if(!binding){
     if(event.hook_event_name!=='afterAgentResponse')return {status:'IGNORED_EVENT'};
-    const reason=binding?'CONVERSATION_BINDING_PENDING':'NO_ACTIVE_WAKE_BINDING';
+    const reason='NO_ACTIVE_WAKE_BINDING';
     if(options.validateOnly)return {status:reason,no_retry:true};
-    try{const ingress=recordUnboundHookEntry(root,event,options.now,reason,binding);
+    try{const ingress=recordUnboundHookEntry(root,event,options.now,reason,null);
       if(ingress.status)return {status:ingress.status,no_retry:true};
       return {status:reason,ingress_recorded:ingress.recorded,
-        duplicate_ingress:ingress.duplicate===true,binding_present:Boolean(binding),no_retry:true};
+        duplicate_ingress:ingress.duplicate===true,binding_present:false,no_retry:true};
     }catch(error){return {status:'UNBOUND_EVENT_AUDIT_WRITE_FAILED_NO_SEND',no_retry:true,
       error_code:String(error.code||'WRITE_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,40)||'WRITE_FAILED'};}
   }
   const checked=validate(event,binding);
+  if(binding.conversation_id==null&&event.hook_event_name==='afterAgentResponse'&&checked.status!=='MATCHED_EVENT'){
+    if(options.validateOnly)return {...checked,no_retry:true};
+    try{const ingress=recordUnboundHookEntry(root,event,options.now,checked.status,binding);
+      if(ingress.status)return {status:ingress.status,no_retry:true};
+      return {...checked,ingress_recorded:ingress.recorded,duplicate_ingress:ingress.duplicate===true,
+        binding_present:true,no_retry:true};
+    }catch(error){return {status:'UNBOUND_EVENT_AUDIT_WRITE_FAILED_NO_SEND',no_retry:true,
+      error_code:String(error.code||'WRITE_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,40)||'WRITE_FAILED'};}
+  }
   if(options.validateOnly){
     if(checked.status!=='MATCHED_EVENT')return checked;
     return {status:'VALIDATED_NO_SEND',task_token:binding.task_token,
