@@ -83,6 +83,7 @@ function fakeReceiver() {
         ...claim,
         status: 'WAKE_CONFIRMED',
         receiver_status: 'UIA_WAKE_CONFIRMED',
+        receiver_ok: true,
         receiver_exit_code: 0,
       };
       fs.writeFileSync(file, JSON.stringify(receipt));
