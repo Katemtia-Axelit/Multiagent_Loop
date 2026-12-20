@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 'use strict';
-const fs=require('fs'),path=require('path'),cp=require('child_process');
+const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=require('crypto');
 const ROOT = process.env.CONTROLLER_LOOP_ROOT || __dirname;
 /**
  * Resolve a sibling script. This module is copied into the runtime data root
@@ -29,6 +29,39 @@ const receiptFile=path.join(ROOT,'dispatches',token+'.json');
 const taskFile=path.join(ROOT,'tasks',token+'.json');
 const stateFile=path.join(ROOT,'state',token+'.json');
 function read(file){try{return JSON.parse(fs.readFileSync(file,'utf8'))}catch{return null}}
+const FAILURE_TEXT_MAX=8192;
+function safeFailureText(value){
+ return String(value||'')
+  .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,'Bearer [REDACTED]')
+  .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b/g,'[REDACTED_TOKEN]')
+  .replace(/\b(api[_-]?key|password|secret|access[_-]?token)\b(\s*[:=]\s*)([^\s,;]+)/gi,'$1$2[REDACTED]')
+  .replace(/\b[A-Za-z]:\\[^\r\n]*/g,'[PATH]')
+  .slice(-FAILURE_TEXT_MAX);
+}
+function controllerFailureDetails(args,result,reason,errorOverride=null){
+ const error=result?.error||errorOverride,task=read(taskFile),receipt=read(receiptFile);
+ let componentSha256=null;
+ try{componentSha256=crypto.createHash('sha256').update(fs.readFileSync(__filename)).digest('hex').toUpperCase()}catch{}
+ const rawMessage=String(error?.message||reason||'CONTROLLER_TOOL_FAILED');
+ const rawStack=String(error?.stack||'');
+ const rawStderr=String(result?.stderr||'');
+ return {schema_version:1,component:'controller-dispatch-worker',component_sha256:componentSha256,
+  node_version:process.version,task_id:task?.task_id||null,task_token:token,run_id:receipt?.run_id||task?.run_id||null,
+  phase:'RUNNER_RECEIPT_RECONCILIATION',operation:['mark','dispatch-event'].includes(args?.[0])?args[0]:'UNKNOWN',
+  captured_at:new Date().toISOString(),reason,
+  exit_code:typeof result?.status==='number'?result.status:null,
+  signal:typeof result?.signal==='string'?result.signal.slice(0,40):null,
+  error_code:typeof error?.code==='string'?error.code.replace(/[^A-Za-z0-9_.-]/g,'').slice(0,80):null,
+  exception_name:typeof error?.name==='string'?error.name.replace(/[^A-Za-z0-9_.-]/g,'').slice(0,80):null,
+  message:safeFailureText(rawMessage)||null,stack_excerpt:safeFailureText(rawStack)||null,
+  stderr_excerpt:safeFailureText(rawStderr)||null,
+  text_truncated:[rawMessage,rawStack,rawStderr].some(x=>x.length>FAILURE_TEXT_MAX)};
+}
+function controllerFailure(args,result,reason){
+ const error=new Error(reason+':'+(typeof result?.status==='number'?result.status:'NO_EXIT_CODE'));
+ error.failure_details=controllerFailureDetails(args,result,reason);
+ return error;
+}
 function writeRuntime(patch){
  const prior=read(runtimeFile)||{schema_version:1,task_token:token,no_retry:true};
  const next=Object.assign({},prior,patch||{},{updated_at:new Date().toISOString()});
@@ -41,10 +74,10 @@ function runController(args){
  const result=cp.spawnSync(process.execPath,[resolveSibling('controller-loop.js'),...args],{
   cwd: ROOT,encoding:'utf8',windowsHide:true,timeout:60000,maxBuffer:2*1024*1024
  });
- if(result.error)throw Error('CONTROLLER_TOOL_ERROR:'+String(result.error.message||result.error));
- if(result.status!==0)throw Error('CONTROLLER_TOOL_NONZERO:'+String(result.stdout||result.stderr).slice(0,700));
- let out;try{out=JSON.parse(result.stdout)}catch{throw Error('CONTROLLER_TOOL_INVALID_JSON')}
- if(!out?.ok)throw Error('CONTROLLER_TOOL_NOT_OK:'+JSON.stringify(out).slice(0,700));
+ if(result.error)throw controllerFailure(args,result,'CONTROLLER_TOOL_SPAWN_FAILED');
+ if(result.status!==0)throw controllerFailure(args,result,'CONTROLLER_TOOL_NONZERO');
+ let out;try{out=JSON.parse(result.stdout)}catch{throw controllerFailure(args,result,'CONTROLLER_TOOL_INVALID_JSON')}
+ if(!out?.ok)throw controllerFailure(args,result,'CONTROLLER_TOOL_NOT_OK');
  return out;
 }
 function reconcileWakeBinding(root,taskToken,taskId){
@@ -131,6 +164,7 @@ function main(){
    if(!['RECEIPT_CONFIRMED','RECEIPT_CONFIRMED_DECISION_REQUIRED','DECISION_REQUIRED'].includes(recovered.status))process.exitCode=1;
   }catch(e){
    writeRuntime({status:'RECEIPT_RECONCILIATION_FAILED',error:String(e.message||e).slice(0,700),
+    failure_details:e.failure_details||controllerFailureDetails([],null,'UNCLASSIFIED_RECONCILIATION_EXCEPTION',e),
     runner_exit_code:code,runner_signal:signal||null,runner_exited_at:new Date().toISOString()});
    process.exitCode=1;
   }

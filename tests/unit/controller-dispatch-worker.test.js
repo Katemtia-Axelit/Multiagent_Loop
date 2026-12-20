@@ -2,8 +2,10 @@
 const assert=require('assert'),fs=require('fs'),path=require('path'),os=require('os'),cp=require('child_process'),crypto=require('crypto');
 const workerSource=path.join(__dirname, '../../src/dispatch/controller-dispatch-worker.js');
 const tokenA='TEST_WORKER_NO_RECEIPT_20261115',tokenB='TEST_WORKER_RECEIPT_20261115',tokenC='TEST_WORKER_DECISION_20261115';
+const roots=[];
 function setup(token,state){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-worker-supervisor-'));
+ roots.push(root);
  for(const d of ['state','state/dispatch-auto-runtime','tasks','dispatches','logs/dispatch-workers'])fs.mkdirSync(path.join(root,d),{recursive:true});
  fs.copyFileSync(workerSource,path.join(root,'controller-dispatch-worker.js'));
  fs.writeFileSync(path.join(root,'cursor-primary-task-runner.js'),"process.stdout.write('synthetic runner finished');\\n",'utf8');
@@ -56,9 +58,29 @@ try{
  assert.strictEqual(r.status,0,r.stderr);
  const cr=JSON.parse(fs.readFileSync(path.join(c,'state','dispatch-auto-runtime',tokenC+'.json'),'utf8'));
  assert.strictEqual(cr.status,'DECISION_REQUIRED');
+
+ const tokenD='TEST_WORKER_RECONCILE_FAILURE_20261115',d=setup(tokenD,'READY');
+ const taskD={task_token:tokenD,task_id:'TEST-WORKER-RECONCILE-FAILURE',run_id:'TEST-RUN-FAILURE',mode:'Agent'};
+ fs.writeFileSync(path.join(d,'tasks',tokenD+'.json'),JSON.stringify(taskD));
+ const taskDFile=path.join(d,'tasks',tokenD+'.json');
+ fs.writeFileSync(path.join(d,'dispatches',tokenD+'.json'),JSON.stringify({task_token:tokenD,
+  task_id:taskD.task_id,run_id:taskD.run_id,status:'SUBMITTED',requested_mode:'Agent',verified_mode:'Agent',
+  envelope_sha256:crypto.createHash('sha256').update(fs.readFileSync(taskDFile)).digest('hex').toUpperCase()}));
+ fs.writeFileSync(path.join(d,'controller-loop.js'),"process.stderr.write('TEST_FAILURE: C:\\\\private\\\\workspace\\\\payload'); process.exit(7);\n",'utf8');
+ r=cp.spawnSync(process.execPath,[path.join(d,'controller-dispatch-worker.js'),tokenD],{cwd:d,encoding:'utf8',timeout:8000});
+ assert.strictEqual(r.status,1,r.stderr);
+ const dr=JSON.parse(fs.readFileSync(path.join(d,'state','dispatch-auto-runtime',tokenD+'.json'),'utf8'));
+ assert.strictEqual(dr.status,'RECEIPT_RECONCILIATION_FAILED');
+ assert.strictEqual(dr.failure_details.task_id,taskD.task_id);
+ assert.strictEqual(dr.failure_details.run_id,taskD.run_id);
+ assert.strictEqual(dr.failure_details.operation,'mark');
+ assert.strictEqual(dr.failure_details.exit_code,7);
+ assert.match(dr.failure_details.stderr_excerpt,/TEST_FAILURE: \[PATH\]/);
+ assert.doesNotMatch(dr.failure_details.stderr_excerpt,/private|workspace|payload/);
  console.log(JSON.stringify({ok:true,tests:[
   'worker supervisor records exit without receipt as a no-retry failure',
   'worker supervisor reconciles a written receipt and emits the dispatch event',
-  'worker supervisor preserves NEEDS_CONTROLLER_DECISION when no receipt exists'
+  'worker supervisor preserves NEEDS_CONTROLLER_DECISION when no receipt exists',
+  'worker supervisor records bounded, redacted reconciliation stderr and exit evidence'
  ]},null,2));
-}finally{}
+}finally{for(const root of roots)fs.rmSync(root,{recursive:true,force:true})}
