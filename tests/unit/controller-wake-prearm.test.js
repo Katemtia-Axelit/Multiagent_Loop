@@ -27,9 +27,13 @@ function fixture({hook=true,existingBinding=true,previousClaims=true}={}){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-wake-prearm-'));
  const workspace=path.join(root,'workspace');
  fs.mkdirSync(path.join(workspace,'.cursor'),{recursive:true});
- if(hook)fs.writeFileSync(path.join(workspace,'.cursor','hooks.json'),JSON.stringify({
-  version:1,hooks:{afterAgentResponse:[{command:'node src/watchers/cursor-hook-wake-consumer.js',timeout:900}]}
- }));
+ if(hook){
+  const consumer=path.join(CODE_ROOT,'src','watchers','cursor-hook-wake-consumer.js');
+  const relative=path.relative(workspace,consumer).split(path.sep).join('/');
+  fs.writeFileSync(path.join(workspace,'.cursor','hooks.json'),JSON.stringify({
+   version:1,hooks:{afterAgentResponse:[{command:`node "${relative}"`,timeout:900}]}
+  }));
+ }
  fs.mkdirSync(path.join(root,'state'),{recursive:true});
  const plansDirectory=path.join(root,'plans');fs.mkdirSync(plansDirectory,{recursive:true});
  const template={...prior,expected_workspace:workspace,plans_directory:plansDirectory};
