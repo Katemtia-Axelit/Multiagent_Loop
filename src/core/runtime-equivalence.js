@@ -264,8 +264,7 @@ function compare(legacyText, currentText, expected, rewrites) {
     // A reviewed rewrite covers a whole region. It must name the change
     // that caused it, so the report can be audited rather than trusted.
     const covering = reviewed.find((rw) => rw && rw.covers === 'ALL' &&
-      (!rw.legacy_sha256 || rw.legacy_sha256 === legacyHash) &&
-      (!rw.current_sha256 || rw.current_sha256 === currentHash));
+      rw.legacy_sha256 === legacyHash && rw.current_sha256 === currentHash);
     if (covering) {
       d.explained_by = covering.id;
       continue;

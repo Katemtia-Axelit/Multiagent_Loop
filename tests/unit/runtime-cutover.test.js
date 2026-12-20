@@ -32,6 +32,7 @@ test('whole-region runtime review is bound to exact source hashes', () => {
   const review = {id:'PINNED_REVIEW',covers:'ALL',legacy_sha256:digest(legacy),current_sha256:digest(current)};
   assert.strictEqual(runtimeEquivalence.compare(legacy,current,[],[review]).unexplained.length,0);
   assert.strictEqual(runtimeEquivalence.compare(legacy,current,[],[{...review,current_sha256:'0'.repeat(64)}]).unexplained.length,1);
+  assert.strictEqual(runtimeEquivalence.compare(legacy,current,[],[{id:'UNPINNED_REVIEW',covers:'ALL'}]).unexplained.length,1);
 });
 
 test('the registry names exactly four resident services', () => {

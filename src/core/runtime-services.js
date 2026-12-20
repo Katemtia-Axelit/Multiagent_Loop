@@ -116,6 +116,8 @@ const SERVICES = [
       {
         id: 'S0_CANONICAL_LEDGER',
         covers: 'ALL',
+        legacy_sha256: 'AF011CEB05C7FE00B1BC94B2B293C1F38C45A25FA03E190D3BBAA380F70B8573',
+        current_sha256: 'DEBD64CC52E38598856AA4EF8C7E99DF83BF7BD48B14248E1035154B58BB7227',
         reason:
           'S0 fixed a silent failure: the watcher read the legacy `batches/<ID>.json` ' +
           '(`workers[]` rows) while the canonical ledger is `batch-ledgers/<ID>.json` ' +
