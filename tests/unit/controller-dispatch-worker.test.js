@@ -17,6 +17,9 @@ try{
  assert.strictEqual(r.status,1);
  const ar=JSON.parse(fs.readFileSync(path.join(a,'state','dispatch-auto-runtime',tokenA+'.json'),'utf8'));
  assert.strictEqual(ar.status,'CHILD_EXITED_WITHOUT_RECEIPT');
+ assert.strictEqual(ar.runner_received_task_token,tokenA);
+ assert.strictEqual(ar.runner_receive_result,'ACCEPTED');
+ assert(Number.isFinite(Date.parse(ar.runner_received_at)));
  assert(fs.readFileSync(path.join(a,'logs','dispatch-workers',tokenA+'.log'),'utf8').includes('synthetic runner finished'));
 
  const b=setup(tokenB,'READY');

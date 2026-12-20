@@ -98,7 +98,9 @@ function reconcileReceipt(){
 function main(){
  fs.mkdirSync(logDir,{recursive:true});
  fs.mkdirSync(path.dirname(runtimeFile),{recursive:true});
- writeRuntime({status:'RUNNER_STARTING',supervisor_pid:process.pid,log_file:logFile});
+  const receivedAt=new Date().toISOString();
+  writeRuntime({status:'RUNNER_STARTING',supervisor_pid:process.pid,runner_received_at:receivedAt,
+   runner_received_task_token:token,runner_receive_result:'ACCEPTED',log_file:logFile});
  const fd=fs.openSync(logFile,'a');
  let closed=false;
  const close=()=>{if(!closed){closed=true;try{fs.closeSync(fd)}catch{}}};
