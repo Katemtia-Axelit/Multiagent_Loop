@@ -237,6 +237,31 @@ test('the cutover scripts resolve the data root without the ?? operator', () => 
   }
 });
 
+test('start cutover DryRun never stops an existing legacy service', { skip: process.platform !== 'win32' }, (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'runtime-cutover-dryrun-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const script = path.join(root, 'start-multiagent-runtime.ps1');
+  const common = path.join(root, 'multiagent-runtime-common.ps1');
+  const stopMarker = path.join(root, 'stop-called.txt');
+  fs.copyFileSync(path.join(CODE_ROOT, 'scripts', 'start-multiagent-runtime.ps1'), script);
+  fs.writeFileSync(common, [
+    'function Get-MultiagentCodeRoot { return $PSScriptRoot }',
+    'function Get-MultiagentDataRoot { return $env:TEST_DATA_ROOT }',
+    "function Get-MultiagentServiceRegistry { return @([pscustomobject]@{ id='demo'; source='src/demo.js'; args=@() }) }",
+    "function Get-MultiagentServiceProcess { param($Service,$DataRoot); return [pscustomobject]@{ ProcessId=4242; CommandLine='node C:\\legacy\\demo.js' } }",
+    `function Stop-MultiagentService { param($Service,$DataRoot); Set-Content -LiteralPath '${stopMarker.replace(/'/g, "''")}' -Value 'called'; return [pscustomobject]@{ ok=$true } }`,
+    "function Start-MultiagentService { param($Service,$EntryPoint,$DataRoot,$Arguments); throw 'DRYRUN_STARTED_SERVICE' }"
+  ].join('\n'));
+  const result = spawnSync('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-File', script,
+    '-DryRun', '-Service', 'demo'
+  ], { encoding: 'utf8', env: { ...process.env, TEST_DATA_ROOT: root } });
+  assert.strictEqual(result.error, undefined, result.error && result.error.message);
+  assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /WOULD_REPLACE_LEGACY/);
+  assert.strictEqual(fs.existsSync(stopMarker), false);
+});
+
 test('the cutover scripts never hardcode an absolute path', () => {
   for (const name of [
     'start-multiagent-runtime.ps1',
