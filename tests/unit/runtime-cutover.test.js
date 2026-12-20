@@ -17,12 +17,23 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 
 const { CODE_ROOT, DATA_ROOT } = require('../../src/core/paths.js');
 const runtimeServices = require('../../src/core/runtime-services.js');
 const runtimeEquivalence = require('../../src/core/runtime-equivalence.js');
 const runtimeRecords = require('../../src/core/runtime-records.js');
+
+test('whole-region runtime review is bound to exact source hashes', () => {
+  const legacy = 'legacy behavior\n';
+  const current = 'reviewed behavior\n';
+  const digest = (value) => crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
+  const review = {id:'PINNED_REVIEW',covers:'ALL',legacy_sha256:digest(legacy),current_sha256:digest(current)};
+  assert.strictEqual(runtimeEquivalence.compare(legacy,current,[],[review]).unexplained.length,0);
+  assert.strictEqual(runtimeEquivalence.compare(legacy,current,[],[{...review,current_sha256:'0'.repeat(64)}]).unexplained.length,1);
+  assert.strictEqual(runtimeEquivalence.compare(legacy,current,[],[{id:'UNPINNED_REVIEW',covers:'ALL'}]).unexplained.length,1);
+});
 
 test('the registry names exactly four resident services', () => {
   assert.strictEqual(runtimeServices.SERVICES.length, 4);
@@ -226,6 +237,31 @@ test('the cutover scripts resolve the data root without the ?? operator', () => 
   }
 });
 
+test('start cutover DryRun never stops an existing legacy service', { skip: process.platform !== 'win32' }, (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'runtime-cutover-dryrun-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const script = path.join(root, 'start-multiagent-runtime.ps1');
+  const common = path.join(root, 'multiagent-runtime-common.ps1');
+  const stopMarker = path.join(root, 'stop-called.txt');
+  fs.copyFileSync(path.join(CODE_ROOT, 'scripts', 'start-multiagent-runtime.ps1'), script);
+  fs.writeFileSync(common, [
+    'function Get-MultiagentCodeRoot { return $PSScriptRoot }',
+    'function Get-MultiagentDataRoot { return $env:TEST_DATA_ROOT }',
+    "function Get-MultiagentServiceRegistry { return @([pscustomobject]@{ id='demo'; source='src/demo.js'; args=@() }) }",
+    "function Get-MultiagentServiceProcess { param($Service,$DataRoot); return [pscustomobject]@{ ProcessId=4242; CommandLine='node C:\\legacy\\demo.js' } }",
+    `function Stop-MultiagentService { param($Service,$DataRoot); Set-Content -LiteralPath '${stopMarker.replace(/'/g, "''")}' -Value 'called'; return [pscustomobject]@{ ok=$true } }`,
+    "function Start-MultiagentService { param($Service,$EntryPoint,$DataRoot,$Arguments); throw 'DRYRUN_STARTED_SERVICE' }"
+  ].join('\n'));
+  const result = spawnSync('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-File', script,
+    '-DryRun', '-Service', 'demo'
+  ], { encoding: 'utf8', env: { ...process.env, TEST_DATA_ROOT: root } });
+  assert.strictEqual(result.error, undefined, result.error && result.error.message);
+  assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /WOULD_REPLACE_LEGACY/);
+  assert.strictEqual(fs.existsSync(stopMarker), false);
+});
+
 test('the cutover scripts never hardcode an absolute path', () => {
   for (const name of [
     'start-multiagent-runtime.ps1',
@@ -241,4 +277,14 @@ test('the cutover scripts never hardcode an absolute path', () => {
 test('the runbook exists', () => {
   const abs = path.join(CODE_ROOT, 'docs', 'operations', 'RUNTIME_CUTOVER_RUNBOOK.md');
   assert.ok(fs.existsSync(abs), 'RUNTIME_CUTOVER_RUNBOOK.md is missing');
+});
+
+test('the project-scoped afterAgentResponse hook routes to the repository consumer', () => {
+  const file = path.join(CODE_ROOT, '.cursor', 'hooks.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.strictEqual(config.version, 1);
+  assert.deepEqual(config.hooks.afterAgentResponse, [
+    {command:'node src/watchers/cursor-hook-wake-consumer.js',timeout:900}
+  ]);
+  assert(fs.existsSync(path.join(CODE_ROOT, 'src/watchers/cursor-hook-wake-consumer.js')));
 });

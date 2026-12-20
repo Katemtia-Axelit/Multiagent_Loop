@@ -64,7 +64,18 @@ const SERVICES = [
     port: null,
     health_component: 'watchdog',
     description: 'The single resident poller. It only observes and emits.',
-    expected_differences: []
+    expected_differences: [],
+    reviewed_rewrites: [
+      {
+        id: 'WATCHDOG_PINNED_TRACE_SAMPLING_AND_LATE_PLAN_RECONCILIATION',
+        covers: 'ALL',
+        legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
+        current_sha256: '8E26BBDE766B71E1A1BB3559CD49144FB8B11DA51CFBEEE91D4DD8E8C7DC33F7',
+        reason:
+          'The repository watchdog preserves the legacy task/ledger/stall behavior and adds only receipt-pinned trace stat sampling plus bounded late-Plan reconciliation through the existing Hook consumer. Trace samples never read trace content or alter task state; late-Plan reconciliation requires exact bound identity, a persisted proven-no-send claim and ValidateOnly receiver success. The whole-file review is pinned to these exact legacy/source SHA-256 values so any further drift returns to unexplained.',
+        evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/unit/cursor-hook-late-plan-evidence.test.js; PR #48'
+      }
+    ]
   },
   {
     id: 'late-handoff-reconciler',
@@ -105,6 +116,8 @@ const SERVICES = [
       {
         id: 'S0_CANONICAL_LEDGER',
         covers: 'ALL',
+        legacy_sha256: 'AF011CEB05C7FE00B1BC94B2B293C1F38C45A25FA03E190D3BBAA380F70B8573',
+        current_sha256: 'DEBD64CC52E38598856AA4EF8C7E99DF83BF7BD48B14248E1035154B58BB7227',
         reason:
           'S0 fixed a silent failure: the watcher read the legacy `batches/<ID>.json` ' +
           '(`workers[]` rows) while the canonical ledger is `batch-ledgers/<ID>.json` ' +

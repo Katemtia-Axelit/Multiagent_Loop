@@ -48,6 +48,17 @@ foreach ($svc in $registry) {
             $results += [pscustomobject]@{ ok = $true; code = 'ALREADY_RUNNING_FROM_REPO'; service = $svc.id; pid = $proc.ProcessId }
             continue
         }
+    }
+
+    # DryRun must never stop the legacy process. Report the replacement plan
+    # before any mutating process operation.
+    if ($DryRun) {
+        $code = if ($proc) { 'WOULD_REPLACE_LEGACY' } else { 'WOULD_START' }
+        $results += [pscustomobject]@{ ok = $true; code = $code; service = $svc.id; path = $entryPoint; pid = $(if ($proc) { $proc.ProcessId } else { $null }) }
+        continue
+    }
+
+    if ($proc) {
         # Running from the legacy copy: replace it with the repository copy.
         $stopped = Stop-MultiagentService -Service $svc -DataRoot $dataRoot
         if (!$stopped.ok) {
@@ -55,11 +66,6 @@ foreach ($svc in $registry) {
             continue
         }
         $results += [pscustomobject]@{ ok = $true; code = 'LEGACY_STOPPED'; service = $svc.id; pid = $proc.ProcessId }
-    }
-
-    if ($DryRun) {
-        $results += [pscustomobject]@{ ok = $true; code = 'WOULD_START'; service = $svc.id; path = $entryPoint }
-        continue
     }
 
     $results += Start-MultiagentService -Service $svc -EntryPoint $entryPoint -DataRoot $dataRoot -Arguments @($svc.args)
