@@ -8,6 +8,7 @@ const {spawnSync}=require('node:child_process');
 const {CODE_ROOT}=require('../../src/core/paths.js');
 const batchSupervisor=require('../../src/batch/batch-supervisor.js');
 const {createDispatchReceiptEvidence}=require('../../src/transport/dispatch-receipt-evidence.js');
+const {readTaskBinding}=require('../../src/core/cursor-wake-binding-store.js');
 const {preparePlanWakeBinding,armBuildWakeBinding,recordRecipientWakeReceipt,inspectFailedBuild,
  settleFailedBuild,inspectPreSubmitFailure,settlePreSubmitFailure,contract}=require('../../src/dispatch/controller-dispatch-task.js');
 
@@ -659,6 +660,61 @@ check('next task requires exact prior-token reconciliation and archives the old 
  assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).task_token,x.m.task_token);
 });
 
+check('settled prior task can bind a different registered workspace only with an explicit Codex target',f=>{
+ const prior=terminalBuildMismatchFixture(f),oldManifest={task_id:prior.binding.task_id,task_token:prior.taskToken,
+  plan_token:prior.binding.plan_token,model_profile:profile,mode:'Plan',
+  build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}},
+  oldEnvelope={mode:'Plan',workspace:f.workspace};
+ settleFailedBuild(oldManifest,oldEnvelope,{root:f.root});
+ const x=request(f),nextWorkspace=path.join(f.root,'next-project');
+ fs.mkdirSync(path.join(nextWorkspace,'.cursor'),{recursive:true});
+ const consumer=path.join(CODE_ROOT,'src','watchers','cursor-hook-wake-consumer.js');
+ const relative=path.relative(nextWorkspace,consumer).split(path.sep).join('/');
+ fs.writeFileSync(path.join(nextWorkspace,'.cursor','hooks.json'),JSON.stringify({
+  version:1,hooks:{afterAgentResponse:[{command:`node "${relative}"`,timeout:900}]}
+ }));
+ x.m.resolves_prior_task_token=prior.taskToken;
+ x.e.workspace=nextWorkspace;x.options.workspace=nextWorkspace;
+ x.options.workspaceIdForFn=()=> 'main';
+ const activeBefore=fs.readFileSync(f.bindingFile,'utf8');
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/CROSS_WORKSPACE_CODEX_TARGET_REQUIRED/);
+ x.m.codex_thread_id='22222222-2222-4222-8222-222222222222';
+ x.m.codex_thread_title='Learning Tool Codex';
+ x.options.cursorPlansDirectory=f.template.plans_directory;
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,{...x.options,workspaceIdForFn:()=>null}),
+  /WAKE_TARGET_WORKSPACE_NOT_REGISTERED/);
+ const before=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),activeBefore);
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,{...x.options,cursorPlansDirectory:path.join(f.root,'unverified-plans')}),
+  /CROSS_WORKSPACE_PLAN_DIRECTORY_UNVERIFIED/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),JSON.stringify(before));
+ const result=preparePlanWakeBinding(x.m,x.e,x.options);
+ const active=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
+ assert.equal(result.previous_task_disposition,'TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED');
+ assert.equal(active.expected_workspace,nextWorkspace);
+ assert.equal(active.plans_directory,f.template.plans_directory);
+ assert.equal(active.codex_thread_id,x.m.codex_thread_id);
+ assert.equal(readTaskBinding(f.root,prior.taskToken).task_id,prior.binding.task_id);
+});
+
+check('unresolved prior binding still blocks a different workspace before rotation',f=>{
+ const prior=terminalBuildMismatchFixture(f),x=request(f),nextWorkspace=path.join(f.root,'next-project');
+ fs.mkdirSync(path.join(nextWorkspace,'.cursor'),{recursive:true});
+ const consumer=path.join(CODE_ROOT,'src','watchers','cursor-hook-wake-consumer.js');
+ const relative=path.relative(nextWorkspace,consumer).split(path.sep).join('/');
+ fs.writeFileSync(path.join(nextWorkspace,'.cursor','hooks.json'),JSON.stringify({
+  version:1,hooks:{afterAgentResponse:[{command:`node "${relative}"`,timeout:900}]}
+ }));
+ x.m.codex_thread_id='22222222-2222-4222-8222-222222222222';
+ x.m.codex_thread_title='Learning Tool Codex';
+ x.e.workspace=nextWorkspace;x.options.workspace=nextWorkspace;
+ x.options.workspaceIdForFn=()=> 'main';x.options.cursorPlansDirectory=f.template.plans_directory;
+ const before=fs.readFileSync(f.bindingFile,'utf8');
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+ assert.equal(readTaskBinding(f.root,prior.taskToken),null);
+});
+
 check('evidence mutation after failure settlement blocks next-task binding replacement',f=>{
  const prior=terminalBuildMismatchFixture(f),m={task_id:prior.binding.task_id,task_token:prior.taskToken,
   plan_token:prior.binding.plan_token,mode:'Plan',model_profile:profile,
@@ -697,10 +753,7 @@ check('production CLI exposes read-only inspect and explicit one-shot failure se
 });
 
 check('repeated arm-build is idempotent for the same PlanReady event',f=>{
- const {x}=armBuild(f),legacy=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
- legacy.preflight.build_armed_from_generation=legacy.build_armed_from_generation;
- delete legacy.build_armed_from_generation;
- fs.writeFileSync(f.bindingFile,JSON.stringify(legacy));
+ const {x}=armBuild(f);
  const before=fs.readFileSync(f.bindingFile,'utf8');
  const again=armBuildWakeBinding(x.m,x.e,x.options);
  assert.equal(again.stage,'BUILD_WAKE_ALREADY_ARMED');
@@ -712,7 +765,7 @@ check('BuildComplete binding for another generation cannot be reused',f=>{
  before.build_armed_from_generation='c1b2c3d4-1234-4234-8234-123456789abc';
  fs.writeFileSync(f.bindingFile,JSON.stringify(before));
  const mismatched=fs.readFileSync(f.bindingFile,'utf8');
- assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/BUILD_WAKE_BINDING_CONFLICT_NO_RETRY/);
+ assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/ACTIVE_WAKE_BINDING_SCOPE_MISMATCH/);
  assert.equal(fs.readFileSync(f.bindingFile,'utf8'),mismatched);
 });
 

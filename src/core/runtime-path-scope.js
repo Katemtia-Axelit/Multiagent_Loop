@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const {readActiveBinding}=require('./cursor-wake-binding-store.js');
 const paths = require('./paths.js');
 const runtimeServices = require('./runtime-services.js');
 const { canonicalBatchFiles, rowToken } = require('./batch-token-ownership.js');
@@ -178,11 +179,8 @@ function inspectRuntimePathScope(options = {}) {
 
   let binding = options.binding;
   if (!Object.prototype.hasOwnProperty.call(options, 'binding')) {
-    const bindingFile = path.join(dataRoot, 'state', 'cursor-wake-binding.json');
     try {
-      const stat = fs.lstatSync(bindingFile);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024) throw new Error('BINDING_FILE_INVALID');
-      binding = JSON.parse(fs.readFileSync(bindingFile, 'utf8'));
+      binding = readActiveBinding(dataRoot);
     } catch (error) {
       if (error.code !== 'ENOENT') errors.push('ACTIVE_BINDING_UNREADABLE');
       binding = null;
