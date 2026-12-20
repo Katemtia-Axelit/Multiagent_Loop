@@ -225,6 +225,22 @@ test('busy audit lock fails closed and reads as unknown', () => {
   assert.equal(inspectPhaseOutcome(root, token, 'PlanReady').status, 'UNKNOWN');
 });
 
+test('malformed confirmed claim remains unknown', () => {
+  const root = setup();
+  const directory = path.join(root, 'state', 'cursor-wake-event-claims');
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, 'stale.json'), JSON.stringify({
+    task_token: token,
+    phase: 'PlanReady',
+    status: 'WAKE_CONFIRMED',
+  }));
+
+  assert.deepEqual(inspectPhaseOutcome(root, token, 'PlanReady'), {
+    status: 'UNKNOWN',
+    reason_code: 'WAKE_CLAIM_IDENTITY_INVALID',
+  });
+});
+
 test('unconfirmed wake claim remains unknown, not a rejection', () => {
   const root = setup();
   const directory = path.join(root, 'state', 'cursor-wake-event-claims');

@@ -91,7 +91,23 @@ function inspectPhaseOutcome(root,token,phase){
   const rejections=[];try{for(const name of names){const x=readJson(path.join(dir,name));if(x.task_token!==token||x.phase!==phase||x.outcome!=='EXPLICIT_REJECTION'||typeof x.reason_code!=='string')return {status:'UNKNOWN',reason_code:'OUTCOME_RECORD_INVALID'};rejections.push(x);}}
   catch{return {status:'UNKNOWN',reason_code:'OUTCOME_RECORD_INVALID'};}
   const claimDir=path.join(root,'state','cursor-wake-event-claims');let matched=false,unconfirmed=false;
-  try{for(const name of fs.readdirSync(claimDir).filter(n=>n.endsWith('.json'))){const x=readJson(path.join(claimDir,name));if(x.task_token===token&&x.phase===phase){if(x.status==='WAKE_CONFIRMED')matched=true;else unconfirmed=true;}}}
+  try{for(const name of fs.readdirSync(claimDir).filter(n=>n.endsWith('.json'))){
+    const x=readJson(path.join(claimDir,name));
+    if(x.task_token!==token||x.phase!==phase)continue;
+    if(x.status!=='WAKE_CONFIRMED'){unconfirmed=true;continue;}
+    const b=x.binding,e=x.event;
+    const bindingValid=b&&b.state==='ARMED'&&b.no_retry===true&&b.task_id===x.task_id&&
+      b.task_token===token&&b.phase===phase&&typeof b.expected_workspace==='string'&&
+      typeof b.expected_model==='string'&&UUID.test(b.codex_thread_id||'');
+    const eventValid=bindingValid&&e&&validate(e,b).status==='MATCHED_EVENT'&&
+      x.conversation_id===e.conversation_id&&x.generation_id===e.generation_id&&
+      x.model===e.model&&x.workspace===b.expected_workspace&&
+      name===claimKey(b,e)+'.json';
+    const receiptValid=x.no_retry===true&&x.receiver_status==='UIA_WAKE_CONFIRMED'&&
+      x.receiver_ok===true&&x.receiver_exit_code===0;
+    if(!eventValid||!receiptValid)return {status:'UNKNOWN',reason_code:'WAKE_CLAIM_IDENTITY_INVALID'};
+    matched=true;
+  }}
   catch(error){if(error.code!=='ENOENT')return {status:'UNKNOWN',reason_code:'CLAIM_READ_FAILED'};}
   if(fs.existsSync(path.join(dir,prefix+'audit.lock')))return {status:'UNKNOWN',reason_code:'REJECTION_AUDIT_BUSY'};
   if(matched)return {status:'MATCHED',rejection_count:rejections.length,reason_codes:[...new Set(rejections.map(x=>x.reason_code))]};
