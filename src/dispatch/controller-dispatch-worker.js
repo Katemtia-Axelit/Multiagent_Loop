@@ -19,6 +19,7 @@ function resolveSibling(name){
   return local;
 }
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
+const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const token=process.argv[2];
 if(!TOKEN.test(token||'')){process.stderr.write('INVALID_TOKEN\n');process.exit(2)}
 const runtimeFile=path.join(ROOT,'state','dispatch-auto-runtime',token+'.json');
@@ -46,6 +47,18 @@ function runController(args){
  if(!out?.ok)throw Error('CONTROLLER_TOOL_NOT_OK:'+JSON.stringify(out).slice(0,700));
  return out;
 }
+function reconcileWakeBinding(root,taskToken,taskId){
+ const file=path.join(root,'state','cursor-wake-binding.json');
+ const binding=read(file);
+ if(!binding)return {status:'WAKE_BINDING_NOT_FOUND',conversation_bound:false,no_retry:true};
+ if(binding.task_token!==taskToken||binding.task_id!==taskId)return {status:'WAKE_BINDING_TASK_MISMATCH',conversation_bound:false,no_retry:true};
+ if(binding.state!=='ARMED'||binding.no_retry!==true||!['PlanReady','BuildComplete','BuildAnomaly'].includes(binding.phase)||
+    !binding.expected_workspace||!binding.expected_model||
+    (binding.conversation_id!=null&&!UUID.test(binding.conversation_id)))
+  return {status:'WAKE_BINDING_INVALID',conversation_bound:false,no_retry:true};
+ return {status:UUID.test(binding.conversation_id||'')?'CONVERSATION_BOUND':'WAITING_FOR_CONVERSATION_BINDING',
+  phase:binding.phase,conversation_bound:UUID.test(binding.conversation_id||''),no_retry:true};
+}
 function reconcileReceipt(){
  const receipt=read(receiptFile),task=read(taskFile),state=read(stateFile);
  if(!receipt||receipt.task_token!==token||receipt.status!=='SUBMITTED'){
@@ -68,7 +81,8 @@ function reconcileReceipt(){
   controllerResult=runController(['dispatch-event',token]);
   return {status:'RECEIPT_CONFIRMED_DECISION_REQUIRED',receipt_path:receiptFile,
    receipt_sha256:require('crypto').createHash('sha256').update(fs.readFileSync(receiptFile)).digest('hex').toUpperCase(),
-   event_path:controllerResult.event||controllerResult.path||null,state:state.state};
+   event_path:controllerResult.event||controllerResult.path||null,state:state.state,
+   wake_binding_reconciliation:reconcileWakeBinding(ROOT,token,task.task_id)};
  }else if(['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY'].includes(state.state)){
   controllerResult=runController(['dispatch-event',token]);
  }else{
@@ -78,7 +92,8 @@ function reconcileReceipt(){
  }
  return {status:'RECEIPT_CONFIRMED',receipt_path:receiptFile,
   receipt_sha256:require('crypto').createHash('sha256').update(fs.readFileSync(receiptFile)).digest('hex').toUpperCase(),
-  event_path:controllerResult.event||controllerResult.path||null};
+  event_path:controllerResult.event||controllerResult.path||null,
+  wake_binding_reconciliation:reconcileWakeBinding(ROOT,token,task.task_id)};
 }
 function main(){
  fs.mkdirSync(logDir,{recursive:true});

@@ -81,6 +81,41 @@ function recordRejectedOutcome(root,binding,event,checked,now=()=>new Date()){
     fs.unlinkSync(lock);
   }
 }
+const MAX_UNBOUND_HOOK_RECORDS=64;
+function recordUnboundHookEntry(root,event,now=()=>new Date(),reason='NO_ACTIVE_WAKE_BINDING',binding=null){
+  const dir=path.join(root,'state','cursor-wake-event-rejections');
+  fs.mkdirSync(dir,{recursive:true});
+  const hash=value=>crypto.createHash('sha256').update(String(value).slice(0,2048)).digest('hex');
+  const workspaceHashes=Array.isArray(event.workspace_roots)?event.workspace_roots.slice(0,8).map(hash):[];
+  const safe={reason,event_name:event.hook_event_name==='afterAgentResponse'?'afterAgentResponse':null,
+    conversation_hash:typeof event.conversation_id==='string'?hash(event.conversation_id):null,
+    generation_hash:typeof event.generation_id==='string'?hash(event.generation_id):null,
+    model_hash:typeof event.model==='string'?hash(event.model):null,workspace_hashes:workspaceHashes};
+  const fingerprint=crypto.createHash('sha256').update(JSON.stringify(safe)).digest('hex');
+  const file=path.join(dir,'unbound.'+fingerprint+'.json');
+  const lock=path.join(dir,'unbound.audit.lock');
+  let fd;
+  try{fd=fs.openSync(lock,'wx')}catch(error){
+    if(error.code==='EEXIST')return {recorded:false,status:'UNBOUND_EVENT_AUDIT_BUSY_NO_SEND'};
+    throw error;
+  }
+  try{
+    if(fs.existsSync(file))return {recorded:true,duplicate:true,file};
+    const names=fs.readdirSync(dir).filter(n=>n.startsWith('unbound.')&&n.endsWith('.json'));
+    if(names.length>=MAX_UNBOUND_HOOK_RECORDS){
+      const overflow=path.join(dir,'unbound.overflow.json');
+      if(!fs.existsSync(overflow))writeExclusive(overflow,{schema_version:1,outcome:'UNKNOWN',
+        reason_code:'UNBOUND_EVENT_AUDIT_CAP_REACHED',observed_at:now().toISOString(),no_retry:true});
+      return {recorded:false,status:'UNBOUND_EVENT_AUDIT_CAP_REACHED_NO_SEND'};
+    }
+    const workspaceMatch=binding?Array.isArray(event.workspace_roots)&&event.workspace_roots.length===1&&normalizeWorkspace(event.workspace_roots[0])===normalizeWorkspace(binding.expected_workspace):null;
+    const record={schema_version:1,outcome:'UNKNOWN',reason_code:reason,binding_present:Boolean(binding),
+      binding_phase:binding?.phase||null,model_match:binding?event.model===binding.expected_model:null,
+      workspace_match:workspaceMatch,...safe,event_fingerprint:fingerprint,observed_at:now().toISOString(),no_retry:true};
+    try{writeExclusive(file,record);return {recorded:true,duplicate:false,file}}
+    catch(error){if(error.code==='EEXIST')return {recorded:true,duplicate:true,file};throw error;}
+  }finally{fs.closeSync(fd);fs.unlinkSync(lock)}
+}
 function inspectPhaseOutcome(root,token,phase){
   if(!safeToken(token)||!PHASES.has(phase))return {status:'UNKNOWN',reason_code:'QUERY_INVALID'};
   const prefix=token+'.'+phase+'.',dir=path.join(root,'state','cursor-wake-event-rejections');
@@ -243,7 +278,17 @@ function consume(raw,options={}){
   const root=options.dataRoot||DATA_ROOT;
   const event=parseEvent(raw);
   const binding=loadBinding(root);
-  if(!binding)return {status:'NO_ACTIVE_WAKE_BINDING'};
+  if(!binding||!binding.conversation_id){
+    if(event.hook_event_name!=='afterAgentResponse')return {status:'IGNORED_EVENT'};
+    const reason=binding?'CONVERSATION_BINDING_PENDING':'NO_ACTIVE_WAKE_BINDING';
+    if(options.validateOnly)return {status:reason,no_retry:true};
+    try{const ingress=recordUnboundHookEntry(root,event,options.now,reason,binding);
+      if(ingress.status)return {status:ingress.status,no_retry:true};
+      return {status:reason,ingress_recorded:ingress.recorded,
+        duplicate_ingress:ingress.duplicate===true,binding_present:Boolean(binding),no_retry:true};
+    }catch(error){return {status:'UNBOUND_EVENT_AUDIT_WRITE_FAILED_NO_SEND',no_retry:true,
+      error_code:String(error.code||'WRITE_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,40)||'WRITE_FAILED'};}
+  }
   const checked=validate(event,binding);
   if(options.validateOnly){
     if(checked.status!=='MATCHED_EVENT')return checked;
