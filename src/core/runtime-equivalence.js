@@ -35,6 +35,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 /**
  * The canonical module name of a require specifier.
@@ -254,12 +255,17 @@ function compare(legacyText, currentText, expected, rewrites) {
   const differences = pairChanges(diffLines(normalize(legacyText), normalize(currentText)));
   const rules = Array.isArray(expected) ? expected : [];
   const reviewed = Array.isArray(rewrites) ? rewrites : [];
+  const hash = (text) => crypto.createHash('sha256').update(text, 'utf8').digest('hex').toUpperCase();
+  const legacyHash = hash(legacyText);
+  const currentHash = hash(currentText);
   const unexplained = [];
   for (const d of differences) {
     if (rules.some((rule) => matches(d, rule))) continue;
     // A reviewed rewrite covers a whole region. It must name the change
     // that caused it, so the report can be audited rather than trusted.
-    const covering = reviewed.find((rw) => rw && rw.covers === 'ALL');
+    const covering = reviewed.find((rw) => rw && rw.covers === 'ALL' &&
+      (!rw.legacy_sha256 || rw.legacy_sha256 === legacyHash) &&
+      (!rw.current_sha256 || rw.current_sha256 === currentHash));
     if (covering) {
       d.explained_by = covering.id;
       continue;
@@ -267,7 +273,7 @@ function compare(legacyText, currentText, expected, rewrites) {
     unexplained.push(d);
   }
   return {
-    differences,
+      differences,
     unexplained,
     identical: differences.length === 0
   };

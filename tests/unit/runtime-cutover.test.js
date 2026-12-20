@@ -17,12 +17,22 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 
 const { CODE_ROOT, DATA_ROOT } = require('../../src/core/paths.js');
 const runtimeServices = require('../../src/core/runtime-services.js');
 const runtimeEquivalence = require('../../src/core/runtime-equivalence.js');
 const runtimeRecords = require('../../src/core/runtime-records.js');
+
+test('whole-region runtime review is bound to exact source hashes', () => {
+  const legacy = 'legacy behavior\n';
+  const current = 'reviewed behavior\n';
+  const digest = (value) => crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
+  const review = {id:'PINNED_REVIEW',covers:'ALL',legacy_sha256:digest(legacy),current_sha256:digest(current)};
+  assert.strictEqual(runtimeEquivalence.compare(legacy,current,[],[review]).unexplained.length,0);
+  assert.strictEqual(runtimeEquivalence.compare(legacy,current,[],[{...review,current_sha256:'0'.repeat(64)}]).unexplained.length,1);
+});
 
 test('the registry names exactly four resident services', () => {
   assert.strictEqual(runtimeServices.SERVICES.length, 4);
@@ -241,4 +251,14 @@ test('the cutover scripts never hardcode an absolute path', () => {
 test('the runbook exists', () => {
   const abs = path.join(CODE_ROOT, 'docs', 'operations', 'RUNTIME_CUTOVER_RUNBOOK.md');
   assert.ok(fs.existsSync(abs), 'RUNTIME_CUTOVER_RUNBOOK.md is missing');
+});
+
+test('the project-scoped afterAgentResponse hook routes to the repository consumer', () => {
+  const file = path.join(CODE_ROOT, '.cursor', 'hooks.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.strictEqual(config.version, 1);
+  assert.deepEqual(config.hooks.afterAgentResponse, [
+    {command:'node src/watchers/cursor-hook-wake-consumer.js',timeout:900}
+  ]);
+  assert(fs.existsSync(path.join(CODE_ROOT, 'src/watchers/cursor-hook-wake-consumer.js')));
 });
