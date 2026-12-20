@@ -37,7 +37,7 @@ test('runtime path scope allows only configured project and runtime roots', (t) 
   const services = [{ id: 'fixture', source: 'src/watchers/fixture.js', legacy: 'fixture.js', pid_file: 'fixture.pid' }];
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot, traceRoot: path.join(root, 'traces'), projectsRoot: path.join(root, 'projects'),
-    hookFile, services, binding: null
+    hookFile, services, binding: null, activeTasks: { count: 0, by_state: {}, errors: [] }
   });
   assert.equal(report.ok, true);
   assert.deepEqual(report.errors, []);
@@ -56,7 +56,7 @@ test('runtime path scope fails closed for escaped service paths and hook command
   fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node ..\\outside.js' }] } }));
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot, traceRoot: path.join(root, 'traces'), projectsRoot: path.join(root, 'projects'),
-    hookFile, binding: null,
+    hookFile, binding: null, activeTasks: { count: 0, by_state: {}, errors: [] },
     services: [{ id: 'fixture', source: '..\\outside.js', legacy: '..\\outside.js', pid_file: '..\\outside.pid' }]
   });
   assert.equal(report.ok, false);
@@ -74,15 +74,19 @@ test('runtime path scope fails closed on unverified root overrides', (t) => {
   fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
-    projectsRoot: path.join(root, 'projects'), hookFile, services: [], binding: null,
+    projectsRoot: path.join(root, 'projects'), hookFile, services: [], binding: null, activeTasks: { count: 0, by_state: {}, errors: [] },
     env: { CONTROLLER_LOOP_ROOT: path.join(root, 'unreviewed-runtime') }
   });
   assert.equal(report.ok, false);
   assert.ok(report.errors.includes('UNVERIFIED_ROOT_OVERRIDE:CONTROLLER_LOOP_ROOT'));
 });
 
-test('the current repository runtime and Hook configuration have a bounded path scope', () => {
-  const report = runtimePathScope.inspectRuntimePathScope({ binding: null });
+test('the current repository runtime and Hook configuration have a bounded path scope', (t) => {
+  const runtimeRoot = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-scope-current-fixture-'));
+  t.after(() => fs.rmSync(runtimeRoot, { recursive: true, force: true }));
+  const report = runtimePathScope.inspectRuntimePathScope({
+    dataRoot: runtimeRoot, binding: null, activeTasks: { count: 0, by_state: {}, errors: [] }
+  });
   assert.equal(report.ok, true, JSON.stringify(report.errors));
   assert.equal(report.services.length, 4);
   assert.equal(report.roots.code.access, 'READ_ONLY_DURING_SWITCH');
@@ -97,7 +101,7 @@ test('runtime scope blocks an armed binding without conversation identity', (t) 
   fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
-    projectsRoot: path.join(root, 'projects'), hookFile, services: [],
+    projectsRoot: path.join(root, 'projects'), hookFile, services: [], activeTasks: { count: 0, by_state: {}, errors: [] },
     binding: { state: 'ARMED', phase: 'PlanReady', task_id: 'TASK', task_token: 'TOKEN', expected_workspace: codeRoot, conversation_id: null, generation_id: null }
   });
   assert.equal(report.ok, false);
@@ -115,12 +119,31 @@ test('PlanReady scope does not require a generation that only exists after the e
   fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
-    projectsRoot: path.join(root, 'projects'), hookFile, services: [],
+    projectsRoot: path.join(root, 'projects'), hookFile, services: [], activeTasks: { count: 0, by_state: {}, errors: [] },
     binding: { state: 'ARMED', phase: 'PlanReady', task_id: 'TASK', task_token: 'TOKEN', expected_workspace: codeRoot, conversation_id: '123e4567-e89b-12d3-a456-426614174000', generation_id: null }
   });
   assert.equal(report.ok, true);
   assert.equal(report.active_binding.conversation_bound, true);
   assert.equal(report.active_binding.generation_bound, false);
+});
+
+test('active task scan blocks a running task and fails closed on unreadable ledgers', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-active-task-fixture-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'batch-ledgers'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'batches'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'batch-ledgers', 'TASK_BATCH_123.json'), JSON.stringify({
+    batch_id: 'TASK_BATCH_123', status: 'OPEN', tasks: [{ task_id: 'TASK', task_token: 'TASK_TOKEN_123', state: 'RUNNING' }]
+  }));
+  fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'state', 'another-task.json'), JSON.stringify({ task_token: 'TASK_TOKEN_456', state: 'DISPATCHED' }));
+  fs.writeFileSync(path.join(root, 'state', 'same-task.json'), JSON.stringify({ task_token: 'TASK_TOKEN_123', state: 'RUNNING' }));
+  const active = runtimePathScope.inspectActiveTasks(root);
+  assert.equal(active.count, 2);
+  assert.deepEqual(active.by_state, { RUNNING: 1, DISPATCHED: 1 });
+  fs.writeFileSync(path.join(root, 'batch-ledgers', 'TASK_BATCH_123.json'), '{broken');
+  const unreadable = runtimePathScope.inspectActiveTasks(root);
+  assert.ok(unreadable.errors.includes('CANONICAL_TASK_LEDGER_SCAN_FAILED'));
 });
 
 test('Build terminal scope requires the observed generation', (t) => {

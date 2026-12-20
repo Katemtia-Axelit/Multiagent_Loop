@@ -5,10 +5,83 @@ const os = require('node:os');
 const path = require('node:path');
 const paths = require('./paths.js');
 const runtimeServices = require('./runtime-services.js');
+const { canonicalBatchFiles, rowToken } = require('./batch-token-ownership.js');
+
+const ACTIVE_TASK_STATES = new Set(['DISPATCHED', 'RUNNING', 'NEEDS_CONTROLLER_DECISION', 'HANDOFF_FOUND',
+  'NEW_CHAT_INTENT', 'SUBMITTED', 'PLAN_PENDING', 'BUILD_PENDING']);
+const TERMINAL_TASK_STATES = new Set(['CONTROLLER_READY', 'DISPATCH_FAILED', 'NO_HANDOFF',
+  'DUPLICATE_HANDOFF', 'TOKEN_MISMATCH', 'POLICY_VIOLATION_INTERNAL_SUBAGENT', 'TIMEOUT',
+  'DISPATCH_EVIDENCE_MISMATCH', 'DISPATCH_RECEIPT_CONFIRMED', 'RECIPIENT_RECEIPT_CONFIRMED']);
 
 function isWithin(root, candidate) {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
   return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
+}
+
+function inspectActiveTasks(dataRoot) {
+  const byState = {};
+  const errors = [];
+  const seen = new Map();
+  const add = (row) => {
+    let token;
+    try { token = rowToken(row); } catch { errors.push('TASK_TOKEN_IDENTITY_INVALID'); return; }
+    if (!token) { errors.push('OPEN_TASK_TOKEN_MISSING'); return; }
+    const state = String(row.state || 'RUNNING').toUpperCase();
+    if (seen.has(token)) {
+      if (seen.get(token) !== state) errors.push('TASK_STATE_SOURCE_MISMATCH');
+      return;
+    }
+    seen.set(token, state);
+    if (ACTIVE_TASK_STATES.has(state)) byState[state] = (byState[state] || 0) + 1;
+    else if (!TERMINAL_TASK_STATES.has(state) && state !== 'READY') errors.push('OPEN_TASK_STATE_UNKNOWN');
+  };
+
+  try {
+    for (const item of canonicalBatchFiles(dataRoot)) {
+      if (!['OPEN', 'RUNNING'].includes(item.ledger.status)) continue;
+      for (const row of item.ledger.tasks) {
+        if (row?.resolution || row?.result) continue;
+        add(row);
+      }
+    }
+  } catch {
+    errors.push('CANONICAL_TASK_LEDGER_SCAN_FAILED');
+  }
+
+  const legacyDir = path.join(dataRoot, 'batches');
+  try {
+    for (const name of fs.readdirSync(legacyDir).filter((entry) => entry.toLowerCase().endsWith('.json'))) {
+      const file = path.join(legacyDir, name);
+      let batch;
+      try { batch = JSON.parse(fs.readFileSync(file, 'utf8')); }
+      catch { errors.push('LEGACY_TASK_LEDGER_SCAN_FAILED'); continue; }
+      if (!batch || !['OPEN', 'RUNNING'].includes(batch.status) || !Array.isArray(batch.workers)) continue;
+      for (const row of batch.workers) {
+        if (row?.resolution || row?.result) continue;
+        add(row);
+      }
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') errors.push('LEGACY_TASK_LEDGER_SCAN_FAILED');
+  }
+
+  const stateDir = path.join(dataRoot, 'state');
+  try {
+    for (const name of fs.readdirSync(stateDir).filter((entry) => entry.toLowerCase().endsWith('.json'))) {
+      let stateRecord;
+      try { stateRecord = JSON.parse(fs.readFileSync(path.join(stateDir, name), 'utf8')); }
+      catch { errors.push('TASK_STATE_SCAN_FAILED'); continue; }
+      const state = String(stateRecord?.state || '').toUpperCase();
+      if (!ACTIVE_TASK_STATES.has(state)) continue;
+      const row = { state };
+      if (Object.prototype.hasOwnProperty.call(stateRecord, 'task_token')) row.task_token = stateRecord.task_token;
+      if (Object.prototype.hasOwnProperty.call(stateRecord, 'token')) row.token = stateRecord.token;
+      add(row);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') errors.push('TASK_STATE_SCAN_FAILED');
+  }
+  return { count: Object.values(byState).reduce((sum, count) => sum + count, 0), by_state: byState, errors };
 }
 
 function inspectRuntimePathScope(options = {}) {
@@ -20,6 +93,9 @@ function inspectRuntimePathScope(options = {}) {
   const hookFile = options.hookFile || path.join(codeRoot, '.cursor', 'hooks.json');
   const errors = [];
   const serviceScopes = [];
+  const activeTasks = options.activeTasks || inspectActiveTasks(dataRoot);
+  if (activeTasks.count > 0) errors.push('ACTIVE_TASKS_PRESENT');
+  if (activeTasks.errors?.length) errors.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
 
   if (!options.allowConfiguredRootOverrides) {
     const defaults = {
@@ -119,6 +195,7 @@ function inspectRuntimePathScope(options = {}) {
       conversation_bound: !!binding.conversation_id,
       generation_bound: !!binding.generation_id
     } : { state: binding ? 'NON_ARMED' : 'ABSENT' },
+    active_tasks: activeTasks,
     operations: [
       { component: 'start/rollback scripts', reads: ['CODE_ROOT configuration', 'DATA_ROOT PID and legacy entries'], writes: ['DATA_ROOT PID and logs'], process_control: true },
       { component: 'watchdogs and hook consumer', reads: ['DATA_ROOT task/binding records', 'TRACE_ROOT trace/handoff candidates (read-only; task filters apply where identity is available)', 'PROJECTS_ROOT directory discovery and exact transcript lookup'], writes: ['DATA_ROOT records only'], process_control: false }
@@ -128,4 +205,4 @@ function inspectRuntimePathScope(options = {}) {
   };
 }
 
-module.exports = { isWithin, inspectRuntimePathScope };
+module.exports = { isWithin, inspectActiveTasks, inspectRuntimePathScope };

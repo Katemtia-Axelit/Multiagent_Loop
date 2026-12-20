@@ -23,7 +23,7 @@
 | 4 | 机器门禁全绿 | `npm run verify && npm test` | **不切换**。测试失败都必须停止 |
 | 5 | 回滚路径可用：旧副本都在 | `scripts/rollback-to-legacy-runtime.ps1 -DryRun` | **不切换**。回滚不可用就没有安全网 |
 
-训练工作区历史基线审计与常规切换分离：`training-tmp-integrity.test.js` 只使用仓库内已知内容的隔离夹具；它不读取真实训练数据。原 `training-tmp-manifest.json` 仍可通过 `node tools/operations/training-tmp-guard.cjs historical-check` 明确审计，不重写历史基线。历史审计不再作为本项目运行时切换的前置条件。`cutover-cli.js scope` 核对四个服务的仓库入口、旧入口、PID/日志位置及项目 `.cursor/hooks.json`；它将运行记录根列为可读写，将 Cursor trace 与 projects 根列为只读范围。此报告基于登记配置，不是操作系统级文件访问跟踪。活动 Plan 必须有会话绑定，Build 终态必须核对实际 generation；不能预先猜测 generation。服务触及未知根、活动任务身份不明、快照失败或回滚不可用仍必须停止切换。运行期快照只记录 `DATA_ROOT` 下八个规范记录目录的文件数。
+训练工作区历史基线审计与常规切换分离：`training-tmp-integrity.test.js` 只使用仓库内已知内容的隔离夹具；它不读取真实训练数据。原 `training-tmp-manifest.json` 仍可通过 `node tools/operations/training-tmp-guard.cjs historical-check` 明确审计，不重写历史基线。历史审计不再作为本项目运行时切换的前置条件。`cutover-cli.js scope` 核对四个服务的仓库入口、旧入口、PID/日志位置及项目 `.cursor/hooks.json`，并从规范账本只统计活动状态，不输出任务文本或 token；它将运行记录根列为可读写，将 Cursor trace 与 projects 根列为只读范围。此报告基于登记配置，不是操作系统级文件访问跟踪。活动任务存在、活动 Plan 缺会话绑定、Build 终态缺实际 generation、账本扫描不完整、服务触及未知根、快照失败或回滚不可用时都必须停止切换。generation 只能接收后对账，不能预先猜测。运行期快照只记录 `DATA_ROOT` 下八个规范记录目录的文件数。
 
 每次切换须使用新的快照文件名，快照落在 `DATA_ROOT/recovery-backups`，避免触及系统临时目录或覆盖旧证据：
 
