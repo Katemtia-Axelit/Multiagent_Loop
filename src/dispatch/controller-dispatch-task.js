@@ -790,9 +790,15 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
  let config;
  try{config=JSON.parse(fs.readFileSync(hooksFile,'utf8'))}catch{fail('WAKE_HOOK_CONFIG_UNAVAILABLE')}
  const entries=config?.hooks?.afterAgentResponse;
- assert(Array.isArray(entries)&&entries.some(x=>x?.command==='node src/watchers/cursor-hook-wake-consumer.js'&&
-  Number.isInteger(x.timeout)&&x.timeout>=720),'WAKE_HOOK_NOT_REGISTERED');
  const consumer=path.join(codeRoot,'src','watchers','cursor-hook-wake-consumer.js');
+ const registered=Array.isArray(entries)&&entries.some(x=>{
+  if(!Number.isInteger(x?.timeout)||x.timeout<720||typeof x.command!=='string')return false;
+  const match=x.command.match(/^(?:node|node\.exe)\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/i);
+  if(!match)return false;
+  const target=path.resolve(workspace,match[1]||match[2]||match[3]);
+  return target.toLowerCase()===consumer.toLowerCase();
+ });
+ assert(registered,'WAKE_HOOK_NOT_REGISTERED');
  const receiver=path.join(codeRoot,'tools','probes','codex-uia-event-waker-once.ps1');
  for(const file of [consumer,receiver]){
   const st=fs.lstatSync(file);
