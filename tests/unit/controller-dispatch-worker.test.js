@@ -20,7 +20,8 @@ try{
  assert(fs.readFileSync(path.join(a,'logs','dispatch-workers',tokenA+'.log'),'utf8').includes('synthetic runner finished'));
 
  const b=setup(tokenB,'READY');
- const task={task_token:tokenB,task_id:'TEST-WORKER-RECEIPT',mode:'Agent',batch_id:'TEST_BATCH'};
+ const binding={schema_version:1,state:'ARMED',no_retry:true,task_id:'TEST-WORKER-RECEIPT',task_token:tokenB,phase:'PlanReady',expected_workspace:'C:\\workspace\\project',expected_model:'claude-opus-5-5-xhigh-fast',conversation_id:null};
+ fs.writeFileSync(path.join(b,'state','cursor-wake-binding.json'),JSON.stringify(binding)); const task={task_token:tokenB,task_id:'TEST-WORKER-RECEIPT',mode:'Agent',batch_id:'TEST_BATCH'};
  fs.writeFileSync(path.join(b,'tasks',tokenB+'.json'),JSON.stringify(task));
  const taskFile=path.join(b,'tasks',tokenB+'.json');
  const receipt={task_token:tokenB,task_id:task.task_id,status:'SUBMITTED',requested_mode:'Agent',verified_mode:'Agent',
@@ -37,6 +38,13 @@ try{
  assert.strictEqual(r.status,0,r.stderr);
  const br=JSON.parse(fs.readFileSync(path.join(b,'state','dispatch-auto-runtime',tokenB+'.json'),'utf8'));
  assert.strictEqual(br.status,'RECEIPT_CONFIRMED');
+ assert.strictEqual(br.wake_binding_reconciliation.status,'WAITING_FOR_CONVERSATION_BINDING');
+ assert.strictEqual(br.wake_binding_reconciliation.conversation_bound,false); // A different task's global binding is reported without adopting it.
+ fs.writeFileSync(path.join(b,'state','cursor-wake-binding.json'),JSON.stringify({...binding,task_token:'OTHER_WORKER_TASK_20261115',task_id:'OTHER-WORKER-TASK'}));
+ r=cp.spawnSync(process.execPath,[path.join(b,'controller-dispatch-worker.js'),tokenB],{cwd:b,encoding:'utf8',timeout:8000});
+ assert.strictEqual(r.status,0,r.stderr);
+ const mismatch=JSON.parse(fs.readFileSync(path.join(b,'state','dispatch-auto-runtime',tokenB+'.json'),'utf8'));
+ assert.strictEqual(mismatch.wake_binding_reconciliation.status,'WAKE_BINDING_TASK_MISMATCH');
  assert.strictEqual(br.receipt_path,path.join(b,'dispatches',tokenB+'.json'));
  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(b,'state',tokenB+'.json'),'utf8')).state,'DISPATCHED');
 
