@@ -43,7 +43,6 @@ function eventFingerprint(binding,event){
     event.generation_id||null,event.model||null,roots];
   return crypto.createHash('sha256').update(JSON.stringify(safe)).digest('hex');
 }
-function boundedText(value,max=80){return typeof value==='string'?value.slice(0,max).replace(/[\u0000-\u001f\u007f]/g,' '):null}
 function recordRejectedOutcome(root,binding,event,checked,now=()=>new Date()){
   const dir=path.join(root,'state','cursor-wake-event-rejections');
   fs.mkdirSync(dir,{recursive:true});
@@ -67,8 +66,8 @@ function recordRejectedOutcome(root,binding,event,checked,now=()=>new Date()){
       return {recorded:false,status:'REJECTION_AUDIT_CAP_REACHED_NO_SEND'};
     }
     const record={schema_version:1,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
-      outcome:'EXPLICIT_REJECTION',reason_code:checked.status,event_name:boundedText(event.hook_event_name),
-      observed_model:boundedText(event.model),model_match:event.model===binding.expected_model,
+      outcome:'EXPLICIT_REJECTION',reason_code:checked.status,
+      model_match:event.model===binding.expected_model,
       workspace_match:Array.isArray(event.workspace_roots)&&event.workspace_roots.length===1&&
         normalizeWorkspace(event.workspace_roots[0])===normalizeWorkspace(binding.expected_workspace),
       conversation_match:binding.conversation_id?event.conversation_id===binding.conversation_id:null,

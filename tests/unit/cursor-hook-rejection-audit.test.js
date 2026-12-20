@@ -108,10 +108,10 @@ test('no records are observation-only absence, not proof of no event', () => {
   assert.equal(result.certainty, 'NOT_PROOF_OF_ABSENCE');
 });
 
-test('wrong model is recorded redacted without a claim or wake', () => {
+test('untrusted wrong-model text is redacted without a claim or wake', () => {
   const root = setup();
   const receiver = fakeReceiver();
-  const result = consume(event({ model: 'gemini-4-neon-high' }), {
+  const result = consume(event({ model: privatePath + ' ' + privateText }), {
     dataRoot: root,
     wakerPath: __filename,
     runClaimFn: receiver.run,
@@ -127,6 +127,7 @@ test('wrong model is recorded redacted without a claim or wake', () => {
   assert.ok(!raw.includes(privateText));
   assert.ok(!raw.includes(privatePath));
   assert.ok(!raw.includes(binding.expected_workspace));
+  assert.equal(JSON.parse(raw).observed_model, undefined);
   const outcome = inspectPhaseOutcome(root, token, 'PlanReady');
   assert.equal(outcome.status, 'EXPLICIT_REJECTION');
   assert.deepEqual(outcome.reason_codes, ['EVENT_MODEL_MISMATCH']);
@@ -145,6 +146,23 @@ test('wrong conversation is recorded without a claim or wake', () => {
   assert.equal(records(root).length, 1);
   assert.equal(claims(root).length, 0);
   assert.equal(receiver.count, 0);
+});
+
+test('wrong workspace is recorded without persisting its path or waking', () => {
+  const root = setup();
+  const receiver = fakeReceiver();
+  const result = consume(event({ workspace_roots: [privatePath] }), {
+    dataRoot: root,
+    wakerPath: __filename,
+    runClaimFn: receiver.run,
+  });
+
+  assert.equal(result.status, 'EVENT_WORKSPACE_MISMATCH');
+  assert.equal(records(root).length, 1);
+  assert.equal(claims(root).length, 0);
+  assert.equal(receiver.count, 0);
+  const raw = fs.readFileSync(records(root)[0], 'utf8');
+  assert.ok(!raw.includes(privatePath));
 });
 
 test('duplicate rejection is idempotent', () => {
