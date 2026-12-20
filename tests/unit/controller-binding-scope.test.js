@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { CODE_ROOT } = require('../../src/core/paths.js');
-const { inspectBindingScope } = require('../../src/dispatch/controller-dispatch-task.js');
+const { inspectBindingScope, resolveTaskToken } = require('../../src/dispatch/controller-dispatch-task.js');
 const { consume } = require('../../src/watchers/cursor-hook-wake-consumer.js');
 
 function fixture(t) {
@@ -86,4 +86,47 @@ test('late event from another workspace cannot claim or send through the unresol
   assert.equal(senderCalls, 0);
   assert.equal(fs.existsSync(path.join(f.root, 'state', 'cursor-wake-event-claims')), false);
   assert.equal(fs.readFileSync(f.bindingFile, 'utf8'), f.contents);
+});
+
+test('task id lookup returns only the exact registered runner token', (t) => {
+  const f = fixture(t);
+  const taskId = 'DOT-INFRA-TEST-TASK-20261220';
+  const taskToken = 'DOT_INFRA_TEST_TASK_20261220';
+  fs.mkdirSync(path.join(f.root, 'tasks'), { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'tasks', taskToken + '.json'), JSON.stringify({
+    task_id: taskId,
+    task_token: taskToken,
+    workspace: 'D:\\fixture\\workspace',
+    prompt: 'never returned by the resolver'
+  }));
+
+  const result = resolveTaskToken(taskId, { root: f.root });
+  assert.deepEqual(result, {
+    stage: 'REGISTERED_RUNNER_TOKEN',
+    task_id: taskId,
+    task_token: taskToken,
+    workspace_id: null,
+    run_id: null,
+    no_write: true
+  });
+});
+
+test('human task id passed as a runner token gets an actionable error', async () => {
+  const { main } = require('../../src/dispatch/controller-dispatch-task.js');
+  await assert.rejects(() => main(['preflight', 'DOT-LEARN-96-POOL-TEST']),
+    /TASK_ID_IS_NOT_RUNNER_TOKEN_USE_RESOLVE_TASK_TOKEN/);
+});
+
+test('task id lookup refuses ambiguous duplicate registrations and unknown ids', (t) => {
+  const f = fixture(t);
+  fs.mkdirSync(path.join(f.root, 'tasks'), { recursive: true });
+  const taskId = 'DOT-INFRA-TEST-TASK-20261220';
+  for (const token of ['DOT_INFRA_TEST_TASK_20261220_A', 'DOT_INFRA_TEST_TASK_20261220_B']) {
+    fs.writeFileSync(path.join(f.root, 'tasks', token + '.json'), JSON.stringify({
+      task_id: taskId, task_token: token
+    }));
+  }
+  assert.equal(resolveTaskToken(taskId, { root: f.root }).stage, 'TASK_ID_AMBIGUOUS');
+  assert.equal(resolveTaskToken('DOT-LEARN-96-POOL-NOT-REGISTERED', { root: f.root }).stage,
+    'TASK_ID_NOT_REGISTERED');
 });
