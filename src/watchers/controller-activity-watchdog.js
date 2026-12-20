@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 'use strict';
-// Independent, observational watchdog for Cursor-ChatGPT Controller.
-// Never sends Cursor prompts, mutates task states, or retries any dispatch.
+// Existing 60-second observer for Cursor-ChatGPT Controller.
+// It never sends Cursor prompts, mutates formal task state, or retries a dispatch.
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto');
-const { DATA_ROOT: ROOT } = require('../core/paths.js');
+const { DATA_ROOT: ROOT, TRACE_ROOT } = require('../core/paths.js');
+const { reconcileLatePlanClaims } = require('./cursor-hook-wake-consumer.js');
+const COMPONENT_VERSION=require('../../package.json').version;
 const EVENT_TYPE='TASK_CONTROLLER_STALL_WATCHDOG';
 const STALE_MS=5*60_000,REPEAT_MS=5*60_000,POLL_MS=60_000,LEASE_MS=120_000;
 const ALLOWED=new Set(['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY']);
@@ -43,7 +45,7 @@ function transcriptPath(root,conversation){
 // Cursor's user transcript may stay unchanged while the pinned Agent executes tools.
 // Only the receipt's exact conversation + original workspace basename may supply a
 // trace file; do not scan other conversations or treat arbitrary files as activity.
-function cursorToolTracePath(receipt,traceRoot=path.join(os.homedir(),'.cursor','agent-traces')){
+function cursorToolTracePath(receipt,traceRoot=TRACE_ROOT){
  const conversation=receipt?.conversation_id,workspace=receipt?.workspace;
  if(typeof conversation!=='string'||!/^[a-f0-9-]{36}$/i.test(conversation)||
     typeof workspace!=='string'||!path.win32.isAbsolute(workspace))return null;
@@ -51,6 +53,72 @@ function cursorToolTracePath(receipt,traceRoot=path.join(os.homedir(),'.cursor',
  if(!project||project==='.'||project==='..'||project.includes('/')||
     project.includes('\\')||project.includes(':'))return null;
  return path.join(traceRoot,project,conversation,'tools.jsonl');
+}
+function traceProgressSample(root,task,receipt,state,previous,now,opts={}){
+ const binding=read(path.join(root,'state','cursor-wake-binding.json'));
+ const bound=binding?.task_token===receipt?.task_token&&
+  binding?.conversation_id===receipt?.conversation_id;
+ const file=cursorToolTracePath(receipt,opts.traceRoot);
+ const at=stamp(now),base={schema_version:1,event_id:crypto.randomUUID(),
+  task_token:receipt?.task_token||state?.task_token||null,task_id:task?.task_id||receipt?.task_id||null,
+  run_id:receipt?.run_id||null,phase:bound?binding.phase||'UNKNOWN':'UNKNOWN',
+  task_state:state?.state||'UNKNOWN',conversation_id:receipt?.conversation_id||null,
+  generation_id:bound?(binding.generation_id||receipt?.generation_id||null):receipt?.generation_id||null,
+  sampled_at:at,sample_interval_ms:POLL_MS,component_version:COMPONENT_VERSION,
+  source:'PINNED_CURSOR_TOOLS_TRACE_STAT',trace_content_read:false};
+ let current;
+ if(!file)return {record:{...base,status:'UNAVAILABLE',reason_code:'TRACE_BINDING_UNAVAILABLE',
+   baseline:!previous?.trace_sample,bytes_total:null,delta_bytes:null,file_cursor:null},
+  tracker:{status:'UNAVAILABLE',sampled_at:at,reason_code:'TRACE_BINDING_UNAVAILABLE',
+   bytes_total:null,mtime_ms:null,file_identity:null}};
+ try{
+  const stat=fs.statSync(file);
+  if(!stat.isFile())return {record:{...base,status:'UNAVAILABLE',reason_code:'TRACE_NOT_FILE',
+    baseline:!previous?.trace_sample,bytes_total:null,delta_bytes:null,file_cursor:null},
+   tracker:{status:'UNAVAILABLE',sampled_at:at,reason_code:'TRACE_NOT_FILE',
+    bytes_total:null,mtime_ms:null,file_identity:null}};
+  current={bytes_total:stat.size,mtime_ms:stat.mtimeMs,
+   file_identity:sha([stat.dev,stat.ino,stat.birthtimeMs].join('|'))};
+ }catch(error){
+  const status=error.code==='ENOENT'?'UNAVAILABLE':'SAMPLE_FAILED';
+  const reason=status==='UNAVAILABLE'?'TRACE_NOT_FOUND':
+   String(error.code||'TRACE_STAT_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,40)||'TRACE_STAT_FAILED';
+  const tracker={status,sampled_at:at,reason_code:reason,bytes_total:null,mtime_ms:null,file_identity:null};
+  return {record:{...base,status,reason_code:reason,baseline:!previous?.trace_sample,
+   bytes_total:null,delta_bytes:null,file_cursor:null},tracker};
+ }
+ const prior=previous?.trace_sample;
+ const rotated=Boolean(prior&&prior.file_identity&&
+  (prior.file_identity!==current.file_identity||current.bytes_total<prior.bytes_total));
+ const baseline=!prior||!Number.isFinite(prior.bytes_total)||!Number.isFinite(prior.mtime_ms);
+ const cursorChanged=!baseline&&!rotated&&
+  (current.bytes_total!==prior.bytes_total||current.mtime_ms!==prior.mtime_ms);
+ const status=rotated?'ROTATED':cursorChanged?'GROWING':'UNCHANGED';
+ const deltaBytes=baseline||rotated?null:current.bytes_total-prior.bytes_total;
+ const record={...base,status,baseline,reason_code:rotated?'TRACE_FILE_ROTATED':
+   baseline?'BASELINE_CAPTURED':null,bytes_total:current.bytes_total,delta_bytes:deltaBytes,
+   file_cursor:{identity:current.file_identity,size_bytes:current.bytes_total,mtime_ms:current.mtime_ms},
+   cursor_changed:cursorChanged};
+ return {record,tracker:{status,sampled_at:at,reason_code:record.reason_code,
+   bytes_total:current.bytes_total,mtime_ms:current.mtime_ms,file_identity:current.file_identity}};
+}
+function appendTraceSamples(root,samples,tracker){
+ let written=0,failed=0;
+ for(const sample of samples){
+  const day=sample.sampled_at.slice(0,10);
+  const file=path.join(stateDir(root),'trace-samples',`${sample.task_token}.${day}.jsonl`);
+  try{
+   fs.mkdirSync(path.dirname(file),{recursive:true});
+   fs.appendFileSync(file,JSON.stringify(sample)+'\n',{encoding:'utf8',flag:'a'});
+   written++;
+  }catch(error){
+   failed++;
+   const row=tracker.items?.[sample.task_token]?.trace_sample;
+   if(row){row.log_status='WRITE_FAILED';row.log_error_code=
+    String(error.code||'TRACE_SAMPLE_WRITE_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,40)||'TRACE_SAMPLE_WRITE_FAILED';}
+  }
+ }
+ return {written,failed};
 }
 function pendingFor(root,token){
  for(const dir of ['events','events/inflight']){
@@ -71,7 +139,7 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
  const beat=read(heartbeatFile(root))||{};
  const active=beat.active===true&&age(beat.at,now)<LEASE_MS;
  const paused=settings.paused===true;
- const jobs=[],alerts=[],historical=[];
+ const jobs=[],alerts=[],historical=[],traceSamples=[];
  let files=[];try{files=fs.readdirSync(path.join(root,'batch-ledgers')).filter(x=>x.endsWith('.json'))}catch{}
  const seen=new Set();
  for(const name of files){
@@ -107,6 +175,8 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
    // Do not wake over ancient unresolved ledgers. Long jobs with recent output still qualify.
    if(now-observedAt>48*60*60_000){historical.push({token,batch_id:batch.batch_id,last_evidence_at:stamp(observedAt)});continue}
    const old=previous[token];
+   const sampled=traceProgressSample(root,task,receipt,state,old,now,opts);
+   traceSamples.push(sampled.record);
    const changed=!old||old.signature!==signature;
    const lastProgress=changed?Math.max(start,observedAt):Math.min(now,Math.max(start,Date.parse(old.last_progress_at||'')||start));
    const lastAlert=old&&old.signature===signature?Date.parse(old.last_alert_at||''):NaN;
@@ -116,7 +186,8 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
        (!Number.isFinite(lastAlert)||now-lastAlert>=REPEAT_MS);
    next[token]={signature,last_progress_at:stamp(lastProgress),last_alert_at:old?.signature===signature?old.last_alert_at||null:null,
      batch_id:batch.batch_id,state:state.state,conversation_id:receipt.conversation_id,
-     progress_kind:collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch'};
+     progress_kind:collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch',
+     trace_sample:sampled.tracker};
    jobs.push({token,batch_id:batch.batch_id,state:state.state,idle_seconds:Math.max(0,Math.floor(idle/1000)),controller_lease:active,paused,pending_event:outstanding,alarm_due:due});
    if(due){
     const event={schema_version:1,event_type:EVENT_TYPE,task_token:token,batch_id:batch.batch_id,
@@ -129,7 +200,8 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
   }
  }
  return {status:{ok:true,checked_at:stamp(now),paused,reason:settings.reason||null,controller_lease:active,
-   active_tasks:jobs.length,jobs,historical_unresolved:historical,alerts_due:alerts.length},tracker:{schema_version:1,checked_at:stamp(now),items:next},alerts};
+   active_tasks:jobs.length,jobs,historical_unresolved:historical,alerts_due:alerts.length},
+  tracker:{schema_version:1,checked_at:stamp(now),items:next},alerts,trace_samples:traceSamples};
 }
 function emit(root,event,now=Date.now()){
  const dir=path.join(root,'events');fs.mkdirSync(dir,{recursive:true});
@@ -142,10 +214,14 @@ function emit(root,event,now=Date.now()){
 function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
  const result=inspect(root,now,opts);
  if(dry)return {...result.status,dry_run:true,events_emitted:0};
+ const sampleWrites=appendTraceSamples(root,result.trace_samples||[],result.tracker);
  atomic(trackerFile(root),result.tracker);
  const files=[];
  for(const e of result.alerts)files.push(emit(root,e,now));
- const outcome={...result.status,dry_run:false,events_emitted:files.length,event_files:files};
+ const latePlanReconciliation=reconcileLatePlanClaims(root,{traceRoot:opts.traceRoot});
+ const outcome={...result.status,dry_run:false,events_emitted:files.length,event_files:files,
+   trace_samples_written:sampleWrites.written,trace_sample_write_failures:sampleWrites.failed,
+   late_plan_reconciliation:latePlanReconciliation};
  atomic(lastFile(root),outcome);
  return outcome;
 }
@@ -179,4 +255,4 @@ if(require.main===module){
   else console.log(JSON.stringify(command(cmd,args),null,2));
  }catch(e){console.error(JSON.stringify({ok:false,error:String(e.message||e)}));process.exitCode=1}
 }
-module.exports={EVENT_TYPE,STALE_MS,REPEAT_MS,LEASE_MS,safeOutput,inspect,cycle,command};
+module.exports={EVENT_TYPE,STALE_MS,REPEAT_MS,LEASE_MS,safeOutput,traceProgressSample,inspect,cycle,command};
