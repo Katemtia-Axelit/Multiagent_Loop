@@ -123,6 +123,22 @@ test('PlanReady scope does not require a generation that only exists after the e
   assert.equal(report.active_binding.generation_bound, false);
 });
 
+test('Build terminal scope requires the observed generation', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-scope-build-generation-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const codeRoot = path.join(root, 'repo');
+  const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
+  fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  const report = runtimePathScope.inspectRuntimePathScope({
+    codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
+    projectsRoot: path.join(root, 'projects'), hookFile, services: [],
+    binding: { state: 'ARMED', phase: 'BuildAnomaly', task_id: 'TASK', task_token: 'TOKEN', expected_workspace: codeRoot, conversation_id: '123e4567-e89b-12d3-a456-426614174000', generation_id: null }
+  });
+  assert.equal(report.ok, false);
+  assert.ok(report.errors.includes('ACTIVE_BINDING_IDENTITY_INCOMPLETE'));
+});
+
 test('whole-region runtime review is bound to exact source hashes', () => {
   const legacy = 'legacy behavior\n';
   const current = 'reviewed behavior\n';

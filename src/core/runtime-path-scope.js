@@ -97,7 +97,7 @@ function inspectRuntimePathScope(options = {}) {
     errors.push('ACTIVE_BINDING_WORKSPACE_OUTSIDE_PROJECT_ROOT');
   }
   if (activeBinding && (!binding.task_id || !binding.task_token || !binding.conversation_id ||
-      (binding.phase === 'BuildComplete' && !binding.generation_id))) {
+      (['BuildComplete', 'BuildAnomaly'].includes(binding.phase) && !binding.generation_id))) {
     errors.push('ACTIVE_BINDING_IDENTITY_INCOMPLETE');
   }
 
