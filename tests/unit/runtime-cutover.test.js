@@ -505,3 +505,23 @@ test('the project-scoped afterAgentResponse hook routes to the repository consum
   ]);
   assert(fs.existsSync(path.join(CODE_ROOT, 'src/watchers/cursor-hook-wake-consumer.js')));
 });
+
+test('a registered workspace may invoke only the repository consumer by a workspace-relative path', (t) => {
+  const os = require('node:os');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-hook-relative-consumer-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'learning-workspace');
+  const hookDir = path.join(workspace, '.cursor');
+  fs.mkdirSync(hookDir, { recursive: true });
+  const consumer = path.join(CODE_ROOT, 'src/watchers/cursor-hook-wake-consumer.js');
+  const relative = path.relative(workspace, consumer).split(path.sep).join('/');
+  const hooksFile = path.join(hookDir, 'hooks.json');
+  const config = { version: 1, hooks: { preToolUse: [{ command: 'node .cursor/hooks/redline-guard.js', matcher: 'Write|Edit', failClosed: true, timeout: 5 }],
+    afterAgentResponse: [{ command: `node "${relative}"`, timeout: 900 }] } };
+  fs.writeFileSync(hooksFile, JSON.stringify(config));
+  const { verifyWakeHook } = require('../../src/dispatch/controller-dispatch-task.js');
+  assert.equal(verifyWakeHook(workspace, CODE_ROOT).consumer, consumer);
+  config.hooks.afterAgentResponse[0].command = 'node ../../outside/cursor-hook-wake-consumer.js';
+  fs.writeFileSync(hooksFile, JSON.stringify(config));
+  assert.throws(() => verifyWakeHook(workspace, CODE_ROOT), /WAKE_HOOK_NOT_REGISTERED/);
+});
