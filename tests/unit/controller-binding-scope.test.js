@@ -1,0 +1,67 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { CODE_ROOT } = require('../../src/core/paths.js');
+const { inspectBindingScope } = require('../../src/dispatch/controller-dispatch-task.js');
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'controller-binding-scope-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const state = path.join(root, 'state');
+  fs.mkdirSync(state, { recursive: true });
+  const bindingFile = path.join(state, 'cursor-wake-binding.json');
+  const binding = {
+    schema_version: 1,
+    state: 'ARMED',
+    no_retry: true,
+    task_id: 'DOT-INFRA-38-RUNTIME-FOLLOWUP-TEST',
+    task_token: 'DOT_INFRA_38_RUNTIME_FOLLOWUP_TEST',
+    plan_token: 'PLAN_INFRA_38_RUNTIME_FOLLOWUP_TEST',
+    phase: 'PlanReady',
+    expected_workspace: path.join(root, 'multiagent-workspace'),
+    expected_model: 'claude-opus-5-5-xhigh-fast',
+    codex_thread_id: '11111111-1111-4111-8111-111111111111',
+    codex_thread_title: 'Infrastructure Codex',
+    plans_directory: path.join(root, 'plans'),
+    conversation_id: null,
+    generation_id: null
+  };
+  const contents = JSON.stringify(binding, null, 2) + '\n';
+  fs.writeFileSync(bindingFile, contents);
+  return { root, bindingFile, binding, contents };
+}
+
+test('binding scope inspection preserves an unresolved binding owned by another workspace', (t) => {
+  const f = fixture(t);
+  const requested = path.join(f.root, 'learning-workspace');
+  const result = inspectBindingScope(requested, { root: f.root });
+  assert.equal(result.stage, 'ACTIVE_BINDING_OTHER_WORKSPACE_NO_RETRY');
+  assert.equal(result.reason_code, 'WAKE_TARGET_WORKSPACE_MISMATCH');
+  assert.equal(result.can_replace, false);
+  assert.equal(result.no_retry, true);
+  assert.equal(result.conversation_bound, false);
+  assert.equal(result.generation_bound, false);
+  assert.equal(result.no_write, true);
+  assert.equal(fs.readFileSync(f.bindingFile, 'utf8'), f.contents);
+});
+
+test('inspect-binding-scope CLI resolves a registered workspace and does not mutate state', (t) => {
+  const f = fixture(t);
+  const requested = path.join(f.root, 'learning-workspace');
+  fs.mkdirSync(requested, { recursive: true });
+  const result = spawnSync(process.execPath,
+    [path.join(CODE_ROOT, 'src', 'dispatch', 'controller-dispatch-task.js'), 'inspect-binding-scope', 'main'],
+    { encoding: 'utf8', env: { ...process.env, CONTROLLER_LOOP_ROOT: f.root, CONTROLLER_LOOP_WS_MAIN: requested } });
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.stage, 'ACTIVE_BINDING_OTHER_WORKSPACE_NO_RETRY');
+  assert.equal(report.workspace_id, 'main');
+  assert.equal(report.reason_code, 'WAKE_TARGET_WORKSPACE_MISMATCH');
+  assert.equal(report.can_replace, false);
+  assert.equal(fs.readFileSync(f.bindingFile, 'utf8'), f.contents);
+});

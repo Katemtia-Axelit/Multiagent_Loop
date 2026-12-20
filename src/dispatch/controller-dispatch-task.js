@@ -30,12 +30,13 @@ const {PrimaryCursorCDPDriver}=require('../driver/cursor-primary-cdp-driver.js')
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
 const {checkProfile}=require('../core/cursor-model-profile.js');
 const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
+const {workspacePath,workspaceIdFor}=require('../core/workspace-registry.js');
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const BATCH=/^[A-Z0-9_]{10,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
- 'inspect-pre-submit-failure','settle-pre-submit-failure']);
+ 'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -929,6 +930,29 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
  ])assert(!fs.existsSync(path.join(root,relative)),'PRIOR_TASK_OUTCOME_UNKNOWN_NO_RETRY');
  return 'PREVIOUS_BINDING_UNSTARTED';
 }
+function inspectBindingScope(workspace,{root=ROOT}={}){
+ const requested=path.resolve(workspace||'');
+ const bindingFile=path.join(root,'state','cursor-wake-binding.json');
+ if(!fs.existsSync(bindingFile))return {stage:'NO_ACTIVE_BINDING',requested_workspace_id:workspaceIdFor(requested),
+  binding_present:false,can_replace:false,no_write:true};
+ const binding=readMaybe(bindingFile);
+ if(!binding||binding.schema_version!==1||binding.no_retry!==true||typeof binding.task_token!=='string')
+  return {stage:'BINDING_RECORD_UNREADABLE_NO_RETRY',requested_workspace_id:workspaceIdFor(requested),
+   binding_present:true,can_replace:false,no_retry:true,no_write:true};
+ const bound=path.resolve(binding.expected_workspace||'');
+ const sameWorkspace=bound.toLowerCase()===requested.toLowerCase();
+ let priorDisposition='UNKNOWN';
+ try{priorDisposition=previousBindingSettled(root,binding,undefined)}
+ catch(error){priorDisposition=String(error?.message||error).replace(/[^A-Z0-9_]/gi,'_').slice(0,96)||'UNKNOWN';}
+ return {stage:sameWorkspace?'ACTIVE_BINDING_SAME_WORKSPACE':
+   'ACTIVE_BINDING_OTHER_WORKSPACE_NO_RETRY',
+  requested_workspace_id:workspaceIdFor(requested),bound_workspace_id:workspaceIdFor(bound),
+  task_id:binding.task_id||null,task_token:binding.task_token,phase:binding.phase||null,
+  conversation_bound:UUID.test(binding.conversation_id||''),
+  generation_bound:UUID.test(binding.generation_id||''),no_retry:true,
+  prior_disposition:priorDisposition,can_replace:false,
+  reason_code:sameWorkspace?'INSPECT_ONLY_NO_TASK_CONTEXT':'WAKE_TARGET_WORKSPACE_MISMATCH',no_write:true};
+}
 function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CODE_ROOT,now=()=>new Date()}={}){
  assert(e.mode==='Plan','WAKE_BINDING_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
@@ -1209,8 +1233,15 @@ async function main(argv){
    generationId:argv[4],codexThreadId:argv[5],turnId:argv[6],userMessageId:argv[7],
    turnStartedAt:argv[8],payloadVariant:argv[9]})};
  }
+ if(action==='inspect-binding-scope'){
+  assert(argv.length===2&&typeof token==='string'&&/^[a-z0-9-]{1,80}$/.test(token),
+   'USAGE: inspect-binding-scope WORKSPACE_ID');
+  const workspace=workspacePath(token);
+  assert(workspace,'WAKE_SCOPE_WORKSPACE_NOT_REGISTERED');
+  return {ok:true,workspace_id:token,...inspectBindingScope(workspace)};
+ }
   assert(ACTIONS.has(action)&&action!=='guide'&&TOKEN.test(token)&&argv.length===2,
-   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build|inspect-failed-build|settle-failed-build|inspect-pre-submit-failure|settle-pre-submit-failure TOKEN');
+   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build|inspect-failed-build|settle-failed-build|inspect-pre-submit-failure|settle-pre-submit-failure TOKEN | inspect-binding-scope WORKSPACE_ID');
  const {m,e}=load(token);
  if(action==='inspect-failed-build')return {ok:true,token,...inspectFailedBuild(m,e)};
  if(action==='settle-failed-build')return {ok:true,token,...settleFailedBuild(m,e)};
@@ -1244,4 +1275,5 @@ module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startS
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,
  invokeBuildOnce,hookModelId,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
+ inspectBindingScope,
  terminalBuildModelMismatchEvidence,previousBindingSettled};
