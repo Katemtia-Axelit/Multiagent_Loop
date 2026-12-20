@@ -35,6 +35,86 @@ function writeExclusive(file,value){
   const fd=fs.openSync(file,'wx');
   try{fs.writeFileSync(fd,JSON.stringify(value,null,2)+'\n','utf8')}finally{fs.closeSync(fd)}
 }
+const MAX_REJECTION_RECORDS=32;
+function eventFingerprint(binding,event){
+  const roots=Array.isArray(event.workspace_roots)?event.workspace_roots.slice(0,8).map(x=>
+    crypto.createHash('sha256').update(String(x).slice(0,2048)).digest('hex')):[];
+  const safe=[binding.task_token,binding.phase,event.hook_event_name||null,event.conversation_id||null,
+    event.generation_id||null,event.model||null,roots];
+  return crypto.createHash('sha256').update(JSON.stringify(safe)).digest('hex');
+}
+function recordRejectedOutcome(root,binding,event,checked,now=()=>new Date()){
+  const dir=path.join(root,'state','cursor-wake-event-rejections');
+  fs.mkdirSync(dir,{recursive:true});
+  const prefix=binding.task_token+'.'+binding.phase+'.';
+  const fingerprint=eventFingerprint(binding,event);
+  const file=path.join(dir,prefix+fingerprint+'.json');
+  const lock=path.join(dir,prefix+'audit.lock');
+  let fd;
+  try{fd=fs.openSync(lock,'wx')}catch(error){
+    if(error.code==='EEXIST')return {recorded:false,status:'REJECTION_AUDIT_BUSY_NO_SEND'};
+    throw error;
+  }
+  try{
+    if(fs.existsSync(file))return {recorded:true,duplicate:true,file};
+    const names=fs.readdirSync(dir).filter(n=>n.startsWith(prefix)&&n.endsWith('.json')&&!n.endsWith('.overflow.json'));
+    if(names.length>=MAX_REJECTION_RECORDS){
+      const overflow=path.join(dir,prefix+'overflow.json');
+      if(!fs.existsSync(overflow))writeExclusive(overflow,{schema_version:1,task_id:binding.task_id,
+        task_token:binding.task_token,phase:binding.phase,outcome:'UNKNOWN',reason_code:'REJECTION_AUDIT_CAP_REACHED',
+        observed_at:now().toISOString(),no_retry:true});
+      return {recorded:false,status:'REJECTION_AUDIT_CAP_REACHED_NO_SEND'};
+    }
+    const record={schema_version:1,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
+      outcome:'EXPLICIT_REJECTION',reason_code:checked.status,
+      model_match:event.model===binding.expected_model,
+      workspace_match:Array.isArray(event.workspace_roots)&&event.workspace_roots.length===1&&
+        normalizeWorkspace(event.workspace_roots[0])===normalizeWorkspace(binding.expected_workspace),
+      conversation_match:binding.conversation_id?event.conversation_id===binding.conversation_id:null,
+      conversation_hash:UUID.test(event.conversation_id||'')?crypto.createHash('sha256').update(event.conversation_id).digest('hex'):null,
+      generation_hash:UUID.test(event.generation_id||'')?crypto.createHash('sha256').update(event.generation_id).digest('hex'):null,
+      event_fingerprint:fingerprint,observed_at:now().toISOString(),no_retry:true};
+    try{writeExclusive(file,record);return {recorded:true,duplicate:false,file}}
+    catch(error){if(error.code==='EEXIST')return {recorded:true,duplicate:true,file};throw error;}
+  }finally{
+    fs.closeSync(fd);
+    fs.unlinkSync(lock);
+  }
+}
+function inspectPhaseOutcome(root,token,phase){
+  if(!safeToken(token)||!PHASES.has(phase))return {status:'UNKNOWN',reason_code:'QUERY_INVALID'};
+  const prefix=token+'.'+phase+'.',dir=path.join(root,'state','cursor-wake-event-rejections');
+  let names=[];try{names=fs.readdirSync(dir).filter(n=>n.startsWith(prefix)&&n.endsWith('.json'))}
+  catch(error){if(error.code!=='ENOENT')return {status:'UNKNOWN',reason_code:'OUTCOME_READ_FAILED'};}
+  if(fs.existsSync(path.join(dir,prefix+'audit.lock')))return {status:'UNKNOWN',reason_code:'REJECTION_AUDIT_BUSY'};
+  if(names.includes(prefix+'overflow.json'))return {status:'UNKNOWN',reason_code:'REJECTION_AUDIT_CAP_REACHED'};
+  const rejections=[];try{for(const name of names){const x=readJson(path.join(dir,name));if(x.task_token!==token||x.phase!==phase||x.outcome!=='EXPLICIT_REJECTION'||typeof x.reason_code!=='string')return {status:'UNKNOWN',reason_code:'OUTCOME_RECORD_INVALID'};rejections.push(x);}}
+  catch{return {status:'UNKNOWN',reason_code:'OUTCOME_RECORD_INVALID'};}
+  const claimDir=path.join(root,'state','cursor-wake-event-claims');let matched=false,unconfirmed=false;
+  try{for(const name of fs.readdirSync(claimDir).filter(n=>n.endsWith('.json'))){
+    const x=readJson(path.join(claimDir,name));
+    if(x.task_token!==token||x.phase!==phase)continue;
+    if(x.status!=='WAKE_CONFIRMED'){unconfirmed=true;continue;}
+    const b=x.binding,e=x.event;
+    const bindingValid=b&&b.state==='ARMED'&&b.no_retry===true&&b.task_id===x.task_id&&
+      b.task_token===token&&b.phase===phase&&typeof b.expected_workspace==='string'&&
+      typeof b.expected_model==='string'&&UUID.test(b.codex_thread_id||'');
+    const eventValid=bindingValid&&e&&validate(e,b).status==='MATCHED_EVENT'&&
+      x.conversation_id===e.conversation_id&&x.generation_id===e.generation_id&&
+      x.model===e.model&&x.workspace===b.expected_workspace&&
+      name===claimKey(b,e)+'.json';
+    const receiptValid=x.no_retry===true&&x.receiver_status==='UIA_WAKE_CONFIRMED'&&
+      x.receiver_ok===true&&x.receiver_exit_code===0;
+    if(!eventValid||!receiptValid)return {status:'UNKNOWN',reason_code:'WAKE_CLAIM_IDENTITY_INVALID'};
+    matched=true;
+  }}
+  catch(error){if(error.code!=='ENOENT')return {status:'UNKNOWN',reason_code:'CLAIM_READ_FAILED'};}
+  if(fs.existsSync(path.join(dir,prefix+'audit.lock')))return {status:'UNKNOWN',reason_code:'REJECTION_AUDIT_BUSY'};
+  if(matched)return {status:'MATCHED',rejection_count:rejections.length,reason_codes:[...new Set(rejections.map(x=>x.reason_code))]};
+  if(unconfirmed)return {status:'UNKNOWN',reason_code:'MATCHED_EVENT_WAKE_UNCONFIRMED'};
+  if(rejections.length)return {status:'EXPLICIT_REJECTION',rejection_count:rejections.length,reason_codes:[...new Set(rejections.map(x=>x.reason_code))]};
+  return {status:'NO_EVENT_OBSERVED',certainty:'NOT_PROOF_OF_ABSENCE',rejection_count:0};
+}
 function updateJson(file,value){
   const tmp=file+'.'+process.pid+'.'+crypto.randomBytes(5).toString('hex')+'.tmp';
   fs.writeFileSync(tmp,JSON.stringify(value,null,2)+'\n','utf8');
@@ -165,9 +245,20 @@ function consume(raw,options={}){
   const binding=loadBinding(root);
   if(!binding)return {status:'NO_ACTIVE_WAKE_BINDING'};
   const checked=validate(event,binding);
-  if(checked.status!=='MATCHED_EVENT')return checked;
-  if(options.validateOnly)return {status:'VALIDATED_NO_SEND',task_token:binding.task_token,
-    phase:binding.phase,conversation_id:event.conversation_id,generation_id:event.generation_id};
+  if(options.validateOnly){
+    if(checked.status!=='MATCHED_EVENT')return checked;
+    return {status:'VALIDATED_NO_SEND',task_token:binding.task_token,
+      phase:binding.phase,conversation_id:event.conversation_id,generation_id:event.generation_id};
+  }
+  if(checked.status!=='MATCHED_EVENT'){
+    if(checked.status==='IGNORED_EVENT')return checked;
+    try{const outcome=recordRejectedOutcome(root,binding,event,checked,options.now);
+      if(outcome.status)return {status:outcome.status,task_token:binding.task_token,phase:binding.phase,no_retry:true};
+      return {...checked,task_token:binding.task_token,phase:binding.phase,rejection_recorded:outcome.recorded,
+        duplicate_rejection:outcome.duplicate===true};
+    }catch(error){return {status:'REJECTION_AUDIT_WRITE_FAILED_NO_SEND',task_token:binding.task_token,
+      phase:binding.phase,no_retry:true,error_code:String(error.code||'WRITE_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,40)||'WRITE_FAILED'};}
+  }
   const key=claimKey(binding,event);
   const claims=path.join(root,'state','cursor-wake-event-claims',key+'.json');
   const safeEvent={hook_event_name:event.hook_event_name,conversation_id:event.conversation_id,
@@ -222,4 +313,4 @@ if(require.main===module){
 }
 
 module.exports={normalizeWorkspace,traceRootForWorkspace,bindingPath,parseEvent,loadBinding,validate,wakerArgs,
-  summarizeReceiverStages,summarizeReceiverDiagnostics,runClaim,consume};
+  summarizeReceiverStages,summarizeReceiverDiagnostics,runClaim,consume,inspectPhaseOutcome};
