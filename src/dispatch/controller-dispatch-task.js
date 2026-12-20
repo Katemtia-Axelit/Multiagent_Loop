@@ -33,10 +33,11 @@ const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-recei
 const {workspacePath,workspaceIdFor}=require('../core/workspace-registry.js');
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const BATCH=/^[A-Z0-9_]{10,110}$/;
+const TASK_ID=/^[A-Z0-9-]{10,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
- 'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope']);
+ 'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -85,7 +86,7 @@ function parseManifest(raw,token){
  assert(m&&typeof m==='object'&&!Array.isArray(m),'INVALID_MANIFEST');
  for(const k of Object.keys(m))assert(MANIFEST_FIELDS.has(k),'UNKNOWN_MANIFEST_KEY:'+k);
  assert(m.schema_version===1&&m.task_token===token,'MANIFEST_IDENTITY_MISMATCH');
- assert(typeof m.task_id==='string'&&/^[A-Z0-9-]{10,110}$/.test(m.task_id),'INVALID_TASK_ID');
+ assert(typeof m.task_id==='string'&&TASK_ID.test(m.task_id),'INVALID_TASK_ID');
  assert(typeof m.batch_id==='string'&&BATCH.test(m.batch_id),'INVALID_BATCH_ID');
  assert(typeof m.purpose==='string'&&m.purpose.trim().length>=12,'PURPOSE_REQUIRED');
  assert(m.create_batch_if_missing===undefined||typeof m.create_batch_if_missing==='boolean',
@@ -953,6 +954,37 @@ function inspectBindingScope(workspace,{root=ROOT}={}){
   prior_disposition:priorDisposition,can_replace:false,
   reason_code:sameWorkspace?'INSPECT_ONLY_NO_TASK_CONTEXT':'WAKE_TARGET_WORKSPACE_MISMATCH',no_write:true};
 }
+function resolveTaskToken(taskId,{root=ROOT}={}){
+ assert(typeof taskId==='string'&&TASK_ID.test(taskId),'INVALID_TASK_ID');
+ const dir=path.join(root,'tasks');
+ let names;
+ try{names=fs.readdirSync(dir).filter(name=>name.endsWith('.json')).sort()}
+ catch(error){return {stage:'TASK_LEDGER_UNAVAILABLE',reason_code:
+  String(error.code||'TASK_LEDGER_READ_FAILED').replace(/[^A-Z0-9_]/gi,'_').slice(0,80),no_write:true};}
+ if(names.length>5000)return {stage:'TASK_LEDGER_UNAVAILABLE',reason_code:'TASK_LEDGER_SCAN_LIMIT',no_write:true};
+ const matches=[];
+ for(const name of names){
+  const file=path.join(dir,name);
+  let stat,record;
+  try{
+   stat=fs.lstatSync(file);
+   if(!stat.isFile()||stat.isSymbolicLink()||stat.size>1024*1024)
+    return {stage:'TASK_LEDGER_UNAVAILABLE',reason_code:'TASK_LEDGER_RECORD_UNSAFE',no_write:true};
+   record=readMaybe(file);
+  }catch(error){return {stage:'TASK_LEDGER_UNAVAILABLE',reason_code:
+    String(error.code||'TASK_LEDGER_RECORD_READ_FAILED').replace(/[^A-Z0-9_]/gi,'_').slice(0,80),no_write:true};}
+  if(!record||typeof record!=='object'||Array.isArray(record))
+   return {stage:'TASK_LEDGER_UNAVAILABLE',reason_code:'TASK_LEDGER_RECORD_INVALID',no_write:true};
+  if(record.task_id!==taskId)continue;
+  if(!TOKEN.test(record.task_token||'')||name!==record.task_token+'.json')
+   return {stage:'TASK_LEDGER_UNAVAILABLE',reason_code:'TASK_LEDGER_IDENTITY_INVALID',no_write:true};
+  matches.push(record);
+ }
+ if(matches.length===0)return {stage:'TASK_ID_NOT_REGISTERED',task_id:taskId,no_write:true};
+ if(matches.length!==1)return {stage:'TASK_ID_AMBIGUOUS',task_id:taskId,match_count:matches.length,no_write:true};
+ return {stage:'REGISTERED_RUNNER_TOKEN',task_id:taskId,task_token:matches[0].task_token,
+  workspace_id:workspaceIdFor(matches[0].workspace),run_id:matches[0].run_id||null,no_write:true};
+}
 function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CODE_ROOT,now=()=>new Date()}={}){
  assert(e.mode==='Plan','WAKE_BINDING_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
@@ -1240,8 +1272,14 @@ async function main(argv){
   assert(workspace,'WAKE_SCOPE_WORKSPACE_NOT_REGISTERED');
   return {ok:true,workspace_id:token,...inspectBindingScope(workspace)};
  }
+ if(action==='resolve-task-token'){
+  assert(argv.length===2,'USAGE: resolve-task-token TASK_ID');
+  return {ok:true,...resolveTaskToken(token)};
+ }
+ if(!TOKEN.test(token||'')&&TASK_ID.test(token||''))
+  fail('TASK_ID_IS_NOT_RUNNER_TOKEN_USE_RESOLVE_TASK_TOKEN');
   assert(ACTIONS.has(action)&&action!=='guide'&&TOKEN.test(token)&&argv.length===2,
-   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build|inspect-failed-build|settle-failed-build|inspect-pre-submit-failure|settle-pre-submit-failure TOKEN | inspect-binding-scope WORKSPACE_ID');
+   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build|inspect-failed-build|settle-failed-build|inspect-pre-submit-failure|settle-pre-submit-failure TOKEN | inspect-binding-scope WORKSPACE_ID | resolve-task-token TASK_ID');
  const {m,e}=load(token);
  if(action==='inspect-failed-build')return {ok:true,token,...inspectFailedBuild(m,e)};
  if(action==='settle-failed-build')return {ok:true,token,...settleFailedBuild(m,e)};
@@ -1276,4 +1314,5 @@ module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startS
  invokeBuildOnce,hookModelId,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
  inspectBindingScope,
+ resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled};
