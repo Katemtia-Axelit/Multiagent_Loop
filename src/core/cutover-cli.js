@@ -31,6 +31,7 @@ const { CODE_ROOT, DATA_ROOT } = require('./paths.js');
 const runtimeServices = require('./runtime-services.js');
 const runtimeEquivalence = require('./runtime-equivalence.js');
 const runtimeRecords = require('./runtime-records.js');
+const runtimePathScope = require('./runtime-path-scope.js');
 
 /**
  * The equivalence report.
@@ -192,9 +193,15 @@ function main(argv) {
     return doc.all_from_repo ? 0 : 1;
   }
 
+  if (command === 'scope') {
+    const report = runtimePathScope.inspectRuntimePathScope();
+    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+    return report.ok ? 0 : 1;
+  }
+
   process.stdout.write(JSON.stringify({
     ok: false,
-    error: 'USAGE: cutover-cli.js precheck|snapshot|verify|processes'
+    error: 'USAGE: cutover-cli.js precheck|snapshot|verify|processes|scope'
   }) + '\n');
   return 2;
 }

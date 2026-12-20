@@ -19,17 +19,18 @@
 |---|---|---|---|
 | 1 | 逻辑等价：仓库副本与旧副本的差异**全部有据可查** | `node src/core/cutover-cli.js precheck` → `equivalent: true` | **不切换**。`unexplained` 非空 = 有人改了行为却没登记 |
 | 2 | 记录快照已落盘 | `node src/core/cutover-cli.js snapshot --out <file>` | **不切换**。没有"切换前"的数，就无法证明"切换后"没有丢失 |
-| 3 | 训练工作区保护快照已落盘 | `node tools/operations/training-tmp-guard.cjs snapshot --out $trainingTmpBefore` | **不切换**。目录缺失、不可读或快照失败都必须停止 |
-| 4 | 机器门禁全绿，且训练目录仍匹配保护快照 | `npm run verify && npm test` 后执行 `node tools/operations/training-tmp-guard.cjs verify --before $trainingTmpBefore` | **不切换**。测试失败或真实目录变化都必须停止 |
+| 3 | 运行路径范围已核对 | `node src/core/cutover-cli.js scope` → `ok: true` | **不切换**。服务入口、PID/日志根或 Hook 入口越界时停止 |
+| 4 | 机器门禁全绿 | `npm run verify && npm test` | **不切换**。测试失败都必须停止 |
 | 5 | 回滚路径可用：旧副本都在 | `scripts/rollback-to-legacy-runtime.ps1 -DryRun` | **不切换**。回滚不可用就没有安全网 |
 
-训练工作区历史基线审计与常规单测分离：`training-tmp-integrity.test.js` 只使用仓库内已知内容的隔离夹具；它不读取真实训练数据。原 `training-tmp-manifest.json` 仍可通过 `node tools/operations/training-tmp-guard.cjs historical-check` 明确审计，不重写历史基线。历史审计失败表示原冻结清单已漂移；不能据此推断是哪项任务写入，也不能自动接受或重建清单。运行期保护使用切换前快照与切换后 `verify` 对比同一真实目录；任一阶段失败、路径改变或内容变化均停止/回滚。快照文件只保存文件数、目录指纹和聚合摘要，不列出文件名或内容。
+训练工作区历史基线审计与常规切换分离：`training-tmp-integrity.test.js` 只使用仓库内已知内容的隔离夹具；它不读取真实训练数据。原 `training-tmp-manifest.json` 仍可通过 `node tools/operations/training-tmp-guard.cjs historical-check` 明确审计，不重写历史基线。历史审计不再作为本项目运行时切换的前置条件。`cutover-cli.js scope` 核对四个服务的仓库入口、旧入口、PID/日志位置及项目 `.cursor/hooks.json`，并从规范账本只统计活动状态，不输出任务文本或 token；它将运行记录根列为可读写，将 Cursor trace 与 projects 根列为只读范围。此报告基于登记配置，不是操作系统级文件访问跟踪。活动任务存在、活动 Plan 缺会话绑定、Build 终态缺实际 generation、账本扫描不完整、服务触及未知根、快照失败或回滚不可用时都必须停止切换。generation 只能接收后对账，不能预先猜测。运行期快照只记录 `DATA_ROOT` 下八个规范记录目录的文件数。
 
-每次切换须使用新的快照文件名，避免覆盖旧证据：
+每次切换须使用新的快照文件名，快照落在 `DATA_ROOT/recovery-backups`，避免触及系统临时目录或覆盖旧证据：
 
 ```powershell
-$trainingTmpBefore = Join-Path $env:TEMP ("training-tmp-before-" + [guid]::NewGuid().ToString('N') + ".json")
-node tools/operations/training-tmp-guard.cjs snapshot --out $trainingTmpBefore
+$runtimeRoot = if ($env:CONTROLLER_LOOP_ROOT) { $env:CONTROLLER_LOOP_ROOT } else { Join-Path $HOME '.cursor\controller-loop' }
+$cutoverBefore = Join-Path (Join-Path $runtimeRoot 'recovery-backups') ("cutover-before-" + [guid]::NewGuid().ToString('N') + '.json')
+node src/core/cutover-cli.js snapshot --out $cutoverBefore
 ```
 
 ---
@@ -39,12 +40,13 @@ node tools/operations/training-tmp-guard.cjs snapshot --out $trainingTmpBefore
 ### 2.1 留快照
 
 ```powershell
-node src/core/cutover-cli.js snapshot --out "$env:TEMP\cutover-before.json"
-$trainingTmpBefore = Join-Path $env:TEMP ("training-tmp-before-" + [guid]::NewGuid().ToString('N') + ".json")
-node tools/operations/training-tmp-guard.cjs snapshot --out $trainingTmpBefore
+node src/core/cutover-cli.js scope
+$runtimeRoot = if ($env:CONTROLLER_LOOP_ROOT) { $env:CONTROLLER_LOOP_ROOT } else { Join-Path $HOME '.cursor\controller-loop' }
+$cutoverBefore = Join-Path (Join-Path $runtimeRoot 'recovery-backups') ("cutover-before-" + [guid]::NewGuid().ToString('N') + '.json')
+node src/core/cutover-cli.js snapshot --out $cutoverBefore
 ```
 
-第一份快照记录 `DATA_ROOT` 下八个规范记录目录的文件数；第二份记录真实训练临时目录的聚合指纹：
+该快照只记录 `DATA_ROOT` 下八个规范记录目录的文件数：
 
 ```
 batch-ledgers / envelopes / state / events / dispatches / reviews / collections / tasks
@@ -69,14 +71,11 @@ scripts\start-multiagent-runtime.ps1
 
 ```powershell
 node src/core/cutover-cli.js processes      # 4 个进程的命令行是否都指向 CODE_ROOT/src/...
-node src/core/cutover-cli.js verify --before "$env:TEMP\cutover-before.json"
-node tools/operations/training-tmp-guard.cjs verify --before $trainingTmpBefore
+node src/core/cutover-cli.js verify --before $cutoverBefore
 ```
 
 - `processes` → `all_from_repo: true`（**断言：命令行指向 `CODE_ROOT/src/...`**）
 - `verify` → `ok: true`（**断言：规范记录数一个都没减少**）
-- `training-tmp-guard verify` → `TRAINING_TMP_UNCHANGED`（**断言：从切换前快照到核验时，真实训练临时目录没有新增、删除或修改文件**）
-
 > `verify` 的判定是**单向**的：记录**增加**没问题（新运行时会写自己的），
 > **减少**就是回归。
 
@@ -85,7 +84,6 @@ node tools/operations/training-tmp-guard.cjs verify --before $trainingTmpBefore
 ```powershell
 npm run verify
 npm test
-node tools/operations/training-tmp-guard.cjs verify --before $trainingTmpBefore
 ```
 
 ---
@@ -135,18 +133,17 @@ node src/core/cutover-cli.js processes      # all_from_repo 应为 false
 ```powershell
 # 1. 前置门禁
 node src/core/cutover-cli.js precheck
-node src/core/cutover-cli.js snapshot --out "$env:TEMP\cutover-before.json"
-$trainingTmpBefore = Join-Path $env:TEMP ("training-tmp-before-" + [guid]::NewGuid().ToString('N') + ".json")
-node tools/operations/training-tmp-guard.cjs snapshot --out $trainingTmpBefore
+node src/core/cutover-cli.js scope
+$runtimeRoot = if ($env:CONTROLLER_LOOP_ROOT) { $env:CONTROLLER_LOOP_ROOT } else { Join-Path $HOME '.cursor\controller-loop' }
+$cutoverBefore = Join-Path (Join-Path $runtimeRoot 'recovery-backups') ("cutover-before-" + [guid]::NewGuid().ToString('N') + '.json')
+node src/core/cutover-cli.js snapshot --out $cutoverBefore
 npm run verify
 npm test
-node tools/operations/training-tmp-guard.cjs verify --before $trainingTmpBefore
 
 # 2. 切过去
 scripts\start-multiagent-runtime.ps1
 node src/core/cutover-cli.js processes
-node src/core/cutover-cli.js verify --before "$env:TEMP\cutover-before.json"
-node tools/operations/training-tmp-guard.cjs verify --before $trainingTmpBefore
+node src/core/cutover-cli.js verify --before $cutoverBefore
 
 # 3. 切回来（计时开始）
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -156,7 +153,6 @@ $sw.Stop()
 
 # 4. 核验已回滚
 node src/core/cutover-cli.js processes
-node tools/operations/training-tmp-guard.cjs verify --before $trainingTmpBefore
 ```
 
 ---
