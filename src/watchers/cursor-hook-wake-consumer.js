@@ -8,6 +8,7 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const cp=require('node:child_process');
 const {DATA_ROOT,CODE_ROOT,TRACE_ROOT,PROJECTS_ROOT}=require('../core/paths.js');
+const {readActiveBinding}=require('../core/cursor-wake-binding-store.js');
 
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -161,11 +162,8 @@ function parseEvent(raw){
   return value;
 }
 function loadBinding(root){
-  const file=bindingPath(root);
-  if(!fs.existsSync(file))return null;
-  const stat=fs.lstatSync(file);
-  if(!stat.isFile()||stat.isSymbolicLink()||stat.size>16*1024)throw Error('WAKE_BINDING_FILE_INVALID');
-  const value=JSON.parse(fs.readFileSync(file,'utf8'));
+  const value=readActiveBinding(root);
+  if(!value)return null;
   if(!value||value.schema_version!==1||value.state!=='ARMED'||value.no_retry!==true||
       typeof value.task_id!=='string'||!safeToken(value.task_token)||
       !safeToken(value.plan_token)||value.plan_token===value.task_token||

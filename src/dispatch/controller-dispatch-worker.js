@@ -2,6 +2,13 @@
 'use strict';
 const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=require('crypto');
 const ROOT = process.env.CONTROLLER_LOOP_ROOT || __dirname;
+let readActiveBinding=null;
+try{readActiveBinding=require('../core/cursor-wake-binding-store.js').readActiveBinding}catch{}
+if(!readActiveBinding&&process.env.CONTROLLER_LOOP_CODE_ROOT){
+ const codeRoot=path.resolve(process.env.CONTROLLER_LOOP_CODE_ROOT);
+ const store=path.join(codeRoot,'src','core','cursor-wake-binding-store.js');
+ if(fs.existsSync(store))readActiveBinding=require(store).readActiveBinding;
+}
 /**
  * Resolve a sibling script. This module is copied into the runtime data root
  * on its own, so its siblings may be either next to it or in the code tree.
@@ -81,8 +88,8 @@ function runController(args){
  return out;
 }
 function reconcileWakeBinding(root,taskToken,taskId){
- const file=path.join(root,'state','cursor-wake-binding.json');
- const binding=read(file);
+ if(typeof readActiveBinding!=='function')return {status:'WAKE_BINDING_READER_UNAVAILABLE',conversation_bound:false,no_retry:true};
+ let binding;try{binding=readActiveBinding(root)}catch{return {status:'WAKE_BINDING_INVALID',conversation_bound:false,no_retry:true}}
  if(!binding)return {status:'WAKE_BINDING_NOT_FOUND',conversation_bound:false,no_retry:true};
  if(binding.task_token!==taskToken||binding.task_id!==taskId)return {status:'WAKE_BINDING_TASK_MISMATCH',conversation_bound:false,no_retry:true};
  if(binding.state!=='ARMED'||binding.no_retry!==true||!['PlanReady','BuildComplete','BuildAnomaly'].includes(binding.phase)||

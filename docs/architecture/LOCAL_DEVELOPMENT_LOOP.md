@@ -372,3 +372,19 @@ A Runner failure at `NEW_CHAT_INTENT` is not proof that the task prompt was deli
 The production CDP adapter bounds each Puppeteer protocol call to 30 seconds. The pinned Puppeteer default is 180 seconds, which multiplied across model-edit retries can hold the shared UI lease for several minutes. This bound limits one stuck request; it does not make a timed-out action safe to retry. The Runner still records the failure as no-retry and requires evidence-based settlement.
 
 The next task may rotate the binding only when its manifest explicitly sets `resolves_prior_task_token` to that exact old token. Preflight revalidates the same evidence and archives the old binding before replacing it. Missing, changed, duplicate, wrong-session, wrong-generation, correct-model, uncertain-invocation, or unclosed evidence remains blocked. A terminal wrong-model Build is a failure disposition, never an accepted Build or proof of a successful Codex wake.
+
+### Task-scoped wake binding storage (2026-12-20 candidate)
+
+The Runner keeps `state/cursor-wake-binding.json` as the one active desktop-dispatch pointer and writes a per-task snapshot under `state/cursor-wake-bindings/<TASK_TOKEN>.json`. Each snapshot binds the task ID/token, Run ID when known, phase, workspace, conversation and generation when observed. Legacy active-binding files remain readable. New pointers require a matching snapshot; missing, conflicting or in-progress writes fail closed. The old task snapshot remains readable after a verified settlement and is not selected as the active receiver target. The existing UI lease and prior-task settlement check still gate another dispatch.
+
+The detached worker is copied into the data root, so the normal Runner start entry passes the reviewed repository code root explicitly for its binding reader. If that dependency is unavailable, reconciliation reports no verified binding. A cross-workspace Plan binding additionally requires a registered workspace, an explicit Codex thread target, the verified shared Cursor Plans directory, a registered project Hook, and the existing exact prior-task settlement. An unresolved prior remains blocked.
+
+The regression covers legacy compatibility, old task identity retention, stale writers, readers during pointer rotation, cross-workspace binding after exact settlement, refusal before settlement, and a late old-workspace event that cannot claim or wake through a newer active binding. It does not establish that the running Hook/worker has this candidate or that the pending #38 task is terminal. Keep both UNKNOWN until production evidence is read back.
+
+Verification commands:
+
+```powershell
+node --test tests/unit/cursor-wake-binding-store.test.js tests/unit/controller-wake-prearm.test.js tests/unit/controller-dispatch-worker.test.js tests/unit/controller-binding-scope.test.js
+npm test
+npm run verify
+```

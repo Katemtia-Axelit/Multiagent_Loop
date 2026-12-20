@@ -23,7 +23,7 @@
  * Native non-Agent modes are READ_ONLY and still require Batch/Token if using run.
  * A failed or uncertain SEND must NEVER be automatically replayed.
  */
-const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=require('crypto');
+const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=require('crypto'),os=require('os');
 const { DATA_ROOT: ROOT, CODE_ROOT } = require('../core/paths.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
 const {PrimaryCursorCDPDriver}=require('../driver/cursor-primary-cdp-driver.js');
@@ -31,6 +31,7 @@ const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.
 const {checkProfile}=require('../core/cursor-model-profile.js');
 const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
 const {workspacePath,workspaceIdFor}=require('../core/workspace-registry.js');
+const {activeBindingPath,readActiveBinding,writeActiveBinding,bindingDigest}=require('../core/cursor-wake-binding-store.js');
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const BATCH=/^[A-Z0-9_]{10,110}$/;
 const TASK_ID=/^[A-Z0-9-]{10,110}$/;
@@ -313,7 +314,7 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  try{
   const child=spawnFn(process.execPath,[workerScript,m.task_token],
    {cwd:CODE_ROOT,windowsHide:true,detached:true,stdio:'ignore',
-    env:{...process.env,CONTROLLER_LOOP_ROOT:root}});
+    env:{...process.env,CONTROLLER_LOOP_ROOT:root,CONTROLLER_LOOP_CODE_ROOT:CODE_ROOT}});
   child.once('spawn',()=>{child.unref?.()});
   child.once('error',err=>writeRuntime(runtimeFile,{...initial,status:'SPAWN_FAILED_NO_RETRY',
    error:String(err?.message||err).slice(0,500),failed_at:new Date().toISOString()}));
@@ -465,7 +466,7 @@ function terminalBuildModelMismatchEvidence(root,prior){
 }
 function inspectFailedBuild(m,e,{root=ROOT,workspace=e.workspace}={}){
  assert(e.mode==='Plan','BUILD_FAILURE_MODE_INVALID');
- const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ const binding=readActiveBinding(root);
  assert(binding?.task_token===m.task_token&&binding.task_id===m.task_id&&
   binding.plan_token===m.plan_token&&
   path.resolve(binding.expected_workspace||'').toLowerCase()===path.resolve(workspace).toLowerCase()&&
@@ -490,7 +491,7 @@ function settleFailedBuild(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date
  const existing=readMaybe(file);
  if(existing)return {...inspected,stage:'TERMINAL_BUILD_FAILURE_ALREADY_SETTLED'};
  fs.mkdirSync(path.dirname(file),{recursive:true});
- const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ const binding=readActiveBinding(root);
  const evidence=terminalBuildModelMismatchEvidence(root,binding);
  const record={schema_version:1,status:'TERMINAL_BUILD_FAILED_MODEL_MISMATCH',no_retry:true,
   settled_at:now().toISOString(),evidence:evidence.proof,evidence_sha256:evidence.evidence_sha256};
@@ -568,7 +569,7 @@ function preSubmitDispatchFailureEvidence(root,binding){
 }
 function inspectPreSubmitFailure(m,e,{root=ROOT,workspace=e.workspace}={}){
  assert(e.mode==='Plan','PRE_SUBMIT_FAILURE_MODE_INVALID');
- const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ const binding=readActiveBinding(root);
  assert(binding?.task_token===m.task_token&&binding.task_id===m.task_id&&
   binding.plan_token===m.plan_token&&path.resolve(binding.expected_workspace||'').toLowerCase()===
   path.resolve(workspace).toLowerCase()&&hookModelId(planProfile(m))===
@@ -591,7 +592,7 @@ function settlePreSubmitFailure(m,e,{root=ROOT,workspace=e.workspace,now=()=>new
  assert(inspected.stage!=='PRE_SUBMIT_FAILURE_BATCH_OPEN','PRE_SUBMIT_FAILURE_BATCH_MUST_BE_CLOSED');
  const file=path.join(root,'state','dispatch-failure-settlements',m.task_token+'.PreSubmit.json');
  if(inspected.stage==='PRE_SUBMIT_FAILURE_ALREADY_SETTLED')return inspected;
- const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ const binding=readActiveBinding(root);
  const evidence=preSubmitDispatchFailureEvidence(root,binding);
  const record={schema_version:1,status:'PRE_SUBMIT_DISPATCH_FAILURE_SETTLED',no_retry:true,
   settled_at:now().toISOString(),evidence:evidence.proof,evidence_sha256:evidence.evidence_sha256};
@@ -682,7 +683,7 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
  assert(e.mode==='Plan','MANUAL_PLAN_ACK_MODE_REQUIRED');
  assert(UUID.test(conversationId||'')&&UUID.test(generationId||''),'MANUAL_PLAN_ACK_EVENT_ID_REQUIRED');
  const normalizedWorkspace=path.resolve(workspace),expectedModel=hookModelId(planProfile(m));
- const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ const binding=readActiveBinding(root);
  assert(binding&&binding.state==='ARMED'&&binding.no_retry===true&&binding.phase==='PlanReady'&&
   binding.task_id===m.task_id&&binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
   binding.expected_model===expectedModel&&path.resolve(binding.expected_workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&
@@ -733,7 +734,7 @@ function recordRecipientWakeReceipt(m,e,{root=ROOT,workspace=e.workspace,phase,c
  assert(Number.isFinite(started)&&new Date(started).toISOString()===turnStartedAt,
   'RECIPIENT_WAKE_TIMESTAMP_INVALID');
  const normalizedWorkspace=path.resolve(workspace),expectedModel=hookModelId(phase==='PlanReady'?planProfile(m):buildProfile(m));
- const binding=readMaybe(path.join(root,'state','cursor-wake-binding.json'));
+ const binding=readActiveBinding(root);
  assert(binding&&binding.state==='ARMED'&&binding.no_retry===true&&binding.phase===phase&&
   binding.task_id===m.task_id&&binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
   binding.expected_model===expectedModel&&path.resolve(binding.expected_workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&
@@ -933,10 +934,10 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
 }
 function inspectBindingScope(workspace,{root=ROOT}={}){
  const requested=path.resolve(workspace||'');
- const bindingFile=path.join(root,'state','cursor-wake-binding.json');
+ const bindingFile=activeBindingPath(root);
  if(!fs.existsSync(bindingFile))return {stage:'NO_ACTIVE_BINDING',requested_workspace_id:workspaceIdFor(requested),
   binding_present:false,can_replace:false,no_write:true};
- const binding=readMaybe(bindingFile);
+ const binding=readActiveBinding(root);
  if(!binding||binding.schema_version!==1||binding.no_retry!==true||typeof binding.task_token!=='string')
   return {stage:'BINDING_RECORD_UNREADABLE_NO_RETRY',requested_workspace_id:workspaceIdFor(requested),
    binding_present:true,can_replace:false,no_retry:true,no_write:true};
@@ -985,7 +986,8 @@ function resolveTaskToken(taskId,{root=ROOT}={}){
  return {stage:'REGISTERED_RUNNER_TOKEN',task_id:taskId,task_token:matches[0].task_token,
   workspace_id:workspaceIdFor(matches[0].workspace),run_id:matches[0].run_id||null,no_write:true};
 }
-function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CODE_ROOT,now=()=>new Date()}={}){
+function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CODE_ROOT,now=()=>new Date(),
+ workspaceIdForFn=workspaceIdFor,cursorPlansDirectory=path.join(os.homedir(),'.cursor','plans')}={}){
  assert(e.mode==='Plan','WAKE_BINDING_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const hasCodexThreadId=m.codex_thread_id!==undefined;
@@ -999,8 +1001,8 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  assert(m.codex_wake_receipt_only!==true||hasCodexThreadId,'RECEIPT_ONLY_REQUIRES_EXPLICIT_CODEX_TARGET');
  const normalizedWorkspace=path.resolve(workspace);
  const hook=verifyWakeHook(normalizedWorkspace,codeRoot);
- const bindingFile=path.join(root,'state','cursor-wake-binding.json');
- const prior=readMaybe(bindingFile);
+ const bindingFile=activeBindingPath(root);
+ const prior=readActiveBinding(root);
  assert(prior&&prior.schema_version===1&&prior.state==='ARMED'&&prior.no_retry===true&&
   ['BuildComplete','PlanReady'].includes(prior.phase)&&
   (prior.conversation_id==null||UUID.test(prior.conversation_id))&&
@@ -1009,8 +1011,18 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   'WAKE_TARGET_BINDING_UNAVAILABLE');
  assert(typeof prior.expected_workspace==='string'&&prior.expected_workspace.trim(),
   'WAKE_TARGET_WORKSPACE_MISMATCH');
- assert(path.resolve(prior.expected_workspace).toLowerCase()===normalizedWorkspace.toLowerCase(),
-  'WAKE_TARGET_WORKSPACE_MISMATCH');
+ const previousWorkspace=path.resolve(prior.expected_workspace);
+ const crossWorkspace=previousWorkspace.toLowerCase()!==normalizedWorkspace.toLowerCase();
+ let plansDirectory=prior.plans_directory;
+ if(crossWorkspace){
+  assert(typeof workspaceIdForFn(normalizedWorkspace)==='string','WAKE_TARGET_WORKSPACE_NOT_REGISTERED');
+  assert(hasCodexThreadId,'CROSS_WORKSPACE_CODEX_TARGET_REQUIRED');
+  const expectedPlans=path.resolve(cursorPlansDirectory),priorPlans=path.resolve(prior.plans_directory);
+  assert(priorPlans.toLowerCase()===expectedPlans.toLowerCase(),'CROSS_WORKSPACE_PLAN_DIRECTORY_UNVERIFIED');
+  const planStat=fs.lstatSync(expectedPlans);
+  assert(planStat.isDirectory()&&!planStat.isSymbolicLink(),'CROSS_WORKSPACE_PLAN_DIRECTORY_UNVERIFIED');
+  plansDirectory=expectedPlans;
+ }
  const priorDisposition=previousBindingSettled(root,prior,m.resolves_prior_task_token);
  assert(claimRows(root,m.task_token).length===0,'WAKE_TASK_ALREADY_CLAIMED_NO_RETRY');
  const expectedModel=hookModelId(planProfile(m));
@@ -1022,7 +1034,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   plan_expected_model:expectedModel,build_expected_model:hookModelId(buildProfile(m)),
   codex_thread_id:codexThreadId,codex_thread_title:codexThreadTitle,
   codex_wake_receipt_only:m.codex_wake_receipt_only===true,
-  plans_directory:prior.plans_directory,conversation_id:null,
+  plans_directory:plansDirectory,conversation_id:null,
   task_started_utc:now().toISOString(),preflight:{
    hook_config:hook.hooks_file,consumer:hook.consumer,receiver:hook.receiver,
    prior_task_id:prior.task_id,prior_disposition:priorDisposition,
@@ -1032,7 +1044,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  fs.mkdirSync(path.dirname(bindingFile),{recursive:true});
  if(['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
     .includes(priorDisposition))archiveSettledBinding(root,prior);
- writeRuntime(bindingFile,next);
+ writeActiveBinding(root,next,{expectedActiveSha256:bindingDigest(prior)});
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
 }
@@ -1041,8 +1053,8 @@ function armBuildWakeBinding(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Da
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const normalizedWorkspace=path.resolve(workspace);
  const planExpectedModel=hookModelId(planProfile(m)),buildExpectedModel=hookModelId(buildProfile(m));
- const bindingFile=path.join(root,'state','cursor-wake-binding.json');
- const binding=readMaybe(bindingFile);
+ const bindingFile=activeBindingPath(root);
+ const binding=readActiveBinding(root);
  assert(binding&&binding.schema_version===1&&binding.state==='ARMED'&&binding.no_retry===true&&
   ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.task_id===m.task_id&&binding.task_token===m.task_token&&
   binding.plan_token===m.plan_token&&typeof binding.expected_workspace==='string'&&
@@ -1120,7 +1132,7 @@ function armBuildWakeBinding(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Da
    manual_receipt_file:manualConfirmed?manualReceiptFile:null,
    recipient_receipt_file:recipientConfirmed?path.join(root,'state','cursor-wake-recipient-receipts',
     m.task_token+'.PlanReady.json'):null}};
- writeRuntime(bindingFile,next);
+ writeActiveBinding(root,next,{expectedActiveSha256:bindingDigest(binding)});
  return {stage:'BUILD_WAKE_ARMED',task_token:m.task_token,conversation_id:claim.conversation_id,
   plan_generation_id:claim.generation_id,binding_file:bindingFile,build_started_utc:armedAt,
   plan_sha256:planSha256,plan_ready_confirmation:next.plan_ready_confirmation,
@@ -1143,7 +1155,7 @@ async function invokeBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>new 
   Array.isArray(writeProfiles.build.write_scope),'BUILD_WRITE_PROFILE_MISSING_NO_RETRY');
  const normalizedWorkspace=path.resolve(workspace),planExpectedModel=hookModelId(planProfile(m)),
   expectedModel=hookModelId(buildProfile(m));
- const bindingFile=path.join(root,'state','cursor-wake-binding.json'),binding=readMaybe(bindingFile);
+ const bindingFile=activeBindingPath(root),binding=readActiveBinding(root);
  const armedGeneration=binding?.build_armed_from_generation||binding?.preflight?.build_armed_from_generation;
  assert(binding&&binding.schema_version===1&&binding.state==='ARMED'&&binding.no_retry===true&&
   binding.phase==='BuildComplete'&&binding.task_id===m.task_id&&binding.task_token===m.task_token&&

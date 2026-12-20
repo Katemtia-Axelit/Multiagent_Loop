@@ -1,6 +1,7 @@
 'use strict';
 const assert=require('assert'),fs=require('fs'),path=require('path'),os=require('os'),cp=require('child_process'),crypto=require('crypto');
 const workerSource=path.join(__dirname, '../../src/dispatch/controller-dispatch-worker.js');
+const {writeActiveBinding}=require('../../src/core/cursor-wake-binding-store.js');
 const tokenA='TEST_WORKER_NO_RECEIPT_20261115',tokenB='TEST_WORKER_RECEIPT_20261115',tokenC='TEST_WORKER_DECISION_20261115';
 const roots=[];
 function setup(token,state){
@@ -15,7 +16,8 @@ function setup(token,state){
 }
 try{
  const a=setup(tokenA,'READY');
- let r=cp.spawnSync(process.execPath,[path.join(a,'controller-dispatch-worker.js'),tokenA],{cwd:a,encoding:'utf8',timeout:8000});
+ let r=cp.spawnSync(process.execPath,[path.join(a,'controller-dispatch-worker.js'),tokenA],{cwd:a,encoding:'utf8',timeout:8000,
+  env:{...process.env,CONTROLLER_LOOP_CODE_ROOT:path.resolve(__dirname,'../..')}});
  assert.strictEqual(r.status,1);
  const ar=JSON.parse(fs.readFileSync(path.join(a,'state','dispatch-auto-runtime',tokenA+'.json'),'utf8'));
  assert.strictEqual(ar.status,'CHILD_EXITED_WITHOUT_RECEIPT');
@@ -26,7 +28,7 @@ try{
 
  const b=setup(tokenB,'READY');
  const binding={schema_version:1,state:'ARMED',no_retry:true,task_id:'TEST-WORKER-RECEIPT',task_token:tokenB,phase:'PlanReady',expected_workspace:'C:\\workspace\\project',expected_model:'claude-opus-5-5-xhigh-fast',conversation_id:null};
- fs.writeFileSync(path.join(b,'state','cursor-wake-binding.json'),JSON.stringify(binding)); const task={task_token:tokenB,task_id:'TEST-WORKER-RECEIPT',mode:'Agent',batch_id:'TEST_BATCH'};
+ writeActiveBinding(b,binding); const task={task_token:tokenB,task_id:'TEST-WORKER-RECEIPT',mode:'Agent',batch_id:'TEST_BATCH'};
  fs.writeFileSync(path.join(b,'tasks',tokenB+'.json'),JSON.stringify(task));
  const taskFile=path.join(b,'tasks',tokenB+'.json');
  const receipt={task_token:tokenB,task_id:task.task_id,status:'SUBMITTED',requested_mode:'Agent',verified_mode:'Agent',
@@ -39,14 +41,16 @@ try{
   "else if(a[0]==='dispatch-event')console.log(JSON.stringify({ok:true,code:'DISPATCH_EVENT_ENSURED',event:'fake-dispatch-event'}));",
   "else process.exit(2);"
  ].join('\n'),'utf8');
- r=cp.spawnSync(process.execPath,[path.join(b,'controller-dispatch-worker.js'),tokenB],{cwd:b,encoding:'utf8',timeout:8000});
+ r=cp.spawnSync(process.execPath,[path.join(b,'controller-dispatch-worker.js'),tokenB],{cwd:b,encoding:'utf8',timeout:8000,
+  env:{...process.env,CONTROLLER_LOOP_CODE_ROOT:path.resolve(__dirname,'../..')}});
  assert.strictEqual(r.status,0,r.stderr);
  const br=JSON.parse(fs.readFileSync(path.join(b,'state','dispatch-auto-runtime',tokenB+'.json'),'utf8'));
  assert.strictEqual(br.status,'RECEIPT_CONFIRMED');
  assert.strictEqual(br.wake_binding_reconciliation.status,'WAITING_FOR_CONVERSATION_BINDING');
  assert.strictEqual(br.wake_binding_reconciliation.conversation_bound,false); // A different task's global binding is reported without adopting it.
  fs.writeFileSync(path.join(b,'state','cursor-wake-binding.json'),JSON.stringify({...binding,task_token:'OTHER_WORKER_TASK_20261115',task_id:'OTHER-WORKER-TASK'}));
- r=cp.spawnSync(process.execPath,[path.join(b,'controller-dispatch-worker.js'),tokenB],{cwd:b,encoding:'utf8',timeout:8000});
+ r=cp.spawnSync(process.execPath,[path.join(b,'controller-dispatch-worker.js'),tokenB],{cwd:b,encoding:'utf8',timeout:8000,
+  env:{...process.env,CONTROLLER_LOOP_CODE_ROOT:path.resolve(__dirname,'../..')}});
  assert.strictEqual(r.status,0,r.stderr);
  const mismatch=JSON.parse(fs.readFileSync(path.join(b,'state','dispatch-auto-runtime',tokenB+'.json'),'utf8'));
  assert.strictEqual(mismatch.wake_binding_reconciliation.status,'WAKE_BINDING_TASK_MISMATCH');
@@ -54,7 +58,8 @@ try{
  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(b,'state',tokenB+'.json'),'utf8')).state,'DISPATCHED');
 
  const c=setup(tokenC,'NEEDS_CONTROLLER_DECISION');
- r=cp.spawnSync(process.execPath,[path.join(c,'controller-dispatch-worker.js'),tokenC],{cwd:c,encoding:'utf8',timeout:8000});
+ r=cp.spawnSync(process.execPath,[path.join(c,'controller-dispatch-worker.js'),tokenC],{cwd:c,encoding:'utf8',timeout:8000,
+  env:{...process.env,CONTROLLER_LOOP_CODE_ROOT:path.resolve(__dirname,'../..')}});
  assert.strictEqual(r.status,0,r.stderr);
  const cr=JSON.parse(fs.readFileSync(path.join(c,'state','dispatch-auto-runtime',tokenC+'.json'),'utf8'));
  assert.strictEqual(cr.status,'DECISION_REQUIRED');
@@ -67,7 +72,8 @@ try{
   task_id:taskD.task_id,run_id:taskD.run_id,status:'SUBMITTED',requested_mode:'Agent',verified_mode:'Agent',
   envelope_sha256:crypto.createHash('sha256').update(fs.readFileSync(taskDFile)).digest('hex').toUpperCase()}));
  fs.writeFileSync(path.join(d,'controller-loop.js'),"process.stderr.write('TEST_FAILURE: C:\\\\private\\\\workspace\\\\payload'); process.exit(7);\n",'utf8');
- r=cp.spawnSync(process.execPath,[path.join(d,'controller-dispatch-worker.js'),tokenD],{cwd:d,encoding:'utf8',timeout:8000});
+ r=cp.spawnSync(process.execPath,[path.join(d,'controller-dispatch-worker.js'),tokenD],{cwd:d,encoding:'utf8',timeout:8000,
+  env:{...process.env,CONTROLLER_LOOP_CODE_ROOT:path.resolve(__dirname,'../..')}});
  assert.strictEqual(r.status,1,r.stderr);
  const dr=JSON.parse(fs.readFileSync(path.join(d,'state','dispatch-auto-runtime',tokenD+'.json'),'utf8'));
  assert.strictEqual(dr.status,'RECEIPT_RECONCILIATION_FAILED');
