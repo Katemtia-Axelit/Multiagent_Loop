@@ -146,6 +146,55 @@ test('active task scan blocks a running task and fails closed on unreadable ledg
   assert.ok(unreadable.errors.includes('CANONICAL_TASK_LEDGER_SCAN_FAILED'));
 });
 
+test('active task scan uses per-task lifecycle state over a stale ledger snapshot', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-authoritative-task-state-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'batch-ledgers'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'batches'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'batch-ledgers', 'TASK_BATCH_123.json'), JSON.stringify({
+    batch_id: 'TASK_BATCH_123', status: 'OPEN', tasks: [
+      { task_id: 'TASK_DONE', task_token: 'TASK_TOKEN_DONE', state: 'RUNNING' },
+      { task_id: 'TASK_ACTIVE', task_token: 'TASK_TOKEN_ACTIVE', state: 'READY' }
+    ]
+  }));
+  fs.writeFileSync(path.join(root, 'state', 'TASK_TOKEN_DONE.json'), JSON.stringify({
+    task_token: 'TASK_TOKEN_DONE', state: 'CONTROLLER_READY'
+  }));
+  fs.writeFileSync(path.join(root, 'state', 'TASK_TOKEN_ACTIVE.json'), JSON.stringify({
+    task_token: 'TASK_TOKEN_ACTIVE', state: 'DISPATCHED'
+  }));
+  fs.writeFileSync(path.join(root, 'state', 'TASK_TOKEN_UNKNOWN.json'), JSON.stringify({
+    task_token: 'TASK_TOKEN_UNKNOWN', state: 'UNRECOGNIZED'
+  }));
+
+  const active = runtimePathScope.inspectActiveTasks(root);
+  assert.deepEqual(active.by_state, { DISPATCHED: 1 });
+  assert.equal(active.count, 1);
+  assert.deepEqual(active.errors, ['TASK_STATE_VALUE_UNKNOWN']);
+});
+
+test('active task scan excludes wake bindings and fails closed on conflicting task state records', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-state-identity-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'batch-ledgers'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'batches'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'state', 'cursor-wake-binding.json'), JSON.stringify({
+    state: 'ARMED', task_id: 'TASK', task_token: 'TASK_TOKEN_BINDING', expected_workspace: root
+  }));
+  fs.writeFileSync(path.join(root, 'state', 'TASK_TOKEN_DUPLICATE.json'), JSON.stringify({
+    task_token: 'TASK_TOKEN_DUPLICATE', state: 'TIMEOUT'
+  }));
+  fs.writeFileSync(path.join(root, 'state', 'legacy-name.json'), JSON.stringify({
+    task_token: 'TASK_TOKEN_DUPLICATE', state: 'DISPATCHED'
+  }));
+
+  const active = runtimePathScope.inspectActiveTasks(root);
+  assert.ok(active.errors.includes('TASK_STATE_FILENAME_IDENTITY_MISMATCH'));
+  assert.ok(active.errors.includes('TASK_STATE_SOURCE_MISMATCH'));
+});
+
 test('Build terminal scope requires the observed generation', (t) => {
   const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-scope-build-generation-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

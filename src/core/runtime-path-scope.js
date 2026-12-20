@@ -22,13 +22,46 @@ function inspectActiveTasks(dataRoot) {
   const byState = {};
   const errors = [];
   const seen = new Map();
+  const stateByToken = new Map();
+  const stateDir = path.join(dataRoot, 'state');
+
+  // Per-task state records are the current lifecycle source. Batch ledgers
+  // retain the state captured when a batch was written and can lag later
+  // collector transitions. A disagreement is therefore not itself a
+  // conflict; an unreadable or identity-conflicting state record still is.
+  try {
+    for (const name of fs.readdirSync(stateDir).filter((entry) => entry.toLowerCase().endsWith('.json'))) {
+      let record;
+      try { record = JSON.parse(fs.readFileSync(path.join(stateDir, name), 'utf8')); }
+      catch { errors.push('TASK_STATE_SCAN_FAILED'); continue; }
+      // The armed Cursor wake binding also carries a task_token, but is not a
+      // lifecycle state record and intentionally has its own fixed filename.
+      if (record?.state === 'ARMED' && record?.task_id && record?.expected_workspace) continue;
+      let token;
+      try { token = rowToken(record); } catch { errors.push('TASK_STATE_IDENTITY_INVALID'); continue; }
+      if (!token) continue; // e.g. non-task runtime bindings in state/.
+      if (name.slice(0, -5) !== token) errors.push('TASK_STATE_FILENAME_IDENTITY_MISMATCH');
+      const state = String(record.state || '').toUpperCase();
+      if (!state) { errors.push('TASK_STATE_VALUE_MISSING'); continue; }
+      if (!ACTIVE_TASK_STATES.has(state) && !TERMINAL_TASK_STATES.has(state) && state !== 'READY') {
+        errors.push('TASK_STATE_VALUE_UNKNOWN');
+      }
+      if (stateByToken.has(token) && stateByToken.get(token) !== state) {
+        errors.push('TASK_STATE_SOURCE_MISMATCH');
+        continue;
+      }
+      stateByToken.set(token, state);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') errors.push('TASK_STATE_SCAN_FAILED');
+  }
+
   const add = (row) => {
     let token;
     try { token = rowToken(row); } catch { errors.push('TASK_TOKEN_IDENTITY_INVALID'); return; }
     if (!token) { errors.push('OPEN_TASK_TOKEN_MISSING'); return; }
-    const state = String(row.state || 'RUNNING').toUpperCase();
+    const state = stateByToken.get(token) || String(row.state || 'RUNNING').toUpperCase();
     if (seen.has(token)) {
-      if (seen.get(token) !== state) errors.push('TASK_STATE_SOURCE_MISMATCH');
       return;
     }
     seen.set(token, state);
@@ -65,21 +98,8 @@ function inspectActiveTasks(dataRoot) {
     if (error.code !== 'ENOENT') errors.push('LEGACY_TASK_LEDGER_SCAN_FAILED');
   }
 
-  const stateDir = path.join(dataRoot, 'state');
-  try {
-    for (const name of fs.readdirSync(stateDir).filter((entry) => entry.toLowerCase().endsWith('.json'))) {
-      let stateRecord;
-      try { stateRecord = JSON.parse(fs.readFileSync(path.join(stateDir, name), 'utf8')); }
-      catch { errors.push('TASK_STATE_SCAN_FAILED'); continue; }
-      const state = String(stateRecord?.state || '').toUpperCase();
-      if (!ACTIVE_TASK_STATES.has(state)) continue;
-      const row = { state };
-      if (Object.prototype.hasOwnProperty.call(stateRecord, 'task_token')) row.task_token = stateRecord.task_token;
-      if (Object.prototype.hasOwnProperty.call(stateRecord, 'token')) row.token = stateRecord.token;
-      add(row);
-    }
-  } catch (error) {
-    if (error.code !== 'ENOENT') errors.push('TASK_STATE_SCAN_FAILED');
+  for (const [token, state] of stateByToken) {
+    if (ACTIVE_TASK_STATES.has(state) && !seen.has(token)) add({ task_token: token, state });
   }
   return { count: Object.values(byState).reduce((sum, count) => sum + count, 0), by_state: byState, errors };
 }
