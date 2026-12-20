@@ -377,6 +377,15 @@ if (-not [string]::IsNullOrWhiteSpace($ExpectedGenerationId)) {
     exit 3
   }
   $candidate = $existingEvents[0]
+  $conversationResponses = @($responseRows | Where-Object {
+    $_.hook_event_name -eq 'afterAgentResponse' -and
+    $_.conversation_id -eq $ConversationId
+  })
+  if ($conversationResponses.Count -eq 0 -or
+      [string]$conversationResponses[-1].generation_id -ne $ExpectedGenerationId) {
+    New-Result 'EXPECTED_GENERATION_SUPERSEDED' $false @{expected_generation_id=$ExpectedGenerationId} | ConvertTo-Json -Compress
+    exit 3
+  }
   Write-Diagnostic 'expected_generation_found'
   $candidateModelMatches = [string]$candidate.model -ceq $ExpectedModel
   $candidateModelIsAnomaly = -not [string]::IsNullOrWhiteSpace([string]$candidate.model) -and -not $candidateModelMatches

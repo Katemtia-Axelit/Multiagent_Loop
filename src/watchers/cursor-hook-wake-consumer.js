@@ -43,6 +43,7 @@ function eventFingerprint(binding,event){
     event.generation_id||null,event.model||null,roots];
   return crypto.createHash('sha256').update(JSON.stringify(safe)).digest('hex');
 }
+function boundedText(value,max=80){return typeof value==='string'?value.slice(0,max).replace(/[\u0000-\u001f\u007f]/g,' '):null}
 function recordRejectedOutcome(root,binding,event,checked,now=()=>new Date()){
   const dir=path.join(root,'state','cursor-wake-event-rejections');
   fs.mkdirSync(dir,{recursive:true});
@@ -66,8 +67,7 @@ function recordRejectedOutcome(root,binding,event,checked,now=()=>new Date()){
       return {recorded:false,status:'REJECTION_AUDIT_CAP_REACHED_NO_SEND'};
     }
     const record={schema_version:1,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
-      outcome:'EXPLICIT_REJECTION',reason_code:checked.status,
-      model_match:event.model===binding.expected_model,
+      outcome:'EXPLICIT_REJECTION',reason_code:checked.status,model_match:event.model===binding.expected_model,
       workspace_match:Array.isArray(event.workspace_roots)&&event.workspace_roots.length===1&&
         normalizeWorkspace(event.workspace_roots[0])===normalizeWorkspace(binding.expected_workspace),
       conversation_match:binding.conversation_id?event.conversation_id===binding.conversation_id:null,
@@ -190,9 +190,9 @@ function validate(event,binding){
     return {status:'EVENT_CONVERSATION_MISMATCH'};
   return {status:'MATCHED_EVENT'};
 }
-function wakerArgs(binding,event,script){
+function wakerArgs(binding,event,script,traceRoot=TRACE_ROOT){
   const args=['-NoProfile','-ExecutionPolicy','Bypass','-File',script,
-    '-TraceDirectory',traceRootForWorkspace(binding.expected_workspace),
+    '-TraceDirectory',traceRootForWorkspace(binding.expected_workspace,traceRoot),
     '-PlansDirectory',binding.plans_directory,
     '-ConversationId',event.conversation_id,'-ExpectedWorkspace',binding.expected_workspace,
     '-ExpectedModel',binding.expected_model,'-TaskId',binding.task_id,
@@ -204,6 +204,143 @@ function wakerArgs(binding,event,script){
   if(binding.task_started_utc)args.push('-TaskStartedUtc',binding.task_started_utc);
   if(binding.codex_wake_receipt_only===true)args.push('-ReceiptOnly');
   return args;
+}
+function currentFileSha256(file){
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+function sameClaimIdentity(claim,binding,event){
+  const priorBinding=claim?.binding,priorEvent=claim?.event;
+  return claim?.task_id===binding.task_id&&claim?.task_token===binding.task_token&&
+    claim?.phase===binding.phase&&claim?.conversation_id===event.conversation_id&&
+    claim?.generation_id===event.generation_id&&priorBinding?.task_id===binding.task_id&&
+    priorBinding?.task_token===binding.task_token&&priorBinding?.phase===binding.phase&&
+    priorBinding?.plan_token===binding.plan_token&&priorBinding?.expected_model===binding.expected_model&&
+    normalizeWorkspace(priorBinding?.expected_workspace)===normalizeWorkspace(binding.expected_workspace)&&
+    priorBinding?.codex_thread_id===binding.codex_thread_id&&
+    priorBinding?.codex_thread_title===binding.codex_thread_title&&
+    priorBinding?.plans_directory===binding.plans_directory&&
+    priorBinding?.codex_wake_receipt_only===binding.codex_wake_receipt_only&&
+    priorBinding?.task_started_utc===binding.task_started_utc&&
+    priorBinding?.conversation_id===binding.conversation_id&&
+    priorEvent?.hook_event_name===event.hook_event_name&&
+    priorEvent?.conversation_id===event.conversation_id&&priorEvent?.generation_id===event.generation_id&&
+    priorEvent?.model===event.model&&Array.isArray(priorEvent?.workspace_roots)&&
+    priorEvent.workspace_roots.length===1&&
+    normalizeWorkspace(priorEvent.workspace_roots[0])===normalizeWorkspace(binding.expected_workspace);
+}
+function isProvenPlanMissingNoSend(claim,binding,event,waker){
+  if(!sameClaimIdentity(claim,binding,event)||claim.no_retry!==true||
+      claim.status!=='EXPECTED_GENERATION_PLAN_BINDING_MISSING'||
+      claim.receiver_status!=='EXPECTED_GENERATION_PLAN_BINDING_MISSING'||
+      claim.receiver_exit_code!==3||claim.receiver_ok!==false||claim.receiver_send_attempted!==false||
+      claim.safe_no_send_retry_count!==0)return false;
+  const stages=new Set(Array.isArray(claim.receiver_stages)?claim.receiver_stages:[]);
+  if(!stages.has('expected_generation_found')||!stages.has('transcript_success_verified')||
+      stages.has('uia_send_button_invoke_start')||stages.has('uia_send_button_invoke_returned')||
+      stages.has('message_marker_readback_verified'))return false;
+  const recordedSha=claim.receiver_failure_details?.component_sha256;
+  if(typeof recordedSha!=='string'||! /^[a-f0-9]{64}$/i.test(recordedSha))return false;
+  try{return currentFileSha256(waker)===recordedSha}catch{return false;}
+}
+function validateLatePlanEvidence(claim,waker,options={}){
+  const executable=options.powerShellExe||'powershell.exe';
+  let result;
+  try{
+    result=(options.validationSpawnSyncFn||options.spawnSyncFn||
+      options.runClaimOptions?.spawnSyncFn||cp.spawnSync)(executable,
+      [...wakerArgs(claim.binding,claim.event,waker,options.traceRoot),'-ValidateOnly'],{
+        cwd:CODE_ROOT,encoding:'utf8',windowsHide:true,timeout:30000,
+        maxBuffer:2*1024*1024,env:process.env
+      });
+  }catch(error){
+    return {status:'PLAN_VALIDATION_LAUNCH_FAILED_NO_SEND',error_code:
+      String(error?.code||'LAUNCH_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,40)||'LAUNCH_FAILED'};
+  }
+  const lines=String(result.stdout||'').split(/\r?\n/).filter(Boolean);
+  let receiver=null;
+  for(let i=lines.length-1;i>=0;i--){try{receiver=JSON.parse(lines[i]);break}catch{}}
+  if(result.status===0&&receiver?.code==='VALIDATED_NO_SEND'&&receiver?.ok===true&&
+      receiver?.generation_id===claim.event.generation_id&&typeof receiver?.plan_file_name==='string'&&
+      receiver.plan_file_name.trim())
+    return {status:'PLAN_EVIDENCE_CONFIRMED_NO_SEND',plan_file_name:receiver.plan_file_name};
+  if(result.status===3&&receiver?.code==='EXPECTED_GENERATION_PLAN_BINDING_MISSING')
+    return {status:'PLAN_EVIDENCE_PENDING_NO_SEND'};
+  return {status:'PLAN_VALIDATION_NOT_CONFIRMED_NO_SEND',receiver_code:
+    typeof receiver?.code==='string'?receiver.code.slice(0,100):null,
+    exit_code:typeof result.status==='number'?result.status:null};
+}
+function retryProvenNoSendClaim(claimFile,binding,event,options={}){
+  const lockFile=claimFile+'.late-plan-retry.lock';
+  let lockFd;
+  try{lockFd=fs.openSync(lockFile,'wx')}catch(error){
+    if(error.code==='EEXIST')return {status:'DUPLICATE_EVENT_RETRY_IN_PROGRESS_NO_SEND'};
+    return {status:'DUPLICATE_EVENT_RETRY_LOCK_FAILED_NO_SEND'};
+  }
+  try{
+    const previous=readJson(claimFile);
+    const currentBinding=loadBinding(options.dataRoot||DATA_ROOT);
+    if(!currentBinding||validate(event,currentBinding).status!=='MATCHED_EVENT'||
+        !sameClaimIdentity(previous,currentBinding,event))
+      return {status:'DUPLICATE_EVENT_BINDING_CHANGED_NO_SEND',claim_file:claimFile};
+    const waker=options.wakerPath||path.join(CODE_ROOT,'tools','probes','codex-uia-event-waker-once.ps1');
+    if(!isProvenPlanMissingNoSend(previous,currentBinding,event,waker))
+      return {status:'DUPLICATE_EVENT_NO_RETRY',claim_file:claimFile};
+    const evidence=validateLatePlanEvidence(previous,waker,options);
+    if(evidence.status!=='PLAN_EVIDENCE_CONFIRMED_NO_SEND')return {...evidence,claim_file:claimFile};
+    const retrying={...previous,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',safe_no_send_retry_count:1,
+      retry_started_at:new Date().toISOString(),late_plan_evidence:evidence,no_retry:true};
+    try{updateJson(claimFile,retrying)}catch{
+      return {status:'DUPLICATE_EVENT_RETRY_INTENT_WRITE_FAILED_NO_SEND',claim_file:claimFile};
+    }
+    let result;
+    try{result=(options.runClaimFn||runClaim)(claimFile,{wakerPath:waker,traceRoot:options.traceRoot,
+      ...(options.runClaimOptions||{})});}
+    catch(error){
+      result={...retrying,status:'RECEIVER_LAUNCH_FAILED_NO_RETRY',
+        receiver_error:String(error?.message||error).slice(0,250),completed_at:new Date().toISOString()};
+      try{updateJson(claimFile,result)}catch{}
+    }
+    return {status:result.status,task_token:binding.task_token,phase:binding.phase,
+      conversation_id:event.conversation_id,generation_id:event.generation_id,claim_file:claimFile,
+      receiver_status:result.receiver_status||null,receiver_exit_code:result.receiver_exit_code??null};
+  }finally{
+    fs.closeSync(lockFd);
+    try{fs.unlinkSync(lockFile)}catch{}
+  }
+}
+function reconcileLatePlanClaims(root=DATA_ROOT,options={}){
+  let binding;
+  try{binding=loadBinding(root)}catch{return {checked:0,eligible:0,plan_pending:0,
+    wake_confirmed:0,validated_no_send:0,no_retry:0,unknown:1,reason_code:'BINDING_INVALID'};}
+  if(!binding||binding.phase!=='PlanReady'||binding.state!=='ARMED')
+    return {checked:0,eligible:0,plan_pending:0,wake_confirmed:0,validated_no_send:0,
+      no_retry:0,unknown:0,reason_code:'NO_ACTIVE_PLAN_BINDING'};
+  const dir=path.join(root,'state','cursor-wake-event-claims');
+  let names;
+  try{names=fs.readdirSync(dir).filter(name=>name.endsWith('.json')).sort();}
+  catch(error){if(error.code==='ENOENT')return {checked:0,eligible:0,plan_pending:0,
+    wake_confirmed:0,validated_no_send:0,no_retry:0,unknown:0,reason_code:'NO_CLAIMS'};
+    return {checked:0,eligible:0,plan_pending:0,wake_confirmed:0,validated_no_send:0,
+      no_retry:0,unknown:1,reason_code:'CLAIM_SCAN_FAILED'};}
+  const summary={checked:0,eligible:0,plan_pending:0,wake_confirmed:0,
+    validated_no_send:0,no_retry:0,unknown:0,reason_code:null};
+  for(const name of names){
+    let claim;try{claim=readJson(path.join(dir,name))}catch{continue;}
+    if(claim.task_token!==binding.task_token||claim.phase!=='PlanReady'||!claim.event)continue;
+    summary.checked++;
+    const event=claim.event;
+    if(validate(event,binding).status!=='MATCHED_EVENT'||
+        !isProvenPlanMissingNoSend(claim,binding,event,
+          options.wakerPath||path.join(CODE_ROOT,'tools','probes','codex-uia-event-waker-once.ps1')))continue;
+    summary.eligible++;
+    const outcome=retryProvenNoSendClaim(path.join(dir,name),binding,event,{...options,dataRoot:root});
+    if(outcome.status==='PLAN_EVIDENCE_PENDING_NO_SEND')summary.plan_pending++;
+    else if(outcome.status==='WAKE_CONFIRMED')summary.wake_confirmed++;
+    else if(outcome.status==='VALIDATED_NO_SEND')summary.validated_no_send++;
+    else if(outcome.status==='DUPLICATE_EVENT_RETRY_IN_PROGRESS_NO_SEND')summary.no_retry++;
+    else summary.unknown++;
+  }
+  return summary;
 }
 function readJson(file){
   const value=JSON.parse(fs.readFileSync(file,'utf8'));
@@ -233,6 +370,44 @@ function summarizeReceiverDiagnostics(value){
   if(typeof value.observed_mode==='string')summary.observed_mode=value.observed_mode.slice(0,80).replace(/[\u0000-\u001f\u007f]/g,' ');
   return Object.keys(summary).length?summary:null;
 }
+const RECEIVER_FAILURE_TEXT_MAX=8192;
+function redactFailureText(value){
+  return String(value||'')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,'Bearer [REDACTED]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b/g,
+      '[REDACTED_TOKEN]')
+    .replace(/\b(api[_-]?key|password|secret|access[_-]?token)\b(\s*[:=]\s*)([^\s,;]+)/gi,
+      '$1$2[REDACTED]')
+    .slice(-RECEIVER_FAILURE_TEXT_MAX);
+}
+function receiverFailureDetails(claim,waker,receiver,result,launchError=null){
+  const returnedError=receiver?.error;
+  const errorObject=returnedError&&typeof returnedError==='object'&&!Array.isArray(returnedError)?returnedError:{};
+  let componentSha256=null;
+  try{componentSha256=crypto.createHash('sha256').update(fs.readFileSync(waker)).digest('hex')}catch{}
+  const exitCode=typeof result?.status==='number'?result.status:null;
+  const rawStderr=String(result?.stderr||'');
+  const rawMessage=String(launchError?.message||
+    (typeof returnedError==='string'?returnedError:errorObject.message)||receiver?.error_message||'');
+  const rawStack=String(launchError?.stack||errorObject.stack||receiver?.stack||'');
+  const stderr=redactFailureText(rawStderr);
+  const message=redactFailureText(rawMessage);
+  const stack=redactFailureText(rawStack);
+  const code=String(launchError?.code||errorObject.code||receiver?.error_code||'').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,80)||null;
+  const name=String(launchError?.name||errorObject.name||receiver?.exception_name||'').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,80)||null;
+  const details={schema_version:1,task_id:claim.task_id||claim.binding?.task_id||null,
+    task_token:claim.task_token||null,run_id:claim.run_id||claim.event?.run_id||null,
+    phase:claim.phase||claim.binding?.phase||null,
+    conversation_id:claim.event?.conversation_id||null,generation_id:claim.event?.generation_id||null,
+    captured_at:new Date().toISOString(),component:'codex-uia-event-waker',
+    component_sha256:componentSha256,node_version:process.version,
+    receiver_code:typeof receiver?.code==='string'?receiver.code.slice(0,100):null,
+    exit_code:exitCode,signal:typeof result?.signal==='string'?result.signal.slice(0,40):null,
+    error_code:code,exception_name:name,message:message||null,stack:stack||null,
+    stderr_excerpt:stderr||null,text_truncated:[rawMessage,rawStack,rawStderr]
+      .some(x=>x.length>RECEIVER_FAILURE_TEXT_MAX)};
+  return details;
+}
 function runClaim(claimFile,options={}){
   const claim=readJson(claimFile);
   if(claim.status!=='WAKE_RECEIVER_RUNNING_NO_RETRY'||claim.no_retry!==true||
@@ -242,7 +417,7 @@ function runClaim(claimFile,options={}){
   let result;
   try{
     result=(options.spawnSyncFn||cp.spawnSync)(executable,
-      wakerArgs(claim.binding,claim.event,waker),{
+      wakerArgs(claim.binding,claim.event,waker,options.traceRoot),{
         cwd:CODE_ROOT,encoding:'utf8',windowsHide:true,timeout:720000,
         maxBuffer:2*1024*1024,env:process.env
       });
@@ -250,6 +425,8 @@ function runClaim(claimFile,options={}){
     const failed={...claim,status:'RECEIVER_LAUNCH_FAILED_NO_RETRY',
       receiver_error:String(error?.message||error).slice(0,250),
       completed_at:new Date().toISOString()};
+    try{failed.receiver_failure_details=receiverFailureDetails(claim,waker,null,null,error)}
+    catch{failed.receiver_failure_detail_state='CAPTURE_FAILED'}
     updateJson(claimFile,failed);
     return failed;
   }
@@ -271,6 +448,16 @@ function runClaim(claimFile,options={}){
      receiver_diagnostics:summarizeReceiverDiagnostics(receiver?.diagnostics),
     receiver_error:result.error?String(result.error.message||result.error).slice(0,250):null,
     completed_at:new Date().toISOString()};
+  const stageSet=new Set(stageSummary.stages);
+  completed.receiver_send_attempted=status==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&
+    result.status===3&&receiver?.code==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&receiver?.ok===false&&
+    stageSet.has('expected_generation_found')&&stageSet.has('transcript_success_verified')&&
+    !stageSet.has('uia_send_button_invoke_start')?false:
+      (stageSet.has('uia_send_button_invoke_start')?true:null);
+  if(!['WAKE_CONFIRMED','VALIDATED_NO_SEND'].includes(status)){
+    try{completed.receiver_failure_details=receiverFailureDetails(claim,waker,receiver,result)}
+    catch{completed.receiver_failure_detail_state='CAPTURE_FAILED'}
+  }
   updateJson(claimFile,completed);
   return completed;
 }
@@ -321,9 +508,10 @@ function consume(raw,options={}){
   const claim={schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',task_id:binding.task_id,
     task_token:binding.task_token,phase:binding.phase,conversation_id:event.conversation_id,
     generation_id:event.generation_id,workspace:binding.expected_workspace,model:event.model,
-    binding,event:safeEvent,claimed_at:(options.now||(()=>new Date()))().toISOString(),no_retry:true};
+    binding,event:safeEvent,claimed_at:(options.now||(()=>new Date()))().toISOString(),
+    safe_no_send_retry_count:0,no_retry:true};
   try{writeExclusive(claims,claim)}catch(error){
-    if(error.code==='EEXIST')return {status:'DUPLICATE_EVENT_NO_RETRY',claim_file:claims};
+    if(error.code==='EEXIST')return retryProvenNoSendClaim(claims,binding,event,{...options,dataRoot:root});
     throw error;
   }
   try{
@@ -367,4 +555,5 @@ if(require.main===module){
 }
 
 module.exports={normalizeWorkspace,traceRootForWorkspace,bindingPath,parseEvent,loadBinding,validate,wakerArgs,
-  summarizeReceiverStages,summarizeReceiverDiagnostics,runClaim,consume,inspectPhaseOutcome};
+  summarizeReceiverStages,summarizeReceiverDiagnostics,runClaim,consume,inspectPhaseOutcome,
+  reconcileLatePlanClaims};

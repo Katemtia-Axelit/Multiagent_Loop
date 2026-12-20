@@ -114,7 +114,34 @@ function run(){
     assert.equal(completed.receiver_send_method,'UIA_INVOKE_NO_FOCUS');
     assert.equal(completed.receiver_focus_was_changed,false);
     assert.deepEqual(completed.receiver_stages,['uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified']);
+    assert.equal(Object.hasOwn(completed,'receiver_failure_details'),false);
     assert.equal(fs.existsSync(claimFile.replace(/\.json$/i,'.log')),false);
+  });
+  check('failed receiver keeps bounded redacted error details without prompt or retry changes',()=>{
+    const claimFile=path.join(root,'claim-error-details.json');
+    fs.writeFileSync(claimFile,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',
+      no_retry:true,task_id:baseBinding.task_id,task_token:baseBinding.task_token,phase:'BuildComplete',
+      binding:baseBinding,event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,
+        generation_id:uuidC,model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
+    const stderr='x'.repeat(9000)+'\nreceiver failed; Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789\napi_key=sk-0123456789abcdefghijklmnop';
+    const completed=runClaim(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:5,signal:null,
+      stdout:JSON.stringify({code:'SEND_UNCERTAIN_NO_RETRY',ok:false,
+        error:{name:'ReceiverError',code:'TARGET_BUSY',message:'busy; api_key=private123',stack:'ReceiverError: busy\n at receiver.js:1'}})+'\nprivate_prompt_marker',stderr})});
+    assert.equal(completed.status,'SEND_UNCERTAIN_NO_RETRY');
+    assert.equal(completed.no_retry,true);
+    const details=completed.receiver_failure_details;
+    assert.equal(details.receiver_code,'SEND_UNCERTAIN_NO_RETRY');
+    assert.equal(details.error_code,'TARGET_BUSY');
+    assert.equal(details.exception_name,'ReceiverError');
+    assert.match(details.message,/api_key=\[REDACTED\]/);
+    assert.match(details.stderr_excerpt,/Bearer \[REDACTED\]/);
+    assert.equal(details.stderr_excerpt.length,8192);
+    assert.equal(details.text_truncated,true);
+    assert.equal(JSON.stringify(details).includes('private_prompt_marker'),false);
+    assert.equal(JSON.stringify(details).includes('abcdefghijklmnopqrstuvwxyz0123456789'),false);
+    const persisted=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+    assert.equal(persisted.no_retry,true);
+    assert.deepEqual(persisted.receiver_failure_details,details);
   });
   check('receiver diagnostic summary preserves the send result after a long busy wait',()=>{
     const claimFile=path.join(root,'claim-long-busy.json');

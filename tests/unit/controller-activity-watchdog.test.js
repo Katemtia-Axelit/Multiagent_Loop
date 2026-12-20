@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
-const fs=require('fs'),path=require('path'),os=require('os');
+const fs=require('fs'),path=require('path'),os=require('os'),cp=require('child_process');
 const w=require('../../src/watchers/controller-activity-watchdog.js');
 const bridge=require('../../src/transport/focus-free-bridge.js');
 const transport=require('../../src/transport/focus-free-transport.js');
@@ -146,5 +146,105 @@ test('unrelated Cursor trace never masquerades as pinned worker progress',()=>{
   const fresh=new Date(now);fs.utimesSync(other,fresh,fresh);
   const dry=w.cycle(f.root,now,true,{traceRoot});
   assert.equal(dry.alerts_due,1);
+ }finally{f.cleanup()}
+});
+
+test('bound trace progress is append-recorded without reading or storing trace text',()=>{
+ const f=fixture();
+ try{
+  const traceRoot=path.join(f.root,'isolated-agent-traces');
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json');
+  const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.task_id='TEST_WATCHDOG_TASK_ID';
+  receipt.workspace='C:\\safe-workspace\\study-project';
+  write(receiptFile,receipt);
+  const traceFile=path.join(traceRoot,'study-project',receipt.conversation_id,'tools.jsonl');
+  write(traceFile,'private trace line\n');
+  write(path.join(f.root,'state','cursor-wake-binding.json'),{task_token:TOKEN,
+   conversation_id:receipt.conversation_id,phase:'PlanReady',generation_id:'00000000-0000-0000-0000-000000000052'});
+  const first=w.cycle(f.root,now,false,{traceRoot});
+  const sampleFile=path.join(f.root,'state','controller-watchdog','trace-samples',TOKEN+'.2026-10-23.jsonl');
+  const firstRow=JSON.parse(fs.readFileSync(sampleFile,'utf8').trim());
+  assert.equal(firstRow.task_id,'TEST_WATCHDOG_TASK_ID');
+  assert.equal(firstRow.phase,'PlanReady');
+  assert.equal(firstRow.generation_id,'00000000-0000-0000-0000-000000000052');
+  assert.equal(firstRow.status,'UNCHANGED');
+  assert.equal(firstRow.baseline,true);
+  assert.equal(firstRow.bytes_total,19);
+  assert.equal(JSON.stringify(firstRow).includes('private trace line'),false);
+  fs.appendFileSync(traceFile,'another private line\n');
+  const second=w.cycle(f.root,now+60_000,false,{traceRoot});
+  const rows=fs.readFileSync(sampleFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  assert.equal(rows.length,2);
+  assert.equal(rows[1].status,'GROWING');
+  assert.equal(rows[1].delta_bytes,21);
+  assert.equal(second.jobs[0].idle_seconds,0);
+ }finally{f.cleanup()}
+});
+
+test('trace rotation, unavailable binding and sample-log failure do not alter task state',()=>{
+ const f=fixture();
+ try{
+  const traceRoot=path.join(f.root,'isolated-agent-traces');
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json');
+  const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.workspace='C:\\safe-workspace\\study-project';
+  write(receiptFile,receipt);
+  const traceFile=path.join(traceRoot,'study-project',receipt.conversation_id,'tools.jsonl');
+  write(traceFile,'12345678901234567890');
+  w.cycle(f.root,now,false,{traceRoot});
+  write(traceFile,'short');
+  w.cycle(f.root,now+60_000,false,{traceRoot});
+  const sampleFile=path.join(f.root,'state','controller-watchdog','trace-samples',TOKEN+'.2026-10-23.jsonl');
+  const rows=fs.readFileSync(sampleFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  assert.equal(rows[1].status,'ROTATED');
+  fs.rmSync(traceFile);
+  w.cycle(f.root,now+120_000,false,{traceRoot});
+  assert.equal(JSON.parse(fs.readFileSync(sampleFile,'utf8').trim().split(/\r?\n/).at(-1)).status,'UNAVAILABLE');
+  fs.mkdirSync(sampleFile+'.blocked');
+  fs.renameSync(sampleFile,sampleFile+'.blocked/original.jsonl');
+  fs.mkdirSync(sampleFile);
+  const result=w.cycle(f.root,now+180_000,false,{traceRoot});
+  assert.equal(result.jobs.length,1);
+  assert.equal(result.jobs[0].state,'DISPATCHED');
+  assert.equal(result.events_emitted,0);
+  assert.equal(result.trace_sample_write_failures,1);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root,'state','controller-watchdog','tracker.json')))
+   .items[TOKEN].trace_sample.log_status,'WRITE_FAILED');
+ }finally{f.cleanup()}
+});
+
+test('watchdog once CLI honors the configured trace root and appends a bound sample',()=>{
+ const f=fixture();
+ try{
+  const traceRoot=path.join(f.root,'configured-traces');
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json');
+  const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.task_id='TEST_WATCHDOG_CLI_TASK';
+  receipt.workspace='C:\\safe-workspace\\study-project';
+  write(receiptFile,receipt);
+  write(path.join(f.root,'state','cursor-wake-binding.json'),{task_token:TOKEN,
+   conversation_id:receipt.conversation_id,generation_id:'00000000-0000-0000-0000-000000000053',
+   phase:'BuildComplete'});
+  const traceFile=path.join(traceRoot,'study-project',receipt.conversation_id,'tools.jsonl');
+  write(traceFile,'must not be copied into the sample');
+  const cli=cp.spawnSync(process.execPath,[path.resolve(__dirname,'../../src/watchers/controller-activity-watchdog.js'),'once'],{
+   encoding:'utf8',windowsHide:true,timeout:10_000,env:{...process.env,
+    CONTROLLER_LOOP_ROOT:f.root,CONTROLLER_LOOP_TRACE_ROOT:traceRoot}});
+  assert.equal(cli.status,0,cli.stderr);
+  const outcome=JSON.parse(cli.stdout);
+  assert.equal(outcome.active_tasks,1);
+  assert.equal(outcome.events_emitted,0);
+  assert.equal(outcome.trace_samples_written,1);
+  assert.equal(outcome.trace_sample_write_failures,0);
+  const day=new Date().toISOString().slice(0,10);
+  const sampleFile=path.join(f.root,'state','controller-watchdog','trace-samples',TOKEN+'.'+day+'.jsonl');
+  const sample=JSON.parse(fs.readFileSync(sampleFile,'utf8').trim());
+  assert.equal(sample.status,'UNCHANGED');
+  assert.equal(sample.baseline,true);
+  assert.equal(sample.task_id,'TEST_WATCHDOG_CLI_TASK');
+  assert.equal(sample.generation_id,'00000000-0000-0000-0000-000000000053');
+  assert.equal(JSON.stringify(sample).includes('must not be copied'),false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root,'state',TOKEN+'.json'))).state,'DISPATCHED');
  }finally{f.cleanup()}
 });
