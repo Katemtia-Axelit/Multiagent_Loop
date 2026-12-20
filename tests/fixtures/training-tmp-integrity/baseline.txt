@@ -1,0 +1,1 @@
+Synthetic fixture content used only to test workspace integrity guarding.
