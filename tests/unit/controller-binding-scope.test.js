@@ -8,6 +8,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { CODE_ROOT } = require('../../src/core/paths.js');
 const { inspectBindingScope } = require('../../src/dispatch/controller-dispatch-task.js');
+const { consume } = require('../../src/watchers/cursor-hook-wake-consumer.js');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'controller-binding-scope-'));
@@ -63,5 +64,26 @@ test('inspect-binding-scope CLI resolves a registered workspace and does not mut
   assert.equal(report.workspace_id, 'main');
   assert.equal(report.reason_code, 'WAKE_TARGET_WORKSPACE_MISMATCH');
   assert.equal(report.can_replace, false);
+  assert.equal(fs.readFileSync(f.bindingFile, 'utf8'), f.contents);
+});
+
+test('late event from another workspace cannot claim or send through the unresolved binding', (t) => {
+  const f = fixture(t);
+  const runWorkspace = path.join(f.root, 'learning-workspace');
+  let senderCalls = 0;
+  const result = consume({
+    hook_event_name: 'afterAgentResponse',
+    conversation_id: '22222222-2222-4222-8222-222222222222',
+    generation_id: '33333333-3333-4333-8333-333333333333',
+    model: 'claude-opus-5-5-xhigh-fast',
+    workspace_roots: [runWorkspace]
+  }, {
+    dataRoot: f.root,
+    runClaimFn: () => { senderCalls += 1; return { status: 'WAKE_CONFIRMED' }; }
+  });
+
+  assert.equal(result.status, 'EVENT_WORKSPACE_MISMATCH');
+  assert.equal(senderCalls, 0);
+  assert.equal(fs.existsSync(path.join(f.root, 'state', 'cursor-wake-event-claims')), false);
   assert.equal(fs.readFileSync(f.bindingFile, 'utf8'), f.contents);
 });
