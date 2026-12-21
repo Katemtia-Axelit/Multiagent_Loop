@@ -184,8 +184,9 @@ function userQueryMatches(body,prompt){
  const actual=wrapped?wrapped[1]:body;
  return compact(actual)===compact(prompt);
 }
-function userTranscript(token,taskId,since,expectedPrompt){
- const dir=path.join(process.env.USERPROFILE,'.cursor','projects','d-Axelit-trae','agent-transcripts');
+function userTranscript(token,taskId,since,expectedPrompt,transcriptRoot=null,workspace=WORKSPACE){
+ const dir=transcriptRoot||path.join(process.env.USERPROFILE,'.cursor','projects','d-Axelit-trae','agent-transcripts');
+ check(normWin(workspace)===normWin(WORKSPACE),'TRANSCRIPT_WORKSPACE_NOT_REGISTERED');
  check(typeof expectedPrompt==='string'&&expectedPrompt.startsWith('TASK_TOKEN: '+token+'\nTASK_ID: '+taskId+'\n'),'EXPECTED_PROMPT_IDENTITY_INVALID');
  if(!fs.existsSync(dir))return null;
  const matches=[];
@@ -246,8 +247,25 @@ class PrimaryProvenDriver extends PrimaryCursorCDPDriver{
  async confirm(token){
   check(this.created&&token===this.expectedToken,'WRONG_CONFIRMED_CHAT');
   check(this.pendingSubmissionAck?.evidence?.task_token===token,'SUBMISSION_UI_ACK_MISSING');
-  // The exact prompt transcript and final Handoff are bound asynchronously by the existing reconciler.
-  return this.pendingSubmissionAck;
+  // Bind only from a unique exact transcript match. A DOM acknowledgement alone
+  // proves submission, not which conversation received it.
+  const submittedAt=Date.parse(this.pendingSubmissionAck.evidence.observed_at)||Date.now();
+  let match=null,bindingStatus='NOT_FOUND';
+  try{
+   match=userTranscript(token,this.expectedTaskId,submittedAt,this.expectedPrompt,null,this.expectedWorkspace||WORKSPACE);
+   bindingStatus=match?'MATCHED':'NOT_FOUND';
+  }catch(error){
+   // A transcript read/ambiguity failure must not erase the already proven DOM
+   // submission or turn it into a retryable send. Keep it explicitly unbound.
+   bindingStatus=error?.message==='MULTIPLE_USER_TRANSCRIPTS'?'AMBIGUOUS':'UNAVAILABLE';
+  }
+  if(match){
+   return {...this.pendingSubmissionAck,confirmation:'CURSOR_USER_TRANSCRIPT_CONFIRMED',evidence:{
+    ...this.pendingSubmissionAck.evidence,kind:'CURSOR_USER_TRANSCRIPT',conversation_id:match.conversation_id,
+    proof_format:match.proof_format,observed_at:new Date().toISOString()}};
+  }
+  return {...this.pendingSubmissionAck,evidence:{...this.pendingSubmissionAck.evidence,
+   binding_status:bindingStatus}};
  }
 }
 // Shared receipt shape expected by controller-loop.js collect().
@@ -280,7 +298,7 @@ async function run(action,token){
  gateBatch(e);noReuse(token,e,{allowMatchingDispatchIntent:action==='send',envelopeSha256:digest});
  if(action==='validate')return {ok:true,stage:'VALIDATED',task_token:token,sha256:digest};
  const driver=new PrimaryProvenDriver({root:ROOT,workspace:e.workspace,modelProfile:e.model_profile||null});
- driver.expectedToken=token;driver.expectedTaskId=e.task_id;driver.expectedPrompt=e.prompt;
+ driver.expectedToken=token;driver.expectedTaskId=e.task_id;driver.expectedPrompt=e.prompt;driver.expectedWorkspace=e.workspace;
  try {
   // Parameter selection is a verified preflight mutation under the existing shared UI lock.
   if(e.model_profile){
