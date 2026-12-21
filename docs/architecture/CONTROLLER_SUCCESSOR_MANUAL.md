@@ -1036,10 +1036,14 @@ node C:\Users\wn\.cursor\controller-loop\batch-supervisor.js close <BATCH_ID>
 ```powershell
 node C:\Users\wn\.cursor\controller-loop\controller-inbox.js --batch <BATCH_ID>
 node C:\Users\wn\.cursor\controller-loop\controller-inbox.js --token <TASK_TOKEN>
+node C:\Users\wn\.cursor\controller-loop\controller-inbox.js question --token <TASK_TOKEN>
+node C:\Users\wn\.cursor\controller-loop\controller-inbox.js question --token <TASK_TOKEN> --include-question
 ```
 
 优先用 batch-filtered inbox。  
 全局 inbox 有大量历史 smoke，不是产品 backlog。
+
+`question` 只读入口要求任务当前处于 `NEEDS_CONTROLLER_DECISION`，且 dispatch receipt、任务级会话绑定、transcript 路径与唯一有效事件一致。默认只返回问题引用和原 Codex 目标；加 `--include-question` 才在本机终端输出问题及选项。它不发送唤醒、不回答问题，也不表示原 Codex 已收件；事件状态为 `PENDING`、`IN_FLIGHT` 或 `SENT` 仅说明 outbox 位置。
 
 ## scheduler
 
