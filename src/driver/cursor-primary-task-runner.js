@@ -293,10 +293,23 @@ function buildReceipt(e,j,digest,journalPath){
   updated_at:new Date().toISOString()};
 }
 async function run(action,token){
- check(['validate','preflight','send'].includes(action),'USAGE: validate|preflight|send TASK_TOKEN');
+ check(['validate','preflight','send','verify-recovery'].includes(action),
+  'USAGE: validate|preflight|send|verify-recovery TASK_TOKEN');
  const {file,e,digest}=readInput(token);
- gateBatch(e);noReuse(token,e,{allowMatchingDispatchIntent:action==='send',envelopeSha256:digest});
+ gateBatch(e);
+ if(action!=='verify-recovery')noReuse(token,e,{allowMatchingDispatchIntent:action==='send',envelopeSha256:digest});
  if(action==='validate')return {ok:true,stage:'VALIDATED',task_token:token,sha256:digest};
+ if(action==='verify-recovery'){
+  // Read-only, task-scoped channel check after a recorded network failure.
+  // It does not clear no-retry, configure a model, or call submit().
+  const driver=new PrimaryProvenDriver({root:ROOT,workspace:e.workspace,modelProfile:null});
+  driver.expectedToken=token;driver.expectedTaskId=e.task_id;driver.expectedPrompt=e.prompt;driver.expectedWorkspace=e.workspace;
+  try{
+   const result=await withTimeout(new OneShotDispatcher({root:ROOT,driver}).verifyNetworkRecovery(e),30000,
+    'NETWORK_RECOVERY_PROBE_TIMEOUT');
+   return {stage:'NETWORK_RECOVERY_OBSERVATION',...result};
+  }finally{await driver.close()}
+ }
  const driver=new PrimaryProvenDriver({root:ROOT,workspace:e.workspace,modelProfile:e.model_profile||null});
  driver.expectedToken=token;driver.expectedTaskId=e.task_id;driver.expectedPrompt=e.prompt;driver.expectedWorkspace=e.workspace;
  try {

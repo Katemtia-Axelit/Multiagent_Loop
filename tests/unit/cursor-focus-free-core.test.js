@@ -1,6 +1,6 @@
 'use strict';
 const assert=require('assert'),fs=require('fs'),os=require('os'),path=require('path');
-const {OneShotDispatcher,validateEnvelope,preflightFailureReceipt,read,atomicJson,classifyDispatchFailure}=require('../../src/driver/cursor-focus-free-core.js');
+const {OneShotDispatcher,validateEnvelope,preflightFailureReceipt,read,atomicJson,classifyDispatchFailure,sha}=require('../../src/driver/cursor-focus-free-core.js');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'cursor-focusfree-unit-'));
 {
  const network=classifyDispatchFailure(Object.assign(new Error('connect ECONNREFUSED C:\\private\\trace.log'),{code:'ECONNREFUSED'}),'SUBMITTING');
@@ -83,6 +83,41 @@ ok(recoveryTemps.length===1&&JSON.parse(fs.readFileSync(path.join(root,recoveryT
  ok(d.actions.filter(x=>x==='submit').length===1,'exactly one submit');
  ok((await runner.dispatch(first)).code==='TOKEN_ALREADY_ATTEMPTED_NO_RETRY','no replay after confirm');
  ok(d.actions.filter(x=>x==='submit').length===1,'never submit twice');
+ const recoveryEnv=envelope(),recoveryWorkspaceHash=sha(path.resolve(recoveryEnv.workspace).toLowerCase());
+ const recoveryJournal=path.join(root,'state','cursor-focus-free',recoveryEnv.task_token+'.json');
+ atomicJson(recoveryJournal,{schema_version:1,task_token:recoveryEnv.task_token,task_id:recoveryEnv.task_id,
+  requested_mode:recoveryEnv.mode,prompt_hash:sha(recoveryEnv.prompt),workspace_sha256:recoveryWorkspaceHash,
+  state:'AMBIGUOUS_NO_RETRY',failure_category:'NETWORK_TRANSPORT',failure_stage:'SUBMITTING',
+  failure_code:'ECONNRESET',updated_at:'2026-12-21T20:00:00.000Z',no_retry:true});
+ const recoveryDriver={actions:[],async inspect(workspace){this.actions.push(['inspect',workspace]);return {
+  no_focus_capability:true,workspace_matches:1}}};
+ const recoveryDispatcher=new OneShotDispatcher({root,driver:recoveryDriver});
+ const recovered=await recoveryDispatcher.verifyNetworkRecovery(recoveryEnv);
+ ok(recovered.ok&&recovered.code==='NETWORK_CHANNEL_RECOVERED_TASK_STILL_UNKNOWN',
+  'same-task primary channel recovery is recorded without changing the task outcome');
+ ok(recoveryDriver.actions.length===1&&recoveryDriver.actions[0][0]==='inspect',
+  'recovery verification only inspects the existing channel');
+ const recoveredJournal=read(recoveryJournal),recoveryEvents=fs.readdirSync(path.join(root,'events','network-recovery'));
+ ok(recoveredJournal.state==='AMBIGUOUS_NO_RETRY'&&recoveredJournal.no_retry===true&&
+   recoveredJournal.task_outcome==='UNKNOWN'&&recoveredJournal.network_recovery_event_id===recovered.event_id,
+  'network recovery never clears the no-retry or unknown-delivery state');
+ ok(recoveryEvents.length===1&&read(path.join(root,'events','network-recovery',recoveryEvents[0])).failure_code==='ECONNRESET',
+  'one task-scoped recovery event retains the original failure code');
+ const repeatedRecovery=await recoveryDispatcher.verifyNetworkRecovery(recoveryEnv);
+ ok(repeatedRecovery.code==='NETWORK_RECOVERY_ALREADY_RECORDED'&&recoveryEvents.length===1,
+  'a repeated probe does not append a second recovery event');
+ const wrongWorkspace={...recoveryEnv,workspace:path.join(root,'other-workspace')};
+ ok((await recoveryDispatcher.verifyNetworkRecovery(wrongWorkspace)).code==='RECOVERY_TASK_IDENTITY_MISMATCH',
+  'recovery cannot be attached to a different workspace');
+ const wrongChannelEnv=envelope(),wrongChannelJournal=path.join(root,'state','cursor-focus-free',wrongChannelEnv.task_token+'.json');
+ atomicJson(wrongChannelJournal,{task_token:wrongChannelEnv.task_token,task_id:wrongChannelEnv.task_id,
+  requested_mode:wrongChannelEnv.mode,prompt_hash:sha(wrongChannelEnv.prompt),
+  workspace_sha256:sha(path.resolve(wrongChannelEnv.workspace).toLowerCase()),state:'PAUSED_NO_RETRY',
+  failure_category:'NETWORK_TRANSPORT',failure_stage:'MODE_VERIFIED',failure_code:'ECONNREFUSED',
+  updated_at:'2026-12-21T20:01:00.000Z',no_retry:true});
+ const wrongChannel=new OneShotDispatcher({root,driver:{async inspect(){return {no_focus_capability:true,workspace_matches:0}}}});
+ ok((await wrongChannel.verifyNetworkRecovery(wrongChannelEnv)).code==='RECOVERY_CHANNEL_IDENTITY_UNVERIFIED',
+  'a recovered but wrong workspace is not reported as channel recovery');
  const noFocus=Driver({inspect:{no_focus_capability:false}}),x=envelope();
  const noFocusRunner=new OneShotDispatcher({root,driver:noFocus});
  const noFocusPreflight=await noFocusRunner.preflight(x);

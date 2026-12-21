@@ -120,6 +120,50 @@ class OneShotDispatcher{
   if(!tokenRe.test(token))throw Error('INVALID_TASK_TOKEN');
   return path.join(this.root,'state','cursor-focus-free',token.replace(/:/g,'_')+'.json');
  }
+ async verifyNetworkRecovery(e){
+  const issues=validateEnvelope(e);
+  if(issues.length)return {ok:false,code:'INVALID_ENVELOPE',no_retry:true};
+  const file=this.journalFile(e.task_token),prior=read(file);
+  if(!prior)return {ok:false,code:'NO_PRIOR_DISPATCH_JOURNAL',no_retry:true};
+  if(!['AMBIGUOUS_NO_RETRY','PAUSED_NO_RETRY'].includes(prior.state)||
+     prior.failure_category!=='NETWORK_TRANSPORT'||prior.no_retry===false)
+   return {ok:false,code:'NO_MATCHING_NETWORK_FAILURE',no_retry:true};
+  const workspaceHash=sha(path.resolve(e.workspace).toLowerCase());
+  if(prior.task_id!==e.task_id||prior.requested_mode!==e.mode||prior.prompt_hash!==sha(e.prompt)||
+     prior.workspace_sha256!==workspaceHash)
+   return {ok:false,code:'RECOVERY_TASK_IDENTITY_MISMATCH',no_retry:true};
+  if(prior.network_recovery_event_id)
+   return {ok:true,code:'NETWORK_RECOVERY_ALREADY_RECORDED',event_id:prior.network_recovery_event_id,
+    task_outcome:'UNKNOWN',no_retry:true};
+  let report;
+  try{report=await this.driver.inspect(e.workspace)}
+  catch(error){return {ok:false,code:'RECOVERY_CHANNEL_PROBE_FAILED',
+   failure:classifyDispatchFailure(error,'NETWORK_RECOVERY_PROBE'),task_outcome:'UNKNOWN',no_retry:true}}
+  if(report?.no_focus_capability!==true||report?.workspace_matches!==1)
+   return {ok:false,code:'RECOVERY_CHANNEL_IDENTITY_UNVERIFIED',task_outcome:'UNKNOWN',no_retry:true};
+  let observedAt=new Date().toISOString();
+  const eventId=sha(e.task_token+'|'+prior.updated_at+'|'+workspaceHash+'|PRIMARY_CURSOR_CHANNEL').slice(0,24);
+  const eventFile=path.join(this.root,'events','network-recovery',eventId+'.json');
+  const event={schema_version:1,event_id:eventId,event_type:'TASK_NETWORK_CHANNEL_RECOVERED',
+   task_id:e.task_id,task_token:e.task_token,observed_at:observedAt,
+   channel:'PRIMARY_CURSOR_CDP',failure_at:prior.updated_at||null,
+   failure_stage:prior.failure_stage,failure_code:prior.failure_code,
+   workspace_sha256:workspaceHash,channel_identity:'EXACT_WORKSPACE_MATCH',
+   task_outcome:'UNKNOWN',delivery_state:'UNKNOWN_NO_RETRY'};
+  if(fs.existsSync(eventFile)){
+   const existing=read(eventFile);
+   if(!existing||existing.event_id!==eventId||existing.task_token!==e.task_token||
+      existing.workspace_sha256!==workspaceHash)
+    return {ok:false,code:'RECOVERY_EVENT_COLLISION',task_outcome:'UNKNOWN',no_retry:true};
+   observedAt=existing.observed_at||observedAt;
+  }else atomicJson(eventFile,event);
+  const updated={...prior,network_recovery_event_id:eventId,network_recovered_at:observedAt,
+   network_recovery_channel:'PRIMARY_CURSOR_CDP',network_recovery_workspace_sha256:workspaceHash,
+   task_outcome:'UNKNOWN',no_retry:true};
+  atomicJson(file,updated);
+  return {ok:true,code:'NETWORK_CHANNEL_RECOVERED_TASK_STILL_UNKNOWN',event_id:eventId,
+   event_file:eventFile,task_outcome:'UNKNOWN',no_retry:true};
+ }
  async preflight(e){
   const errors=validateEnvelope(e);
   if(errors.length)return failedPreflight('INVALID_ENVELOPE',{validation_error_count:errors.length});
@@ -147,6 +191,7 @@ class OneShotDispatcher{
   catch(err){await sharedLock.release();return {ok:false,code:'LOCKED_PREFLIGHT_'+String(err.message||err)}}
   const progress={schema_version:1,task_token:e.task_token,task_id:e.task_id,
    requested_mode:e.mode,prompt_hash:sha(e.prompt),transport:'CURSOR_FOCUS_FREE_EXPERIMENT',
+   workspace_sha256:sha(path.resolve(e.workspace).toLowerCase()),
    state:'PREPARE_INTENT',started_at:new Date().toISOString()};
   // Intent written before *any* UI mutation. A crash is never auto-replayed.
   try{
@@ -195,7 +240,7 @@ class OneShotDispatcher{
   }catch(err){
    const former=progress.state;
    const state=former==='SUBMITTING'?'AMBIGUOUS_NO_RETRY':'PAUSED_NO_RETRY';
-   persist(state,{failed_from:former,...classifyDispatchFailure(err,former)});
+   persist(state,{failed_from:former,no_retry:true,...classifyDispatchFailure(err,former)});
    return {ok:false,code:state,reason:progress.failure_code,task_token:e.task_token,journal:file};
   }finally{
    // Both dispatchers release the same native Windows file-share lease.
