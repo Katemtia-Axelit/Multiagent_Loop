@@ -1,6 +1,6 @@
 'use strict';
 const assert=require('assert'),fs=require('fs'),os=require('os'),path=require('path');
-const {OneShotDispatcher,validateEnvelope,read,atomicJson}=require('../../src/driver/cursor-focus-free-core.js');
+const {OneShotDispatcher,validateEnvelope,preflightFailureReceipt,read,atomicJson}=require('../../src/driver/cursor-focus-free-core.js');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'cursor-focusfree-unit-'));
 const workspace=path.join(root,'scratch-workspace');
 fs.mkdirSync(workspace);
@@ -76,9 +76,25 @@ ok(recoveryTemps.length===1&&JSON.parse(fs.readFileSync(path.join(root,recoveryT
  ok((await runner.dispatch(first)).code==='TOKEN_ALREADY_ATTEMPTED_NO_RETRY','no replay after confirm');
  ok(d.actions.filter(x=>x==='submit').length===1,'never submit twice');
  const noFocus=Driver({inspect:{no_focus_capability:false}}),x=envelope();
+ const noFocusRunner=new OneShotDispatcher({root,driver:noFocus});
+ const noFocusPreflight=await noFocusRunner.preflight(x);
+ ok(noFocusPreflight.stage==='CLIENT_PREFLIGHT'&&noFocusPreflight.first_manual_breakpoint==='NO_FOCUS_TRANSPORT_UNPROVEN',
+  'preflight failure records the first human handoff breakpoint');
+ ok(noFocusPreflight.diagnostic.no_focus_capability===false&&noFocusPreflight.manual_handoff_required===true&&
+  noFocusPreflight.no_retry===true,'preflight records only bounded transport diagnostics and preserves no-retry');
+ const noFocusReceipt=preflightFailureReceipt(noFocusPreflight);
+ ok(noFocusReceipt.stage==='CLIENT_PREFLIGHT'&&noFocusReceipt.code==='PRIMARY_CLIENT_PREFLIGHT_REFUSED_NO_FOCUS_TRANSPORT_UNPROVEN'&&
+  noFocusReceipt.first_manual_breakpoint==='NO_FOCUS_TRANSPORT_UNPROVEN'&&noFocusReceipt.no_auto_retry===true,
+  'formal entry receipt preserves the preflight breakpoint without a task mutation');
  const noFocusRes=await new OneShotDispatcher({root,driver:noFocus}).dispatch(x);
  ok(noFocusRes.code==='NO_FOCUS_TRANSPORT_UNPROVEN','reject unproven nofocus transport');
- ok(noFocus.actions.length===1,'no mutation if focus not proven');
+ ok(noFocus.actions.every(action=>action==='inspect'),'no UI mutation if focus is not proven');
+ const inspectError=Driver();inspectError.inspect=async()=>{const e=Error('ORIGINAL_PRIMARY_PROFILE_AND_CDP_NOT_VERIFIED');e.code='EACCES';throw e};
+ const inspectErrorResult=await new OneShotDispatcher({root,driver:inspectError}).preflight(envelope());
+ ok(inspectErrorResult.code==='CLIENT_INSPECTION_FAILED'&&inspectErrorResult.stage==='CLIENT_PREFLIGHT'&&
+  inspectErrorResult.first_manual_breakpoint==='CLIENT_INSPECTION_FAILED','thrown discovery failures are classified at preflight');
+ ok(inspectErrorResult.diagnostic.inspection_error_code==='EACCES'&&
+  !JSON.stringify(inspectErrorResult).includes('ORIGINAL_PRIMARY_PROFILE'),'failure details retain safe error code without raw message');
  const dirty=Driver({inspect:{input_empty:false}}),dirtyE=envelope();
  ok((await new OneShotDispatcher({root,driver:dirty}).dispatch(dirtyE)).code==='COMPOSER_NOT_UNIQUELY_EMPTY','refuse existing draft');
  ok(!fs.existsSync(new OneShotDispatcher({root,driver:dirty}).journalFile(dirtyE.task_token)),'no journal on preflight failure');
