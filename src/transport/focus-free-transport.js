@@ -103,6 +103,11 @@ function messageFor(e,file){
     lines.push('RECOVERED_AFTER_TIMEOUT: '+String(e.detail?.recovered_after_timeout===true));
     lines.push('SUBMISSION_PROOF: '+String(e.detail?.submission_proof||''));
   }
+  if(e.event_type==='TASK_NEEDS_CONTROLLER_DECISION'&&e.detail?.reason==='CURSOR_ASK_QUESTION'){
+    lines.push('在本机按精确任务令牌读取当前待答问题：node controller-inbox.js question --token '+task);
+    lines.push('问题正文不会由此通知携带；默认命令只返回引用。仅需查看题面/选项时才在本机显式添加 --include-question。');
+    lines.push('此事件本身不表示原 Codex 已收到，也不授权自动选择或确认选项。');
+  }
   if(e.event_type==='TASK_CONTROLLER_READY'){
     if(e.detail?.dispatch_receipt)lines.push('DISPATCH_RECEIPT: '+String(e.detail.dispatch_receipt));
     if(e.detail?.dispatch_receipt_sha256)lines.push('DISPATCH_RECEIPT_SHA256: '+String(e.detail.dispatch_receipt_sha256));
