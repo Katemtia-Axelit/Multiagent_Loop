@@ -59,6 +59,8 @@ For compatibility, an existing `model_profile` continues to apply to both phases
 
 Do not begin by manually locating or clicking a Cursor window. Runner preflight is the normal target/workspace check and dispatch boundary. The Windows window-discovery procedure below is a diagnostic fallback only when the Runner reports a concrete target or control mismatch; it must not become a parallel send path. If the project MCP is unavailable in the current Codex thread, use the same repository Runner entry or first establish why the trusted project configuration was not loaded. Preserve task claims and never replay an uncertain send.
 
+The production focus-free dispatcher includes a bounded `CLIENT_PREFLIGHT` failure record in its existing per-task worker log. It identifies the first failed target/control check, exposes only a fixed set of boolean/count diagnostics, and marks the result no-retry; it does not include prompt text, arbitrary UI labels, or workspace paths. A missing or ambiguous control is a handoff breakpoint, not permission to select a different window or submit through another path.
+
 See the [production control-plane architecture](PRODUCTION_CONTROL_PLANE.md) and [P0 issue #32](https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/32).
 
 ## Current finding

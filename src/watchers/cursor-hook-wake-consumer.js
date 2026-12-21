@@ -164,6 +164,7 @@ function parseEvent(raw){
 function loadBinding(root){
   const value=readActiveBinding(root);
   if(!value)return null;
+  if(value.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'&&value.no_retry===true)return null;
   if(!value||value.schema_version!==1||value.state!=='ARMED'||value.no_retry!==true||
       typeof value.task_id!=='string'||!safeToken(value.task_token)||
       !safeToken(value.plan_token)||value.plan_token===value.task_token||

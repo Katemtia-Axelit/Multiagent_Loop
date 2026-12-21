@@ -31,14 +31,16 @@ const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.
 const {checkProfile}=require('../core/cursor-model-profile.js');
 const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
 const {workspacePath,workspaceIdFor}=require('../core/workspace-registry.js');
-const {activeBindingPath,readActiveBinding,writeActiveBinding,bindingDigest}=require('../core/cursor-wake-binding-store.js');
+const {activeBindingPath,forceArchivePath,readActiveBinding,writeActiveBinding,
+ archiveActiveBinding,bindingDigest}=require('../core/cursor-wake-binding-store.js');
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const BATCH=/^[A-Z0-9_]{10,110}$/;
 const TASK_ID=/^[A-Z0-9-]{10,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
- 'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token']);
+ 'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
+ 'force-archive-stopped-binding']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -626,6 +628,145 @@ function archiveSettledBinding(root,prior){
   const old=readMaybe(file);assert(old?.task_token===prior.task_token&&old.binding_sha256===record.binding_sha256&&
    JSON.stringify(old.binding)===JSON.stringify(prior),'PRIOR_BINDING_ARCHIVE_CONFLICT');}
 }
+function probeOperatorArchiveOccupancy(root,taskToken){
+ const lockFile=path.join(root,'dispatch-ui.lock');
+ const quote=value=>String(value).replace(/'/g,"''");
+ const script=`$ErrorActionPreference='Stop';$t='${quote(taskToken)}';$l='${quote(lockFile)}';$selfPid=${process.pid};`+
+  `$all=@(Get-CimInstance Win32_Process);$excluded=@([int]$selfPid,[int]$PID);$cursor=[int]$selfPid;`+
+  `for($i=0;$i -lt 16;$i++){$proc=$all|Where-Object {[int]$_.ProcessId -eq $cursor}|Select-Object -First 1;`+
+  `if(-not $proc){break};$parent=[int]$proc.ParentProcessId;if($parent -le 0 -or $excluded -contains $parent){break};`+
+  `$excluded+= $parent;$cursor=$parent};`+
+  `$hits=@($all|Where-Object {$excluded -notcontains [int]$_.ProcessId -and $_.CommandLine -and $_.CommandLine.Contains($t)});`+
+  `$held=$false;if(Test-Path -LiteralPath $l){try{$s=[IO.File]::Open($l,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$s.Dispose()}catch{$held=$true}};`+
+  `[pscustomobject]@{matching_task_process_count=$hits.Count;shared_ui_lease_available=(-not $held)}|ConvertTo-Json -Compress`;
+ const result=cp.spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],
+  {encoding:'utf8',windowsHide:true,timeout:15000,maxBuffer:8192});
+ assert(!result.error&&result.status===0,'OPERATOR_ARCHIVE_OCCUPANCY_PROBE_FAILED');
+ let value;try{value=JSON.parse(result.stdout)}catch{fail('OPERATOR_ARCHIVE_OCCUPANCY_PROBE_INVALID')}
+ assert(Number.isInteger(value?.matching_task_process_count)&&typeof value?.shared_ui_lease_available==='boolean',
+  'OPERATOR_ARCHIVE_OCCUPANCY_PROBE_INVALID');
+ return {...value,sampled_at:new Date().toISOString()};
+}
+function operatorArchiveSourceSnapshot(root,token,binding,occupancy,now){
+ const files={task:path.join(root,'tasks',token+'.json'),
+  dispatch_intent:path.join(root,'state','dispatch-auto',token+'.json'),
+  runtime:path.join(root,'state','dispatch-auto-runtime',token+'.json'),
+  dispatch_receipt:path.join(root,'dispatches',token+'.json'),
+  worker_log:path.join(root,'logs','dispatch-workers',token+'.log')};
+ const sources={};
+ for(const [name,file] of Object.entries(files)){
+  try{
+   const st=fs.lstatSync(file);
+   assert(st.isFile()&&!st.isSymbolicLink()&&st.size<=8*1024*1024,'OPERATOR_ARCHIVE_SOURCE_UNSAFE');
+   sources[name]={present:true,size_bytes:st.size,sha256:shaFile(file)};
+  }catch(error){
+   if(error.code==='ENOENT'){sources[name]={present:false};continue}
+   throw error;
+  }
+ }
+ const state=readMaybe(path.join(root,'state',token+'.json'));
+ const runtime=readMaybe(files.runtime),receipt=readMaybe(files.dispatch_receipt),intent=readMaybe(files.dispatch_intent);
+ const claimList=claimRows(root,token).map(x=>({phase:x.phase||null,status:x.status||null,
+  no_retry:x.no_retry===true}));
+ return {captured_at:now().toISOString(),binding_sha256:bindingDigest(binding),
+  workspace_id:workspaceIdFor(binding.expected_workspace),phase:binding.phase,
+  conversation_bound:UUID.test(binding.conversation_id||''),generation_bound:UUID.test(binding.generation_id||''),
+  sources,
+  lifecycle:{task_state:state?.state||null,dispatch_intent_status:intent?.status||null,
+   runtime_status:runtime?.status||null,runner_exit_code:Number.isInteger(runtime?.runner_exit_code)?runtime.runner_exit_code:null,
+   receipt_status:receipt?.status||null,claim_count:claimList.length,claims:claimList},
+  occupancy};
+}
+function verifyOperatorArchive(root,prior,resolvesPriorTaskToken){
+ const file=forceArchivePath(root,prior.task_token),record=readMaybe(file,128*1024);
+ if(!record)return null;
+ assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_OPERATOR_ARCHIVE_REQUIRES_EXPLICIT_TOKEN');
+ assert(record.schema_version===1&&record.kind==='OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY'&&
+  record.task_id===prior.task_id&&record.task_token===prior.task_token&&record.workspace===prior.expected_workspace&&
+  record.delivery_outcome==='UNKNOWN'&&record.no_retry===true&&
+  typeof record.archived_at==='string'&&typeof record.binding_sha256==='string'&&
+  prior.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'&&prior.no_retry===true&&
+  prior.operator_archive_sha256===bindingDigest(record)&&
+  prior.operator_archived_at===record.archived_at,
+  'PRIOR_OPERATOR_ARCHIVE_RECORD_MISMATCH');
+ return 'PRIOR_TASK_OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY';
+}
+function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmation,
+ occupancyProbe=probeOperatorArchiveOccupancy,now=()=>new Date()}={}){
+ assert(confirmation==='USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY','OPERATOR_ARCHIVE_CONFIRMATION_REQUIRED');
+ assert(m?.task_id&&m?.task_token&&e?.task_id===m.task_id&&e?.task_token===m.task_token,
+  'OPERATOR_ARCHIVE_TASK_IDENTITY_MISMATCH');
+ const requestedWorkspace=workspacePath(workspaceId);
+ assert(requestedWorkspace&&workspaceIdFor(requestedWorkspace)===workspaceId&&
+  path.resolve(e.workspace).toLowerCase()===path.resolve(requestedWorkspace).toLowerCase(),
+  'OPERATOR_ARCHIVE_WORKSPACE_MISMATCH');
+ const binding=readActiveBinding(root);
+ assert(binding?.task_id===m.task_id&&binding.task_token===m.task_token&&binding.no_retry===true&&
+  path.resolve(binding.expected_workspace||'').toLowerCase()===
+  path.resolve(requestedWorkspace).toLowerCase(),'OPERATOR_ARCHIVE_ACTIVE_BINDING_MISMATCH');
+ const archiveFile=forceArchivePath(root,m.task_token),savedArchive=readMaybe(archiveFile,128*1024);
+ if(binding.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'){
+  const existing=verifyOperatorArchive(root,binding,m.task_token);
+  assert(existing,'OPERATOR_BINDING_ARCHIVE_RECORD_MISMATCH');
+  return {stage:'OPERATOR_BINDING_ALREADY_ARCHIVED',disposition:existing,
+   task_id:m.task_id,task_token:m.task_token,delivery_outcome:'UNKNOWN',no_retry:true};
+ }
+ if(savedArchive){
+  assert(binding.state==='ARMED'&&savedArchive.task_id===m.task_id&&savedArchive.task_token===m.task_token&&
+   savedArchive.workspace===requestedWorkspace&&savedArchive.binding_sha256===bindingDigest(binding)&&
+   savedArchive.kind==='OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY'&&savedArchive.delivery_outcome==='UNKNOWN'&&
+   savedArchive.no_retry===true,'OPERATOR_BINDING_ARCHIVE_SOURCE_CHANGED_NO_RETRY');
+  const occupancy=occupancyProbe(root,m.task_token);
+  assert(occupancy?.matching_task_process_count===0,'OPERATOR_ARCHIVE_TASK_PROCESS_ACTIVE');
+  assert(occupancy?.shared_ui_lease_available===true,'OPERATOR_ARCHIVE_SHARED_UI_LEASE_BUSY');
+  assert(!claimRows(root,m.task_token).some(x=>x.status==='WAKE_RECEIVER_RUNNING_NO_RETRY'),
+   'OPERATOR_ARCHIVE_RECEIVER_ACTIVE');
+  const currentSnapshot=operatorArchiveSourceSnapshot(root,m.task_token,binding,occupancy,now);
+  assert(JSON.stringify(currentSnapshot.sources)===JSON.stringify(savedArchive.source_snapshot?.sources)&&
+   JSON.stringify(currentSnapshot.lifecycle)===JSON.stringify(savedArchive.source_snapshot?.lifecycle),
+   'OPERATOR_ARCHIVE_SOURCE_CHANGED_NO_RETRY');
+  const recovered=archiveActiveBinding(root,{taskId:m.task_id,taskToken:m.task_token,
+   expectedWorkspace:requestedWorkspace,expectedActiveSha256:bindingDigest(binding),archiveRecord:savedArchive});
+  return {...recovered,task_id:m.task_id,task_token:m.task_token,delivery_outcome:'UNKNOWN',no_retry:true,
+   late_event_policy:'NO_ACTIVE_TASK_BINDING'};
+ }
+ assert(binding.state==='ARMED','OPERATOR_BINDING_NOT_ARMED_NO_RETRY');
+ const state=readMaybe(path.join(root,'state',m.task_token+'.json'));
+ const runtime=readMaybe(path.join(root,'state','dispatch-auto-runtime',m.task_token+'.json'));
+ const receipt=readMaybe(path.join(root,'dispatches',m.task_token+'.json'));
+ const intent=readMaybe(path.join(root,'state','dispatch-auto',m.task_token+'.json'));
+ assert(state?.task_token===m.task_token&&
+  (state.task_id===undefined||state.task_id===m.task_id)&&state.state==='DISPATCHED',
+  'OPERATOR_ARCHIVE_LIFECYCLE_IDENTITY_MISMATCH');
+ assert(intent?.task_token===m.task_token&&intent.task_id===m.task_id&&
+  intent.status==='SEND_INTENT_NO_AUTO_RETRY','OPERATOR_ARCHIVE_INTENT_MISMATCH');
+ assert(runtime?.task_token===m.task_token&&runtime.task_id===m.task_id&&
+  runtime.status==='RECEIPT_CONFIRMED'&&runtime.runner_exit_code===0&&typeof runtime.runner_exited_at==='string',
+  'OPERATOR_ARCHIVE_RUNNER_NOT_EXITED');
+ assert(receipt?.task_token===m.task_token&&receipt.task_id===m.task_id&&receipt.status==='SUBMITTED'&&
+  path.resolve(receipt.workspace||'').toLowerCase()===path.resolve(requestedWorkspace).toLowerCase(),
+  'OPERATOR_ARCHIVE_RECEIPT_MISMATCH');
+ const occupancy=occupancyProbe(root,m.task_token);
+ assert(occupancy?.matching_task_process_count===0,'OPERATOR_ARCHIVE_TASK_PROCESS_ACTIVE');
+ assert(occupancy?.shared_ui_lease_available===true,'OPERATOR_ARCHIVE_SHARED_UI_LEASE_BUSY');
+ const claims=claimRows(root,m.task_token);
+ assert(!claims.some(x=>x.status==='WAKE_RECEIVER_RUNNING_NO_RETRY'),
+  'OPERATOR_ARCHIVE_RECEIVER_ACTIVE');
+ const archivedAt=now().toISOString();
+ const record={schema_version:1,kind:'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY',
+  task_id:m.task_id,task_token:m.task_token,run_id:runtime.run_id||receipt.run_id||null,
+  workspace:binding.expected_workspace,phase:binding.phase,delivery_outcome:'UNKNOWN',no_retry:true,
+  authorization:{source:'USER_DIRECT',scope:'EXACT_TASK_FORCE_ARCHIVE_AND_RELEASE_BINDING',
+   confirmation:'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY',recorded_at:archivedAt},
+  operator_observation:{status:'USER_CONFIRMED_STOPPED',conversation_bound:UUID.test(binding.conversation_id||''),
+   generation_bound:UUID.test(binding.generation_id||'')},
+  binding_sha256:bindingDigest(binding),archived_at:archivedAt,
+  source_snapshot:operatorArchiveSourceSnapshot(root,m.task_token,binding,occupancy,now)};
+ const result=archiveActiveBinding(root,{taskId:m.task_id,taskToken:m.task_token,
+  expectedWorkspace:requestedWorkspace,expectedActiveSha256:bindingDigest(binding),archiveRecord:record});
+ return {...result,task_id:m.task_id,task_token:m.task_token,delivery_outcome:'UNKNOWN',no_retry:true,
+  previous_runner_state:state.state,late_event_policy:'NO_ACTIVE_TASK_BINDING'};
+}
 function settledPlanWakeMismatch(root,prior,claim,resolvesPriorTaskToken){
  assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_PLAN_FAILURE_REVIEW_REQUIRED');
  assert(claim.task_id===prior.task_id&&claim.task_token===prior.task_token&&claim.phase==='PlanReady'&&
@@ -810,6 +951,8 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
  return {hooks_file:hooksFile,consumer,receiver};
 }
 function previousBindingSettled(root,prior,resolvesPriorTaskToken){
+ const operatorArchive=verifyOperatorArchive(root,prior,resolvesPriorTaskToken);
+ if(operatorArchive)return operatorArchive;
  const claims=claimRows(root,prior.task_token);
  const preSubmitSettlement=path.join(root,'state','dispatch-failure-settlements',prior.task_token+'.PreSubmit.json');
  if(fs.existsSync(preSubmitSettlement)){
@@ -944,16 +1087,20 @@ function inspectBindingScope(workspace,{root=ROOT}={}){
  const bound=path.resolve(binding.expected_workspace||'');
  const sameWorkspace=bound.toLowerCase()===requested.toLowerCase();
  let priorDisposition='UNKNOWN';
- try{priorDisposition=previousBindingSettled(root,binding,undefined)}
+ try{priorDisposition=verifyOperatorArchive(root,binding,binding.task_token)||
+  previousBindingSettled(root,binding,undefined)}
  catch(error){priorDisposition=String(error?.message||error).replace(/[^A-Z0-9_]/gi,'_').slice(0,96)||'UNKNOWN';}
- return {stage:sameWorkspace?'ACTIVE_BINDING_SAME_WORKSPACE':
-   'ACTIVE_BINDING_OTHER_WORKSPACE_NO_RETRY',
+ const archived= binding.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'&&
+  priorDisposition==='PRIOR_TASK_OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY';
+ return {stage:archived?'ARCHIVED_PRIOR_BINDING_AWAITING_TASK_CONTEXT':sameWorkspace?
+   'ACTIVE_BINDING_SAME_WORKSPACE':'ACTIVE_BINDING_OTHER_WORKSPACE_NO_RETRY',
   requested_workspace_id:workspaceIdFor(requested),bound_workspace_id:workspaceIdFor(bound),
   task_id:binding.task_id||null,task_token:binding.task_token,phase:binding.phase||null,
   conversation_bound:UUID.test(binding.conversation_id||''),
   generation_bound:UUID.test(binding.generation_id||''),no_retry:true,
-  prior_disposition:priorDisposition,can_replace:false,
-  reason_code:sameWorkspace?'INSPECT_ONLY_NO_TASK_CONTEXT':'WAKE_TARGET_WORKSPACE_MISMATCH',no_write:true};
+  active_binding:!archived,prior_disposition:priorDisposition,can_replace:false,
+  reason_code:archived?'EXPLICIT_RESOLVES_PRIOR_TASK_TOKEN_REQUIRED':
+   sameWorkspace?'INSPECT_ONLY_NO_TASK_CONTEXT':'WAKE_TARGET_WORKSPACE_MISMATCH',no_write:true};
 }
 function resolveTaskToken(taskId,{root=ROOT}={}){
  assert(typeof taskId==='string'&&TASK_ID.test(taskId),'INVALID_TASK_ID');
@@ -1003,7 +1150,8 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  const hook=verifyWakeHook(normalizedWorkspace,codeRoot);
  const bindingFile=activeBindingPath(root);
  const prior=readActiveBinding(root);
- assert(prior&&prior.schema_version===1&&prior.state==='ARMED'&&prior.no_retry===true&&
+ assert(prior&&prior.schema_version===1&&
+  ['ARMED','OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'].includes(prior.state)&&prior.no_retry===true&&
   ['BuildComplete','PlanReady'].includes(prior.phase)&&
   (prior.conversation_id==null||UUID.test(prior.conversation_id))&&
   UUID.test(prior.codex_thread_id||'')&&typeof prior.codex_thread_title==='string'&&
@@ -1288,10 +1436,18 @@ async function main(argv){
   assert(argv.length===2,'USAGE: resolve-task-token TASK_ID');
   return {ok:true,...resolveTaskToken(token)};
  }
+ if(action==='force-archive-stopped-binding'){
+  assert(TOKEN.test(token||'')&&argv.length===5&&TASK_ID.test(argv[2]||'')&&
+   /^[a-z0-9-]{1,80}$/.test(argv[3]||''),'USAGE: force-archive-stopped-binding TOKEN TASK_ID WORKSPACE_ID USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY');
+  assert(argv[4]==='USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY','OPERATOR_ARCHIVE_CONFIRMATION_REQUIRED');
+  const {m,e}=load(token);
+  assert(m.task_id===argv[2],'OPERATOR_ARCHIVE_TASK_IDENTITY_MISMATCH');
+  return {ok:true,token,...forceArchiveStoppedUnknownBinding(m,e,{workspaceId:argv[3],confirmation:argv[4]})};
+ }
  if(!TOKEN.test(token||'')&&TASK_ID.test(token||''))
   fail('TASK_ID_IS_NOT_RUNNER_TOKEN_USE_RESOLVE_TASK_TOKEN');
   assert(ACTIONS.has(action)&&action!=='guide'&&TOKEN.test(token)&&argv.length===2,
-   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build|inspect-failed-build|settle-failed-build|inspect-pre-submit-failure|settle-pre-submit-failure TOKEN | inspect-binding-scope WORKSPACE_ID | resolve-task-token TASK_ID');
+   'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build|inspect-failed-build|settle-failed-build|inspect-pre-submit-failure|settle-pre-submit-failure TOKEN | inspect-binding-scope WORKSPACE_ID | resolve-task-token TASK_ID | force-archive-stopped-binding TOKEN TASK_ID WORKSPACE_ID USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY');
  const {m,e}=load(token);
  if(action==='inspect-failed-build')return {ok:true,token,...inspectFailedBuild(m,e)};
  if(action==='settle-failed-build')return {ok:true,token,...settleFailedBuild(m,e)};
@@ -1327,4 +1483,5 @@ module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startS
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
  inspectBindingScope,
  resolveTaskToken,
- terminalBuildModelMismatchEvidence,previousBindingSettled};
+ terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
+ probeOperatorArchiveOccupancy,verifyOperatorArchive};

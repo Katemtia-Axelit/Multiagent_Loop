@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=require('crypto');
-const {OneShotDispatcher,validateEnvelope}=require('../driver/cursor-focus-free-core.js');
+const {OneShotDispatcher,validateEnvelope,preflightFailureReceipt}=require('../driver/cursor-focus-free-core.js');
 const {CursorIsolatedCDPDriver}=require('../driver/cursor-cdp-isolated-driver.js');
 const {PrimaryCursorCDPDriver}=require('../driver/cursor-primary-cdp-driver.js');
 const { DATA_ROOT: root } = require('../core/paths.js');
@@ -50,7 +50,10 @@ const controller=(...parts)=>{
    new CursorIsolatedCDPDriver({root,...config});
  // Refuse unready / wrong workspace before adding anything to official ledger.
  const preflight=await new OneShotDispatcher({root,driver}).preflight(env);
- if(!preflight.ok)throw Error('PRIMARY_CLIENT_PREFLIGHT_REFUSED_'+preflight.code);
+ if(!preflight.ok){
+  console.log(JSON.stringify(preflightFailureReceipt(preflight)));
+  process.exitCode=1;return;
+ }
  controller('register',source);
  let result;
  try{result=await new OneShotDispatcher({root,driver}).dispatch(env)}

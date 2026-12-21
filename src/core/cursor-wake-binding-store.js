@@ -6,6 +6,10 @@ const crypto=require('node:crypto');
 
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const activeBindingPath=root=>path.join(root,'state','cursor-wake-binding.json');
+const forceArchivePath=(root,token)=>{
+ if(!TOKEN.test(token||''))throw Error('WAKE_BINDING_TASK_TOKEN_INVALID');
+ return path.join(root,'state','cursor-wake-binding-archives',token+'.json');
+};
 const taskBindingPath=(root,token)=>{
  if(!TOKEN.test(token||''))throw Error('WAKE_BINDING_TASK_TOKEN_INVALID');
  return path.join(root,'state','cursor-wake-bindings',token+'.json');
@@ -116,5 +120,76 @@ function preserveTaskBinding(root,binding){
  return {task_file:file,already_present:false};
 }
 
-module.exports={activeBindingPath,taskBindingPath,readActiveBinding,readTaskBinding,
- writeActiveBinding,preserveTaskBinding,bindingDigest};
+function writeExclusiveOrVerify(file,value){
+ const expected=JSON.stringify(value,null,2)+'\n';
+ try{
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  const fd=fs.openSync(file,'wx');
+  try{fs.writeFileSync(fd,expected,'utf8');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+  return false;
+ }catch(error){
+  if(error.code!=='EEXIST')throw error;
+  const existing=fs.readFileSync(file,'utf8');
+  if(existing!==expected)throw Error('OPERATOR_BINDING_ARCHIVE_CONFLICT');
+  return true;
+ }
+}
+
+function archiveActiveBinding(root,{taskId,taskToken,expectedWorkspace,expectedActiveSha256,
+ archiveRecord}={}){
+ if(!TOKEN.test(taskToken||'')||typeof taskId!=='string'||!expectedWorkspace||
+   !archiveRecord||archiveRecord.kind!=='OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY'||
+   archiveRecord.task_id!==taskId||archiveRecord.task_token!==taskToken||
+   archiveRecord.workspace!==expectedWorkspace||archiveRecord.delivery_outcome!=='UNKNOWN'||
+   archiveRecord.no_retry!==true||typeof archiveRecord.archived_at!=='string')
+  throw Error('OPERATOR_BINDING_ARCHIVE_CONTRACT_INVALID');
+ const activeFile=activeBindingPath(root),lockFile=activeFile+'.lock';
+ fs.mkdirSync(path.dirname(lockFile),{recursive:true});
+ let fd;
+ try{fd=fs.openSync(lockFile,'wx')}catch(error){
+  if(error.code==='EEXIST')throw Error('WAKE_BINDING_LOCK_BUSY_NO_RETRY');
+  throw error;
+ }
+ try{
+  const current=readMaybe(activeFile,16*1024);
+  if(!current||current.task_id!==taskId||current.task_token!==taskToken||
+    path.resolve(current.expected_workspace||'').toLowerCase()!==path.resolve(expectedWorkspace).toLowerCase()||
+    current.no_retry!==true)throw Error('OPERATOR_BINDING_ARCHIVE_TARGET_MISMATCH');
+  const archiveFile=forceArchivePath(root,taskToken);
+  const archiveSha=bindingDigest(archiveRecord);
+  const alreadyArchived=current.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'&&
+   current.operator_archive_sha256===archiveSha;
+  if(alreadyArchived){
+   const existing=readMaybe(archiveFile,128*1024);
+   if(!existing||JSON.stringify(existing)!==JSON.stringify(archiveRecord))
+    throw Error('OPERATOR_BINDING_ARCHIVE_RECORD_MISMATCH');
+   const scoped=readMaybe(taskBindingPath(root,taskToken),64*1024);
+   if(!validateScopedRecord(scoped,current))throw Error('ACTIVE_WAKE_BINDING_SCOPE_MISMATCH');
+   return {stage:'OPERATOR_BINDING_ALREADY_ARCHIVED',binding:current,archive_file:archiveFile,
+    archive_sha256:archiveSha,active_file:activeFile};
+  }
+  if(current.state!=='ARMED')throw Error('OPERATOR_BINDING_NOT_ARMED_NO_RETRY');
+  if(expectedActiveSha256!==undefined&&bindingDigest(current)!==expectedActiveSha256)
+   throw Error('ACTIVE_WAKE_BINDING_CHANGED_NO_RETRY');
+  if(archiveRecord.binding_sha256!==bindingDigest(current))
+   throw Error('OPERATOR_BINDING_ARCHIVE_SOURCE_CHANGED_NO_RETRY');
+  writeExclusiveOrVerify(archiveFile,archiveRecord);
+  const archived={...current,state:'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY',no_retry:true,
+   operator_archived_at:archiveRecord.archived_at,operator_archive_sha256:archiveSha,
+   binding_scope_version:1};
+  const scoped={schema_version:1,scope_version:1,record_kind:'BINDING_SNAPSHOT',
+   task_id:archived.task_id,task_token:archived.task_token,run_id:archived.run_id||null,
+   workspace:archived.expected_workspace,phase:archived.phase,
+   conversation_id:archived.conversation_id||null,generation_id:archived.generation_id||null,
+   updated_at:archiveRecord.archived_at,binding:archived};
+  // The task snapshot is written first. A crash between the two atomic writes
+  // makes readers fail closed; a repeated exact archive can complete the pointer.
+  writeAtomic(taskBindingPath(root,taskToken),scoped);
+  writeAtomic(activeFile,archived);
+  return {stage:'OPERATOR_FORCE_ARCHIVED_UNKNOWN_NO_RETRY',binding:archived,
+   archive_file:archiveFile,archive_sha256:archiveSha,active_file:activeFile};
+ }finally{fs.closeSync(fd);try{fs.unlinkSync(lockFile)}catch{}}
+}
+
+module.exports={activeBindingPath,taskBindingPath,forceArchivePath,readActiveBinding,readTaskBinding,
+ writeActiveBinding,preserveTaskBinding,archiveActiveBinding,bindingDigest};

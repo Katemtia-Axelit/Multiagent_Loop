@@ -56,6 +56,36 @@ function atomicJson(file,obj){
  throw lastError;
 }
 function read(file){try{return JSON.parse(fs.readFileSync(file,'utf8'))}catch{return null}}
+function preflightDiagnostic(report,error=null){
+ const diagnostic={};
+ for(const [key,type] of Object.entries({
+  no_focus_capability:'boolean',workspace_matches:'number',editor_count:'number',
+  input_empty:'boolean',new_agent_invokable:'boolean',mode_dropdown_invokable:'boolean',
+  assistant_busy:'boolean',main_minimized:'boolean',main_is_foreground:'boolean',
+  validation_error_count:'number'
+ })){
+  if(report&&typeof report[key]===type)diagnostic[key]=report[key];
+ }
+ if(error){
+  const code=typeof error.code==='string'&&/^[A-Z0-9_.-]{1,100}$/.test(error.code)?error.code:null;
+  const message=String(error.message||'');
+  diagnostic.inspection_error_code=code||(/^[A-Z0-9_.-]{1,120}$/.test(message)?message:'CLIENT_INSPECTION_FAILED');
+  diagnostic.exception_name=typeof error.name==='string'&&/^[A-Za-z0-9_.-]{1,80}$/.test(error.name)?error.name:'Error';
+ }
+ return diagnostic;
+}
+function failedPreflight(code,report,error=null){
+ return {ok:false,code,stage:'CLIENT_PREFLIGHT',first_manual_breakpoint:code,
+  manual_handoff_required:true,no_retry:true,diagnostic:preflightDiagnostic(report,error)};
+}
+function preflightFailureReceipt(preflight){
+ const code=String(preflight?.code||'CLIENT_PREFLIGHT_FAILED').replace(/[^A-Za-z0-9_.-]/g,'_').slice(0,120);
+ return {ok:false,code:'PRIMARY_CLIENT_PREFLIGHT_REFUSED_'+code,
+  stage:preflight?.stage||'CLIENT_PREFLIGHT',
+  first_manual_breakpoint:preflight?.first_manual_breakpoint||code,
+  manual_handoff_required:preflight?.manual_handoff_required===true,
+  diagnostic:preflight?.diagnostic||{},no_auto_retry:true};
+}
 function requireReady(report){
  if(!report||report.no_focus_capability!==true)throw Error('NO_FOCUS_TRANSPORT_UNPROVEN');
  if(report.workspace_matches!==1)throw Error('WORKSPACE_WINDOW_NOT_UNIQUE');
@@ -75,12 +105,14 @@ class OneShotDispatcher{
  }
  async preflight(e){
   const errors=validateEnvelope(e);
-  if(errors.length)return {ok:false,code:'INVALID_ENVELOPE',errors};
-  if(!fs.existsSync(e.workspace))return {ok:false,code:'WORKSPACE_NOT_FOUND'};
+  if(errors.length)return failedPreflight('INVALID_ENVELOPE',{validation_error_count:errors.length});
+  if(!fs.existsSync(e.workspace))return failedPreflight('WORKSPACE_NOT_FOUND');
   const journal=this.journalFile(e.task_token);
-  if(fs.existsSync(journal))return {ok:false,code:'TOKEN_ALREADY_ATTEMPTED_NO_RETRY',state:read(journal)?.state};
-  const report=await this.driver.inspect(e.workspace);
-  try{requireReady(report)}catch(err){return {ok:false,code:err.message,report}}
+  if(fs.existsSync(journal))return failedPreflight('TOKEN_ALREADY_ATTEMPTED_NO_RETRY',{prior_state:read(journal)?.state});
+  let report;
+  try{report=await this.driver.inspect(e.workspace)}
+  catch(error){return failedPreflight('CLIENT_INSPECTION_FAILED',null,error)}
+  try{requireReady(report)}catch(err){return failedPreflight(err.message,report)}
   return {ok:true,code:'READY_FOR_FOCUS_FREE_DISPATCH',mode:e.mode,
     token:e.task_token,prompt_hash:sha(e.prompt),report};
  }
@@ -154,4 +186,4 @@ class OneShotDispatcher{
   }
  }
 }
-module.exports={OneShotDispatcher,validateEnvelope,requireReady,normalize,sha,atomicJson,read};
+module.exports={OneShotDispatcher,validateEnvelope,requireReady,preflightDiagnostic,preflightFailureReceipt,normalize,sha,atomicJson,read};
