@@ -126,8 +126,11 @@ class OneShotDispatcher{
   const file=this.journalFile(e.task_token),prior=read(file);
   if(!prior)return {ok:false,code:'NO_PRIOR_DISPATCH_JOURNAL',no_retry:true};
   if(!['AMBIGUOUS_NO_RETRY','PAUSED_NO_RETRY'].includes(prior.state)||
-     prior.failure_category!=='NETWORK_TRANSPORT'||prior.no_retry===false||prior.transport!==this.transport)
+     prior.failure_category!=='NETWORK_TRANSPORT'||prior.no_retry===false)
    return {ok:false,code:'NO_MATCHING_NETWORK_FAILURE',no_retry:true};
+  if(prior.transport!==this.transport)
+   return {ok:false,code:prior.transport?'RECOVERY_FAILURE_CHANNEL_MISMATCH':'RECOVERY_FAILURE_CHANNEL_UNKNOWN',
+    failure_channel:prior.transport||'UNKNOWN',probe_channel:this.transport,task_outcome:'UNKNOWN',no_retry:true};
   const workspaceHash=sha(path.resolve(e.workspace).toLowerCase());
   if(prior.task_id!==e.task_id||prior.requested_mode!==e.mode||prior.prompt_hash!==sha(e.prompt)||
      prior.workspace_sha256!==workspaceHash)

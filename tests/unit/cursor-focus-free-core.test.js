@@ -124,8 +124,16 @@ ok(recoveryTemps.length===1&&JSON.parse(fs.readFileSync(path.join(root,recoveryT
  ok((await wrongChannel.verifyNetworkRecovery(wrongChannelEnv)).code==='RECOVERY_CHANNEL_IDENTITY_UNVERIFIED',
   'a recovered but wrong workspace is not reported as channel recovery');
  const mismatchedTransport=new OneShotDispatcher({root,driver:recoveryDriver,transport:'OTHER_TRANSPORT'});
- ok((await mismatchedTransport.verifyNetworkRecovery(recoveryEnv)).code==='NO_MATCHING_NETWORK_FAILURE',
+ ok((await mismatchedTransport.verifyNetworkRecovery(recoveryEnv)).code==='RECOVERY_FAILURE_CHANNEL_MISMATCH',
   'a healthy probe on another transport is not reported as recovery');
+ const unknownChannelEnv=envelope(),unknownChannelJournal=path.join(root,'state','cursor-focus-free',unknownChannelEnv.task_token+'.json');
+ atomicJson(unknownChannelJournal,{task_token:unknownChannelEnv.task_token,task_id:unknownChannelEnv.task_id,
+  requested_mode:unknownChannelEnv.mode,prompt_hash:sha(unknownChannelEnv.prompt),
+  workspace_sha256:sha(path.resolve(unknownChannelEnv.workspace).toLowerCase()),state:'AMBIGUOUS_NO_RETRY',
+  failure_category:'NETWORK_TRANSPORT',failure_stage:'SUBMITTING',failure_code:'ECONNRESET',
+  updated_at:'2026-12-21T20:02:00.000Z',no_retry:true});
+ ok((await recoveryDispatcher.verifyNetworkRecovery(unknownChannelEnv)).code==='RECOVERY_FAILURE_CHANNEL_UNKNOWN',
+  'an older failure without a recorded channel cannot be called recovered');
  const noFocus=Driver({inspect:{no_focus_capability:false}}),x=envelope();
  const noFocusRunner=new OneShotDispatcher({root,driver:noFocus});
  const noFocusPreflight=await noFocusRunner.preflight(x);
