@@ -4,8 +4,10 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const {activeBindingPath,forceArchivePath,readActiveBinding,writeActiveBinding}=require('../../src/core/cursor-wake-binding-store.js');
+const {CODE_ROOT}=require('../../src/core/paths.js');
 const {workspacePath}=require('../../src/core/workspace-registry.js');
-const {forceArchiveStoppedUnknownBinding,inspectBindingScope,previousBindingSettled}=require('../../src/dispatch/controller-dispatch-task.js');
+const {forceArchiveStoppedUnknownBinding,inspectBindingScope,previousBindingSettled,
+ preparePlanWakeBinding}=require('../../src/dispatch/controller-dispatch-task.js');
 const {consume}=require('../../src/watchers/cursor-hook-wake-consumer.js');
 
 const token='DOT_INFRA_38_RUNTIME_FOLLOWUP_20261220_02';
@@ -76,6 +78,23 @@ try{
   workspace_roots:[workspace],text:'synthetic late event'};
  const late=consume(event,{dataRoot:root,validateOnly:true});
  check(late.status==='NO_ACTIVE_WAKE_BINDING','late Hook event cannot wake from archived binding');
+ const next={task_id:'DOT-INFRA-32-NEXT-TASK-20261221-01',task_token:'DOT_INFRA_32_NEXT_TASK_20261221_01',
+  plan_token:'PLAN_INFRA_32_NEXT_TASK_20261221_01',mode:'Plan',
+  plan_model_profile:{model:'Claude Opus 5.5',context:'1M',reasoning:'Extra High',fast:true},
+  build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}};
+ const nextEnvelope={mode:'Plan',workspace};
+ const nextOptions={root,workspace,codeRoot:CODE_ROOT};
+ assert.throws(()=>preparePlanWakeBinding({...next,resolves_prior_task_token:'WRONG_TOKEN'},nextEnvelope,nextOptions),
+  /PRIOR_OPERATOR_ARCHIVE_REQUIRES_EXPLICIT_TOKEN/);
+ check(readActiveBinding(root).state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY',
+  'wrong explicit resolution token cannot replace the archived binding');
+ const prepared=preparePlanWakeBinding({...next,resolves_prior_task_token:token},nextEnvelope,nextOptions);
+ check(prepared.previous_task_disposition==='PRIOR_TASK_OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'&&
+  readActiveBinding(root).task_token===next.task_token&&readActiveBinding(root).state==='ARMED',
+  'formal Plan binding entry accepts a new task only with the exact archived token');
+ const afterReplacement=consume({...event,text:`TASK_ID: ${taskId}\nTASK_TOKEN: ${token}\nPLAN_TOKEN: ${binding.plan_token}`},
+  {dataRoot:root,validateOnly:true});
+ check(afterReplacement.status!=='WAKE_CONFIRMED','late old-task event cannot claim the new task after explicit replacement');
  check(!fs.existsSync(path.join(root,'state','cursor-wake-event-claims')),
   'late event creates no claim or wake side effect');
  const badRoot=fs.mkdtempSync(path.join(os.tmpdir(),'operator-force-archive-busy-'));
