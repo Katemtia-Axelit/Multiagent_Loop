@@ -114,6 +114,35 @@ ok(R.userQueryMatches('<timestamp>TEST</timestamp>\n<user_query>\n'+flattened+'\
 ok(!R.userQueryMatches('<user_query>'+flattened+'INJECTED</user_query>',sample.prompt),'reject extra appended content');
 ok(!R.userQueryMatches('<user_query>'+flattened.replace('LT-SYNTHETIC-RUNNER-CONTRACT','FAKE-TASK')+'</user_query>',sample.prompt),'reject wrong task identifier');
 ok(!R.userQueryMatches('<user_query>'+flattened.replace('validation','EXTRA')+'</user_query>',sample.prompt),'reject modified content');
+const transcriptRoot=path.join(fixtureRoot,'transcripts');
+const transcriptToken='LT_TRANSCRIPT_BINDING_20261221_A';
+const transcriptTaskId='LT-TRANSCRIPT-BINDING';
+const transcriptPrompt='TASK_TOKEN: '+transcriptToken+'\nTASK_ID: '+transcriptTaskId+'\n'+
+ 'Exact synthetic prompt for transcript binding validation.';
+const writeTranscript=(conversationId)=>{
+ const dir=path.join(transcriptRoot,conversationId);
+ fs.mkdirSync(dir,{recursive:true});
+ fs.writeFileSync(path.join(dir,conversationId+'.jsonl'),JSON.stringify({role:'user',message:{content:[
+  {type:'text',text:transcriptPrompt}
+ ]}})+'\n','utf8');
+};
+const conversationA='00000000-0000-4000-8000-000000000011';
+writeTranscript(conversationA);
+const uniqueTranscript=R.userTranscript(transcriptToken,transcriptTaskId,Date.now(),transcriptPrompt,transcriptRoot,R.WORKSPACE);
+ok(uniqueTranscript?.conversation_id===conversationA,'unique exact transcript binds the submitted task');
+writeTranscript('00000000-0000-4000-8000-000000000012');
+assert.throws(()=>R.userTranscript(transcriptToken,transcriptTaskId,Date.now(),transcriptPrompt,transcriptRoot,R.WORKSPACE),
+ /MULTIPLE_USER_TRANSCRIPTS/);checks++;
+assert.throws(()=>R.userTranscript(transcriptToken,transcriptTaskId,Date.now(),transcriptPrompt,transcriptRoot,'D:\\Unregistered\\Workspace'),
+ /TRANSCRIPT_WORKSPACE_NOT_REGISTERED/);checks++;
+const unreadableRoot=path.join(fixtureRoot,'unreadable-transcripts');
+fs.mkdirSync(unreadableRoot,{recursive:true});
+const unreadableConversation='00000000-0000-4000-8000-000000000013';
+fs.mkdirSync(path.join(unreadableRoot,unreadableConversation),{recursive:true});
+fs.writeFileSync(path.join(unreadableRoot,unreadableConversation,unreadableConversation+'.jsonl'),'{bad json\n','utf8');
+// Corrupt rows are ignored; they cannot become a conversation binding.
+ok(R.userTranscript(transcriptToken,transcriptTaskId,Date.now(),transcriptPrompt,unreadableRoot,R.WORKSPACE)===null,
+ 'unreadable transcript content never creates a binding');
 const confirmed={
  state:'CONFIRMED',confirmation:'CURSOR_USER_TRANSCRIPT_CONFIRMED',
  task_token:t,task_id:taskId,requested_mode:'Agent',verified_mode:'Agent',

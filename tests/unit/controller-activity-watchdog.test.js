@@ -2,6 +2,8 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('fs'),path=require('path'),os=require('os'),cp=require('child_process');
 const w=require('../../src/watchers/controller-activity-watchdog.js');
+const runner=require('../../src/driver/cursor-primary-task-runner.js');
+const bindingStore=require('../../src/core/cursor-wake-binding-store.js');
 const bridge=require('../../src/transport/focus-free-bridge.js');
 const transport=require('../../src/transport/focus-free-transport.js');
 const now=Date.parse('2026-10-23T05:00:00Z');
@@ -247,4 +249,51 @@ test('watchdog once CLI honors the configured trace root and appends a bound sam
   assert.equal(JSON.stringify(sample).includes('must not be copied'),false);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root,'state',TOKEN+'.json'))).state,'DISPATCHED');
  }finally{f.cleanup()}
+});
+
+test('watchdog binds a late unique exact transcript once and leaves ambiguous receipts unbound',()=>{
+ const runCase=ambiguous=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'watchdog-late-binding-'));
+  const transcriptRoot=path.join(root,'isolated-transcripts');
+  const token=ambiguous?'TEST_LATE_BIND_AMBIG_0001':'TEST_LATE_BIND_UNIQUE_0001';
+  const taskId='TEST-LATE-BIND-'+(ambiguous?'AMBIG':'UNIQUE');
+  const workspace=runner.WORKSPACE;
+  const prompt='TASK_TOKEN: '+token+'\nTASK_ID: '+taskId+'\nExact test prompt for delayed transcript binding.';
+  const updatedAt=new Date(Date.now()-5000).toISOString();
+  write(path.join(root,'dispatches',token+'.json'),{task_token:token,task_id:taskId,status:'SUBMITTED',
+   workspace,updated_at:updatedAt,conversation_id:null,conversation_binding_pending:true,no_retry:true});
+  write(path.join(root,'tasks',token+'.json'),{task_token:token,task_id:taskId,workspace,prompt,deliverables:[]});
+  write(path.join(root,'state',token+'.json'),{task_token:token,state:'DISPATCHED',updated_at:updatedAt});
+  write(path.join(root,'batch-ledgers','TEST_LATE_BIND_BATCH_0001.json'),{batch_id:'TEST_LATE_BIND_BATCH_0001',
+   status:'OPEN',tasks:[{task_token:token,task_id:taskId,resolution:null}]});
+  bindingStore.writeActiveBinding(root,{task_id:taskId,task_token:token,plan_token:'TEST_LATE_BIND_PLAN_0001',
+   run_id:'TEST_LATE_BIND_RUN_0001',expected_workspace:workspace,state:'ARMED',no_retry:true,
+   phase:'PlanReady',expected_model:{model:'test-model'},conversation_id:null,generation_id:null});
+  const ids=['00000000-0000-4000-8000-000000000071'];
+  if(ambiguous)ids.push('00000000-0000-4000-8000-000000000072');
+  for(const id of ids){
+   const transcriptFile=path.join(transcriptRoot,id,id+'.jsonl');
+   write(transcriptFile,JSON.stringify({role:'user',message:{content:[{type:'text',text:prompt}]}})+'\n');
+  }
+  const first=w.cycle(root,Date.now(),false,{transcriptRoot});
+  const receiptFile=path.join(root,'dispatches',token+'.json');
+  const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  if(ambiguous){
+   assert.equal(first.conversation_binding_reconciliation.items[0].status,'AMBIGUOUS');
+   assert.equal(receipt.conversation_id,null);
+   assert.equal(bindingStore.readActiveBinding(root).conversation_id,null);
+  }else{
+   assert.equal(first.conversation_binding_reconciliation.bound,1);
+   assert.equal(receipt.conversation_id,ids[0]);
+   assert.equal(receipt.conversation_binding_pending,false);
+   assert.equal(receipt.no_retry,true);
+   assert.equal(bindingStore.readActiveBinding(root).conversation_id,ids[0]);
+   const before=fs.readFileSync(receiptFile,'utf8');
+   const second=w.cycle(root,Date.now()+1000,false,{transcriptRoot});
+   assert.equal(second.conversation_binding_reconciliation.bound,0);
+   assert.equal(fs.readFileSync(receiptFile,'utf8'),before,'reconciliation is idempotent');
+  }
+  fs.rmSync(root,{recursive:true,force:true});
+ };
+ runCase(false);runCase(true);
 });

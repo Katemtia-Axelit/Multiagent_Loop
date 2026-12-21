@@ -5,6 +5,8 @@
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto');
 const { DATA_ROOT: ROOT, TRACE_ROOT } = require('../core/paths.js');
 const { reconcileLatePlanClaims } = require('./cursor-hook-wake-consumer.js');
+const { userTranscript } = require('../driver/cursor-primary-task-runner.js');
+const { readActiveBinding, writeActiveBinding, bindingDigest } = require('../core/cursor-wake-binding-store.js');
 const COMPONENT_VERSION=require('../../package.json').version;
 const EVENT_TYPE='TASK_CONTROLLER_STALL_WATCHDOG';
 const STALE_MS=5*60_000,REPEAT_MS=5*60_000,POLL_MS=60_000,LEASE_MS=120_000;
@@ -120,6 +122,63 @@ function appendTraceSamples(root,samples,tracker){
  }
  return {written,failed};
 }
+function reconcilePendingConversationBindings(root=ROOT,opts={}){
+ const dir=path.join(root,'dispatches');let names=[];
+ try{names=fs.readdirSync(dir).filter(name=>name.endsWith('.json'))}catch(error){
+  if(error.code==='ENOENT')return {checked:0,bound:0,items:[]};
+  return {checked:0,bound:0,items:[{status:'RECEIPT_SCAN_FAILED',error_code:String(error.code||'READ_FAILED').slice(0,40)}]};
+ }
+ const items=[];
+ for(const name of names){
+  const receiptFile=path.join(dir,name);let receipt,task;
+  try{receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'))}catch{continue}
+  if(receipt?.status!=='SUBMITTED'||receipt.conversation_id||receipt.conversation_binding_pending!==true)continue;
+  const token=name.slice(0,-5),taskFile=path.join(root,'tasks',name);
+  try{task=JSON.parse(fs.readFileSync(taskFile,'utf8'))}catch{items.push({task_token:token,status:'TASK_RECORD_UNAVAILABLE'});continue}
+  if(receipt.task_token!==token||task.task_token!==token||receipt.task_id!==task.task_id||
+     receipt.workspace!==task.workspace||receipt.no_retry!==true||typeof task.prompt!=='string'){
+   items.push({task_token:token,status:'RECEIPT_TASK_IDENTITY_MISMATCH'});continue;
+  }
+  const submittedAt=Date.parse(receipt.updated_at||'');
+  if(!Number.isFinite(submittedAt)){items.push({task_token:token,status:'RECEIPT_TIME_INVALID'});continue}
+  let match;
+  try{match=userTranscript(token,task.task_id,submittedAt,task.prompt,opts.transcriptRoot||null,task.workspace)}
+  catch(error){items.push({task_token:token,status:error?.message==='MULTIPLE_USER_TRANSCRIPTS'?'AMBIGUOUS':'TRANSCRIPT_UNAVAILABLE'});continue}
+  if(!match){items.push({task_token:token,status:'TRANSCRIPT_NOT_YET_VISIBLE'});continue}
+  let binding;
+  try{binding=readActiveBinding(root)}catch(error){
+   items.push({task_token:token,status:'ACTIVE_BINDING_UNAVAILABLE',error_code:String(error.code||error.message||'BINDING_READ_FAILED').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,48)});continue;
+  }
+  if(!binding||binding.task_token!==token||binding.task_id!==task.task_id||
+     path.win32.resolve(binding.expected_workspace||'').toLowerCase()!==path.win32.resolve(task.workspace).toLowerCase()||
+     binding.no_retry!==true||binding.state!=='ARMED'||
+     !['PlanReady','BuildComplete','BuildAnomaly'].includes(binding.phase)){
+   items.push({task_token:token,status:'ACTIVE_BINDING_SCOPE_MISMATCH'});continue;
+  }
+  if(binding.conversation_id&&binding.conversation_id!==match.conversation_id){
+   items.push({task_token:token,status:'CONVERSATION_BINDING_CONFLICT'});continue;
+  }
+  if(opts.dryRun){items.push({task_token:token,status:'WOULD_BIND_UNIQUE_TRANSCRIPT'});continue}
+  try{
+   if(!binding.conversation_id)writeActiveBinding(root,{...binding,conversation_id:match.conversation_id},
+    {expectedActiveSha256:bindingDigest(binding)});
+   const currentText=fs.readFileSync(receiptFile,'utf8'),current=JSON.parse(currentText);
+   if(current.task_token!==token||current.task_id!==task.task_id||current.workspace!==task.workspace||
+      current.status!=='SUBMITTED'||current.no_retry!==true||
+      (current.conversation_id&&current.conversation_id!==match.conversation_id))
+    throw Error('RECEIPT_CHANGED_DURING_BINDING');
+   if(!current.conversation_id){
+    const next={...current,conversation_id:match.conversation_id,conversation_binding_pending:false,
+     conversation_binding:{kind:'CURSOR_USER_TRANSCRIPT',proof_format:match.proof_format,
+      observed_at:new Date().toISOString()}};
+    atomic(receiptFile,next);
+   }
+   items.push({task_token:token,status:'BOUND_UNIQUE_TRANSCRIPT'});
+  }catch(error){items.push({task_token:token,status:'BINDING_WRITE_FAILED',
+   error_code:String(error.code||error.message||'BINDING_WRITE_FAILED').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,48)});}
+ }
+ return {checked:items.length,bound:items.filter(x=>x.status==='BOUND_UNIQUE_TRANSCRIPT').length,items};
+}
 function pendingFor(root,token){
  for(const dir of ['events','events/inflight']){
   const dirPath=path.join(root,dir);
@@ -212,8 +271,9 @@ function emit(root,event,now=Date.now()){
  return file;
 }
 function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
+ const conversationBindingReconciliation=reconcilePendingConversationBindings(root,{...opts,dryRun:dry});
  const result=inspect(root,now,opts);
- if(dry)return {...result.status,dry_run:true,events_emitted:0};
+ if(dry)return {...result.status,dry_run:true,events_emitted:0,conversation_binding_reconciliation:conversationBindingReconciliation};
  const sampleWrites=appendTraceSamples(root,result.trace_samples||[],result.tracker);
  atomic(trackerFile(root),result.tracker);
  const files=[];
@@ -221,6 +281,7 @@ function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
  const latePlanReconciliation=reconcileLatePlanClaims(root,{traceRoot:opts.traceRoot});
  const outcome={...result.status,dry_run:false,events_emitted:files.length,event_files:files,
    trace_samples_written:sampleWrites.written,trace_sample_write_failures:sampleWrites.failed,
+   conversation_binding_reconciliation:conversationBindingReconciliation,
    late_plan_reconciliation:latePlanReconciliation};
  atomic(lastFile(root),outcome);
  return outcome;
@@ -255,4 +316,5 @@ if(require.main===module){
   else console.log(JSON.stringify(command(cmd,args),null,2));
  }catch(e){console.error(JSON.stringify({ok:false,error:String(e.message||e)}));process.exitCode=1}
 }
-module.exports={EVENT_TYPE,STALE_MS,REPEAT_MS,LEASE_MS,safeOutput,traceProgressSample,inspect,cycle,command};
+module.exports={EVENT_TYPE,STALE_MS,REPEAT_MS,LEASE_MS,safeOutput,traceProgressSample,
+ reconcilePendingConversationBindings,inspect,cycle,command};
