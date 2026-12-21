@@ -77,7 +77,7 @@ ok(recoveryTemps.length===1&&JSON.parse(fs.readFileSync(path.join(root,recoveryT
  ok(!fs.existsSync(runner.journalFile(first.task_token)),'dry run never creates journal');
  ok(d.actions.length===1&&d.actions[0]==='inspect','preflight no mutations');
  const result=await runner.dispatch(first);
- ok(result.ok&&result.code==='CONFIRMED','simulation success');
+ ok(result.ok&&result.code==='CONFIRMED','simulation success: '+JSON.stringify(result));
  ok(read(result.journal).state==='CONFIRMED','durable confirmed');
  ok(read(result.journal).submit_intent_at&&read(result.journal).confirmed_at,'durable submit intent before confirm');
  ok(d.actions.filter(x=>x==='submit').length===1,'exactly one submit');
