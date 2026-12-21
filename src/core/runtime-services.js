@@ -70,10 +70,10 @@ const SERVICES = [
         id: 'WATCHDOG_PINNED_TRACE_SAMPLING_AND_LATE_PLAN_RECONCILIATION',
         covers: 'ALL',
         legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
-        current_sha256: '8E26BBDE766B71E1A1BB3559CD49144FB8B11DA51CFBEEE91D4DD8E8C7DC33F7',
+        current_sha256: 'C18E59D18B81F2D2E6C686C1B12A03A62CE930D71CABFB5F0ABAC925259E6304',
         reason:
-          'The repository watchdog preserves the legacy task/ledger/stall behavior and adds only receipt-pinned trace stat sampling plus bounded late-Plan reconciliation through the existing Hook consumer. Trace samples never read trace content or alter task state; late-Plan reconciliation requires exact bound identity, a persisted proven-no-send claim and ValidateOnly receiver success. The whole-file review is pinned to these exact legacy/source SHA-256 values so any further drift returns to unexplained.',
-        evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/unit/cursor-hook-late-plan-evidence.test.js; PR #48'
+          'The repository watchdog preserves legacy task/ledger behavior and adds receipt-pinned trace stat sampling, bounded late-Plan reconciliation, exact late transcript-to-receipt binding, and explicit waiting-for-answer status. Transcript matching is exact to the registered workspace/task; question content is not copied into watchdog samples and a proven pending question suppresses only the corresponding stall alert. The whole-file review is pinned to these exact legacy/source SHA-256 values so further drift returns to unexplained.',
+        evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/unit/cursor-hook-late-plan-evidence.test.js; tests/unit/cursor-primary-task-runner.test.js; PR #61'
       }
     ]
   },

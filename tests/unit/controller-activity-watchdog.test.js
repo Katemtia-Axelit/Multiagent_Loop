@@ -297,3 +297,34 @@ test('watchdog binds a late unique exact transcript once and leaves ambiguous re
  };
  runCase(false);runCase(true);
 });
+
+test('watchdog records waiting-for-answer separately and suppresses only that stall alert',()=>{
+ const f=fixture(8);
+ try{
+  const project='study-project',conversation='00000000-0000-4000-8000-000000000081';
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json');
+  const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.task_id='TEST_ASK_STATE';receipt.workspace='C:\\safe-workspace\\'+project;receipt.conversation_id=conversation;
+  write(receiptFile,receipt);
+  write(path.join(f.root,'tasks',TOKEN+'.json'),{task_token:TOKEN,task_id:'TEST_ASK_STATE',workspace:receipt.workspace,deliverables:[]});
+  const projectsRoot=path.join(f.root,'projects');
+  const transcript=path.join(projectsRoot,project,'agent-transcripts',conversation,conversation+'.jsonl');
+  const ask={role:'assistant',message:{content:[{type:'tool_use',name:'AskQuestion',input:{question:'synthetic private-choice-text'}}]}};
+  write(transcript,JSON.stringify(ask)+'\n');
+  const waiting=w.cycle(f.root,now,false,{traceRoot:path.join(f.root,'traces'),projectsRoot});
+  assert.equal(waiting.events_emitted,0);
+  assert.equal(waiting.jobs[0].waiting_for_answer,true);
+  assert.equal(waiting.jobs[0].interaction_status,'WAITING_FOR_ANSWER');
+  assert.equal(waiting.jobs[0].progress_kind,'cursor-question');
+  assert.equal(JSON.stringify(waiting).includes('synthetic private-choice-text'),false);
+  const sampleFile=path.join(f.root,'state','controller-watchdog','trace-samples',TOKEN+'.2026-10-23.jsonl');
+  assert.equal(JSON.parse(fs.readFileSync(sampleFile,'utf8').trim()).interaction_status,'WAITING_FOR_ANSWER');
+  fs.appendFileSync(transcript,JSON.stringify({role:'user',message:{content:[{type:'text',text:'selected'}]}})+'\n');
+  const answered=w.cycle(f.root,now+60_000,false,{traceRoot:path.join(f.root,'traces'),projectsRoot});
+  assert.equal(answered.jobs[0].waiting_for_answer,false);
+  assert.equal(answered.jobs[0].interaction_status,'QUESTION_ANSWERED');
+  assert.equal(answered.events_emitted,0,'answer transition resets the no-progress clock');
+  assert.equal(w.cycle(f.root,now+7*60_000,false,{traceRoot:path.join(f.root,'traces'),projectsRoot}).events_emitted,1,
+   'ordinary stall monitoring resumes after a question is answered');
+ }finally{f.cleanup()}
+});

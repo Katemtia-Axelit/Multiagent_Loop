@@ -5,6 +5,7 @@
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto');
 const { DATA_ROOT: ROOT, TRACE_ROOT } = require('../core/paths.js');
 const { reconcileLatePlanClaims } = require('./cursor-hook-wake-consumer.js');
+const { detectPendingAskQuestion } = require('../collect/controller-loop.js');
 const { userTranscript } = require('../driver/cursor-primary-task-runner.js');
 const { readActiveBinding, writeActiveBinding, bindingDigest } = require('../core/cursor-wake-binding-store.js');
 const COMPONENT_VERSION=require('../../package.json').version;
@@ -36,10 +37,10 @@ function safeOutput(workspace,rel){
  const relative=path.win32.relative(workspace,full);
  return relative&&!relative.startsWith('..')&&!path.win32.isAbsolute(relative)?full:null;
 }
-function transcriptPath(root,conversation){
+function transcriptPath(root,conversation,projectsRoot=path.join(os.homedir(),'.cursor','projects')){
  if(typeof conversation!=='string'||!(/^[a-f0-9-]{36}$/i).test(conversation))return null;
  // Cursor project path is installation-dependent; only inspect the single pinned producer transcript.
- const projectDir=path.join(os.homedir(),'.cursor','projects');
+ const projectDir=projectsRoot;
  const dirs=(()=>{try{return fs.readdirSync(projectDir,{withFileTypes:true}).filter(x=>x.isDirectory()).map(x=>x.name)}catch{return[]}})();
  const files=dirs.map(d=>path.join(projectDir,d,'agent-transcripts',conversation,conversation+'.jsonl'));
  return files.find(f=>fs.existsSync(f))||null;
@@ -67,6 +68,7 @@ function traceProgressSample(root,task,receipt,state,previous,now,opts={}){
   task_state:state?.state||'UNKNOWN',conversation_id:receipt?.conversation_id||null,
   generation_id:bound?(binding.generation_id||receipt?.generation_id||null):receipt?.generation_id||null,
   sampled_at:at,sample_interval_ms:POLL_MS,component_version:COMPONENT_VERSION,
+  interaction_status:opts.interactionStatus||'UNKNOWN',
   source:'PINNED_CURSOR_TOOLS_TRACE_STAT',trace_content_read:false};
  let current;
  if(!file)return {record:{...base,status:'UNAVAILABLE',reason_code:'TRACE_BINDING_UNAVAILABLE',
@@ -219,12 +221,15 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
     return p?{name:x,file:stat(p)}:{name:'invalid-path',file:null};
    });
    // The transcript is read-only; mtime+size tells whether tool execution is still evolving.
-   const source=transcriptPath(root,receipt.conversation_id);
+   const source=transcriptPath(root,receipt.conversation_id,opts.projectsRoot);
    const transcript=source?stat(source):null;
    const toolsSource=cursorToolTracePath(receipt,opts.traceRoot);
    const toolsTrace=toolsSource?stat(toolsSource):null;
    const collection=stat(path.join(root,'collections',token+'.json'));
-   const signature=sha(JSON.stringify({state:state.state,outputs,transcript,toolsTrace,collection}));
+   const question=receipt.conversation_id&&source?detectPendingAskQuestion(source):null;
+   const interactionStatus=question?.status||'UNKNOWN';
+   const waitingForAnswer=interactionStatus==='WAITING_FOR_ANSWER';
+   const signature=sha(JSON.stringify({state:state.state,outputs,transcript,toolsTrace,collection,interactionStatus}));
    const candidate=[start,Date.parse(state.updated_at||'')];
    for(const x of outputs)if(x.file)candidate.push(x.file.mtime);
    if(transcript)candidate.push(transcript.mtime);
@@ -234,20 +239,24 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
    // Do not wake over ancient unresolved ledgers. Long jobs with recent output still qualify.
    if(now-observedAt>48*60*60_000){historical.push({token,batch_id:batch.batch_id,last_evidence_at:stamp(observedAt)});continue}
    const old=previous[token];
-   const sampled=traceProgressSample(root,task,receipt,state,old,now,opts);
+   const sampled=traceProgressSample(root,task,receipt,state,old,now,{...opts,interactionStatus});
    traceSamples.push(sampled.record);
    const changed=!old||old.signature!==signature;
    const lastProgress=changed?Math.max(start,observedAt):Math.min(now,Math.max(start,Date.parse(old.last_progress_at||'')||start));
    const lastAlert=old&&old.signature===signature?Date.parse(old.last_alert_at||''):NaN;
    const idle=now-lastProgress;
    const outstanding=pendingFor(root,token);
-   const due=idle>=STALE_MS&&!paused&&!active&&!outstanding&&
+   const due=!waitingForAnswer&&idle>=STALE_MS&&!paused&&!active&&!outstanding&&
        (!Number.isFinite(lastAlert)||now-lastAlert>=REPEAT_MS);
    next[token]={signature,last_progress_at:stamp(lastProgress),last_alert_at:old?.signature===signature?old.last_alert_at||null:null,
      batch_id:batch.batch_id,state:state.state,conversation_id:receipt.conversation_id,
-     progress_kind:collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch',
+     progress_kind:waitingForAnswer?'cursor-question':collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch',
+     interaction_status:interactionStatus,waiting_for_answer:waitingForAnswer,
      trace_sample:sampled.tracker};
-   jobs.push({token,batch_id:batch.batch_id,state:state.state,idle_seconds:Math.max(0,Math.floor(idle/1000)),controller_lease:active,paused,pending_event:outstanding,alarm_due:due});
+   jobs.push({token,batch_id:batch.batch_id,state:state.state,idle_seconds:Math.max(0,Math.floor(idle/1000)),
+    controller_lease:active,paused,pending_event:outstanding,alarm_due:due,
+    progress_kind:waitingForAnswer?'cursor-question':collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch',
+    interaction_status:interactionStatus,waiting_for_answer:waitingForAnswer});
    if(due){
     const event={schema_version:1,event_type:EVENT_TYPE,task_token:token,batch_id:batch.batch_id,
       detail:{reason:'NO_PROVEN_PROGRESS_FOR_FIVE_MINUTES',source_state:state.state,
