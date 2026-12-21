@@ -287,12 +287,62 @@ function prepare(m,e){
  assert(ok.sha256===shaFile(file.file),'ENVELOPE_HASH_MISMATCH');
  return {stage:'VALIDATED',envelope:file.file,envelope_created:file.created,sha256:ok.sha256};
 }
-function preflight(m,e){
- const stage=prepare(m,e);
- const r=invoke('cursor-primary-task-runner.js',['preflight',m.task_token]);
- assert(r.stage==='PREFLIGHT'&&r.code==='READY_FOR_FOCUS_FREE_DISPATCH',
-  'PREFLIGHT_NOT_READY');
- assert(r.sha256===stage.sha256,'PREFLIGHT_CONTRACT_CHANGED');
+function preflightFailureFields(error){
+ const message=String(error?.message||error||'');
+ const m=message.match(/PRIMARY_CDP_VERIFY_FAILED:([A-Z0-9_]{1,80}):exit=(-?\d+|UNKNOWN):win=(\d+|UNKNOWN):listeners=(\d+|UNKNOWN)/);
+ if(!m)return {code:'PREFLIGHT_CHILD_FAILED'};
+ return {code:m[1],exit_code:m[2]==='UNKNOWN'?null:Number(m[2]),
+  window_count:m[3]==='UNKNOWN'?null:Number(m[3]),
+  listener_count:m[4]==='UNKNOWN'?null:Number(m[4])};
+}
+function recordPreflightAttempt(m,{result,code,diagnostic},{root=ROOT,now=()=>new Date(),eventId=()=>crypto.randomUUID()}={}){
+ try{
+  const outcome=result==='READY'?'READY':'BLOCKED';
+  const safeCode=/^[A-Z0-9_]{1,80}$/.test(code||'')?code:
+   outcome==='READY'?'READY_FOR_FOCUS_FREE_DISPATCH':'PREFLIGHT_CHILD_FAILED';
+  const file=path.join(root,'logs','dispatch-preflight',m.task_token+'.jsonl');
+  const record={schema_version:1,event_id:eventId(),task_id:m.task_id,task_token:m.task_token,
+   stage:'PREFLIGHT',outcome,code:safeCode,occurred_at:now().toISOString(),
+   component:'controller-dispatch-task',source_sha256:shaFile(__filename),
+   model_profile:planProfile(m),retry_policy:'MANUAL_RECHECK_BEFORE_SEND'};
+  if(diagnostic&&Number.isInteger(diagnostic.exit_code))record.child_exit_code=diagnostic.exit_code;
+  if(diagnostic&&Number.isInteger(diagnostic.window_count))record.window_count=diagnostic.window_count;
+  if(diagnostic&&Number.isInteger(diagnostic.listener_count))record.listener_count=diagnostic.listener_count;
+  const line=JSON.stringify(record)+'\n';
+  if(Buffer.byteLength(line,'utf8')>2048)return false;
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  if(fs.existsSync(file)){
+   const stat=fs.lstatSync(file);
+   if(!stat.isFile()||stat.isSymbolicLink()||stat.size+Buffer.byteLength(line,'utf8')>64*1024)return false;
+   const existing=fs.readFileSync(file,'utf8');
+   if(existing.split(/\r?\n/).filter(Boolean).length>=64)return false;
+  }
+  const fd=fs.openSync(file,'a');
+  try{fs.writeFileSync(fd,line,'utf8');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+  return true;
+ }catch{return false}
+}
+function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new Date()}={}){
+ const stage=prepareFn(m,e);
+ let r;
+ try{r=invokeFn('cursor-primary-task-runner.js',['preflight',m.task_token])}
+ catch(error){
+  const diagnostic=preflightFailureFields(error);
+  recordPreflightAttempt(m,{result:'BLOCKED',code:diagnostic.code,diagnostic},{root,now});
+  throw error;
+ }
+ if(r.stage!=='PREFLIGHT'||r.code!=='READY_FOR_FOCUS_FREE_DISPATCH'){
+  const error=Error('PREFLIGHT_NOT_READY');
+  const diagnostic={code:/^[A-Z0-9_]{1,80}$/.test(r?.code||'')?r.code:'PREFLIGHT_NOT_READY'};
+  recordPreflightAttempt(m,{result:'BLOCKED',code:diagnostic.code,diagnostic},{root,now});
+  throw error;
+ }
+ if(r.sha256!==stage.sha256){
+  const error=Error('PREFLIGHT_CONTRACT_CHANGED');
+  recordPreflightAttempt(m,{result:'BLOCKED',code:'PREFLIGHT_CONTRACT_CHANGED'},{root,now});
+  throw error;
+ }
+ recordPreflightAttempt(m,{result:'READY',code:r.code,diagnostic:r},{root,now});
  return {...stage,stage:'PREFLIGHT',report:r.report};
 }
 function writeRuntime(file,obj){
@@ -1478,6 +1528,7 @@ if(require.main===module){
   no_retry:['run','invoke-build'].includes(process.argv[2])}));process.exitCode=1});
 }
 module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+ preflight,preflightFailureFields,recordPreflightAttempt,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,
  invokeBuildOnce,hookModelId,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
