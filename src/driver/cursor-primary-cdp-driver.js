@@ -17,9 +17,28 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  }
  osGuard(){
   const script=path.join(__dirname, './cursor-primary-cdp-cutover.ps1');
-  const s=cp.execFileSync('powershell.exe',['-NoProfile','-NonInteractive',
-   '-ExecutionPolicy','Bypass','-File',script,'-Stage','Verify','-Workspace',this.workspace],{
-     encoding:'utf8',timeout:18000,windowsHide:true});
+  let s;
+  try{
+   s=cp.execFileSync('powershell.exe',['-NoProfile','-NonInteractive',
+    '-ExecutionPolicy','Bypass','-File',script,'-Stage','Verify','-Workspace',this.workspace],{
+      encoding:'utf8',timeout:18000,windowsHide:true});
+  }catch(error){
+   // execFileSync throws on the script's expected fail-closed exit codes and
+   // its default error message drops the script's bounded JSON diagnostics.
+   // Retain only the script's allowlisted code/counts; never forward command
+   // lines, workspace paths, arbitrary stderr, or process command lines.
+   const raw=Buffer.isBuffer(error?.stdout)?error.stdout.toString('utf8'):String(error?.stdout||'');
+   let result=null;
+   try{result=JSON.parse(raw.trim())}catch{}
+   const code=/^[A-Z0-9_]{1,80}$/.test(result?.code||'')?result.code:'VERIFY_CHILD_FAILED';
+   const exit=Number.isInteger(error?.status)?error.status:'UNKNOWN';
+   const win=Number.isInteger(result?.win_count)?result.win_count:'UNKNOWN';
+   const listeners=Number.isInteger(result?.listener_count)?result.listener_count:'UNKNOWN';
+   const failure=new Error(`PRIMARY_CDP_VERIFY_FAILED:${code}:exit=${exit}:win=${win}:listeners=${listeners}`);
+   failure.code='PRIMARY_CDP_VERIFY_FAILED';
+   failure.diagnostic={stage:'VERIFY',code,exit_code:exit,window_count:win,listener_count:listeners};
+   throw failure;
+  }
   const d=JSON.parse(s.trim());
   if(d.ok!==true||d.cdp_owner_matches!==true||d.loopback_only!==true||
       d.profile_arg_matches_original!==true||d.original_settings_exists!==true)
