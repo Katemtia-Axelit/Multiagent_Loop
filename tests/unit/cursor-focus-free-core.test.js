@@ -1,7 +1,15 @@
 'use strict';
 const assert=require('assert'),fs=require('fs'),os=require('os'),path=require('path');
-const {OneShotDispatcher,validateEnvelope,preflightFailureReceipt,read,atomicJson}=require('../../src/driver/cursor-focus-free-core.js');
+const {OneShotDispatcher,validateEnvelope,preflightFailureReceipt,read,atomicJson,classifyDispatchFailure}=require('../../src/driver/cursor-focus-free-core.js');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'cursor-focusfree-unit-'));
+{
+ const network=classifyDispatchFailure(Object.assign(new Error('connect ECONNREFUSED C:\\private\\trace.log'),{code:'ECONNREFUSED'}),'SUBMITTING');
+ assert.equal(network.failure_stage,'SUBMITTING');assert.equal(network.failure_category,'NETWORK_TRANSPORT');
+ assert.equal(network.failure_code,'ECONNREFUSED');assert.equal(network.failure_message.includes('C:\\private\\trace.log'),false);
+ const local=classifyDispatchFailure(new Error('MODEL_PROFILE_VERIFY_FAILED'),'MODE_VERIFIED');
+ assert.equal(local.failure_category,'EXECUTION');assert.equal(local.failure_stage,'MODE_VERIFIED');
+ assert.equal(local.failure_code,'MODEL_PROFILE_VERIFY_FAILED');
+}
 const workspace=path.join(root,'scratch-workspace');
 fs.mkdirSync(workspace);
 const original={schema_version:1,task_id:'ISOLATED-ONLY',task_token:'SIMULATED_NOFOCUS_001',

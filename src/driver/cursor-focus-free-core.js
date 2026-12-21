@@ -16,6 +16,23 @@ const tokenRe=/^[A-Za-z0-9_.:-]{8,}$/;
 const fields=['schema_version','task_id','task_token','workspace','mode','chat','mutation',
  'subagent_policy','handoff_policy','prompt'];
 const allowedModes=new Set(['Agent','Ask','Plan','Debug']);
+const NETWORK_CODES=new Set(['ECONNREFUSED','ECONNRESET','ETIMEDOUT','EHOSTUNREACH','ENETUNREACH',
+ 'EAI_AGAIN','ECONNABORTED','ERR_NETWORK','ERR_CONNECTION_CLOSED','ERR_CONNECTION_RESET']);
+function classifyDispatchFailure(error,stage){
+ const message=String(error?.message||error||'Unknown dispatch failure');
+ const supplied=String(error?.code||'').toUpperCase();
+ const embedded=message.match(/\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ECONNABORTED|ERR_NETWORK|ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET)\b/i)?.[1]?.toUpperCase();
+ const networkCode=NETWORK_CODES.has(supplied)?supplied:NETWORK_CODES.has(embedded)?embedded:null;
+ const code=networkCode||(/^[A-Z][A-Z0-9_.-]{2,79}$/.test(supplied)?supplied:
+  (message.match(/^([A-Z][A-Z0-9_.-]{2,79})(?::|$)/)?.[1]||'DISPATCH_FAILED'));
+ const safeMessage=message.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,'Bearer [REDACTED]')
+  .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b/g,'[REDACTED_TOKEN]')
+  .replace(/\b[A-Z]:\\[^\r\n]*/gi,'[PATH]').replace(/\s+/g,' ').slice(0,400);
+ return {failure_stage:String(stage||'UNKNOWN').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,48)||'UNKNOWN',
+  failure_category:networkCode?'NETWORK_TRANSPORT':'EXECUTION',failure_code:code,
+  exception_name:String(error?.name||'Error').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,48),
+  failure_message:safeMessage};
+}
 function validateEnvelope(e){
  const issues=[];
  if(!e||typeof e!=='object'||Array.isArray(e))return ['INVALID_ENVELOPE'];
@@ -178,7 +195,7 @@ class OneShotDispatcher{
   }catch(err){
    const former=progress.state;
    const state=former==='SUBMITTING'?'AMBIGUOUS_NO_RETRY':'PAUSED_NO_RETRY';
-   persist(state,{failed_from:former,failure_code:String(err.message||err).slice(0,100)});
+   persist(state,{failed_from:former,...classifyDispatchFailure(err,former)});
    return {ok:false,code:state,reason:progress.failure_code,task_token:e.task_token,journal:file};
   }finally{
    // Both dispatchers release the same native Windows file-share lease.
@@ -186,4 +203,5 @@ class OneShotDispatcher{
   }
  }
 }
-module.exports={OneShotDispatcher,validateEnvelope,requireReady,preflightDiagnostic,preflightFailureReceipt,normalize,sha,atomicJson,read};
+module.exports={OneShotDispatcher,validateEnvelope,requireReady,preflightDiagnostic,preflightFailureReceipt,
+ normalize,sha,atomicJson,read,classifyDispatchFailure};

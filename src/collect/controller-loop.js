@@ -487,9 +487,12 @@ function findTaskTranscript(token) {
 }
 
 function detectPendingAskQuestion(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) return null;
+  if (!filePath || !fs.existsSync(filePath)) return { status: 'UNAVAILABLE', pending: null };
   let text = '';
-  try { text = fs.readFileSync(filePath, 'utf8'); } catch (_) { return null; }
+  try { text = fs.readFileSync(filePath, 'utf8'); } catch (error) {
+    return { status: 'UNAVAILABLE', pending: null,
+      error_code: String(error.code || 'TRANSCRIPT_READ_FAILED').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48) };
+  }
   const rows = [];
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -507,7 +510,7 @@ function detectPendingAskQuestion(filePath) {
       lastAskIndex = i;
     }
   }
-  if (!lastAsk) return null;
+  if (!lastAsk) return { status: 'NO_PENDING_QUESTION', pending: false };
 
   let progressedAfterAsk = false;
   for (let i = lastAskIndex + 1; i < rows.length; i++) {
@@ -520,6 +523,7 @@ function detectPendingAskQuestion(filePath) {
   }
 
   return {
+    status: progressedAfterAsk ? 'QUESTION_ANSWERED' : 'WAITING_FOR_ANSWER',
     pending: !progressedAfterAsk,
     input: lastAsk,
     transcript_path: filePath,
@@ -2064,7 +2068,7 @@ if (require.main === module) {
 module.exports = {
   TERMINAL_STATES, transitionAllowed, writeState, writeStateUnlocked,
   collect, collectLocked, commitCollectionLocked, recoverPreparedCollectionLocked,
-  markState, watch, findHandoffMatches, resolveResponseAndTranscript,
+  markState, watch, findHandoffMatches, resolveResponseAndTranscript, detectPendingAskQuestion,
   dispatchFailureRecoveryEvidence, recoverDispatchReceiptLocked,
   reviewTask, writeLateCompletionReport
 };
