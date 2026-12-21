@@ -305,7 +305,7 @@ async function run(action,token){
   const driver=new PrimaryProvenDriver({root:ROOT,workspace:e.workspace,modelProfile:null});
   driver.expectedToken=token;driver.expectedTaskId=e.task_id;driver.expectedPrompt=e.prompt;driver.expectedWorkspace=e.workspace;
   try{
-   const result=await withTimeout(new OneShotDispatcher({root:ROOT,driver}).verifyNetworkRecovery(e),30000,
+   const result=await withTimeout(new OneShotDispatcher({root:ROOT,driver,transport:'PRIMARY_CURSOR_CDP'}).verifyNetworkRecovery(e),30000,
     'NETWORK_RECOVERY_PROBE_TIMEOUT');
    return {stage:'NETWORK_RECOVERY_OBSERVATION',...result};
   }finally{await driver.close()}
@@ -319,7 +319,7 @@ async function run(action,token){
    try{await withTimeout(driver.configureModelProfile(),35000,'MODEL_PROFILE_PREFLIGHT_TIMEOUT')}
    finally{await lease.release()}
   }
-  const dispatcher=new OneShotDispatcher({root:ROOT,driver});
+  const dispatcher=new OneShotDispatcher({root:ROOT,driver,transport:'PRIMARY_CURSOR_CDP'});
   const ready=await withTimeout(dispatcher.preflight(e),30000,'CDP_PREFLIGHT_TIMEOUT');
   if(!ready.ok)return {ok:false,stage:'PREFLIGHT',...ready};
   if(action==='preflight')return {ok:true,stage:'PREFLIGHT',...ready,sha256:digest};
