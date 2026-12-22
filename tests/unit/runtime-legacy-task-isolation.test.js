@@ -120,6 +120,18 @@ test('formal maintenance CLI isolates only the exact ten after all current write
   assert.equal(startProof.services.length, services.length);
   assert.equal(quiescence.inspect(root).state, 'DRAINING');
   assert.equal(cli.main(['resume', maintenanceId], root, startedServices, cursorGone).state, 'OPEN');
+  const ensure = cli.main(['ensure-preflight', maintenanceId], root, startedServices, cursorGone);
+  assert.equal(ensure.ready_to_ensure, true);
+  assert.equal(ensure.preserved_unmatched_intents, 99);
+  const legacyProcess = () => ({ ...startedServices(), services: startedServices().services.map((row, index) =>
+    index === 0 ? { ...row, from_repo: false } : row) });
+  assert.throws(() => cli.main(['ensure-preflight', maintenanceId], root, legacyProcess, cursorGone),
+    /RUNTIME_ENSURE_LEGACY_OR_AMBIGUOUS_SERVICE_PRESENT/);
+  fs.writeFileSync(path.join(root, 'state', 'DOT_NEW_RUN.json'), JSON.stringify({
+    task_id: 'DOT-NEW-RUN', task_token: 'DOT_NEW_RUN', state: 'DISPATCHED'
+  }) + '\n');
+  assert.equal(cli.main(['ensure-preflight', maintenanceId], root, startedServices, cursorGone).active_tasks, 1,
+    'service ensure must remain available while a valid new task is active');
 });
 
 test('isolation fails closed for a remaining Cursor process or changed task scope', (t) => {

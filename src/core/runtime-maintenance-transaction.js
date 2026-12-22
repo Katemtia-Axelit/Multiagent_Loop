@@ -306,6 +306,46 @@ function verifyStarted(root, options = {}) {
     side_effects: ['MAINTENANCE_TRANSACTION_VERIFICATION_RECORDED'] };
 }
 
+function ensureRuntimePreflight(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes } = {}) {
+  if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
+  const latch = quiescence.inspect(root);
+  if (latch.state !== 'OPEN' || latch.maintenance_id !== maintenanceId) throw Error('RUNTIME_ENSURE_MAINTENANCE_NOT_OPEN');
+  const transaction = readTransaction(root, maintenanceId);
+  if (!transaction || !transaction.cutover_verified_at || !transaction.new_runtime_admission_opened_at) {
+    throw Error('RUNTIME_ENSURE_CUTOVER_NOT_VERIFIED');
+  }
+  const isolation = legacyTaskIsolation.read(root);
+  if (isolation.status !== 'VALID' || isolation.record.maintenance_id !== maintenanceId ||
+      isolation.record.authorization_reference !== transaction.authorization_reference ||
+      transaction.legacy_task_isolation_sha256 !== isolation.record.record_sha256 ||
+      !legacyTaskIsolation.isBound(root, isolation.record)) throw Error('RUNTIME_ENSURE_LEGACY_ISOLATION_NOT_BOUND');
+  if (latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
+      latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents) {
+    throw Error('RUNTIME_ENSURE_SEND_RECEIVER_STATE_NOT_CLEAR');
+  }
+  const active = runtimePathScope.inspectActiveTasks(root);
+  if (active.errors?.length) throw Error('RUNTIME_ENSURE_TASK_SCAN_NOT_CLEAR');
+  let processes;
+  try { processes = processProbe(); } catch { throw Error('RUNTIME_ENSURE_SERVICE_INVENTORY_INCOMPLETE'); }
+  const expected = runtimeServices.SERVICES.map((service) => service.id).sort();
+  const rows = Array.isArray(processes?.services) ? processes.services : [];
+  if (processes?.process_inventory_status !== 'COMPLETE' ||
+      JSON.stringify(rows.map((row) => row.id).sort()) !== JSON.stringify(expected)) {
+    throw Error('RUNTIME_ENSURE_SERVICE_REGISTRY_UNVERIFIED');
+  }
+  if (rows.some((row) => row.probe_status === 'MULTIPLE_MATCHES' || row.probe_status === 'UNKNOWN' ||
+      !['IDENTIFIED_RUNNING', 'PROVEN_ABSENT'].includes(row.probe_status) ||
+      (row.probe_status === 'IDENTIFIED_RUNNING' && (row.from_repo !== true ||
+        row.matching_processes !== 1 || !Number.isInteger(row.pid))))) {
+    throw Error('RUNTIME_ENSURE_LEGACY_OR_AMBIGUOUS_SERVICE_PRESENT');
+  }
+  return { ready_to_ensure: true, maintenance_id: maintenanceId,
+    preserved_unmatched_intents: latch.unmatched_send_intents,
+    active_tasks: active.count,
+    services: rows.map((row) => ({ id: row.id, status: row.probe_status,
+      pid: Number.isInteger(row.pid) ? row.pid : null, from_repo: row.from_repo === true })) };
+}
+
 function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes,
   cursorProcessProbe = cursorProcessInventory.inspect, now = () => new Date() } = {}) {
   if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
@@ -435,4 +475,4 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
 }
 
 module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare, refreshTelemetrySnapshot,
-  maintenanceGate, preStop, verifyStarted, inspect, hookFenceConfigured };
+  maintenanceGate, preStop, verifyStarted, ensureRuntimePreflight, inspect, hookFenceConfigured };

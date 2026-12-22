@@ -561,3 +561,16 @@ then the pre-stop gate rejected a three-record telemetry drift. No legacy task
 was isolated and no repository service was started. Continue from the exact
 prepared maintenance transaction only after the bounded telemetry refresh and
 a fresh pre-stop proof; do not create a second latch or replay any task.
+
+**Repository runtime keeper (2026-12-22).** The existing user-level
+`AxelitControllerLoopSafeServices` task runs a legacy ensure script every five
+minutes; stopping the four processes alone allowed it to relaunch legacy
+copies. After a successful cutover, the supported replacement action is
+`scripts/ensure-multiagent-runtime.ps1 -MaintenanceId <MAINTENANCE_ID>`. Its
+preflight requires the same open, cutover-verified maintenance transaction,
+the transaction-bound exact-ten UNKNOWN/no-retry isolation, a clear send and
+receiver drain, and an unambiguous complete service inventory. It starts only
+missing repository services, refuses legacy or ambiguous processes, and never
+changes task state or dispatches work. The existing task's triggers, principal,
+and settings should be preserved when its single action is updated. The
+original task definition must remain locally restorable.
