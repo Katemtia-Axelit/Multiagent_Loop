@@ -5,9 +5,11 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const os=require('node:os');
+const cp=require('node:child_process');
 
 const quiescence=require('../../src/core/runtime-quiescence.js');
 const cli=require('../../src/core/runtime-quiescence-cli.js');
+const maintenanceTransaction=require('../../src/core/runtime-maintenance-transaction.js');
 const runtimePathScope=require('../../src/core/runtime-path-scope.js');
 
 function fixture(t){
@@ -134,4 +136,128 @@ test('missing service evidence cannot be mistaken for a verified stopped service
  assert.equal(status.service_probe_status,'INCOMPLETE');
  assert.equal(status.legacy_services_stopped,false);
  assert.equal(status.legacy_services[1].probe_status,'UNKNOWN');
+});
+
+test('migration dry plan preserves unmatched intents and cannot turn missing evidence into readiness',t=>{
+ const root=fixture(t);
+ const intentDir=path.join(root,'state','dispatch-auto');
+ fs.mkdirSync(intentDir,{recursive:true});
+ const intentFile=path.join(intentDir,'TOKEN_MIGRATION_UNKNOWN.json');
+ const original='{"task_id":"DOT-INFRA-MIGRATION-TEST","task_token":"TOKEN_MIGRATION_UNKNOWN","status":"SEND_INTENT_NO_AUTO_RETRY"}\n';
+ fs.writeFileSync(intentFile,original);
+ const plan=cli.main(['migration-plan'],root,()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))}));
+ assert.equal(plan.mode,'READ_ONLY_DRY_PLAN');
+ assert.equal(plan.ready_to_migrate,false);
+ assert.ok(plan.blockers.includes('MAINTENANCE_LATCH_NOT_DRAINING'));
+ assert.ok(plan.blockers.includes('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN'));
+ assert.ok(plan.blockers.includes('LATE_EVENT_FENCE_NOT_PROVEN'));
+ assert.equal(plan.legacy_intents.total,1);
+ assert.equal(plan.legacy_intents.unmatched,1);
+ assert.equal(plan.legacy_intents.per_record_mutation_required,false);
+ assert.equal(plan.legacy_intents.treatment,'PRESERVE_UNCHANGED_UNKNOWN_NO_RETRY');
+ assert.equal(fs.readFileSync(intentFile,'utf8'),original);
+ assert.equal(fs.existsSync(quiescence.statePath(root)),false,'dry plan must not create a maintenance latch');
+ assert.deepEqual(plan.side_effects,[]);
+});
+
+test('migration dry plan requires a complete process inventory and reports unreadable intent evidence',t=>{
+ const root=fixture(t);
+ const intentDir=path.join(root,'state','dispatch-auto');
+ fs.mkdirSync(intentDir,{recursive:true});
+ fs.writeFileSync(path.join(intentDir,'BROKEN.json'),'{');
+ const plan=cli.main(['migration-plan'],root,()=>({process_inventory_status:'INCOMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))}));
+ assert.equal(plan.ready_to_migrate,false);
+ assert.ok(plan.blockers.includes('LEGACY_SERVICE_STOP_NOT_PROVEN'));
+ assert.equal(plan.legacy_intents.unreadable,1);
+ assert.equal(plan.legacy_intents.migration_effect,'BLOCKED_UNREADABLE_RECORDS_MUST_BE_PRESERVED_AND_REVIEWED');
+});
+
+test('maintenance transaction binds the latch and audit reference, is idempotent, and never claims Cursor authorization',t=>{
+ const root=fixture(t);
+ const intentFile=path.join(root,'state','dispatch-auto','TOKEN_TX_TEST.json');
+ fs.mkdirSync(path.dirname(intentFile),{recursive:true});
+ const intentBytes='{"task_id":"DOT-INFRA-TX-TEST","task_token":"TOKEN_TX_TEST","status":"SEND_INTENT_NO_AUTO_RETRY"}\n';
+ fs.writeFileSync(intentFile,intentBytes);
+ const begun=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ const probe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))});
+ assert.throws(()=>maintenanceTransaction.prepare(root,{maintenanceId:'wrong',authorizationReference:'ML32-E2E-1219-2116',processProbe:probe}),/RUNTIME_QUIESCENCE_ID_MISMATCH/);
+ const first=maintenanceTransaction.prepare(root,{maintenanceId:begun.maintenance_id,
+  authorizationReference:'ML32-E2E-1219-2116',processProbe:probe});
+ const second=maintenanceTransaction.prepare(root,{maintenanceId:begun.maintenance_id,
+  authorizationReference:'ML32-E2E-1219-2116',processProbe:probe});
+ assert.equal(first.phase,'PREPARED_NOT_QUIESCENT');
+ assert.equal(first.scope,maintenanceTransaction.SCOPE);
+ assert.equal(first.authorization_reference_status,'RECORDED_NOT_INDEPENDENTLY_VERIFIED');
+ assert.equal(second.idempotent,true);
+ assert.equal(second.transaction_id,first.transaction_id);
+ const transactionFile=maintenanceTransaction.transactionPath(root,begun.maintenance_id);
+ const transactionBytes=fs.readFileSync(transactionFile);
+ const inspected=maintenanceTransaction.inspect(root,{maintenanceId:begun.maintenance_id,processProbe:probe});
+ assert.equal(inspected.ready_to_migrate,false);
+ assert.ok(inspected.blockers.includes('MAINTENANCE_AUTHORIZATION_NOT_VERIFIED'));
+ assert.equal(inspected.intents.durable_baseline_count,1);
+ assert.equal(inspected.intents.current_unmatched,1);
+ assert.equal(inspected.service_control,'NO_SERVICE_STOP_REQUIRED; ALL_REGISTERED_SERVICES_PROVEN_ABSENT');
+ assert.deepEqual(fs.readFileSync(transactionFile),transactionBytes,
+  'read-only inspect does not update the transaction');
+ assert.equal(fs.readFileSync(intentFile,'utf8'),intentBytes);
+ assert.ok(inspected.blockers.includes('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN'));
+ assert.ok(inspected.blockers.includes('LATE_EVENT_FENCE_NOT_PROVEN'));
+ assert.equal(inspected.rollback_boundary.startsWith('NO_POST_SNAPSHOT_RECORD_CHANGE_DETECTED'),true);
+});
+
+test('maintenance transaction flags any post-snapshot record growth before rollback',t=>{
+ const root=fixture(t);
+ const begun=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ const probe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))});
+ maintenanceTransaction.prepare(root,{maintenanceId:begun.maintenance_id,
+  authorizationReference:'ML32-E2E-1219-2116',processProbe:probe});
+ const newRecord=path.join(root,'dispatches','NEW_RUN.json');
+ fs.mkdirSync(path.dirname(newRecord),{recursive:true});
+ fs.writeFileSync(newRecord,'{"status":"SUBMITTED"}\n');
+ const inspected=maintenanceTransaction.inspect(root,{maintenanceId:begun.maintenance_id,processProbe:probe});
+ assert.equal(inspected.post_snapshot_record_growth_detected,true);
+ assert.equal(inspected.rollback_boundary,'NEW_RUNTIME_ADMISSION_OPENED_OR_POST_SNAPSHOT_WRITE_DETECTED; PRESERVE_AND_RECONCILE_NEW_RUN_AND_RECEIPT_EVIDENCE_BEFORE_ROLLBACK');
+ assert.ok(inspected.blockers.includes('LATE_EVENT_FENCE_NOT_PROVEN'));
+});
+
+test('reopening admission durably marks the conservative rollback boundary before sends resume',t=>{
+ const root=fixture(t);
+ const begun=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ const probe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))});
+ maintenanceTransaction.prepare(root,{maintenanceId:begun.maintenance_id,
+  authorizationReference:'ML32-E2E-1219-2116',processProbe:probe});
+ const resumed=quiescence.resume(root,begun.maintenance_id);
+ assert.equal(resumed.state,'OPEN');
+ const tx=maintenanceTransaction.readTransaction(root,begun.maintenance_id);
+ assert.equal(typeof tx.new_runtime_admission_opened_at,'string');
+ assert.equal(tx.rollback_boundary,'RECONCILE_NEW_RUN_AND_RECEIPT_EVIDENCE_BEFORE_ROLLBACK');
+ const inspected=maintenanceTransaction.inspect(root,{maintenanceId:begun.maintenance_id,processProbe:probe});
+ assert.equal(inspected.records.unchanged_digest,true,'maintenance control records are outside the business-record snapshot');
+ assert.equal(inspected.rollback_boundary,
+  'NEW_RUNTIME_ADMISSION_OPENED_OR_POST_SNAPSHOT_WRITE_DETECTED; PRESERVE_AND_RECONCILE_NEW_RUN_AND_RECEIPT_EVIDENCE_BEFORE_ROLLBACK');
+});
+
+test('the production CLI transaction entry operates against an isolated data root',t=>{
+ const root=fixture(t);
+ const cliFile=path.resolve(__dirname,'../../src/core/runtime-quiescence-cli.js');
+ const env={...process.env,CONTROLLER_LOOP_ROOT:root};
+ const run=(...args)=>cp.spawnSync(process.execPath,[cliFile,...args],{encoding:'utf8',env,timeout:15000});
+ const begun=run('begin','PLANNED_CUTOVER');
+ assert.equal(begun.status,0,begun.stderr);
+ const maintenanceId=JSON.parse(begun.stdout).maintenance_id;
+ const prepared=run('transaction-prepare',maintenanceId,'ML32-E2E-1219-2116');
+ assert.equal(prepared.status,0,prepared.stderr);
+ assert.equal(JSON.parse(prepared.stdout).authorization_reference_status,'RECORDED_NOT_INDEPENDENTLY_VERIFIED');
+ const inspected=run('transaction-inspect',maintenanceId);
+ assert.equal(inspected.status,0,inspected.stderr);
+ const result=JSON.parse(inspected.stdout);
+ assert.equal(result.ready_to_migrate,false);
+ assert.ok(result.blockers.includes('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN'));
+ assert.equal(fs.existsSync(maintenanceTransaction.transactionPath(root,maintenanceId)),true);
 });

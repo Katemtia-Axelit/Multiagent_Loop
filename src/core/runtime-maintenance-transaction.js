@@ -1,0 +1,261 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const quiescence = require('./runtime-quiescence.js');
+const runtimeServices = require('./runtime-services.js');
+const runtimePathScope = require('./runtime-path-scope.js');
+
+const SCOPE = 'REGISTERED_RUNTIME_SERVICES_AND_EXISTING_DATA_ROOT';
+const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_RECORDS = 5000;
+const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+const EXCLUDED = new Set(['state/runtime-maintenance.json',
+  'state/runtime-maintenance-control.lock','state/runtime-maintenance-admission.lock']);
+
+function validMaintenanceId(value) {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+function transactionPath(root, maintenanceId) {
+  if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
+  return path.join(root, 'state', 'runtime-maintenance-transactions', maintenanceId + '.json');
+}
+
+function readTransaction(root, maintenanceId) {
+  const file = transactionPath(root, maintenanceId);
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_BYTES) {
+      throw Error('MAINTENANCE_TRANSACTION_INVALID');
+    }
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (value?.schema_version !== 1 || typeof value.maintenance_id !== 'string' ||
+        value.scope !== SCOPE || !Array.isArray(value.record_manifest)) {
+      throw Error('MAINTENANCE_TRANSACTION_INVALID');
+    }
+    return value;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    if (error.message === 'MAINTENANCE_TRANSACTION_INVALID') throw error;
+    throw Error('MAINTENANCE_TRANSACTION_INVALID');
+  }
+}
+
+function recordManifest(root) {
+  const records = [];
+  let unreadable = 0;
+  let totalBytes = 0;
+  for (const directory of runtimeServices.CANONICAL_RECORD_DIRS) {
+    const base = path.join(root, directory);
+    let names;
+    try {
+      const baseStat = fs.lstatSync(base);
+      if (!baseStat.isDirectory() || baseStat.isSymbolicLink()) { unreadable++; continue; }
+      names = fs.readdirSync(base).sort();
+    }
+    catch (error) { if (error.code === 'ENOENT') continue; unreadable++; continue; }
+    const stack = names.map((name) => ({ absolute: path.join(base, name), relative: path.join(directory, name) }));
+    while (stack.length) {
+      const item = stack.pop();
+      try {
+        const relative = item.relative.replace(/\\/g, '/');
+        const stat = fs.lstatSync(item.absolute);
+        if (EXCLUDED.has(relative) || relative.startsWith('state/runtime-maintenance-transactions/')) continue;
+        if (stat.isSymbolicLink()) throw Error('INVALID');
+        if (stat.isDirectory()) {
+          for (const name of fs.readdirSync(item.absolute).sort()) stack.push({
+            absolute: path.join(item.absolute, name), relative: path.join(item.relative, name)
+          });
+          continue;
+        }
+        if (!stat.isFile() || stat.size > 8 * 1024 * 1024 || totalBytes + stat.size > MAX_TOTAL_BYTES ||
+            records.length >= MAX_RECORDS) throw Error('LIMIT');
+        const bytes = fs.readFileSync(item.absolute);
+        if (totalBytes + bytes.length > MAX_TOTAL_BYTES) throw Error('LIMIT');
+        totalBytes += bytes.length;
+        records.push({ key_sha256: digest(relative), content_sha256: digest(bytes) });
+      } catch { unreadable++; }
+    }
+  }
+  records.sort((a, b) => a.key_sha256.localeCompare(b.key_sha256));
+  return { records, unreadable, digest: unreadable ? null : digest(JSON.stringify(records)) };
+}
+
+function digest(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function serviceRegistryDigest() {
+  return digest(JSON.stringify(runtimeServices.SERVICES.map((service) => ({
+    id: service.id, source: service.source, legacy: service.legacy, pid_file: service.pid_file
+  }))));
+}
+
+function observeProcesses(processProbe) {
+  try {
+    const value = processProbe();
+    if (!value || typeof value !== 'object') return { status: 'UNKNOWN', services: [] };
+    return {
+      status: value.process_inventory_status === 'COMPLETE' ? 'COMPLETE' : 'INCOMPLETE',
+      services: Array.isArray(value.services) ? value.services.map((entry) => ({
+        id: String(entry.id || '').slice(0, 80),
+        status: ['IDENTIFIED_RUNNING','PROVEN_ABSENT','UNKNOWN','MULTIPLE_MATCHES'].includes(entry.probe_status)
+          ? entry.probe_status : 'UNKNOWN'
+      })) : []
+    };
+  } catch (error) {
+    return { status: 'INCOMPLETE', services: [], error_code: String(error.code || 'PROCESS_PROBE_FAILED')
+      .replace(/[^A-Z0-9_]/g, '').slice(0, 48) };
+  }
+}
+
+function prepare(root, { maintenanceId, authorizationReference, operator = 'operator',
+  processProbe = require('./cutover-cli.js').processes, now = () => new Date() } = {}) {
+  if (typeof maintenanceId !== 'string' || !maintenanceId) throw Error('RUNTIME_QUIESCENCE_ID_REQUIRED');
+  if (typeof authorizationReference !== 'string' || !/^[A-Z0-9][A-Z0-9._:-]{2,95}$/.test(authorizationReference)) {
+    throw Error('MAINTENANCE_AUTHORIZATION_REFERENCE_REQUIRED');
+  }
+  const lock = quiescence.acquireMaintenanceControl(root, 'maintenance-transaction-prepare');
+  try {
+    const state = quiescence.readState(root);
+    if (!state || state.state !== 'DRAINING') throw Error('RUNTIME_NOT_QUIESCING');
+    if (state.maintenance_id !== maintenanceId) throw Error('RUNTIME_QUIESCENCE_ID_MISMATCH');
+    const previous = readTransaction(root, maintenanceId);
+    if (previous) {
+      if (previous.maintenance_id !== maintenanceId ||
+          previous.authorization_reference !== authorizationReference || previous.scope !== SCOPE) {
+        throw Error('MAINTENANCE_TRANSACTION_CONFLICT');
+      }
+      return { ...previous, idempotent: true };
+    }
+    const manifest = recordManifest(root);
+    if (manifest.unreadable > 0 || !manifest.digest) throw Error('MAINTENANCE_RECORD_SNAPSHOT_UNREADABLE');
+    const confirmation = recordManifest(root);
+    if (confirmation.unreadable > 0 || confirmation.digest !== manifest.digest) {
+      throw Error('MAINTENANCE_RECORD_SNAPSHOT_UNSTABLE');
+    }
+    const timestamp = now().toISOString();
+    const transaction = {
+      schema_version: 1,
+      transaction_id: crypto.randomUUID(),
+      maintenance_id: maintenanceId,
+      scope: SCOPE,
+      service_ids: runtimeServices.SERVICES.map((service) => service.id),
+      service_registry_sha256: serviceRegistryDigest(),
+      operator: String(operator || 'operator').slice(0, 80),
+      authorization_reference: authorizationReference,
+      authorization_reference_status: 'RECORDED_NOT_INDEPENDENTLY_VERIFIED',
+      phase: 'PREPARED_NOT_QUIESCENT',
+      prepared_at: timestamp,
+      record_manifest: manifest.records,
+      record_manifest_digest: manifest.digest,
+      record_count: manifest.records.length,
+      intent_count: quiescence.inspect(root).send_intent_records,
+      process_observation: observeProcesses(processProbe),
+      cursor_stop_proof: 'UNAVAILABLE_NO_SUPPORTED_PROVIDER',
+      shared_ui_lease: 'UNPROBED',
+      late_event_fence: 'UNPROVEN',
+      rollback_policy: 'BEFORE_FIRST_NEW_WRITE_RESTORE_PRIOR_RUNTIME; AFTER_FIRST_NEW_WRITE_PRESERVE_AND_RECONCILE_NEW_RUN_EVIDENCE_FIRST'
+    };
+    quiescence.writeAtomic(transactionPath(root, maintenanceId), transaction);
+    return transaction;
+  } finally { lock.release(); }
+}
+
+function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes, now = () => new Date() } = {}) {
+  if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
+  const transaction = readTransaction(root, maintenanceId);
+  if (!transaction) return { ok: false, code: 'MAINTENANCE_TRANSACTION_NOT_PREPARED' };
+  const maintenance = quiescence.inspect(root);
+  const currentManifest = recordManifest(root);
+  const oldByKey = new Map(transaction.record_manifest.map((entry) => [entry.key_sha256, entry.content_sha256]));
+  const currentByKey = new Map(currentManifest.records.map((entry) => [entry.key_sha256, entry.content_sha256]));
+  const changed = [...oldByKey].filter(([key, content]) => currentByKey.has(key) && currentByKey.get(key) !== content).length;
+  const removed = [...oldByKey.keys()].filter((key) => !currentByKey.has(key)).length;
+  const added = [...currentByKey.keys()].filter((key) => !oldByKey.has(key)).length;
+  const processObservation = observeProcesses(processProbe);
+  const expectedServiceIds = runtimeServices.SERVICES.map((service) => service.id).sort();
+  const observedServiceIds = processObservation.services.map((entry) => entry.id).sort();
+  const serviceRegistryMatches = expectedServiceIds.length === observedServiceIds.length &&
+    expectedServiceIds.every((id, index) => id === observedServiceIds[index]);
+  const registryDigestMatches = transaction.service_registry_sha256 === serviceRegistryDigest();
+  const servicesAbsent = processObservation.status === 'COMPLETE' && serviceRegistryMatches &&
+    processObservation.services.every((entry) => entry.status === 'PROVEN_ABSENT');
+  const newWrite = added > 0 || !!transaction.new_runtime_admission_opened_at;
+  const preservationDrift = changed > 0 || removed > 0;
+  let activeTasks;
+  try { activeTasks = runtimePathScope.inspectActiveTasks(root); }
+  catch { activeTasks = { count: 0, by_state: {}, errors: ['ACTIVE_TASK_SCAN_FAILED'] }; }
+  const blockers = [];
+  if (maintenance.state !== 'DRAINING' || maintenance.maintenance_id !== transaction.maintenance_id) {
+    blockers.push('MAINTENANCE_BINDING_NOT_ACTIVE');
+  }
+  if (transaction.authorization_reference_status !== 'INDEPENDENTLY_VERIFIED') {
+    blockers.push('MAINTENANCE_AUTHORIZATION_NOT_VERIFIED');
+  }
+  if (!servicesAbsent) blockers.push('REGISTERED_SERVICES_NOT_PROVEN_STOPPED');
+  if (!serviceRegistryMatches) blockers.push('SERVICE_REGISTRY_IDENTITY_MISMATCH');
+  if (!registryDigestMatches) blockers.push('SERVICE_REGISTRY_CHANGED_SINCE_PREPARE');
+  const serviceProcessPresent = processObservation.services.some((entry) =>
+    entry.status === 'IDENTIFIED_RUNNING' || entry.status === 'MULTIPLE_MATCHES');
+  if (serviceProcessPresent) blockers.push('LEGACY_GRACEFUL_STOP_PATH_UNAVAILABLE');
+  if (maintenance.active_send_records || maintenance.unreadable_send_records ||
+      maintenance.running_receiver_claims || maintenance.unreadable_receiver_claims ||
+      maintenance.admission_lock !== 'ABSENT') blockers.push('SEND_OR_RECEIVER_DRAIN_NOT_PROVEN');
+  if (activeTasks.count > 0) blockers.push('ACTIVE_TASKS_PRESENT');
+  if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
+  if (currentManifest.unreadable > 0) blockers.push('CURRENT_RECORD_SNAPSHOT_UNREADABLE');
+  if (maintenance.unreadable_send_intents > 0) blockers.push('LEGACY_INTENT_SCAN_NOT_CLEAR');
+  if (newWrite) blockers.push('POST_SNAPSHOT_PRODUCTION_WRITE_DETECTED');
+  if (preservationDrift) blockers.push('PRESERVED_RUNTIME_RECORD_SET_CHANGED');
+  if (maintenance.shared_ui_lease !== 'ABSENT') blockers.push('SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
+  if (maintenance.cursor_writes !== 'PROVEN_STOPPED') blockers.push('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN');
+  blockers.push('LATE_EVENT_FENCE_NOT_PROVEN');
+  return {
+    ok: true,
+    transaction_id: transaction.transaction_id,
+    maintenance_id: transaction.maintenance_id,
+    scope: transaction.scope,
+    authorization_reference_status: transaction.authorization_reference_status,
+    observed_at: now().toISOString(),
+    ready_to_migrate: blockers.length === 0,
+    blockers,
+    process_observation: processObservation,
+    service_registry_matches: serviceRegistryMatches,
+    service_registry_digest_matches: registryDigestMatches,
+    active_tasks: activeTasks,
+    service_control: servicesAbsent ? 'NO_SERVICE_STOP_REQUIRED; ALL_REGISTERED_SERVICES_PROVEN_ABSENT' :
+      'CURRENT_STOP_HELPER_USES_FORCE; NO_COOPERATIVE_SHUTDOWN_PROTOCOL',
+    cursor_control: 'NO_SUPPORTED_IDENTITY_BOUND_SAVE_AND_GENERATION_STOP_PROVIDER',
+    authorization_gate: 'REFERENCE_ONLY; MAINTENANCE_WINDOW_APPROVAL_NOT_VERIFIED_BY_CLI',
+    manual_actions_required: [
+      'Obtain the authorized maintenance window outside this CLI; the reference string is audit metadata, not approval.',
+      ...(!servicesAbsent ? ['Do not use the current force-stop helper as a graceful drain; a cooperative service shutdown or separately authorized exact-process stop is required.'] : []),
+      'For Cursor, identify the exact bound workspace/session, save its workspace normally, close only that target through the normal UI, and obtain independent generation-stop evidence; this repository has no supported targeted save/close provider.'
+    ],
+    records: {
+      baseline_count: transaction.record_count,
+      current_count: currentManifest.records.length,
+      added,
+      changed,
+      removed,
+      unreadable: currentManifest.unreadable,
+      unchanged_digest: currentManifest.digest === transaction.record_manifest_digest
+    },
+    intents: {
+      durable_baseline_count: transaction.intent_count,
+      current_unmatched: maintenance.unmatched_send_intents,
+      unreadable: maintenance.unreadable_send_intents,
+      treatment: 'PRESERVE_UNCHANGED_UNKNOWN_NO_RETRY'
+    },
+    post_snapshot_record_growth_detected: added > 0,
+    new_runtime_admission_opened_at: transaction.new_runtime_admission_opened_at || null,
+    rollback_boundary: newWrite ? 'NEW_RUNTIME_ADMISSION_OPENED_OR_POST_SNAPSHOT_WRITE_DETECTED; PRESERVE_AND_RECONCILE_NEW_RUN_AND_RECEIPT_EVIDENCE_BEFORE_ROLLBACK' :
+      preservationDrift ? 'BASELINE_RECORDS_CHANGED_OR_DISAPPEARED; RECONCILE_BEFORE_ANY_RESTORE' :
+        'NO_POST_SNAPSHOT_RECORD_CHANGE_DETECTED; PRIOR_RUNTIME_RESTORE_REMAINS_ELIGIBLE_AFTER_ALL_OTHER_GATES',
+    side_effects: []
+  };
+}
+
+module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare, inspect };
