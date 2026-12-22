@@ -38,6 +38,14 @@ const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const BATCH=/^[A-Z0-9_]{10,110}$/;
 const TASK_ID=/^[A-Z0-9-]{10,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function canonicalWorkspacePath(value){
+ if(typeof value!=='string'||!value.trim())return null;
+ const cursorDrivePath=value.match(/^\/([a-z]):[\\/](.*)$/i);
+ const normalized=cursorDrivePath
+  ?cursorDrivePath[1]+':\\'+cursorDrivePath[2].replace(/[\\/]+/g,'\\')
+  :value;
+ return path.resolve(normalized).toLowerCase();
+}
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
@@ -926,17 +934,28 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
  const claims=claimRows(root,m.task_token);
  assert(claims.length===1,'MANUAL_PLAN_ACK_CLAIM_NOT_UNIQUE');
  const claim=claims[0];
+ const earlyModelMismatchStages=['script_started','trace_root_verified','plans_root_verified'];
+ const safePreSendModelMismatch=claim.status==='SESSION_MODEL_MISMATCH'&&
+  claim.receiver_status==='SESSION_MODEL_MISMATCH'&&claim.receiver_exit_code===2&&
+  claim.receiver_send_attempted!==true&&Array.isArray(claim.receiver_stages)&&
+  earlyModelMismatchStages.every(stage=>claim.receiver_stages.includes(stage))&&
+  claim.receiver_stages.every(stage=>earlyModelMismatchStages.includes(stage));
  const controllerReview=UUID.test(codexReviewTurnId||'')&&controllerConfirmed===true&&
+  (safePreSendModelMismatch||(
   claim.status==='TARGET_BUSY_IDLE_TIMEOUT'&&claim.receiver_status==='TARGET_BUSY_IDLE_TIMEOUT'&&
   claim.receiver_exit_code===5&&Array.isArray(claim.receiver_stages)&&
   claim.receiver_stages.includes('target_thread_busy_waiting')&&
   !claim.receiver_stages.includes('uia_send_button_invoke_start')&&
-  !claim.receiver_stages.includes('message_marker_readback_verified');
+  !claim.receiver_stages.includes('message_marker_readback_verified')));
+ const eventWorkspaceRoots=claim.event?.workspace_roots;
+ const eventWorkspaceMatches=Array.isArray(eventWorkspaceRoots)&&eventWorkspaceRoots.length===1&&
+  canonicalWorkspacePath(eventWorkspaceRoots[0])===canonicalWorkspacePath(normalizedWorkspace);
  assert(claim.phase==='PlanReady'&&((claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5)||controllerReview)&&
   claim.receiver_ok===false&&claim.no_retry===true&&claim.task_id===m.task_id&&
   claim.conversation_id===conversationId&&claim.generation_id===generationId&&
   path.resolve(claim.workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&claim.model===expectedModel&&
-  claim.event?.hook_event_name==='afterAgentResponse'&&claim.event.conversation_id===conversationId&&
+  claim.event?.hook_event_name==='afterAgentResponse'&&claim.event.model===expectedModel&&eventWorkspaceMatches&&
+  claim.event.conversation_id===conversationId&&
   claim.event.generation_id===generationId,'MANUAL_PLAN_ACK_EVENT_MISMATCH');
  const plans=[];
  for(const name of fs.readdirSync(binding.plans_directory).filter(x=>x.endsWith('.plan.md'))){
@@ -1342,9 +1361,13 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
  assert(claimIdentity,'PLAN_READY_EVENT_IDENTITY_MISMATCH');
  const autoConfirmed=claimIdentity&&claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED';
+ const controllerReviewedRecovery=manualReceipt?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
+  manualReceipt.codex_thread_id===binding.codex_thread_id&&UUID.test(manualReceipt.codex_review_turn_id||'')&&
+  manualReceipt.auto_receiver_status===claim.status&&manualReceipt.auto_receiver_exit_code===claim.receiver_exit_code&&
+  ((claim.status==='TARGET_BUSY_IDLE_TIMEOUT'&&claim.receiver_exit_code===5)||
+   (claim.status==='SESSION_MODEL_MISMATCH'&&claim.receiver_exit_code===2));
  const manualConfirmed=claimIdentity&&((claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5)||
-  (claim.status==='TARGET_BUSY_IDLE_TIMEOUT'&&manualReceipt?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
-   manualReceipt.codex_thread_id===binding.codex_thread_id&&UUID.test(manualReceipt.codex_review_turn_id||'')))&&
+  controllerReviewedRecovery)&&
   manualReceipt?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&manualReceipt.no_retry===true&&
   ['CURRENT_CODEX_USER_MESSAGE','CONTROLLER_VERIFIED_CODEX_REVIEW'].includes(manualReceipt.source)&&manualReceipt.task_id===m.task_id&&
   manualReceipt.task_token===m.task_token&&manualReceipt.conversation_id===claim.conversation_id&&

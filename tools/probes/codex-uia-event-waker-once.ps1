@@ -346,10 +346,9 @@ if (-not [string]::IsNullOrWhiteSpace($ConversationId)) {
     New-Result 'SESSION_WORKSPACE_MISMATCH' $false @{observed_workspace=$session.workspace_root} | ConvertTo-Json -Compress
     exit 2
   }
-  if ([string]$session.model -ne $ExpectedModel) {
-    New-Result 'SESSION_MODEL_MISMATCH' $false @{observed_model=$session.model} | ConvertTo-Json -Compress
-    exit 2
-  }
+  # A sessionStart model is only the model observed when the conversation was
+  # created. Cursor can switch models later; the exact afterAgentResponse row
+  # below is the authoritative model for the requested generation.
   $sessionStartedUtc = ConvertTo-UtcDateTime $session.timestamp
 }
 Write-Diagnostic 'session_binding_verified'
@@ -497,8 +496,7 @@ try {
         $scanDiagnostics.bound_workspace_model_rows++
         $candidateSession = Get-BoundSession $directory ([string]$row.conversation_id)
         if (-not $candidateSession -or
-            (Normalize-Workspace ([string]$candidateSession.workspace_root)) -ne (Normalize-Workspace $ExpectedWorkspace) -or
-            [string]$candidateSession.model -ne $ExpectedModel) { continue }
+            (Normalize-Workspace ([string]$candidateSession.workspace_root)) -ne (Normalize-Workspace $ExpectedWorkspace)) { continue }
         $scanDiagnostics.bound_session_rows++
         $sessionStartedUtc = ConvertTo-UtcDateTime $candidateSession.timestamp
         if ($sessionStartedUtc -gt $rowTimestampUtc) { continue }
