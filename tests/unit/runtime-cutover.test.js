@@ -34,6 +34,7 @@ test('service process classification requires complete inventory before proving 
   const missing = cutoverCli.classifyServiceProcesses(service, { complete: false, processes: [] }, codeRoot, dataRoot);
   assert.equal(missing.probe_status, 'UNKNOWN');
   assert.equal(missing.running, false);
+  assert.equal(cutoverCli.findProcess(service, { complete: false, processes: [] }, codeRoot, dataRoot).probe_status, 'UNKNOWN');
   const absent = cutoverCli.classifyServiceProcesses(service, { complete: true, processes: [] }, codeRoot, dataRoot);
   assert.equal(absent.probe_status, 'PROVEN_ABSENT');
   const legacy = cutoverCli.classifyServiceProcesses(service, { complete: true, processes: [
@@ -41,6 +42,9 @@ test('service process classification requires complete inventory before proving 
   ] }, codeRoot, dataRoot);
   assert.equal(legacy.probe_status, 'IDENTIFIED_RUNNING');
   assert.equal(legacy.from_repo, false);
+  assert.equal(cutoverCli.findProcess(service, { complete: true, processes: [
+    { pid: 123, command_line: 'node C:\\runtime\\fixture.js serve' }
+  ] }, codeRoot, dataRoot).pid, 123);
   const duplicate = cutoverCli.classifyServiceProcesses(service, { complete: true, processes: [
     { pid: 123, command_line: 'node C:\\runtime\\fixture.js' },
     { pid: 124, command_line: 'node C:\\repo\\src\\fixture.js' }

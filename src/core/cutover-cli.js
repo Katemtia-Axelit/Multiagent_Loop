@@ -140,24 +140,17 @@ function enumerateNodeProcesses() {
  * @param {object} service
  * @returns {object|null}
  */
-function findProcess(service) {
-  const pidFile = path.join(DATA_ROOT, service.pid_file);
-  let pidValue = null;
-  try {
-    pidValue = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
-  } catch {
-    pidValue = null;
-  }
-  if (!Number.isInteger(pidValue) || pidValue <= 0) return null;
-  const commandLine = commandLineOf(pidValue);
-  if (!commandLine) return null;
-  if (!commandLine.includes(service.id)) return null;
-  const repoPath = path.join(CODE_ROOT, service.source);
-  return {
-    pid: pidValue,
-    command_line: commandLine,
-    from_repo: commandLine.includes(repoPath)
-  };
+function findProcess(service, inventory = enumerateNodeProcesses(), codeRoot = CODE_ROOT, dataRoot = DATA_ROOT) {
+  const classified = classifyServiceProcesses(service, inventory, codeRoot, dataRoot);
+  if (classified.probe_status === 'PROVEN_ABSENT') return null;
+  if (classified.probe_status === 'UNKNOWN') return { ...classified, command_line: null };
+  const repoEntry = normalizePathForMatch(path.join(codeRoot, service.source));
+  const legacyEntry = normalizePathForMatch(path.join(dataRoot, service.legacy));
+  const proc = inventory.processes.find((entry) => {
+    const command = normalizePathForMatch(entry.command_line || '');
+    return command.includes(repoEntry) || command.includes(legacyEntry);
+  });
+  return { ...classified, command_line: proc?.command_line || null };
 }
 
 /**
