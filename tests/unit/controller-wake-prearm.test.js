@@ -685,6 +685,13 @@ check('terminal model rejection can be separately settled while its batch remain
  const changedLedger=JSON.parse(fs.readFileSync(batchFile,'utf8'));changedLedger.updated_at='later';
  fs.writeFileSync(batchFile,JSON.stringify(changedLedger));
  assert.equal(inspectFailedBuild(m,e,{root:f.root}).stage,'TERMINAL_BUILD_FAILURE_ALREADY_SETTLED');
+ const closedLedger={...changedLedger,status:'CLOSED',closed_at:'2026-12-22T00:00:00.000Z',
+  tasks:[{...changedLedger.tasks[0],resolution:'NEEDS_FOLLOWUP',resolution_note:'Build model mismatch'}],
+  closure_snapshot:prior.ledger.closure_snapshot};
+ closedLedger.closure_digest=crypto.createHash('sha256').update(JSON.stringify(closedLedger.closure_snapshot)).digest('hex').toUpperCase();
+ fs.writeFileSync(batchFile,JSON.stringify(closedLedger));
+ assert.equal(inspectFailedBuild(m,e,{root:f.root}).stage,'TERMINAL_BUILD_FAILURE_ALREADY_SETTLED',
+  'later ordinary batch closure does not invalidate a prior failure settlement');
 });
 
 for(const [name,alter] of [

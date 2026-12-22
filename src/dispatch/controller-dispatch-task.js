@@ -543,9 +543,13 @@ function terminalBuildModelMismatchEvidence(root,prior){
   task:shaFile(taskFile),state:shaFile(stateFile),collection:shaFile(collectionFile),
   build_invocation:shaFile(invocationFile),plan_claim:sha(JSON.stringify(plan))};
  if(manualPlanReady)sourceSha256.manual_plan_receipt=shaFile(manualReceiptFile);
- if(ledger.status==='CLOSED')sourceSha256.batch=sha(JSON.stringify(ledger));
- else sourceSha256.batch_membership=sha(JSON.stringify({batch_id:membership.batch_id,
+ const priorSettlement=readMaybe(path.join(root,'state','cursor-wake-failure-settlements',
+  prior.task_token+'.BuildComplete.json'));
+ const stableBatchMembership=priorSettlement?.evidence?.source_sha256?.batch_membership!==undefined||
+  (!priorSettlement&&ledger.status==='OPEN');
+ if(stableBatchMembership)sourceSha256.batch_membership=sha(JSON.stringify({batch_id:membership.batch_id,
   task_id:membership.row.task_id,task_token:prior.task_token}));
+ else sourceSha256.batch=sha(JSON.stringify(ledger));
  const proof={schema_version:1,kind:'TERMINAL_BUILD_MODEL_MISMATCH',no_retry:true,
   task_id:prior.task_id,task_token:prior.task_token,plan_token:prior.plan_token,
   workspace:path.resolve(prior.expected_workspace),conversation_id:prior.conversation_id,
