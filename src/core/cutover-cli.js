@@ -76,8 +76,13 @@ function processes() {
     code_root: CODE_ROOT,
     services: entries,
     process_inventory_status: inventory.complete ? 'COMPLETE' : 'INCOMPLETE',
-    all_from_repo: entries.every((e) => e.probe_status === 'IDENTIFIED_RUNNING' && e.from_repo)
+    all_from_repo: allServicesFromRepo(entries, inventory.complete)
   };
+}
+
+function allServicesFromRepo(entries, inventoryComplete) {
+  return inventoryComplete && entries.every((entry) =>
+    entry.probe_status === 'IDENTIFIED_RUNNING' && entry.from_repo);
 }
 
 function classifyServiceProcesses(service, inventory, codeRoot, dataRoot) {
@@ -262,4 +267,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { main, precheck, snapshot, processes, findProcess, enumerateNodeProcesses, classifyServiceProcesses };
+module.exports = { main, precheck, snapshot, processes, findProcess, enumerateNodeProcesses, classifyServiceProcesses, allServicesFromRepo };

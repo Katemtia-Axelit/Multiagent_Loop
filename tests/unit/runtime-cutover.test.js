@@ -47,6 +47,9 @@ test('service process classification requires complete inventory before proving 
   ] }, codeRoot, dataRoot);
   assert.equal(duplicate.probe_status, 'MULTIPLE_MATCHES');
   assert.equal(duplicate.matching_processes, 2);
+  const repo = { probe_status: 'IDENTIFIED_RUNNING', from_repo: true };
+  assert.equal(cutoverCli.allServicesFromRepo([repo], false), false);
+  assert.equal(cutoverCli.allServicesFromRepo([repo], true), true);
 });
 
 test('runtime path scope allows only configured project and runtime roots', (t) => {
