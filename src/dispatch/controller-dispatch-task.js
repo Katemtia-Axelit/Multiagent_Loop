@@ -879,6 +879,7 @@ function settledPlanWakeMismatch(root,prior,claim,resolvesPriorTaskToken){
  return 'PLAN_WAKE_FAILURE_INFRASTRUCTURE_SETTLED';
 }
 function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversationId,generationId,
+ codexReviewTurnId=null,controllerConfirmed=false,
  now=()=>new Date()}={}){
  assert(e.mode==='Plan','MANUAL_PLAN_ACK_MODE_REQUIRED');
  assert(UUID.test(conversationId||'')&&UUID.test(generationId||''),'MANUAL_PLAN_ACK_EVENT_ID_REQUIRED');
@@ -891,7 +892,13 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
  const claims=claimRows(root,m.task_token);
  assert(claims.length===1,'MANUAL_PLAN_ACK_CLAIM_NOT_UNIQUE');
  const claim=claims[0];
- assert(claim.phase==='PlanReady'&&claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5&&
+ const controllerReview=UUID.test(codexReviewTurnId||'')&&controllerConfirmed===true&&
+  claim.status==='TARGET_BUSY_IDLE_TIMEOUT'&&claim.receiver_status==='TARGET_BUSY_IDLE_TIMEOUT'&&
+  claim.receiver_exit_code===5&&Array.isArray(claim.receiver_stages)&&
+  claim.receiver_stages.includes('target_thread_busy_waiting')&&
+  !claim.receiver_stages.includes('uia_send_button_invoke_start')&&
+  !claim.receiver_stages.includes('message_marker_readback_verified');
+ assert(claim.phase==='PlanReady'&&((claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5)||controllerReview)&&
   claim.receiver_ok===false&&claim.no_retry===true&&claim.task_id===m.task_id&&
   claim.conversation_id===conversationId&&claim.generation_id===generationId&&
   path.resolve(claim.workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&claim.model===expectedModel&&
@@ -909,7 +916,10 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
  const file=path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json');
  fs.mkdirSync(path.dirname(file),{recursive:true});
  const receipt={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
-  status:'MANUAL_PLAN_READY_ACKNOWLEDGED',no_retry:true,source:'CURRENT_CODEX_USER_MESSAGE',
+  status:'MANUAL_PLAN_READY_ACKNOWLEDGED',no_retry:true,
+  source:controllerReview?'CONTROLLER_VERIFIED_CODEX_REVIEW':'CURRENT_CODEX_USER_MESSAGE',
+  codex_thread_id:controllerReview?binding.codex_thread_id:null,
+  codex_review_turn_id:controllerReview?codexReviewTurnId:null,
   conversation_id:conversationId,generation_id:generationId,workspace:normalizedWorkspace,
   model:expectedModel,plan_file:plans[0],plan_sha256:shaFile(plans[0]),
   auto_receiver_status:claim.status,auto_receiver_exit_code:claim.receiver_exit_code,
@@ -918,7 +928,7 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
  try{fd=fs.openSync(file,'wx');fs.writeFileSync(fd,JSON.stringify(receipt,null,2)+'\n','utf8');fs.fsyncSync(fd)}
  catch(error){if(error.code==='EEXIST')throw Error('MANUAL_PLAN_ACK_ALREADY_RECORDED_NO_OVERWRITE');throw error}
  finally{if(fd!==undefined)fs.closeSync(fd)}
- return {stage:'MANUAL_PLAN_READY_ACKNOWLEDGED_NO_RETRY',task_token:m.task_token,
+ return {stage:controllerReview?'CONTROLLER_REVIEW_RECEIPT_RECORDED':'MANUAL_PLAN_READY_ACKNOWLEDGED_NO_RETRY',task_token:m.task_token,
   conversation_id:conversationId,generation_id:generationId,receipt_file:file};
 }
 function recordRecipientWakeReceipt(m,e,{root=ROOT,workspace=e.workspace,phase,conversationId,generationId,
@@ -1298,9 +1308,11 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
  assert(claimIdentity,'PLAN_READY_EVENT_IDENTITY_MISMATCH');
  const autoConfirmed=claimIdentity&&claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED';
- const manualConfirmed=claimIdentity&&claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5&&
+ const manualConfirmed=claimIdentity&&((claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5)||
+  (claim.status==='TARGET_BUSY_IDLE_TIMEOUT'&&manualReceipt?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
+   manualReceipt.codex_thread_id===binding.codex_thread_id&&UUID.test(manualReceipt.codex_review_turn_id||'')))&&
   manualReceipt?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&manualReceipt.no_retry===true&&
-  manualReceipt.source==='CURRENT_CODEX_USER_MESSAGE'&&manualReceipt.task_id===m.task_id&&
+  ['CURRENT_CODEX_USER_MESSAGE','CONTROLLER_VERIFIED_CODEX_REVIEW'].includes(manualReceipt.source)&&manualReceipt.task_id===m.task_id&&
   manualReceipt.task_token===m.task_token&&manualReceipt.conversation_id===claim.conversation_id&&
   manualReceipt.generation_id===claim.generation_id&&manualReceipt.workspace===normalizedWorkspace&&
   manualReceipt.model===planExpectedModel;
@@ -1394,9 +1406,11 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  const manualReceipt=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
  const autoConfirmed=claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED';
- const manualConfirmed=claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5&&
+ const manualConfirmed=((claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5)||
+  (claim.status==='TARGET_BUSY_IDLE_TIMEOUT'&&manualReceipt?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
+   manualReceipt.codex_thread_id===binding.codex_thread_id&&UUID.test(manualReceipt.codex_review_turn_id||'')))&&
   manualReceipt?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&manualReceipt.no_retry===true&&
-  manualReceipt.source==='CURRENT_CODEX_USER_MESSAGE'&&manualReceipt.task_id===m.task_id&&
+  ['CURRENT_CODEX_USER_MESSAGE','CONTROLLER_VERIFIED_CODEX_REVIEW'].includes(manualReceipt.source)&&manualReceipt.task_id===m.task_id&&
   manualReceipt.task_token===m.task_token&&manualReceipt.conversation_id===claim.conversation_id&&
   manualReceipt.generation_id===claim.generation_id&&manualReceipt.workspace===normalizedWorkspace&&
   manualReceipt.model===planExpectedModel;
@@ -1492,9 +1506,10 @@ async function main(argv){
   dimensions:'Cursor mode, model, reasoning effort, context (e.g. 300K vs 1M), and Fast are independent.',
   dispatch:'Use mode in manifest only for a task needing formal Batch/Token; omit mode for legacy Agent. Do not submit example tokens.'};
  if(action==='ack-manual-plan-ready'){
-  assert(TOKEN.test(token||'')&&argv.length===4,'USAGE: ack-manual-plan-ready TOKEN CONVERSATION_UUID GENERATION_UUID');
+  assert(TOKEN.test(token||'')&&(argv.length===4||argv.length===6),'USAGE: ack-manual-plan-ready TOKEN CONVERSATION_UUID GENERATION_UUID [CODEX_REVIEW_TURN_UUID CONTROLLER_CONFIRMED]');
   const {m,e}=load(token);
-  return {ok:true,token,...recordManualPlanReadyAck(m,e,{conversationId:argv[2],generationId:argv[3]})};
+  return {ok:true,token,...recordManualPlanReadyAck(m,e,{conversationId:argv[2],generationId:argv[3],
+   codexReviewTurnId:argv[4]||null,controllerConfirmed:argv[5]==='CONTROLLER_CONFIRMED'})};
  }
  if(action==='record-recipient-wake'){
   assert(TOKEN.test(token||'')&&argv.length===10,
