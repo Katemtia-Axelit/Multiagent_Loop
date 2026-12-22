@@ -14,7 +14,9 @@ const { CODE_ROOT } = require('./paths.js');
 const SCOPE = 'REGISTERED_RUNTIME_SERVICES_AND_EXISTING_DATA_ROOT';
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_RECORDS = 5000;
-const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+// The live runtime record set is about 77 MB across canonical directories.
+// Keep a bounded snapshot while accommodating that already-existing dataset.
+const MAX_TOTAL_BYTES = 128 * 1024 * 1024;
 const EXCLUDED = new Set(['state/runtime-maintenance.json',
   'state/runtime-maintenance-control.lock','state/runtime-maintenance-admission.lock',
   'state/legacy-task-isolation.json']);

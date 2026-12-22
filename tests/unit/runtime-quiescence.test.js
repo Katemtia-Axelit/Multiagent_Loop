@@ -237,6 +237,20 @@ test('maintenance transaction binds the latch and audit reference, is idempotent
  assert.equal(inspected.rollback_boundary.startsWith('NO_POST_SNAPSHOT_RECORD_CHANGE_DETECTED'),true);
 });
 
+test('maintenance manifest accepts the existing bounded runtime record volume above 32 MiB',t=>{
+ const root=fixture(t);
+ const directory=path.join(root,'collections');
+ fs.mkdirSync(directory,{recursive:true});
+ const bytes=Buffer.alloc(1024*1024,0x41);
+ for(let index=0;index<33;index++){
+  fs.writeFileSync(path.join(directory,`manifest-capacity-${String(index).padStart(2,'0')}.json`),bytes);
+ }
+ const manifest=maintenanceTransaction.recordManifest(root);
+ assert.equal(manifest.unreadable,0);
+ assert.equal(manifest.records.length,33);
+ assert.match(manifest.digest,/^[a-f0-9]{64}$/);
+});
+
 test('maintenance transaction flags any post-snapshot record growth before rollback',t=>{
  const root=fixture(t);
  const begun=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
