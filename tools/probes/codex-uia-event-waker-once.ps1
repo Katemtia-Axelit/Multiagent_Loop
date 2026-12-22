@@ -692,7 +692,7 @@ while ($true) {
     if ($InspectOnly -and $oldForeground -ne [IntPtr]::Zero -and [CodexUiaWakerNative]::GetForegroundWindow() -ne $oldForeground) {
       [void][CodexUiaWakerNative]::SetForegroundWindow($oldForeground)
     }
-    New-Result 'TARGET_BUSY_IDLE_TIMEOUT' $false @{generation_id=$event.generation_id;requires_reconcile=$true} | ConvertTo-Json -Compress
+    New-Result 'TARGET_BUSY_IDLE_TIMEOUT' $false @{generation_id=$event.generation_id;requires_reconcile=$true;send_attempted=$false} | ConvertTo-Json -Compress
     exit 5
   }
   Start-Sleep -Milliseconds 500

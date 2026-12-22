@@ -242,6 +242,25 @@ function isProvenPlanMissingNoSend(claim,binding,event,waker){
   if(typeof recordedSha!=='string'||! /^[a-f0-9]{64}$/i.test(recordedSha))return false;
   try{return currentFileSha256(waker)===recordedSha}catch{return false;}
 }
+function isProvenBusyTimeoutNoSend(claim,binding,event,waker){
+  if(!sameClaimIdentity(claim,binding,event)||claim.no_retry!==true||
+      claim.status!=='TARGET_BUSY_IDLE_TIMEOUT'||claim.receiver_status!=='TARGET_BUSY_IDLE_TIMEOUT'||
+      claim.receiver_exit_code!==5||claim.receiver_ok!==false||claim.receiver_send_attempted!==false||
+      claim.safe_no_send_retry_count!==0)return false;
+  const stages=new Set(Array.isArray(claim.receiver_stages)?claim.receiver_stages:[]);
+  if(!stages.has('expected_generation_found')||!stages.has('transcript_success_verified')||
+      !stages.has('target_selection_readback_complete')||!stages.has('target_thread_busy_waiting')||
+      stages.has('uia_send_button_invoke_start')||
+      stages.has('uia_send_button_invoke_returned')||stages.has('message_marker_readback_verified'))return false;
+  const recordedSha=claim.receiver_failure_details?.component_sha256;
+  if(typeof recordedSha!=='string'||! /^[a-f0-9]{64}$/i.test(recordedSha))return false;
+  try{return currentFileSha256(waker)===recordedSha}catch{return false;}
+}
+function provenNoSendRetryKind(claim,binding,event,waker){
+  if(isProvenPlanMissingNoSend(claim,binding,event,waker))return 'PLAN_ARTIFACT_NOT_VISIBLE';
+  if(isProvenBusyTimeoutNoSend(claim,binding,event,waker))return 'TARGET_BUSY_IDLE_TIMEOUT';
+  return null;
+}
 function validateLatePlanEvidence(claim,waker,options={}){
   const executable=options.powerShellExe||'powershell.exe';
   let result;
@@ -283,12 +302,14 @@ function retryProvenNoSendClaim(claimFile,binding,event,options={}){
         !sameClaimIdentity(previous,currentBinding,event))
       return {status:'DUPLICATE_EVENT_BINDING_CHANGED_NO_SEND',claim_file:claimFile};
     const waker=options.wakerPath||path.join(CODE_ROOT,'tools','probes','codex-uia-event-waker-once.ps1');
-    if(!isProvenPlanMissingNoSend(previous,currentBinding,event,waker))
+    const retryKind=provenNoSendRetryKind(previous,currentBinding,event,waker);
+    if(!retryKind)
       return {status:'DUPLICATE_EVENT_NO_RETRY',claim_file:claimFile};
     const evidence=validateLatePlanEvidence(previous,waker,options);
     if(evidence.status!=='PLAN_EVIDENCE_CONFIRMED_NO_SEND')return {...evidence,claim_file:claimFile};
     const retrying={...previous,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',safe_no_send_retry_count:1,
-      retry_started_at:new Date().toISOString(),late_plan_evidence:evidence,no_retry:true};
+      safe_no_send_retry_reason:retryKind,retry_started_at:new Date().toISOString(),
+      late_plan_evidence:evidence,no_retry:true};
     try{updateJson(claimFile,retrying)}catch{
       return {status:'DUPLICATE_EVENT_RETRY_INTENT_WRITE_FAILED_NO_SEND',claim_file:claimFile};
     }
@@ -302,7 +323,8 @@ function retryProvenNoSendClaim(claimFile,binding,event,options={}){
     }
     return {status:result.status,task_token:binding.task_token,phase:binding.phase,
       conversation_id:event.conversation_id,generation_id:event.generation_id,claim_file:claimFile,
-      receiver_status:result.receiver_status||null,receiver_exit_code:result.receiver_exit_code??null};
+      receiver_status:result.receiver_status||null,receiver_exit_code:result.receiver_exit_code??null,
+      retry_kind:retryKind};
   }finally{
     fs.closeSync(lockFd);
     try{fs.unlinkSync(lockFile)}catch{}
@@ -323,14 +345,14 @@ function reconcileLatePlanClaimsUnlocked(root=DATA_ROOT,options={}){
     return {checked:0,eligible:0,plan_pending:0,wake_confirmed:0,validated_no_send:0,
       no_retry:0,unknown:1,reason_code:'CLAIM_SCAN_FAILED'};}
   const summary={checked:0,eligible:0,plan_pending:0,wake_confirmed:0,
-    validated_no_send:0,no_retry:0,unknown:0,reason_code:null};
+    validated_no_send:0,busy_timeout_retry:0,no_retry:0,unknown:0,reason_code:null};
   for(const name of names){
     let claim;try{claim=readJson(path.join(dir,name))}catch{continue;}
     if(claim.task_token!==binding.task_token||claim.phase!=='PlanReady'||!claim.event)continue;
     summary.checked++;
     const event=claim.event;
     if(validate(event,binding).status!=='MATCHED_EVENT'||
-        !isProvenPlanMissingNoSend(claim,binding,event,
+        !provenNoSendRetryKind(claim,binding,event,
           options.wakerPath||path.join(CODE_ROOT,'tools','probes','codex-uia-event-waker-once.ps1')))continue;
     summary.eligible++;
     const outcome=retryProvenNoSendClaim(path.join(dir,name),binding,event,{...options,dataRoot:root});
@@ -339,6 +361,8 @@ function reconcileLatePlanClaimsUnlocked(root=DATA_ROOT,options={}){
     else if(outcome.status==='VALIDATED_NO_SEND')summary.validated_no_send++;
     else if(outcome.status==='DUPLICATE_EVENT_RETRY_IN_PROGRESS_NO_SEND')summary.no_retry++;
     else summary.unknown++;
+    summary.last_retry_status=String(outcome.status||'UNKNOWN').slice(0,80);
+    if(outcome.retry_kind==='TARGET_BUSY_IDLE_TIMEOUT')summary.busy_timeout_retry++;
   }
   return summary;
 }
@@ -456,11 +480,17 @@ function runClaim(claimFile,options={}){
     receiver_error:result.error?String(result.error.message||result.error).slice(0,250):null,
     completed_at:new Date().toISOString()};
   const stageSet=new Set(stageSummary.stages);
-  completed.receiver_send_attempted=status==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&
+  const sendStarted=stageSet.has('uia_send_button_invoke_start')||
+    stageSet.has('uia_send_button_invoke_returned')||stageSet.has('message_marker_readback_verified');
+  const explicitBusyNoSend=status==='TARGET_BUSY_IDLE_TIMEOUT'&&result.status===5&&
+    receiver?.code==='TARGET_BUSY_IDLE_TIMEOUT'&&receiver?.ok===false&&receiver?.send_attempted===false&&
+    stageSet.has('target_thread_busy_waiting')&&!sendStarted;
+  completed.receiver_send_attempted=explicitBusyNoSend?false:
+    (receiver?.send_attempted===true||sendStarted)?true:status==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&
     result.status===3&&receiver?.code==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&receiver?.ok===false&&
     stageSet.has('expected_generation_found')&&stageSet.has('transcript_success_verified')&&
-    !stageSet.has('uia_send_button_invoke_start')?false:
-      (stageSet.has('uia_send_button_invoke_start')?true:null);
+    !sendStarted?false:null;
+  if(receiver?.send_attempted===true)completed.receiver_send_attempted=true;
   if(!['WAKE_CONFIRMED','VALIDATED_NO_SEND'].includes(status)){
     try{completed.receiver_failure_details=receiverFailureDetails(claim,waker,receiver,result)}
     catch{completed.receiver_failure_detail_state='CAPTURE_FAILED'}
@@ -573,4 +603,4 @@ if(require.main===module){
 
 module.exports={normalizeWorkspace,traceRootForWorkspace,bindingPath,parseEvent,loadBinding,validate,wakerArgs,
   summarizeReceiverStages,summarizeReceiverDiagnostics,runClaim,consume,inspectPhaseOutcome,
-  reconcileLatePlanClaims};
+  reconcileLatePlanClaims,isProvenPlanMissingNoSend,isProvenBusyTimeoutNoSend};
