@@ -368,10 +368,11 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
       throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
     }
     const deltaSet = new Set([...added, ...changed]);
-    const priorEventReconciled = (transaction.post_snapshot_reconciliations || []).some((row) => row.event_count > 0);
-    if (deltaSet.size === 0 && priorEventReconciled) {
+    const priorReconciliation = Array.isArray(transaction.post_snapshot_reconciliations) &&
+      transaction.post_snapshot_reconciliations.length > 0;
+    if (deltaSet.size === 0 && priorReconciliation) {
       return { ok: true, maintenance_id: maintenanceId, reconciled_event_count: 0,
-        reconciled_trace_sample_count: 0, actionability: 'INACTIVE_TASK_SCOPE',
+        reconciled_trace_sample_count: 0, actionability: 'NOT_APPLICABLE',
         delivery: 'NO_SENT_NO_INFLIGHT_NO_JOURNAL', no_task_or_intent_mutation: true,
         manifest_digest: current.digest, observed_at: now().toISOString(), idempotent: true };
     }
@@ -474,8 +475,7 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
     }
     const eventCandidates = candidates.filter((row) => row.event_id_sha256);
     const traceCandidates = candidates.filter((row) => row.sample_path_sha256);
-    if ((eventCandidates.length === 0 && traceCandidates.length === 0 && !priorEventReconciled) ||
-        [...deltaSet].some((key) => !refreshable.has(key)) ||
+    if ([...deltaSet].some((key) => !refreshable.has(key)) ||
         new Set(eventCandidates.map((row) => row.task_token_sha256)).size !== eventCandidates.length) {
       throw Error('MAINTENANCE_REVIEW_EVENT_SET_MISMATCH');
     }
@@ -485,7 +485,7 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
     }
     const reconciliation = {
       observed_at: now().toISOString(), previous_manifest_digest: transaction.record_manifest_digest,
-      reconciled_manifest_digest: current.digest, reason: 'POST_SNAPSHOT_QUARANTINED_EVENTS_AND_TRACE_TELEMETRY_NO_REDISPATCH',
+      reconciled_manifest_digest: current.digest, reason: 'POST_SNAPSHOT_TELEMETRY_AND_QUARANTINED_EVENTS_NO_REDISPATCH',
       event_count: candidates.filter((row) => row.event_id_sha256).length,
       trace_sample_count: candidates.filter((row) => row.sample_path_sha256).length, events: candidates
     };
@@ -496,7 +496,8 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
     return { ok: true, maintenance_id: maintenanceId,
       reconciled_event_count: candidates.filter((row) => row.event_id_sha256).length,
       reconciled_trace_sample_count: candidates.filter((row) => row.sample_path_sha256).length,
-      actionability: 'INACTIVE_TASK_SCOPE', delivery: 'NO_SENT_NO_INFLIGHT_NO_JOURNAL',
+      actionability: eventCandidates.length ? 'INACTIVE_TASK_SCOPE' : 'NOT_APPLICABLE',
+      delivery: 'NO_SENT_NO_INFLIGHT_NO_JOURNAL',
       no_task_or_intent_mutation: true, manifest_digest: current.digest, observed_at: reconciliation.observed_at };
   } finally { lock.release(); }
 }

@@ -645,6 +645,15 @@ test('start cutover DryRun never stops an existing legacy service', { skip: proc
   assert.strictEqual(fs.existsSync(stopMarker), false);
 });
 
+test('maintenance startup reconciles post-snapshot quarantined telemetry before opening admission', () => {
+  const script = fs.readFileSync(path.join(CODE_ROOT, 'scripts', 'start-multiagent-runtime.ps1'), 'utf8');
+  const reconcile = script.indexOf('transaction-reconcile-review-events');
+  const resume = script.indexOf('resume $MaintenanceId');
+  assert.ok(reconcile >= 0, 'maintenance start must use the guarded post-snapshot reconciliation');
+  assert.ok(resume > reconcile, 'admission resume must follow reconciliation');
+  assert.doesNotMatch(script, /transaction-refresh-telemetry.*REFRESH_KNOWN_RUNTIME_TELEMETRY/);
+});
+
 test('start cutover refuses an unverified path scope before stopping a legacy service', { skip: process.platform !== 'win32' }, (t) => {
   const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'runtime-cutover-scope-block-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
