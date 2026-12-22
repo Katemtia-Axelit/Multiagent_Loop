@@ -15,6 +15,10 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   if(!this.modelProfile)return null;
   return new CursorModelProfileController(this).ensure(this.modelProfile);
  }
+ async configurePlanBuildModelProfile(){
+  if(!this.modelProfile)return null;
+  return new CursorModelProfileController(this,{scope:'plan-build'}).ensure(this.modelProfile);
+ }
  osGuard(){
   const script=path.join(__dirname, './cursor-primary-cdp-cutover.ps1');
   let s;
@@ -76,6 +80,23 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   const m=await this.auditModel();
   if(m.count<1||m.count>3||m.unique!==true||m.names[0]!==this.expectedModel)
     throw Error('CURSORFREE_HIGH_END_MODEL_NOT_SELECTED');
+  return m.names[0];
+ }
+ async auditPlanBuildModel(){
+  const page=await this.getPage();
+  return page.evaluate(()=>{
+   const buttons=[...document.querySelectorAll('.plan-breadcrumb-controls button')].filter(b=>
+    b.querySelector('.vscode-model-picker__trigger-text')&&b.getBoundingClientRect().width>0&&
+    b.getBoundingClientRect().height>0);
+   const names=buttons.map(x=>(x.querySelector('.vscode-model-picker__trigger-text')?.innerText||'')
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').trim());
+   return {count:buttons.length,names,unique:buttons.length===1};
+  });
+ }
+ async guardPlanBuildModel(){
+  const m=await this.auditPlanBuildModel();
+  if(m.count!==1||m.unique!==true||m.names[0]!==this.expectedModel)
+   throw Error('CURSOR_PLAN_BUILD_MODEL_NOT_SELECTED:'+JSON.stringify(m));
   return m.names[0];
  }
  async inspect(workspace){
@@ -185,14 +206,14 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,click:true});
  }
  async checkPlanBuild({conversationId,planFile,planSha256,taskId,click}){
-  const before=this.assertStealthWindow();await this.guardModel();
+  const before=this.assertStealthWindow();await this.guardPlanBuildModel();
   if(typeof conversationId!=='string'||typeof planFile!=='string'||typeof planSha256!=='string'||typeof taskId!=='string')
    throw Error('BUILD_TARGET_IDENTITY_REQUIRED');
   const actualPlanSha256=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
   if(actualPlanSha256!==planSha256)throw Error('BUILD_PLAN_CHANGED_BEFORE_CLICK');
   const page=await this.getPage();
-  const target={conversationId,planName:path.basename(planFile),taskId,click};
-  const result=await page.evaluate(({conversationId,planName,taskId,click})=>{
+  const target={conversationId,planName:path.basename(planFile),taskId,click,expectedModel:this.expectedModel};
+  const result=await page.evaluate(({conversationId,planName,taskId,click,expectedModel})=>{
    const selected=[...document.querySelectorAll('[role="tab"][aria-selected="true"][data-resource-name]')];
    const chatTabs=selected.filter(x=>x.getAttribute('data-resource-name')===conversationId);
    const planTabs=selected.filter(x=>x.getAttribute('data-resource-name')===planName);
@@ -201,6 +222,12 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    const cards=[...document.querySelectorAll('.composer-rendered-message')]
     .filter(x=>(x.textContent||'').includes(taskId));
    if(cards.length!==1)throw Error('BUILD_TASK_PLAN_CARD_NOT_UNIQUE');
+   const modelControls=[...document.querySelectorAll('.plan-breadcrumb-controls button')].filter(x=>
+    x.querySelector('.vscode-model-picker__trigger-text')&&x.getBoundingClientRect().width>0&&
+    x.getBoundingClientRect().height>0);
+   const modelNames=modelControls.map(x=>(x.querySelector('.vscode-model-picker__trigger-text')?.innerText||'')
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').trim());
+   if(modelControls.length!==1||modelNames[0]!==expectedModel)throw Error('BUILD_PLAN_MODEL_MISMATCH');
    const controls=[...document.querySelectorAll('button')].filter(x=>{
     const firstLine=(x.innerText||'').trim().split(/\r?\n/)[0].trim();
     return firstLine==='Build'&&x.getClientRects().length>0&&
@@ -211,7 +238,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
     throw Error('CURSOR_ALREADY_GENERATING_NO_RETRY');
    if(click)controls[0].click();
    return {ready:true,clicked:click,conversation_id:conversationId,plan_name:planName,task_id:taskId,
-    build_control_text:(controls[0].innerText||'').trim()};
+    build_control_text:(controls[0].innerText||'').trim(),build_model:modelNames[0]};
   },target);
   const after=this.osGuard();
   if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)

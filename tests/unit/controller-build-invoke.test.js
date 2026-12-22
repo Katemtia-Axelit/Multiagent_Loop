@@ -47,6 +47,8 @@ function fixture(){
 }
 function makeDriver(f,behavior={}){
  return ()=>({
+  async configureModelProfile(){behavior.composerModelProfiles=(behavior.composerModelProfiles||0)+1},
+  async configurePlanBuildModelProfile(){behavior.planBuildModelProfiles=(behavior.planBuildModelProfiles||0)+1},
   async inspectPlanBuild(args){behavior.inspections=(behavior.inspections||[]).concat([args]);
    if(behavior.notReady)throw Error('fixture target unavailable');return {ready:true,clicked:false,
     conversation_id:args.conversationId,plan_name:path.basename(args.planFile),task_id:args.taskId}},
@@ -64,6 +66,8 @@ async function run(){
   assert.equal(out.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');assert.equal(out.build_event_pending,true);
   assert.equal(behavior.calls.length,1);assert.equal(behavior.closed,1);
   assert.equal(behavior.inspections.length,1);
+  assert.equal(behavior.planBuildModelProfiles,1,'Build configures the Plan toolbar model profile');
+  assert.equal(behavior.composerModelProfiles||0,0,'Build does not configure the composer model picker');
   assert.equal(behavior.calls[0].conversationId,conversation);
   assert.equal(behavior.calls[0].planFile,f.planFile);
   const intent=JSON.parse(fs.readFileSync(out.intent_file,'utf8'));

@@ -32,6 +32,45 @@ test('model picker menu uses its unique visible DOM control without Puppeteer mo
  }
 });
 
+test('Plan Build model menu targets the Plan toolbar instead of the composer model picker',async()=>{
+ let menuOpen=false,composerClicks=0,planClicks=0;
+ const makeTrigger=kind=>({querySelector:()=>({}),getBoundingClientRect:()=>({width:1,height:1}),
+  click(){if(kind==='composer')composerClicks++;else planClicks++;menuOpen=true;}});
+ const composer=makeTrigger('composer'),plan=makeTrigger('plan'),row={getBoundingClientRect:()=>({width:1,height:1})};
+ const previous=global.document;
+ global.document={querySelectorAll(selector){
+  if(selector==='.composer-bar-input-buttons button')return [composer];
+  if(selector==='.plan-breadcrumb-controls button')return [plan];
+  if(selector.startsWith('.plan-breadcrumb-controls button:has('))return [plan];
+  if(selector==='li[data-testid^="model-item-"]')return menuOpen?[row]:[];
+  return [];
+ }};
+ const page={$eval:async()=>{throw Error('not visible')},evaluate:async(fn,...args)=>fn(...args)};
+ try{
+  const controller=new CursorModelProfileController({getPage:async()=>page},{scope:'plan-build'});
+  await controller.menu();
+  assert.equal(planClicks,1);
+  assert.equal(composerClicks,0);
+ }finally{if(previous===undefined)delete global.document;else global.document=previous;}
+});
+
+test('Plan Build model selection fails closed when its scoped control is ambiguous',async()=>{
+ let clicks=0;
+ const control={querySelector:()=>({}),getBoundingClientRect:()=>({width:1,height:1}),click(){clicks++}};
+ const previous=global.document;
+ global.document={querySelectorAll(selector){
+  if(selector==='.plan-breadcrumb-controls button')return [control,control];
+  if(selector.startsWith('.plan-breadcrumb-controls button:has('))return [control,control];
+  return [];
+ }};
+ const page={$eval:async()=>{throw Error('not visible')},evaluate:async(fn,...args)=>fn(...args)};
+ try{
+  const controller=new CursorModelProfileController({getPage:async()=>page},{scope:'plan-build'});
+  await assert.rejects(controller.menu(),/MODEL_PROFILE_PICKER_TRIGGER_NOT_UNIQUE:2/);
+  assert.equal(clicks,0);
+ }finally{if(previous===undefined)delete global.document;else global.document=previous;}
+});
+
 test('model control click fails closed when the target is ambiguous',async()=>{
  let clicks=0;
  const control={getBoundingClientRect:()=>({width:1,height:1}),click(){clicks++}};

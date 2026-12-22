@@ -585,3 +585,15 @@ missing repository services, refuses legacy or ambiguous processes, and never
 changes task state or dispatches work. The existing task's triggers, principal,
 and settings should be preserved when its single action is updated. The
 original task definition must remain locally restorable.
+
+**Plan and Build model controls (2026-12-22).** The composer model picker and
+the model picker in Cursor's selected Plan editor are separate controls. A
+Build uses the Plan editor control beside its Build button; changing or
+verifying only `.composer-bar-input-buttons` does not establish the Build
+model. The primary CDP driver therefore keeps composer dispatch on that
+composer-scoped picker, while Build configuration and the pre-click guard use
+the unique visible picker under `.plan-breadcrumb-controls`. If that Plan
+control is absent, ambiguous, or does not show the exact requested profile,
+the Build path fails closed before writing a click intent. This selector is a
+Cursor UI adapter detail and must be revalidated against the live Plan toolbar
+after relevant Cursor UI changes.
