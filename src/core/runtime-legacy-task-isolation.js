@@ -59,6 +59,21 @@ function read(root) {
   return { status: 'VALID', record, tokens: new Set(record.records.map((row) => row.task_token)) };
 }
 
+function isBound(root, record = read(root).record) {
+  if (!record) return false;
+  const transactionFile = path.join(root, 'state', 'runtime-maintenance-transactions', record.maintenance_id + '.json');
+  try {
+    const stat = fs.lstatSync(transactionFile);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 2 * 1024 * 1024) return false;
+    const transaction = JSON.parse(fs.readFileSync(transactionFile, 'utf8'));
+    return transaction?.schema_version === 1 && transaction.maintenance_id === record.maintenance_id &&
+      transaction.scope === 'REGISTERED_RUNTIME_SERVICES_AND_EXISTING_DATA_ROOT' &&
+      transaction.authorization_reference_status === 'OPERATOR_CONFIRMED_EXACT_SCOPE' &&
+      transaction.authorization_reference === record.authorization_reference &&
+      transaction.legacy_task_isolation_sha256 === record.record_sha256;
+  } catch { return false; }
+}
+
 function apply(root, { maintenanceId, authorizationReference, transaction,
   confirmation, processProbe, cursorProcessProbe, activeTaskInspector, recordManifest, now = () => new Date() } = {}) {
   if (typeof maintenanceId !== 'string' || !maintenanceId) throw Error('RUNTIME_QUIESCENCE_ID_REQUIRED');
@@ -77,14 +92,7 @@ function apply(root, { maintenanceId, authorizationReference, transaction,
     if (prior.record.maintenance_id !== maintenanceId || prior.record.authorization_reference !== authorizationReference) {
       throw Error('LEGACY_TASK_ISOLATION_CONFLICT');
     }
-    const transactionFile = path.join(root, 'state', 'runtime-maintenance-transactions', maintenanceId + '.json');
-    if (transaction.authorization_reference_status !== 'OPERATOR_CONFIRMED_EXACT_SCOPE' ||
-        transaction.legacy_task_isolation_sha256 !== prior.record.record_sha256) {
-      quiescence.writeAtomic(transactionFile, { ...transaction,
-        authorization_reference_status: 'OPERATOR_CONFIRMED_EXACT_SCOPE',
-        legacy_task_isolation_sha256: prior.record.record_sha256 });
-    }
-    return { ...prior.record, idempotent: true };
+    if (isBound(root, prior.record)) return { ...prior.record, idempotent: true };
   }
   const latch = quiescence.inspect(root);
   if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId) throw Error('MAINTENANCE_LATCH_NOT_BOUND');
@@ -115,6 +123,13 @@ function apply(root, { maintenanceId, authorizationReference, transaction,
   const manifest = recordManifest(root);
   if (manifest.unreadable || manifest.digest !== transaction.record_manifest_digest) {
     throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
+  }
+  if (prior.status === 'VALID') {
+    const transactionFile = path.join(root, 'state', 'runtime-maintenance-transactions', maintenanceId + '.json');
+    quiescence.writeAtomic(transactionFile, { ...transaction,
+      authorization_reference_status: 'OPERATOR_CONFIRMED_EXACT_SCOPE',
+      legacy_task_isolation_sha256: prior.record.record_sha256 });
+    return { ...prior.record, idempotent: true, binding_repaired: true };
   }
   const body = {
     schema_version: 1,
@@ -155,7 +170,7 @@ function apply(root, { maintenanceId, authorizationReference, transaction,
 function isTokenIsolated(root, token) {
   if (!APPROVED_TOKENS.has(token)) return false;
   const value = read(root);
-  return value.status === 'VALID' && value.tokens.has(token);
+  return value.status === 'VALID' && isBound(root, value.record) && value.tokens.has(token);
 }
 
-module.exports = { FILE, SCOPE, APPROVED_RECORDS, filePath, read, apply, isTokenIsolated };
+module.exports = { FILE, SCOPE, APPROVED_RECORDS, filePath, read, isBound, apply, isTokenIsolated };

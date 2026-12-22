@@ -74,6 +74,20 @@ test('formal maintenance CLI isolates only the exact ten after all current write
   const again = cli.main(args, root,
     serviceProbe, cursorGone);
   assert.equal(again.idempotent, true);
+  const txFile = transaction.transactionPath(root, maintenanceId);
+  const txBytes = fs.readFileSync(txFile, 'utf8');
+  const tx = JSON.parse(txBytes);
+  const unbound = { ...tx, authorization_reference_status: 'RECORDED_NOT_INDEPENDENTLY_VERIFIED' };
+  delete unbound.legacy_task_isolation_sha256;
+  fs.writeFileSync(txFile, JSON.stringify(unbound) + '\n');
+  const taskScan = require('../../src/core/runtime-path-scope.js').inspectActiveTasks(root);
+  assert.equal(taskScan.count, isolation.APPROVED_RECORDS.length);
+  assert.ok(taskScan.errors.includes('LEGACY_TASK_ISOLATION_TRANSACTION_UNBOUND'));
+  assert.equal(isolation.isTokenIsolated(root, isolation.APPROVED_RECORDS[0].task_token), false);
+  assert.throws(() => cli.main(args, root, serviceProbe,
+    () => ({ ...cursorGone(), process_count: 1, root_count: 1, relevant_process_count: 1 })),
+  /MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT/);
+  fs.writeFileSync(txFile, txBytes);
   const inspection = transaction.inspect(root, { maintenanceId, processProbe: serviceProbe,
     cursorProcessProbe: cursorGone });
   assert.equal(inspection.ready_to_migrate, true);

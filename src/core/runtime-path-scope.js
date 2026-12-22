@@ -62,7 +62,9 @@ function inspectActiveTasks(dataRoot) {
   const stateDir = path.join(dataRoot, 'state');
   const isolation = legacyTaskIsolation.read(dataRoot);
   if (isolation.status === 'INVALID') errors.push('LEGACY_TASK_ISOLATION_RECORD_INVALID');
-  if (isolation.status === 'VALID') for (const token of isolation.tokens) archivedTokens.add(token);
+  if (isolation.status === 'VALID' && legacyTaskIsolation.isBound(dataRoot, isolation.record)) {
+    for (const token of isolation.tokens) archivedTokens.add(token);
+  } else if (isolation.status === 'VALID') errors.push('LEGACY_TASK_ISOLATION_TRANSACTION_UNBOUND');
 
   // Per-task state records are the current lifecycle source. Batch ledgers
   // retain the state captured when a batch was written and can lag later
