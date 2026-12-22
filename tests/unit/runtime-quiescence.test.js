@@ -152,6 +152,7 @@ test('migration dry plan preserves unmatched intents and cannot turn missing evi
  assert.ok(plan.blockers.includes('MAINTENANCE_LATCH_NOT_DRAINING'));
  assert.ok(plan.blockers.includes('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN'));
  assert.ok(plan.blockers.includes('LATE_EVENT_FENCE_NOT_PROVEN'));
+ assert.equal(plan.evidence.late_event_fence,'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED');
  assert.equal(plan.legacy_intents.total,1);
  assert.equal(plan.legacy_intents.unmatched,1);
  assert.equal(plan.legacy_intents.per_record_mutation_required,false);

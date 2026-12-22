@@ -247,7 +247,10 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
     service_registry_digest_matches: registryDigestMatches,
     active_tasks: activeTasks,
     active_task_session_end_evidence: activeTaskSessionEnds,
-    late_event_fence: lateEventFenceConfigured ? 'HOOK_REGISTERED_AND_TASK_SCOPED_GENERATION_DENYLIST_ACTIVE' : 'HOOK_REGISTRATION_UNVERIFIED',
+    late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :
+      activeTaskSessionEnds.all_active_sessions_ended
+        ? 'ACTIVE_TASK_GENERATIONS_FENCED_BY_VERIFIED_SESSION_END_EVIDENCE'
+        : 'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED',
     service_control: servicesAbsent ? 'NO_SERVICE_STOP_REQUIRED; ALL_REGISTERED_SERVICES_PROVEN_ABSENT' :
       'CURRENT_STOP_HELPER_USES_FORCE; NO_COOPERATIVE_SHUTDOWN_PROTOCOL',
     cursor_control: activeTaskSessionEnds.all_active_sessions_ended

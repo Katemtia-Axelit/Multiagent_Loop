@@ -67,7 +67,10 @@ function migrationPlan(root, processProbe) {
       receiver_claims: { running: status.running_receiver_claims, unreadable: status.unreadable_receiver_claims },
       active_tasks: activeTasks,
       active_task_session_end_evidence: activeTaskSessionEnds,
-      late_event_fence: lateEventFenceConfigured ? 'HOOK_REGISTERED_AND_TASK_SCOPED_GENERATION_DENYLIST_ACTIVE' : 'HOOK_REGISTRATION_UNVERIFIED',
+      late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :
+        activeTaskSessionEnds.all_active_sessions_ended
+          ? 'ACTIVE_TASK_GENERATIONS_FENCED_BY_VERIFIED_SESSION_END_EVIDENCE'
+          : 'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED',
       shared_ui_lease: status.shared_ui_lease,
       cursor_writes: status.cursor_writes
     },
