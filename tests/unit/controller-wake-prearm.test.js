@@ -24,16 +24,21 @@ const prior={schema_version:1,state:'ARMED',no_retry:true,
  conversation_id:'e9f00000-0000-4000-8000-000000000002',
  task_started_utc:'2026-12-18T20:46:30.253Z'};
 
+function writeWakeHooks(workspace){
+ const adapter=path.join(CODE_ROOT,'src','watchers','cursor-lifecycle-hook.js');
+ const relative=path.relative(workspace,adapter).split(path.sep).join('/');
+ const command=`node "${relative}"`;
+ fs.writeFileSync(path.join(workspace,'.cursor','hooks.json'),JSON.stringify({version:1,hooks:{
+  afterAgentResponse:[{command,timeout:900}],stop:[{command,timeout:900}],sessionEnd:[{command,timeout:900}]
+ }}));
+}
+
 function fixture({hook=true,existingBinding=true,previousClaims=true}={}){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-wake-prearm-'));
  const workspace=path.join(root,'workspace');
  fs.mkdirSync(path.join(workspace,'.cursor'),{recursive:true});
  if(hook){
-  const consumer=path.join(CODE_ROOT,'src','watchers','cursor-hook-wake-consumer.js');
-  const relative=path.relative(workspace,consumer).split(path.sep).join('/');
-  fs.writeFileSync(path.join(workspace,'.cursor','hooks.json'),JSON.stringify({
-   version:1,hooks:{afterAgentResponse:[{command:`node "${relative}"`,timeout:900}]}
-  }));
+  writeWakeHooks(workspace);
  }
  fs.mkdirSync(path.join(root,'state'),{recursive:true});
  const plansDirectory=path.join(root,'plans');fs.mkdirSync(plansDirectory,{recursive:true});
@@ -668,11 +673,7 @@ check('settled prior task can bind a different registered workspace only with an
  settleFailedBuild(oldManifest,oldEnvelope,{root:f.root});
  const x=request(f),nextWorkspace=path.join(f.root,'next-project');
  fs.mkdirSync(path.join(nextWorkspace,'.cursor'),{recursive:true});
- const consumer=path.join(CODE_ROOT,'src','watchers','cursor-hook-wake-consumer.js');
- const relative=path.relative(nextWorkspace,consumer).split(path.sep).join('/');
- fs.writeFileSync(path.join(nextWorkspace,'.cursor','hooks.json'),JSON.stringify({
-  version:1,hooks:{afterAgentResponse:[{command:`node "${relative}"`,timeout:900}]}
- }));
+ writeWakeHooks(nextWorkspace);
  x.m.resolves_prior_task_token=prior.taskToken;
  x.e.workspace=nextWorkspace;x.options.workspace=nextWorkspace;
  x.options.workspaceIdForFn=()=> 'main';
@@ -700,11 +701,7 @@ check('settled prior task can bind a different registered workspace only with an
 check('unresolved prior binding still blocks a different workspace before rotation',f=>{
  const prior=terminalBuildMismatchFixture(f),x=request(f),nextWorkspace=path.join(f.root,'next-project');
  fs.mkdirSync(path.join(nextWorkspace,'.cursor'),{recursive:true});
- const consumer=path.join(CODE_ROOT,'src','watchers','cursor-hook-wake-consumer.js');
- const relative=path.relative(nextWorkspace,consumer).split(path.sep).join('/');
- fs.writeFileSync(path.join(nextWorkspace,'.cursor','hooks.json'),JSON.stringify({
-  version:1,hooks:{afterAgentResponse:[{command:`node "${relative}"`,timeout:900}]}
- }));
+ writeWakeHooks(nextWorkspace);
  x.m.codex_thread_id='22222222-2222-4222-8222-222222222222';
  x.m.codex_thread_title='Learning Tool Codex';
  x.e.workspace=nextWorkspace;x.options.workspace=nextWorkspace;
