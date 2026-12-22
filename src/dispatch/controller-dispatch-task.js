@@ -1235,7 +1235,7 @@ function inspectBindingScope(workspace,{root=ROOT}={}){
   requested_workspace_id:workspaceIdFor(requested),bound_workspace_id:workspaceIdFor(bound),
   task_id:binding.task_id||null,task_token:binding.task_token,phase:binding.phase||null,
   conversation_bound:UUID.test(binding.conversation_id||''),
-  generation_bound:UUID.test(binding.generation_id||''),no_retry:true,
+  generation_bound:UUID.test(binding.generation_id||binding.build_armed_from_generation||''),no_retry:true,
   active_binding:!archived,prior_disposition:priorDisposition,can_replace:false,
   reason_code:archived?'EXPLICIT_RESOLVES_PRIOR_TASK_TOKEN_REQUIRED':
    sameWorkspace?'INSPECT_ONLY_NO_TASK_CONTEXT':'WAKE_TARGET_WORKSPACE_MISMATCH',no_write:true};
