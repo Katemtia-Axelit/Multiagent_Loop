@@ -9,7 +9,7 @@ const {CODE_ROOT}=require('../../src/core/paths.js');
 const batchSupervisor=require('../../src/batch/batch-supervisor.js');
 const {createDispatchReceiptEvidence}=require('../../src/transport/dispatch-receipt-evidence.js');
 const {readTaskBinding}=require('../../src/core/cursor-wake-binding-store.js');
-const {preparePlanWakeBinding,armBuildWakeBinding,recordRecipientWakeReceipt,inspectFailedBuild,
+const {preparePlanWakeBinding,armBuildWakeBinding,recordRecipientWakeReceipt,recordManualPlanReadyAck,inspectFailedBuild,
  settleFailedBuild,inspectPreSubmitFailure,settlePreSubmitFailure,contract}=require('../../src/dispatch/controller-dispatch-task.js');
 
 const profile={model:'Claude Opus 5.5',context:'1M',reasoning:'Extra High',fast:true};
@@ -532,6 +532,22 @@ check('unconfirmed PlanReady claim fails before changing the binding',f=>{
  x.claim.status='WAKE_RECEIVER_RUNNING_NO_RETRY';fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));
  assert.throws(()=>armBuildWakeBinding(x.m,x.e,x.options),/PLAN_READY_WAKE_NOT_CONFIRMED/);
  assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+});
+
+check('controller-verified review receipt resumes exact busy-timeout Plan without rewriting receiver claim',f=>{
+ const x=planReadyFixture(f),thread=f.template.codex_thread_id,turn='d1b2c3d4-1234-4234-8234-123456789abc';
+ x.claim.status='TARGET_BUSY_IDLE_TIMEOUT';x.claim.receiver_status='TARGET_BUSY_IDLE_TIMEOUT';
+ x.claim.receiver_exit_code=5;x.claim.receiver_ok=false;x.claim.receiver_stages=['expected_generation_found',
+  'transcript_success_verified','target_selection_readback_complete','target_thread_busy_waiting'];
+ fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));const before=fs.readFileSync(x.claimFile,'utf8');
+ recordManualPlanReadyAck(x.m,x.e,{...x.options,conversationId:x.claim.conversation_id,
+  generationId:x.claim.generation_id,codexReviewTurnId:turn,controllerConfirmed:true});
+ const armed=armBuildWakeBinding(x.m,x.e,x.options);
+ assert.equal(armed.plan_ready_confirmation,'MANUAL_USER_MESSAGE');
+ assert.equal(fs.readFileSync(x.claimFile,'utf8'),before);
+ const receipt=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-manual-receipts',x.m.task_token+'.json'),'utf8'));
+ assert.equal(receipt.source,'CONTROLLER_VERIFIED_CODEX_REVIEW');assert.equal(receipt.codex_thread_id,thread);
+ assert.equal(receipt.codex_review_turn_id,turn);
 });
 
 check('a closed receipt-only PlanReady binding is replaced only after exact prior-token reconciliation',f=>{
