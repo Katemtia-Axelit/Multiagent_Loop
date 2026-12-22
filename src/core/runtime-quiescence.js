@@ -149,6 +149,16 @@ function sharedUiLockFile(root){
  try{const stat=fs.lstatSync(file);return stat.isFile()&&!stat.isSymbolicLink()?'PRESENT':'UNKNOWN'}
  catch(error){if(error.code==='ENOENT')return 'ABSENT';return 'UNKNOWN'}
 }
+function probeSharedUiLease(root,{platform=process.platform,openSync=fs.openSync,closeSync=fs.closeSync,lstatSync=fs.lstatSync}={}){
+ if(platform!=='win32')return 'UNKNOWN_PLATFORM_FILESHARE_CONTRACT';
+ const file=path.join(root,'dispatch-ui.lock');
+ try{const stat=lstatSync(file);if(!stat.isFile()||stat.isSymbolicLink())return 'UNKNOWN_UNSAFE_LOCK_PATH'}
+ catch(error){return error.code==='ENOENT'?'ABSENT':'UNKNOWN_LOCK_PATH_READ_FAILED'}
+ let fd;
+ try{fd=openSync(file,'r');return 'ABSENT'}
+ catch(error){return ['EBUSY','EACCES','EPERM'].includes(error.code)?'HELD_OR_ACCESS_DENIED':'UNKNOWN_LOCK_PROBE_FAILED'}
+ finally{if(fd!==undefined)try{closeSync(fd)}catch{}}
+}
 function admissionLockState(root){
  try{
   const stat=fs.lstatSync(lockPath(root));
@@ -176,10 +186,10 @@ function inspect(root){
    receivers.count===0&&receivers.unknown===0,
   legacy_services_gate_aware:false,
   shared_ui_lock_file:sharedUiLockFile(root),
-  shared_ui_lease:'UNPROBED_WINDOWS_FILESHARE_LOCK',
+  shared_ui_lease:probeSharedUiLease(root),
   cursor_writes:'UNVERIFIED_NO_SUPPORTED_GENERATION_STOP_PROOF',
   services:'UNVERIFIED_USE_CUTOVER_PROCESSES',cutover_ready:false};
 }
 
 module.exports={statePath,lockPath,controlLockPath,readState,acquireAdmission,withAdmission,
- acquireMaintenanceControl,writeAtomic,begin,resume,inspect};
+ acquireMaintenanceControl,writeAtomic,begin,resume,inspect,probeSharedUiLease};

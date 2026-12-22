@@ -498,7 +498,48 @@ identity-bound API to save and close one Cursor workspace/generation. Once a
 maintenance window is authorized, the smallest external action is to identify
 the exact registered Cursor workspace/session, save it normally and close
 only that target through the normal UI, then independently verify generation
-stop; the current source will still remain blocked because no accepted proof
-provider consumes that observation. Likewise, the four legacy services need
-a cooperative stop path or separately authorized exact-process procedure
-before the existing force helper can be replaced in the maintenance flow.
+stop. The process-tree provider below can prove the machine has no Cursor
+process at the observation instant; it cannot close a target or identify a
+generation while any Cursor process remains. Likewise, the four legacy
+services have no cooperative stop handler; the existing stop helper verifies
+each registered process identity but uses a force stop, so only use it inside
+the specifically authorized, drained maintenance window.
+
+**Cursor process-tree observation (2026-12-22).** `migration-plan` samples the
+OS process table for Cursor, its descendants, and known detached Hook/receiver
+command markers. The source returns only inventory completeness and aggregate
+counts; it does not expose command lines, task text, or window titles. A
+complete all-zero sample proves only that no relevant process was observed at
+that instant. An incomplete query or any remaining process keeps migration
+blocked. This is not a
+task/session terminal event, does not replace the exact ten-record isolation
+transaction, and does not authorize closing a remaining Cursor window. It is
+a point-in-time prerequisite for a later maintenance apply path. The latest
+read-only sample observed zero Cursor processes, descendants, and known Hook
+or receiver commands; this observation does not explain why the processes are
+absent and did not stop any process. Four old registered services were still
+running in that sample.
+
+**Exact legacy isolation and cutover entry.** Keep the latch `DRAINING`
+throughout: `begin`, `transaction-prepare`, run `pre-stop <MAINTENANCE_ID>` or
+`scripts/stop-multiagent-runtime.ps1 -MaintenanceId <MAINTENANCE_ID>` (the
+script repeats the read-only proof immediately before stopping the four
+identity-verified registered services), then run the explicit
+`runtime-quiescence-cli.js isolate-approved-legacy <MAINTENANCE_ID>
+<AUTHORIZATION_REF> USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY` command
+atomically writes one hash-checked quarantine record for the exact approved
+ten task tokens. Isolation refuses unless all current send/receiver records
+and admission locks are drained, the complete process inventory shows no
+Cursor tree or known detached Hook/receiver command, the shared UI lease is
+absent, all four exact services are stopped, and the prepared record manifest
+still matches. It leaves source records untouched and retains
+`UNKNOWN/no_retry`; all other old intents remain byte-for-byte unchanged. The
+task scanner excludes only those ten tokens when the exact record verifies.
+Rerun `migration-plan`; if ready, start repository copies with
+`scripts/start-multiagent-runtime.ps1 -MaintenanceId <MAINTENANCE_ID>` while
+admission is still closed. The script verifies all four processes resolve to
+repository entries and that the pre-cutover snapshot still matches, then
+resumes that exact maintenance ID. Any failed gate leaves admission closed;
+do not remove the isolation record or resume as a workaround. This path is
+implemented and isolated tests exercise the public CLI, but no production
+latch, service stop, archive, or cutover has been executed in this session.

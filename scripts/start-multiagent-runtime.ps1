@@ -17,11 +17,17 @@
 
 .PARAMETER Service
   Start only the named service (repeatable via the pipeline).
+
+.PARAMETER MaintenanceId
+  Start the repository services inside a previously prepared, verified
+  maintenance transaction. All four registered services must be selected;
+  admission reopens only after the script verifies their repository identity.
 #>
 [CmdletBinding()]
 param(
     [switch]$DryRun,
-    [string[]]$Service = @()
+    [string[]]$Service = @(),
+    [string]$MaintenanceId = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,12 +41,27 @@ $registry = Get-MultiagentServiceRegistry
 # identity before the first legacy process can be stopped. DryRun remains a
 # read-only preview so it can report the intended replacement safely.
 if (!$DryRun) {
-    $scopeCli = Join-Path $codeRoot 'src\core\cutover-cli.js'
-    $scopeOutput = & node $scopeCli scope 2>&1
-    $scopeExit = $LASTEXITCODE
-    if ($scopeExit -ne 0) {
-        $scopeOutput | ForEach-Object { Write-Output $_ }
-        throw 'RUNTIME_PATH_SCOPE_BLOCKED'
+    if ($MaintenanceId) {
+        if ($MaintenanceId -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
+            throw 'RUNTIME_QUIESCENCE_ID_INVALID'
+        }
+        $maintenanceCli = Join-Path $codeRoot 'src\core\runtime-quiescence-cli.js'
+        $planOutput = & node $maintenanceCli migration-plan 2>&1
+        if ($LASTEXITCODE -ne 0) { $planOutput | ForEach-Object { Write-Output $_ }; throw 'RUNTIME_MAINTENANCE_PREFLIGHT_FAILED' }
+        try { $plan = ($planOutput -join "`n") | ConvertFrom-Json }
+        catch { throw 'RUNTIME_MAINTENANCE_PREFLIGHT_INVALID' }
+        if ($plan.ready_to_migrate -ne $true -or $plan.maintenance_id -ne $MaintenanceId) {
+            $planOutput | ForEach-Object { Write-Output $_ }
+            throw 'RUNTIME_MAINTENANCE_PREFLIGHT_BLOCKED'
+        }
+    } else {
+        $scopeCli = Join-Path $codeRoot 'src\core\cutover-cli.js'
+        $scopeOutput = & node $scopeCli scope 2>&1
+        $scopeExit = $LASTEXITCODE
+        if ($scopeExit -ne 0) {
+            $scopeOutput | ForEach-Object { Write-Output $_ }
+            throw 'RUNTIME_PATH_SCOPE_BLOCKED'
+        }
     }
 }
 
@@ -48,6 +69,7 @@ if ($Service.Count -gt 0) {
     $registry = @($registry | Where-Object { $Service -contains $_.id })
     if ($registry.Count -eq 0) { throw 'NO_MATCHING_SERVICE' }
 }
+if ($MaintenanceId -and $registry.Count -ne 4) { throw 'RUNTIME_MAINTENANCE_REQUIRES_ALL_FOUR_SERVICES' }
 
 $results = @()
 foreach ($svc in $registry) {
@@ -85,6 +107,13 @@ foreach ($svc in $registry) {
 }
 
 $failed = @($results | Where-Object { !$_.ok })
+if ($MaintenanceId -and $failed.Count -eq 0) {
+    $resumeCli = Join-Path $codeRoot 'src\core\runtime-quiescence-cli.js'
+    $resumeOutput = & node $resumeCli resume $MaintenanceId 2>&1
+    if ($LASTEXITCODE -ne 0) { $resumeOutput | ForEach-Object { Write-Output $_ }; throw 'RUNTIME_MAINTENANCE_RESUME_BLOCKED' }
+    $resumeOutput | ForEach-Object { Write-Output $_ }
+}
+
 [pscustomobject]@{
     ok         = ($failed.Count -eq 0)
     code       = $(if ($failed.Count -eq 0) { 'RUNTIME_STARTED' } else { 'RUNTIME_START_INCOMPLETE' })
