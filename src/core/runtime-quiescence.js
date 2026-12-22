@@ -12,11 +12,30 @@ function statePath(root){return path.join(root,'state','runtime-maintenance.json
 function lockPath(root){return path.join(root,'state','runtime-maintenance-admission.lock');}
 function controlLockPath(root){return path.join(root,'state','runtime-maintenance-control.lock');}
 function writeAtomic(file,value){
+ fs.mkdirSync(path.dirname(file),{recursive:true});
  const tmp=file+'.'+process.pid+'.'+crypto.randomBytes(6).toString('hex')+'.tmp';
  const fd=fs.openSync(tmp,'wx');
  try{fs.writeFileSync(fd,JSON.stringify(value,null,2)+'\n','utf8');fs.fsyncSync(fd)}
  finally{fs.closeSync(fd)}
  try{fs.renameSync(tmp,file)}catch(error){try{fs.unlinkSync(tmp)}catch{}throw error}
+}
+function recordAdmissionRollbackBoundary(root,maintenanceId,at){
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(maintenanceId))
+  throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
+ const file=path.join(root,'state','runtime-maintenance-transactions',maintenanceId+'.json');
+ let value;
+ try{
+  const stat=fs.lstatSync(file);
+  if(!stat.isFile()||stat.isSymbolicLink()||stat.size>2*1024*1024)throw Error('MAINTENANCE_TRANSACTION_INVALID');
+  value=JSON.parse(fs.readFileSync(file,'utf8'));
+ }catch(error){if(error.code==='ENOENT')return false;throw Error('MAINTENANCE_TRANSACTION_INVALID')}
+ if(value?.schema_version!==1||value.maintenance_id!==maintenanceId||
+    value.scope!=='REGISTERED_RUNTIME_SERVICES_AND_EXISTING_DATA_ROOT')throw Error('MAINTENANCE_TRANSACTION_INVALID');
+ if(!value.new_runtime_admission_opened_at){
+  writeAtomic(file,{...value,new_runtime_admission_opened_at:at,
+   rollback_boundary:'RECONCILE_NEW_RUN_AND_RECEIPT_EVIDENCE_BEFORE_ROLLBACK'});
+ }
+ return true;
 }
 function readState(root){
  const file=statePath(root);
@@ -75,11 +94,16 @@ function resume(root,maintenanceId,{now=()=>new Date()}={}){
   const prior=readState(root);
   if(!prior||prior.state!=='DRAINING')throw Error('RUNTIME_NOT_QUIESCING');
   if(prior.maintenance_id!==maintenanceId)throw Error('RUNTIME_QUIESCENCE_ID_MISMATCH');
-  const record={...prior,state:'OPEN',admission:'OPEN',resumed_at:now().toISOString(),
-   updated_at:now().toISOString()};
+  const resumedAt=now().toISOString();
+  recordAdmissionRollbackBoundary(root,maintenanceId,resumedAt);
+  const record={...prior,state:'OPEN',admission:'OPEN',resumed_at:resumedAt,
+   updated_at:resumedAt};
   writeAtomic(statePath(root),record);
   return record;
  }finally{lease.release()}
+}
+function acquireMaintenanceControl(root,owner='maintenance-transaction'){
+ return acquireLease(root,owner,controlLockPath(root));
 }
 function countMatchingJson(dir,predicate){
  let names;
@@ -157,4 +181,5 @@ function inspect(root){
   services:'UNVERIFIED_USE_CUTOVER_PROCESSES',cutover_ready:false};
 }
 
-module.exports={statePath,lockPath,controlLockPath,readState,acquireAdmission,withAdmission,begin,resume,inspect};
+module.exports={statePath,lockPath,controlLockPath,readState,acquireAdmission,withAdmission,
+ acquireMaintenanceControl,writeAtomic,begin,resume,inspect};

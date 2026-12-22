@@ -3,6 +3,8 @@
 
 const { DATA_ROOT } = require('./paths.js');
 const quiescence = require('./runtime-quiescence.js');
+const maintenanceTransaction = require('./runtime-maintenance-transaction.js');
+const runtimePathScope = require('./runtime-path-scope.js');
 
 function migrationPlan(root, processProbe) {
   const status = quiescence.inspect(root);
@@ -15,14 +17,27 @@ function migrationPlan(root, processProbe) {
   if (!processState || typeof processState !== 'object') processState = { process_inventory_status: 'INCOMPLETE' };
   const services = Array.isArray(processState.services) ? processState.services : [];
   const inventoryComplete = processState.process_inventory_status === 'COMPLETE';
-  const serviceStopProven = inventoryComplete && services.length === require('./runtime-services.js').SERVICES.length &&
+  const expectedServiceIds = require('./runtime-services.js').SERVICES.map((service) => service.id).sort();
+  const observedServiceIds = services.map((entry) => entry.id).sort();
+  const serviceRegistryMatches = expectedServiceIds.length === observedServiceIds.length &&
+    expectedServiceIds.every((id, index) => id === observedServiceIds[index]);
+  const serviceStopProven = inventoryComplete && serviceRegistryMatches &&
     services.every((entry) => entry.probe_status === 'PROVEN_ABSENT');
+  const serviceProcessPresent = services.some((entry) =>
+    entry.probe_status === 'IDENTIFIED_RUNNING' || entry.probe_status === 'MULTIPLE_MATCHES');
   const receiverDrainProven = status.running_receiver_claims === 0 && status.unreadable_receiver_claims === 0 &&
     status.active_send_records === 0 && status.unreadable_send_records === 0 && status.admission_lock === 'ABSENT';
+  let activeTasks;
+  try { activeTasks = runtimePathScope.inspectActiveTasks(root); }
+  catch { activeTasks = { count: 0, by_state: {}, errors: ['ACTIVE_TASK_SCAN_FAILED'] }; }
   const blockers = [];
   if (status.state !== 'DRAINING') blockers.push('MAINTENANCE_LATCH_NOT_DRAINING');
   if (!serviceStopProven) blockers.push('LEGACY_SERVICE_STOP_NOT_PROVEN');
+  if (serviceProcessPresent) blockers.push('LEGACY_GRACEFUL_STOP_PATH_UNAVAILABLE');
   if (!receiverDrainProven) blockers.push('SEND_OR_RECEIVER_DRAIN_NOT_PROVEN');
+  if (activeTasks.count > 0) blockers.push('ACTIVE_TASKS_PRESENT');
+  if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
+  if (status.unreadable_send_intents > 0) blockers.push('LEGACY_INTENT_SCAN_NOT_CLEAR');
   if (status.shared_ui_lease !== 'ABSENT') blockers.push('SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
   if (status.cursor_writes !== 'PROVEN_STOPPED') blockers.push('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN');
   blockers.push('LATE_EVENT_FENCE_NOT_PROVEN');
@@ -37,14 +52,29 @@ function migrationPlan(root, processProbe) {
     evidence: {
       process_inventory: inventoryComplete ? 'COMPLETE' : 'INCOMPLETE_OR_UNAVAILABLE',
       process_probe_error_code: processState.probe_error_code || null,
+      service_registry_matches: serviceRegistryMatches,
       legacy_services: services.map((entry) => ({ id: entry.id,
         probe_status: ['IDENTIFIED_RUNNING','PROVEN_ABSENT','UNKNOWN','MULTIPLE_MATCHES'].includes(entry.probe_status)
           ? entry.probe_status : 'UNKNOWN' })),
       send_records: { active: status.active_send_records, unreadable: status.unreadable_send_records },
       receiver_claims: { running: status.running_receiver_claims, unreadable: status.unreadable_receiver_claims },
+      active_tasks: activeTasks,
       shared_ui_lease: status.shared_ui_lease,
       cursor_writes: status.cursor_writes
     },
+    controls: {
+      registered_service_stop: serviceProcessPresent
+        ? 'EXISTING_STOP_HELPER_USES_FORCE; NO_COOPERATIVE_SHUTDOWN_PROTOCOL'
+        : serviceStopProven ? 'NO_STOP_REQUIRED; ALL_REGISTERED_SERVICES_PROVEN_ABSENT' :
+          'NO_COOPERATIVE_SHUTDOWN_PROTOCOL; PROCESS_STOP_STATUS_UNKNOWN',
+      cursor_save_and_stop: 'NO_SUPPORTED_IDENTITY_BOUND_PROVIDER',
+      authorization: 'NOT_ACCEPTED_OR_INFERRED_BY_DRY_PLAN'
+    },
+    manual_actions_required: [
+      'Obtain an approved maintenance window outside this CLI; no latch or service action is performed here.',
+      ...(!serviceStopProven ? ['Do not use the current force-stop helper as graceful shutdown; add a cooperative service stop or obtain separately authorized exact-process stop.'] : []),
+      'For Cursor, identify the exact bound workspace/session, save normally, close only that target through the normal UI, and verify generation stop independently.'
+    ],
     legacy_intents: {
       total: status.send_intent_records,
       unmatched: status.unmatched_send_intents,
@@ -70,6 +100,12 @@ function migrationPlan(root, processProbe) {
 function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js').processes) {
   const [action, ...args] = argv;
   if (action === 'migration-plan' && args.length === 0) return migrationPlan(root, processProbe);
+  if (action === 'transaction-prepare' && args.length === 2) return maintenanceTransaction.prepare(root, {
+    maintenanceId: args[0], authorizationReference: args[1], processProbe
+  });
+  if (action === 'transaction-inspect' && args.length === 1) return maintenanceTransaction.inspect(root, {
+    maintenanceId: args[0], processProbe
+  });
   if (action === 'status' && args.length === 0) {
     let processes;
     try { processes = processProbe(); }
@@ -96,7 +132,7 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
   }
   if (action === 'begin' && args.length >= 1) return quiescence.begin(root, { reason: args.join(' ') });
   if (action === 'resume' && args.length === 1) return quiescence.resume(root, args[0]);
-  throw Error('USAGE: runtime-quiescence-cli.js status | migration-plan | begin REASON_CODE | resume MAINTENANCE_ID');
+  throw Error('USAGE: runtime-quiescence-cli.js status | migration-plan | begin REASON_CODE | resume MAINTENANCE_ID | transaction-prepare MAINTENANCE_ID AUTHORIZATION_REF | transaction-inspect MAINTENANCE_ID');
 }
 
 if (require.main === module) {

@@ -441,8 +441,9 @@ counts are reconciliation evidence, not proof that old tasks are stopped, and
 were not modified. No service, Cursor window or task record was changed. This
 is stronger service-process evidence, not Cursor generation quiescence. No
 history candidate was isolated and no migration was run; the
-Cursor stop/generation proof provider and an approved candidate allowlist are
-still required before a reversible migration can be applied.
+Cursor stop/generation proof provider is still required before a reversible
+migration can be applied. A candidate allowlist is required only for a future
+operation that proposes changing or isolating specific records.
 
 **2026-12-22 read-only migration plan.** The formal command
 `node src/core/runtime-quiescence-cli.js migration-plan` now composes the
@@ -468,3 +469,36 @@ services, unproven UI lease, unproven Cursor generation stop, and missing late
 event fence. No production state changed. Rollback is only a direct restore
 before the first new production write; after that boundary the new Run and
 receipt evidence must be preserved and reconciled before any rollback.
+
+The transaction preparation interface is
+`runtime-quiescence-cli.js transaction-prepare <MAINTENANCE_ID> <AUTHORIZATION_REF>`;
+readback is `runtime-quiescence-cli.js transaction-inspect <MAINTENANCE_ID>`. Preparation
+requires the exact durable DRAINING maintenance ID and records a fixed scope,
+operator/reference, process observation and a stable two-read SHA-256 manifest
+of registered canonical runtime record files under the existing maintenance
+control lock. The
+authorization reference is explicitly marked unverified; this CLI does not
+grant or infer the maintenance window. Resuming admission with a prepared
+transaction durably records `new_runtime_admission_opened_at` before the latch
+is reopened, providing a conservative rollback fence before any send can pass
+the gate. Transaction records are kept per maintenance ID and never overwrite
+an earlier maintenance transaction. Inspection is read-only, includes the
+existing active-task scan, and flags any
+post-snapshot record growth/change/removal as a rollback reconciliation
+boundary, and always blocks on missing Cursor stop proof or late-event fence.
+The manifest is hash-only and bounded; unreadable or oversized input fails
+closed. Neither command stops or starts services, closes Cursor, changes task
+records or starts a dispatch.
+
+Source inspection found no cooperative shutdown handlers in the four
+registered resident services. The existing PowerShell helper uses
+`Stop-Process -Force` after a PID-file check; it is not a graceful maintenance
+drain and must not be used as one. The repository also has no supported,
+identity-bound API to save and close one Cursor workspace/generation. Once a
+maintenance window is authorized, the smallest external action is to identify
+the exact registered Cursor workspace/session, save it normally and close
+only that target through the normal UI, then independently verify generation
+stop; the current source will still remain blocked because no accepted proof
+provider consumes that observation. Likewise, the four legacy services need
+a cooperative stop path or separately authorized exact-process procedure
+before the existing force helper can be replaced in the maintenance flow.
