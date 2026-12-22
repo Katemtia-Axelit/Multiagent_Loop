@@ -1,0 +1,139 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const quiescence = require('../../src/core/runtime-quiescence.js');
+const transaction = require('../../src/core/runtime-maintenance-transaction.js');
+const cli = require('../../src/core/runtime-quiescence-cli.js');
+const isolation = require('../../src/core/runtime-legacy-task-isolation.js');
+const services = require('../../src/core/runtime-services.js').SERVICES;
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-isolation-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const row of isolation.APPROVED_RECORDS) {
+    fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'state', row.task_token + '.json'), JSON.stringify({
+      task_id: row.task_id, task_token: row.task_token, state: row.state
+    }) + '\n');
+  }
+  const ledgerDir = path.join(root, 'batch-ledgers');
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  fs.writeFileSync(path.join(ledgerDir, 'LEGACY_ISOLATION_BATCH_01.json'), JSON.stringify({
+    batch_id: 'LEGACY_ISOLATION_BATCH_01', status: 'OPEN',
+    tasks: isolation.APPROVED_RECORDS.filter((row) => row.task_id).map((row) => ({
+      task_id: row.task_id, task_token: row.task_token, state: row.state
+    }))
+  }) + '\n');
+  return root;
+}
+
+function serviceProbe() {
+  return { process_inventory_status: 'COMPLETE', services:
+    services.map((service) => ({ id: service.id, probe_status: 'PROVEN_ABSENT' })) };
+}
+const cursorGone = () => ({ status: 'COMPLETE', process_count: 0, root_count: 0,
+  descendant_process_count: 0, known_hook_process_count: 0, relevant_process_count: 0 });
+
+function prepared(root) {
+  const begun = quiescence.begin(root, { reason: 'APPROVED_CUTOVER' });
+  transaction.prepare(root, { maintenanceId: begun.maintenance_id,
+    authorizationReference: 'USER_APPROVED_EXACT_TEN', processProbe: serviceProbe });
+  return begun.maintenance_id;
+}
+
+test('formal maintenance CLI isolates only the exact ten after all current writers are proven absent', (t) => {
+  const root = fixture(t);
+  const sourceFiles = isolation.APPROVED_RECORDS.map((row) => {
+    const file = path.join(root, 'state', row.task_token + '.json');
+    return [file, fs.readFileSync(file, 'utf8')];
+  });
+  const intent = path.join(root, 'state', 'dispatch-auto', 'UNKNOWN_OLD_INTENT.json');
+  fs.mkdirSync(path.dirname(intent), { recursive: true });
+  const intentBytes = '{"status":"SEND_INTENT_NO_AUTO_RETRY","task_token":"UNKNOWN_OLD_INTENT"}\n';
+  fs.writeFileSync(intent, intentBytes);
+  const maintenanceId = quiescence.begin(root, { reason: 'APPROVED_CUTOVER' }).maintenance_id;
+  transaction.prepare(root, { maintenanceId, authorizationReference: 'USER_APPROVED_EXACT_TEN', processProbe: serviceProbe });
+  const args = ['isolate-approved-legacy', maintenanceId, 'USER_APPROVED_EXACT_TEN', 'USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY'];
+  const record = cli.main(args, root,
+    serviceProbe, cursorGone);
+  assert.equal(record.kind, 'OPERATOR_LEGACY_TASK_ISOLATION');
+  assert.equal(record.delivery_outcome, 'UNKNOWN');
+  assert.equal(record.no_retry, true);
+  assert.equal(runtimeTaskCount(root), 0);
+  for (const [file, bytes] of sourceFiles) assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+  assert.equal(fs.readFileSync(intent, 'utf8'), intentBytes);
+  assert.equal(isolation.read(root).status, 'VALID');
+  const plan = cli.main(['migration-plan'], root, serviceProbe,
+    cursorGone);
+  assert.equal(plan.ready_to_migrate, true, JSON.stringify(plan.blockers));
+  assert.equal(plan.legacy_intents.unmatched, 1);
+  assert.equal(plan.legacy_intents.treatment, 'PRESERVE_UNCHANGED_UNKNOWN_NO_RETRY');
+  const again = cli.main(args, root,
+    serviceProbe, cursorGone);
+  assert.equal(again.idempotent, true);
+  const inspection = transaction.inspect(root, { maintenanceId, processProbe: serviceProbe,
+    cursorProcessProbe: cursorGone });
+  assert.equal(inspection.ready_to_migrate, true);
+  assert.equal(inspection.authorization_scope_verified, true);
+  assert.equal(inspection.cursor_write_stop_proven, true);
+  const stopProof = cli.main(['pre-stop', maintenanceId], root, serviceProbe,
+    cursorGone);
+  assert.equal(stopProof.stage, 'PRE_STOP_PROVEN');
+  assert.deepEqual(stopProof.side_effects, []);
+  const startedServices = () => ({ process_inventory_status: 'COMPLETE', services:
+    services.map((service, index) => ({ id: service.id, probe_status: 'IDENTIFIED_RUNNING',
+      from_repo: true, matching_processes: 1, pid: 4000 + index })) });
+  assert.throws(() => transaction.verifyStarted(root, { maintenanceId,
+    processProbe: serviceProbe,
+    cursorProcessProbe: cursorGone }),
+  /NEW_RUNTIME_REPOSITORY_SERVICES_NOT_VERIFIED/);
+  const startProof = transaction.verifyStarted(root, { maintenanceId,
+    processProbe: startedServices,
+    cursorProcessProbe: cursorGone });
+  assert.equal(startProof.stage, 'NEW_RUNTIME_VERIFIED_ADMISSION_STILL_CLOSED');
+  assert.equal(startProof.services.length, services.length);
+  assert.equal(quiescence.inspect(root).state, 'DRAINING');
+  assert.equal(cli.main(['resume', maintenanceId], root, startedServices, cursorGone).state, 'OPEN');
+});
+
+test('isolation fails closed for a remaining Cursor process or changed task scope', (t) => {
+  const root = fixture(t);
+  const maintenanceId = prepared(root);
+  const present = () => ({ ...cursorGone(), process_count: 1, root_count: 1, relevant_process_count: 1 });
+  const args = ['isolate-approved-legacy', maintenanceId, 'USER_APPROVED_EXACT_TEN', 'USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY'];
+  const detachedHook = () => ({ ...cursorGone(), known_hook_process_count: 1, relevant_process_count: 1 });
+  assert.throws(() => cli.main(args, root, serviceProbe, detachedHook),
+    /MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT/);
+  assert.throws(() => cli.main(args, root,
+    serviceProbe, present), /MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT/);
+  assert.equal(isolation.read(root).status, 'ABSENT');
+  const extra = path.join(root, 'state', 'EXTRA_TASK_TOKEN.json');
+  fs.writeFileSync(extra, JSON.stringify({ task_token: 'EXTRA_TASK_TOKEN', state: 'DISPATCHED' }));
+  assert.throws(() => cli.main(args, root,
+    serviceProbe, cursorGone), /LEGACY_TASK_SCOPE_MISMATCH/);
+  assert.equal(isolation.read(root).status, 'ABSENT');
+});
+
+test('isolation refuses active services, missing authorization, and changed baseline', (t) => {
+  const root = fixture(t);
+  const maintenanceId = prepared(root);
+  const activeServices = () => ({ process_inventory_status: 'COMPLETE', services:
+    services.map((service, index) => ({ id: service.id,
+      probe_status: index === 0 ? 'IDENTIFIED_RUNNING' : 'PROVEN_ABSENT' })) });
+  const args = ['isolate-approved-legacy', maintenanceId, 'USER_APPROVED_EXACT_TEN', 'USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY'];
+  assert.throws(() => cli.main(args, root,
+    activeServices, cursorGone), /MAINTENANCE_REGISTERED_SERVICES_NOT_PROVEN_STOPPED/);
+  assert.equal(isolation.read(root).status, 'ABSENT');
+  const source = path.join(root, 'state', isolation.APPROVED_RECORDS[0].task_token + '.json');
+  fs.appendFileSync(source, ' ');
+  assert.throws(() => cli.main(args, root,
+    serviceProbe, cursorGone), /MAINTENANCE_RECORD_SNAPSHOT_CHANGED/);
+  assert.equal(isolation.read(root).status, 'ABSENT');
+});
+
+function runtimeTaskCount(root) {
+  return require('../../src/core/runtime-path-scope.js').inspectActiveTasks(root).count;
+}

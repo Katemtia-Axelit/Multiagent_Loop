@@ -6,8 +6,10 @@ const quiescence = require('./runtime-quiescence.js');
 const maintenanceTransaction = require('./runtime-maintenance-transaction.js');
 const runtimePathScope = require('./runtime-path-scope.js');
 const terminalEvidence = require('./cursor-terminal-evidence.js');
+const legacyTaskIsolation = require('./runtime-legacy-task-isolation.js');
+const cursorProcessInventory = require('./cursor-process-inventory.js');
 
-function migrationPlan(root, processProbe) {
+function migrationPlan(root, processProbe, cursorProcessProbe = require('./cursor-process-inventory.js').inspect) {
   const status = quiescence.inspect(root);
   let processState;
   try { processState = processProbe(); }
@@ -24,6 +26,17 @@ function migrationPlan(root, processProbe) {
     expectedServiceIds.every((id, index) => id === observedServiceIds[index]);
   const serviceStopProven = inventoryComplete && serviceRegistryMatches &&
     services.every((entry) => entry.probe_status === 'PROVEN_ABSENT');
+  let cursorProcessState;
+  try { cursorProcessState = cursorProcessProbe(); }
+  catch (error) {
+    cursorProcessState = { status: 'INCOMPLETE', process_count: null, root_count: null,
+      error_code: String(error?.code || 'CURSOR_PROCESS_INVENTORY_FAILED').replace(/[^A-Z0-9_]/gi, '_').toUpperCase().slice(0, 64) };
+  }
+  if (!cursorProcessState || typeof cursorProcessState !== 'object') cursorProcessState = { status: 'INCOMPLETE' };
+  const cursorProcessInventoryComplete = cursorProcessState.status === 'COMPLETE' &&
+    Number.isInteger(cursorProcessState.process_count) && cursorProcessState.process_count >= 0 &&
+    Number.isInteger(cursorProcessState.root_count) && cursorProcessState.root_count >= 0;
+  const cursorProcessTreeAbsent = cursorProcessInventory.isQuiescent(cursorProcessState);
   const serviceProcessPresent = services.some((entry) =>
     entry.probe_status === 'IDENTIFIED_RUNNING' || entry.probe_status === 'MULTIPLE_MATCHES');
   const receiverDrainProven = status.running_receiver_claims === 0 && status.unreadable_receiver_claims === 0 &&
@@ -33,19 +46,42 @@ function migrationPlan(root, processProbe) {
   catch { activeTasks = { count: 0, by_state: {}, errors: ['ACTIVE_TASK_SCAN_FAILED'] }; }
   const activeTaskSessionEnds = terminalEvidence.inspectActiveTaskProofs(root, activeTasks);
   const lateEventFenceConfigured = maintenanceTransaction.hookFenceConfigured();
+  let transaction = null;
+  try { if (status.maintenance_id) transaction = maintenanceTransaction.readTransaction(root, status.maintenance_id); }
+  catch {}
+  const legacyIsolation = legacyTaskIsolation.read(root);
+  let manifestMatches = false;
+  try {
+    const manifest = maintenanceTransaction.recordManifest(root);
+    manifestMatches = !!transaction && manifest.unreadable === 0 && manifest.digest === transaction.record_manifest_digest;
+  } catch {}
+  const isolationBound = legacyIsolation.status === 'VALID' && !!transaction &&
+    legacyIsolation.record.maintenance_id === status.maintenance_id &&
+    transaction.authorization_reference_status === 'OPERATOR_CONFIRMED_EXACT_SCOPE' &&
+    transaction.legacy_task_isolation_sha256 === legacyIsolation.record.record_sha256;
+  const taskStopProven = activeTaskSessionEnds.all_active_sessions_ended ||
+    (cursorProcessTreeAbsent && isolationBound && activeTasks.count === 0 &&
+      activeTaskSessionEnds.tasks.length === 0);
   const blockers = [];
   if (status.state !== 'DRAINING') blockers.push('MAINTENANCE_LATCH_NOT_DRAINING');
   if (!serviceStopProven) blockers.push('LEGACY_SERVICE_STOP_NOT_PROVEN');
+  if (!transaction) blockers.push('MAINTENANCE_TRANSACTION_NOT_PREPARED');
+  if (transaction && !manifestMatches) blockers.push('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
+  if (legacyIsolation.status === 'INVALID') blockers.push('LEGACY_TASK_ISOLATION_RECORD_INVALID');
+  if (!isolationBound) blockers.push('EXACT_LEGACY_TASK_ISOLATION_NOT_PROVEN');
+  if (!cursorProcessInventoryComplete) blockers.push('CURSOR_PROCESS_INVENTORY_NOT_COMPLETE');
+  else if (!cursorProcessTreeAbsent) blockers.push('CURSOR_PROCESS_TREE_PRESENT');
+  if (!cursorProcessTreeAbsent) blockers.push('CURSOR_PROCESS_TREE_WRITE_STOP_NOT_PROVEN');
   if (serviceProcessPresent) blockers.push('LEGACY_GRACEFUL_STOP_PATH_UNAVAILABLE');
   if (!receiverDrainProven) blockers.push('SEND_OR_RECEIVER_DRAIN_NOT_PROVEN');
   if (activeTasks.count > 0 && !activeTaskSessionEnds.all_active_sessions_ended) blockers.push('ACTIVE_TASKS_PRESENT');
   if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
   if (status.unreadable_send_intents > 0) blockers.push('LEGACY_INTENT_SCAN_NOT_CLEAR');
   if (status.shared_ui_lease !== 'ABSENT') blockers.push('SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
-  if (!activeTaskSessionEnds.all_active_sessions_ended) {
+  if (!taskStopProven) {
     blockers.push('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN');
   }
-  if (!lateEventFenceConfigured || !activeTaskSessionEnds.all_active_sessions_ended) {
+  if (!lateEventFenceConfigured || !taskStopProven) {
     blockers.push('LATE_EVENT_FENCE_NOT_PROVEN');
   }
 
@@ -59,6 +95,23 @@ function migrationPlan(root, processProbe) {
     evidence: {
       process_inventory: inventoryComplete ? 'COMPLETE' : 'INCOMPLETE_OR_UNAVAILABLE',
       process_probe_error_code: processState.probe_error_code || null,
+      maintenance_transaction: transaction ? {
+        status: transaction.authorization_reference_status || 'PREPARED',
+        record_snapshot_matches: manifestMatches,
+        exact_legacy_isolation_bound: isolationBound
+      } : { status: 'NOT_PREPARED', record_snapshot_matches: false, exact_legacy_isolation_bound: false },
+      legacy_task_isolation: legacyIsolation.status,
+      cursor_process_tree: {
+        status: cursorProcessInventoryComplete ? 'COMPLETE' : 'INCOMPLETE',
+        process_count: cursorProcessInventoryComplete ? cursorProcessState.process_count : null,
+        root_count: cursorProcessInventoryComplete ? cursorProcessState.root_count : null,
+        descendant_process_count: cursorProcessInventoryComplete ? cursorProcessState.descendant_process_count : null,
+        known_hook_process_count: cursorProcessInventoryComplete ? cursorProcessState.known_hook_process_count : null,
+        relevant_process_count: cursorProcessInventoryComplete ? cursorProcessState.relevant_process_count : null,
+        error_code: cursorProcessInventoryComplete ? null : (cursorProcessState.error_code || 'CURSOR_PROCESS_INVENTORY_UNAVAILABLE'),
+        meaning: cursorProcessTreeAbsent ? 'NO_CURSOR_PROCESS_OBSERVED_AT_THIS_INSTANT' :
+          'PROCESS_ABSENCE_NOT_PROVEN; THIS_IS_NOT_TASK_COMPLETION_EVIDENCE'
+      },
       service_registry_matches: serviceRegistryMatches,
       legacy_services: services.map((entry) => ({ id: entry.id,
         probe_status: ['IDENTIFIED_RUNNING','PROVEN_ABSENT','UNKNOWN','MULTIPLE_MATCHES'].includes(entry.probe_status)
@@ -70,7 +123,9 @@ function migrationPlan(root, processProbe) {
       late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :
         activeTaskSessionEnds.all_active_sessions_ended
           ? 'ACTIVE_TASK_GENERATIONS_FENCED_BY_VERIFIED_SESSION_END_EVIDENCE'
-          : 'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED',
+          : taskStopProven ? 'GLOBAL_CURSOR_PROCESS_ABSENCE_AND_EXACT_LEGACY_TASK_ISOLATION'
+            : 'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED',
+      cursor_write_stop_proven: taskStopProven,
       shared_ui_lease: status.shared_ui_lease,
       cursor_writes: status.cursor_writes
     },
@@ -109,15 +164,28 @@ function migrationPlan(root, processProbe) {
   };
 }
 
-function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js').processes) {
+function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js').processes,
+  cursorProcessProbe = require('./cursor-process-inventory.js').inspect) {
   const [action, ...args] = argv;
-  if (action === 'migration-plan' && args.length === 0) return migrationPlan(root, processProbe);
+  if (action === 'migration-plan' && args.length === 0) return migrationPlan(root, processProbe, cursorProcessProbe);
   if (action === 'transaction-prepare' && args.length === 2) return maintenanceTransaction.prepare(root, {
     maintenanceId: args[0], authorizationReference: args[1], processProbe
   });
   if (action === 'transaction-inspect' && args.length === 1) return maintenanceTransaction.inspect(root, {
     maintenanceId: args[0], processProbe
   });
+  if (action === 'isolate-approved-legacy' && args.length === 3) {
+    const transaction = maintenanceTransaction.readTransaction(root, args[0]);
+    return legacyTaskIsolation.apply(root, {
+      maintenanceId: args[0], authorizationReference: args[1], transaction,
+      confirmation: args[2],
+      processProbe, cursorProcessProbe, activeTaskInspector: runtimePathScope.inspectActiveTasks,
+      recordManifest: maintenanceTransaction.recordManifest
+    });
+  }
+  if (action === 'pre-stop' && args.length === 1) {
+    return maintenanceTransaction.preStop(root, { maintenanceId: args[0], processProbe, cursorProcessProbe });
+  }
   if (action === 'status' && args.length === 0) {
     let processes;
     try { processes = processProbe(); }
@@ -143,8 +211,14 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
       service_probe_error_code: processes.probe_error_code || null };
   }
   if (action === 'begin' && args.length >= 1) return quiescence.begin(root, { reason: args.join(' ') });
-  if (action === 'resume' && args.length === 1) return quiescence.resume(root, args[0]);
-  throw Error('USAGE: runtime-quiescence-cli.js status | migration-plan | begin REASON_CODE | resume MAINTENANCE_ID | transaction-prepare MAINTENANCE_ID AUTHORIZATION_REF | transaction-inspect MAINTENANCE_ID');
+  if (action === 'resume' && args.length === 1) {
+    const isolation = legacyTaskIsolation.read(root);
+    if (isolation.status === 'VALID' && isolation.record.maintenance_id === args[0]) {
+      maintenanceTransaction.verifyStarted(root, { maintenanceId: args[0], processProbe, cursorProcessProbe });
+    }
+    return quiescence.resume(root, args[0]);
+  }
+  throw Error('USAGE: runtime-quiescence-cli.js status | migration-plan | begin REASON_CODE | pre-stop MAINTENANCE_ID | resume MAINTENANCE_ID | transaction-prepare MAINTENANCE_ID AUTHORIZATION_REF | transaction-inspect MAINTENANCE_ID | isolate-approved-legacy MAINTENANCE_ID AUTHORIZATION_REF USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY');
 }
 
 if (require.main === module) {

@@ -11,10 +11,14 @@
 
 .PARAMETER Service
   Stop only the named service.
+
+.PARAMETER MaintenanceId
+  Require the exact maintenance transaction's read-only pre-stop proof first.
 #>
 [CmdletBinding()]
 param(
-    [string[]]$Service = @()
+    [string[]]$Service = @(),
+    [string]$MaintenanceId = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +26,16 @@ $ErrorActionPreference = 'Stop'
 
 $dataRoot = Get-MultiagentDataRoot
 $registry = Get-MultiagentServiceRegistry
+
+if ($MaintenanceId) {
+    if ($MaintenanceId -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
+        throw 'RUNTIME_QUIESCENCE_ID_INVALID'
+    }
+    $maintenanceCli = Join-Path $PSScriptRoot '..\src\core\runtime-quiescence-cli.js'
+    $proofOutput = & node $maintenanceCli pre-stop $MaintenanceId 2>&1
+    if ($LASTEXITCODE -ne 0) { $proofOutput | ForEach-Object { Write-Output $_ }; throw 'RUNTIME_MAINTENANCE_PRESTOP_BLOCKED' }
+    $proofOutput | ForEach-Object { Write-Output $_ }
+}
 
 if ($Service.Count -gt 0) {
     $registry = @($registry | Where-Object { $Service -contains $_.id })

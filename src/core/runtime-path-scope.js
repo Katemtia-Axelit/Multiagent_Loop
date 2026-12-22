@@ -7,6 +7,7 @@ const {readActiveBinding,bindingDigest}=require('./cursor-wake-binding-store.js'
 const paths = require('./paths.js');
 const runtimeServices = require('./runtime-services.js');
 const runtimeQuiescence = require('./runtime-quiescence.js');
+const legacyTaskIsolation = require('./runtime-legacy-task-isolation.js');
 const { canonicalBatchFiles, rowToken } = require('./batch-token-ownership.js');
 
 const ACTIVE_TASK_STATES = new Set(['DISPATCHED', 'RUNNING', 'NEEDS_CONTROLLER_DECISION', 'HANDOFF_FOUND',
@@ -59,6 +60,9 @@ function inspectActiveTasks(dataRoot) {
   const stateByToken = new Map();
   const archivedTokens = new Set();
   const stateDir = path.join(dataRoot, 'state');
+  const isolation = legacyTaskIsolation.read(dataRoot);
+  if (isolation.status === 'INVALID') errors.push('LEGACY_TASK_ISOLATION_RECORD_INVALID');
+  if (isolation.status === 'VALID') for (const token of isolation.tokens) archivedTokens.add(token);
 
   // Per-task state records are the current lifecycle source. Batch ledgers
   // retain the state captured when a batch was written and can lag later
@@ -84,6 +88,7 @@ function inspectActiveTasks(dataRoot) {
       let token;
       try { token = rowToken(record); } catch { errors.push('TASK_STATE_IDENTITY_INVALID'); continue; }
       if (!token) continue; // e.g. non-task runtime bindings in state/.
+      if (archivedTokens.has(token)) continue;
       if (name.slice(0, -5) !== token) {
         // A prior task-state copy may carry the same token under a historical
         // filename. The exact token-named file is authoritative; ignore the
@@ -122,6 +127,7 @@ function inspectActiveTasks(dataRoot) {
     let token;
     try { token = rowToken(row); } catch { errors.push('TASK_TOKEN_IDENTITY_INVALID'); return; }
     if (!token) { errors.push('OPEN_TASK_TOKEN_MISSING'); return; }
+    if (archivedTokens.has(token)) return;
     if (hasVerifiedUnknownArchive(dataRoot, row.task_id, token)) {
       archivedTokens.add(token);
       return;

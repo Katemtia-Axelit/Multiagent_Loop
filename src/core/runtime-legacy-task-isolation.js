@@ -1,0 +1,161 @@
+'use strict';
+
+// One-time, operator-authorized quarantine of the ten unresolved legacy task
+// rows. Source records remain unchanged and UNKNOWN/no-retry. Application is
+// allowed only after the formal maintenance, service, Cursor-process, UI-lock,
+// send and receiver observations all prove quiescence.
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const quiescence = require('./runtime-quiescence.js');
+
+const FILE = path.join('state', 'legacy-task-isolation.json');
+const SCOPE = 'EXACT_TEN_LEGACY_TASKS_UNKNOWN_NO_RETRY';
+const APPROVED_RECORDS = [
+  ['DOT_INFRA_36_BUILD_VERIFY_20261219_06', 'DOT-INFRA-36-BUILD-VERIFY-20261219-06', 'DISPATCHED'],
+  ['DOT_INFRA_36_HOOK_SYNC_PLAN_20261219_01', 'DOT-INFRA-36-HOOK-SYNC-20261219-01', 'DISPATCHED'],
+  ['DOT_INFRA_36_HOOK_SYNC_PLAN_20261219_02', 'DOT-INFRA-36-HOOK-SYNC-20261219-02', 'DISPATCHED'],
+  ['DOT_INFRA_36_HOOK_SYNC_PLAN_20261219_03', 'DOT-INFRA-36-HOOK-SYNC-20261219-03', 'DISPATCHED'],
+  ['DOT_INFRA_36_HOOK_SYNC_PLAN_20261219_04', 'DOT-INFRA-36-HOOK-SYNC-20261219-04', 'DISPATCHED'],
+  ['DOT_INFRA_36_PREARM_20261219_08', 'DOT-INFRA-36-PREARM-20261219-08', 'DISPATCHED'],
+  ['DOT_INFRA_36_UIA_NOFOCUS_PLAN_20261219_05', 'DOT-INFRA-36-UIA-NOFOCUS-20261219-05', 'DISPATCHED'],
+  ['DOT_INFRA_36_UIA_READBACK_PLAN_20261219_07', 'DOT-INFRA-36-UIA-READBACK-20261219-07', 'DISPATCHED'],
+  ['DOT_INFRA_38_RUNTIME_20261219_1852', null, 'NEEDS_CONTROLLER_DECISION'],
+  ['LT_AR03_G15_TASK_LIFECYCLE_PLAN_W02_20261104', null, 'NEEDS_CONTROLLER_DECISION']
+].map(([task_token, task_id, state]) => ({ task_token, task_id, state }));
+const APPROVED_TOKENS = new Set(APPROVED_RECORDS.map((row) => row.task_token));
+
+function filePath(root) { return path.join(root, FILE); }
+function digest(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
+function expectedRows(rows) {
+  if (!Array.isArray(rows) || rows.length !== APPROVED_RECORDS.length) return false;
+  const actual = new Map(rows.map((row) => [row.task_token, row]));
+  return actual.size === APPROVED_RECORDS.length && APPROVED_RECORDS.every((expected) => {
+    const row = actual.get(expected.task_token);
+    return row && row.task_id === expected.task_id && row.state === expected.state;
+  });
+}
+
+function read(root) {
+  const file = filePath(root);
+  let record;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 128 * 1024) return { status: 'INVALID' };
+    record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    return error.code === 'ENOENT' ? { status: 'ABSENT' } : { status: 'INVALID' };
+  }
+  const { record_sha256: actualSha, ...body } = record || {};
+  if (record?.schema_version !== 1 || record.kind !== 'OPERATOR_LEGACY_TASK_ISOLATION' ||
+      record.scope !== SCOPE || !/^[0-9a-f-]{36}$/i.test(record.maintenance_id || '') ||
+      record.delivery_outcome !== 'UNKNOWN' || record.no_retry !== true ||
+      typeof record.authorization_reference !== 'string' || !record.authorization_reference ||
+      !/^[a-f0-9]{64}$/i.test(record.source_manifest_digest || '') ||
+      typeof record.isolated_at !== 'string' || !expectedRows(record.records) ||
+      !/^[a-f0-9]{64}$/i.test(actualSha || '') || digest(JSON.stringify(body)) !== actualSha) {
+    return { status: 'INVALID' };
+  }
+  return { status: 'VALID', record, tokens: new Set(record.records.map((row) => row.task_token)) };
+}
+
+function apply(root, { maintenanceId, authorizationReference, transaction,
+  confirmation, processProbe, cursorProcessProbe, activeTaskInspector, recordManifest, now = () => new Date() } = {}) {
+  if (typeof maintenanceId !== 'string' || !maintenanceId) throw Error('RUNTIME_QUIESCENCE_ID_REQUIRED');
+  if (typeof authorizationReference !== 'string' || !/^[A-Z0-9][A-Z0-9._:-]{2,95}$/i.test(authorizationReference)) {
+    throw Error('MAINTENANCE_AUTHORIZATION_REFERENCE_REQUIRED');
+  }
+  if (confirmation !== 'USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY') {
+    throw Error('LEGACY_TASK_ISOLATION_CONFIRMATION_REQUIRED');
+  }
+  if (!transaction || transaction.maintenance_id !== maintenanceId || typeof recordManifest !== 'function') {
+    throw Error('MAINTENANCE_TRANSACTION_NOT_PREPARED');
+  }
+  const prior = read(root);
+  if (prior.status === 'INVALID') throw Error('LEGACY_TASK_ISOLATION_RECORD_INVALID');
+  if (prior.status === 'VALID') {
+    if (prior.record.maintenance_id !== maintenanceId || prior.record.authorization_reference !== authorizationReference) {
+      throw Error('LEGACY_TASK_ISOLATION_CONFLICT');
+    }
+    const transactionFile = path.join(root, 'state', 'runtime-maintenance-transactions', maintenanceId + '.json');
+    if (transaction.authorization_reference_status !== 'OPERATOR_CONFIRMED_EXACT_SCOPE' ||
+        transaction.legacy_task_isolation_sha256 !== prior.record.record_sha256) {
+      quiescence.writeAtomic(transactionFile, { ...transaction,
+        authorization_reference_status: 'OPERATOR_CONFIRMED_EXACT_SCOPE',
+        legacy_task_isolation_sha256: prior.record.record_sha256 });
+    }
+    return { ...prior.record, idempotent: true };
+  }
+  const latch = quiescence.inspect(root);
+  if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId) throw Error('MAINTENANCE_LATCH_NOT_BOUND');
+  if (latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
+      latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents) {
+    throw Error('MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN');
+  }
+  if (latch.shared_ui_lease !== 'ABSENT') throw Error('MAINTENANCE_SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
+  let services;
+  try { services = processProbe(); } catch { throw Error('MAINTENANCE_SERVICE_INVENTORY_INCOMPLETE'); }
+  const registered = require('./runtime-services.js').SERVICES.map((row) => row.id).sort();
+  const observed = Array.isArray(services?.services) ? services.services : [];
+  if (services?.process_inventory_status !== 'COMPLETE' ||
+      JSON.stringify(observed.map((row) => row.id).sort()) !== JSON.stringify(registered) ||
+      observed.some((row) => row.probe_status !== 'PROVEN_ABSENT')) {
+    throw Error('MAINTENANCE_REGISTERED_SERVICES_NOT_PROVEN_STOPPED');
+  }
+  let cursor;
+  try { cursor = cursorProcessProbe(); } catch { throw Error('MAINTENANCE_CURSOR_PROCESS_INVENTORY_INCOMPLETE'); }
+  if (!require('./cursor-process-inventory.js').isQuiescent(cursor)) {
+    throw Error('MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT');
+  }
+  if (typeof activeTaskInspector !== 'function') throw Error('LEGACY_TASK_INSPECTOR_REQUIRED');
+  let active;
+  try { active = activeTaskInspector(root); } catch { throw Error('LEGACY_TASK_SCAN_FAILED'); }
+  if (active.errors?.length) throw Error('LEGACY_TASK_SCAN_NOT_CLEAR');
+  if (!expectedRows(active.tasks)) throw Error('LEGACY_TASK_SCOPE_MISMATCH');
+  const manifest = recordManifest(root);
+  if (manifest.unreadable || manifest.digest !== transaction.record_manifest_digest) {
+    throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
+  }
+  const body = {
+    schema_version: 1,
+    kind: 'OPERATOR_LEGACY_TASK_ISOLATION',
+    scope: SCOPE,
+    maintenance_id: maintenanceId,
+    authorization_reference: authorizationReference,
+    isolated_at: now().toISOString(),
+    delivery_outcome: 'UNKNOWN',
+    no_retry: true,
+    source_manifest_digest: manifest.digest,
+    source_record_count: manifest.records.length,
+    cursor_process_observation: { status: cursor.status, process_count: cursor.process_count, root_count: cursor.root_count,
+      descendant_process_count: cursor.descendant_process_count,
+      known_hook_process_count: cursor.known_hook_process_count,
+      relevant_process_count: cursor.relevant_process_count },
+    service_ids: registered,
+    records: APPROVED_RECORDS
+  };
+  const record = { ...body, record_sha256: digest(JSON.stringify(body)) };
+  const file = filePath(root);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    const fd = fs.openSync(file, 'wx');
+    try { fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n', 'utf8'); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+  } catch (error) {
+    if (error.code === 'EEXIST') throw Error('LEGACY_TASK_ISOLATION_RACE_NO_RETRY');
+    throw error;
+  }
+  const transactionFile = path.join(root, 'state', 'runtime-maintenance-transactions', maintenanceId + '.json');
+  quiescence.writeAtomic(transactionFile, { ...transaction,
+    authorization_reference_status: 'OPERATOR_CONFIRMED_EXACT_SCOPE',
+    legacy_task_isolation_sha256: record.record_sha256 });
+  return record;
+}
+
+function isTokenIsolated(root, token) {
+  if (!APPROVED_TOKENS.has(token)) return false;
+  const value = read(root);
+  return value.status === 'VALID' && value.tokens.has(token);
+}
+
+module.exports = { FILE, SCOPE, APPROVED_RECORDS, filePath, read, apply, isTokenIsolated };

@@ -7,6 +7,8 @@ const quiescence = require('./runtime-quiescence.js');
 const runtimeServices = require('./runtime-services.js');
 const runtimePathScope = require('./runtime-path-scope.js');
 const terminalEvidence = require('./cursor-terminal-evidence.js');
+const legacyTaskIsolation = require('./runtime-legacy-task-isolation.js');
+const cursorProcessInventory = require('./cursor-process-inventory.js');
 const { CODE_ROOT } = require('./paths.js');
 
 const SCOPE = 'REGISTERED_RUNTIME_SERVICES_AND_EXISTING_DATA_ROOT';
@@ -14,7 +16,8 @@ const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_RECORDS = 5000;
 const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 const EXCLUDED = new Set(['state/runtime-maintenance.json',
-  'state/runtime-maintenance-control.lock','state/runtime-maintenance-admission.lock']);
+  'state/runtime-maintenance-control.lock','state/runtime-maintenance-admission.lock',
+  'state/legacy-task-isolation.json']);
 
 function validMaintenanceId(value) {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
@@ -178,7 +181,76 @@ function prepare(root, { maintenanceId, authorizationReference, operator = 'oper
   } finally { lock.release(); }
 }
 
-function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes, now = () => new Date() } = {}) {
+function maintenanceGate(root, maintenanceId, { processProbe = require('./cutover-cli.js').processes,
+  cursorProcessProbe = cursorProcessInventory.inspect } = {}) {
+  const transaction = readTransaction(root, maintenanceId);
+  if (!transaction) throw Error('MAINTENANCE_TRANSACTION_NOT_PREPARED');
+  const latch = quiescence.inspect(root);
+  if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId) throw Error('MAINTENANCE_LATCH_NOT_BOUND');
+  if (latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
+      latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents) {
+    throw Error('MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN');
+  }
+  if (latch.shared_ui_lease !== 'ABSENT') throw Error('MAINTENANCE_SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
+  let processes;
+  try { processes = processProbe(); } catch { throw Error('MAINTENANCE_SERVICE_INVENTORY_INCOMPLETE'); }
+  const expected = runtimeServices.SERVICES.map((service) => service.id).sort();
+  const rows = Array.isArray(processes?.services) ? processes.services : [];
+  if (processes?.process_inventory_status !== 'COMPLETE' ||
+      JSON.stringify(rows.map((row) => row.id).sort()) !== JSON.stringify(expected) ||
+      rows.some((row) => !['IDENTIFIED_RUNNING', 'PROVEN_ABSENT'].includes(row.probe_status) ||
+        row.probe_status === 'MULTIPLE_MATCHES')) throw Error('MAINTENANCE_SERVICE_IDENTITY_UNVERIFIED');
+  let cursor;
+  try { cursor = cursorProcessProbe(); } catch { throw Error('MAINTENANCE_CURSOR_PROCESS_INVENTORY_INCOMPLETE'); }
+  if (!cursorProcessInventory.isQuiescent(cursor)) {
+    throw Error('MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT');
+  }
+  const manifest = recordManifest(root);
+  if (manifest.unreadable || manifest.digest !== transaction.record_manifest_digest) {
+    throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
+  }
+  return { transaction, latch, processes, cursor, manifest };
+}
+
+function preStop(root, options = {}) {
+  const evidence = maintenanceGate(root, options.maintenanceId, options);
+  return { ok: true, stage: 'PRE_STOP_PROVEN', maintenance_id: evidence.transaction.maintenance_id,
+    registered_services: evidence.processes.services.map((row) => ({ id: row.id, status: row.probe_status,
+      pid: Number.isInteger(row.pid) ? row.pid : null })),
+    cursor_process_tree: { status: evidence.cursor.status, process_count: evidence.cursor.process_count,
+      root_count: evidence.cursor.root_count },
+    send_records: 0, receiver_claims: 0, shared_ui_lease: 'ABSENT',
+    record_manifest_matches: true, side_effects: [] };
+}
+
+function verifyStarted(root, options = {}) {
+  const evidence = maintenanceGate(root, options.maintenanceId, options);
+  const rows = evidence.processes.services;
+  if (rows.some((row) => row.probe_status !== 'IDENTIFIED_RUNNING' || row.from_repo !== true ||
+      row.matching_processes !== 1 || !Number.isInteger(row.pid))) {
+    throw Error('NEW_RUNTIME_REPOSITORY_SERVICES_NOT_VERIFIED');
+  }
+  const active = runtimePathScope.inspectActiveTasks(root);
+  const isolation = legacyTaskIsolation.read(root);
+  const isolated = isolation.status === 'VALID' && isolation.record.maintenance_id === options.maintenanceId &&
+    isolation.record.authorization_reference === evidence.transaction.authorization_reference &&
+    isolation.record.record_sha256 === evidence.transaction.legacy_task_isolation_sha256;
+  if (active.errors?.length || active.count !== 0 || !isolated) throw Error('NEW_RUNTIME_TASK_ISOLATION_NOT_VERIFIED');
+  const at = (options.now || (() => new Date()))().toISOString();
+  const transactionFile = transactionPath(root, options.maintenanceId);
+  const updated = { ...evidence.transaction, phase: 'NEW_RUNTIME_VERIFIED_ADMISSION_STILL_CLOSED',
+    cutover_verified_at: at, cutover_services: rows.map((row) => ({ id: row.id, pid: row.pid,
+      source: runtimeServices.byId(row.id).source })), cursor_process_count: 0,
+    legacy_task_isolation_sha256: isolation.record.record_sha256 };
+  quiescence.writeAtomic(transactionFile, updated);
+  return { ok: true, stage: updated.phase, maintenance_id: options.maintenanceId,
+    verified_at: at, services: updated.cutover_services, admission: 'CLOSED',
+    rollback_boundary: 'RESUME WILL OPEN NEW RUNTIME ADMISSION; AFTER THAT PRESERVE AND RECONCILE NEW RUN EVIDENCE BEFORE ROLLBACK',
+    side_effects: ['MAINTENANCE_TRANSACTION_VERIFICATION_RECORDED'] };
+}
+
+function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes,
+  cursorProcessProbe = cursorProcessInventory.inspect, now = () => new Date() } = {}) {
   if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
   const transaction = readTransaction(root, maintenanceId);
   if (!transaction) return { ok: false, code: 'MAINTENANCE_TRANSACTION_NOT_PREPARED' };
@@ -204,11 +276,24 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   catch { activeTasks = { count: 0, by_state: {}, errors: ['ACTIVE_TASK_SCAN_FAILED'] }; }
   const activeTaskSessionEnds = terminalEvidence.inspectActiveTaskProofs(root, activeTasks);
   const lateEventFenceConfigured = hookFenceConfigured();
+  const legacyIsolation = legacyTaskIsolation.read(root);
+  const authorizationVerified = transaction.authorization_reference_status === 'INDEPENDENTLY_VERIFIED' ||
+    (transaction.authorization_reference_status === 'OPERATOR_CONFIRMED_EXACT_SCOPE' &&
+      legacyIsolation.status === 'VALID' && legacyIsolation.record.maintenance_id === maintenanceId &&
+      legacyIsolation.record.authorization_reference === transaction.authorization_reference &&
+      legacyIsolation.record.record_sha256 === transaction.legacy_task_isolation_sha256);
+  let cursorProcessTree;
+  try { cursorProcessTree = cursorProcessProbe(); }
+  catch { cursorProcessTree = { status: 'INCOMPLETE', process_count: null, root_count: null }; }
+  const cursorProcessTreeAbsent = cursorProcessInventory.isQuiescent(cursorProcessTree);
+  const taskStopProven = activeTaskSessionEnds.all_active_sessions_ended ||
+    (cursorProcessTreeAbsent && authorizationVerified && activeTasks.count === 0 &&
+      activeTaskSessionEnds.tasks.length === 0);
   const blockers = [];
   if (maintenance.state !== 'DRAINING' || maintenance.maintenance_id !== transaction.maintenance_id) {
     blockers.push('MAINTENANCE_BINDING_NOT_ACTIVE');
   }
-  if (transaction.authorization_reference_status !== 'INDEPENDENTLY_VERIFIED') {
+  if (!authorizationVerified) {
     blockers.push('MAINTENANCE_AUTHORIZATION_NOT_VERIFIED');
   }
   if (!servicesAbsent) blockers.push('REGISTERED_SERVICES_NOT_PROVEN_STOPPED');
@@ -227,10 +312,10 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   if (newWrite) blockers.push('POST_SNAPSHOT_PRODUCTION_WRITE_DETECTED');
   if (preservationDrift) blockers.push('PRESERVED_RUNTIME_RECORD_SET_CHANGED');
   if (maintenance.shared_ui_lease !== 'ABSENT') blockers.push('SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
-  if (!activeTaskSessionEnds.all_active_sessions_ended) {
+  if (!taskStopProven) {
     blockers.push('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN');
   }
-  if (!lateEventFenceConfigured || !activeTaskSessionEnds.all_active_sessions_ended) {
+  if (!lateEventFenceConfigured || !taskStopProven) {
     blockers.push('LATE_EVENT_FENCE_NOT_PROVEN');
   }
   return {
@@ -239,6 +324,7 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
     maintenance_id: transaction.maintenance_id,
     scope: transaction.scope,
     authorization_reference_status: transaction.authorization_reference_status,
+    authorization_scope_verified: authorizationVerified,
     observed_at: now().toISOString(),
     ready_to_migrate: blockers.length === 0,
     blockers,
@@ -247,15 +333,19 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
     service_registry_digest_matches: registryDigestMatches,
     active_tasks: activeTasks,
     active_task_session_end_evidence: activeTaskSessionEnds,
+    cursor_process_tree: cursorProcessTree,
+    cursor_write_stop_proven: taskStopProven,
     late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :
       activeTaskSessionEnds.all_active_sessions_ended
         ? 'ACTIVE_TASK_GENERATIONS_FENCED_BY_VERIFIED_SESSION_END_EVIDENCE'
-        : 'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED',
+        : taskStopProven ? 'GLOBAL_CURSOR_PROCESS_ABSENCE_AND_EXACT_LEGACY_TASK_ISOLATION'
+          : 'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED',
     service_control: servicesAbsent ? 'NO_SERVICE_STOP_REQUIRED; ALL_REGISTERED_SERVICES_PROVEN_ABSENT' :
       'CURRENT_STOP_HELPER_USES_FORCE; NO_COOPERATIVE_SHUTDOWN_PROTOCOL',
     cursor_control: activeTaskSessionEnds.all_active_sessions_ended
       ? 'TASK_SCOPED_SESSION_END_HOOK_EVIDENCE_VERIFIED'
-      : 'WAIT_FOR_MATCHING_TASK_SCOPED_SESSION_END_HOOK_EVIDENCE',
+      : taskStopProven ? 'NO_CURSOR_PROCESS_TREE_OBSERVED_WITH_EXACT_LEGACY_TASK_ISOLATION'
+        : 'WAIT_FOR_MATCHING_TASK_SCOPED_SESSION_END_HOOK_EVIDENCE',
     authorization_gate: 'REFERENCE_ONLY; MAINTENANCE_WINDOW_APPROVAL_NOT_VERIFIED_BY_CLI',
     manual_actions_required: [
       'Obtain the authorized maintenance window outside this CLI; the reference string is audit metadata, not approval.',
@@ -287,4 +377,5 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   };
 }
 
-module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare, inspect, hookFenceConfigured };
+module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare,
+  maintenanceGate, preStop, verifyStarted, inspect, hookFenceConfigured };

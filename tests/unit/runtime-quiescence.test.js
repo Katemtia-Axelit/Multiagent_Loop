@@ -57,6 +57,16 @@ test('quiescence status never claims Cursor write-stop without supported evidenc
  assert.equal(status.legacy_services_gate_aware,false);
 });
 
+test('shared UI lease probe distinguishes missing, readable, locked, and unavailable evidence',t=>{
+ const root=fixture(t);
+ assert.equal(quiescence.probeSharedUiLease(root,{platform:'win32'}),'ABSENT');
+ fs.writeFileSync(path.join(root,'dispatch-ui.lock'),'metadata');
+ assert.equal(quiescence.probeSharedUiLease(root,{platform:'win32'}),'ABSENT');
+ const locked=quiescence.probeSharedUiLease(root,{platform:'win32',openSync:()=>{const e=Error('sharing');e.code='EBUSY';throw e;}});
+ assert.equal(locked,'HELD_OR_ACCESS_DENIED');
+ assert.equal(quiescence.probeSharedUiLease(root,{platform:'linux'}),'UNKNOWN_PLATFORM_FILESHARE_CONTRACT');
+});
+
 test('an observed active send or receiver claim keeps the drain incomplete',t=>{
  const root=fixture(t);
  const runtime=path.join(root,'state','dispatch-auto-runtime','RUNNER_TOKEN_EXAMPLE.json');
@@ -173,6 +183,23 @@ test('migration dry plan requires a complete process inventory and reports unrea
  assert.ok(plan.blockers.includes('LEGACY_SERVICE_STOP_NOT_PROVEN'));
  assert.equal(plan.legacy_intents.unreadable,1);
  assert.equal(plan.legacy_intents.migration_effect,'BLOCKED_UNREADABLE_RECORDS_MUST_BE_PRESERVED_AND_REVIEWED');
+});
+
+test('migration dry plan independently requires a complete Cursor process inventory with no remaining process tree',t=>{
+ const root=fixture(t);
+ const serviceProbe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))});
+ const present=cli.main(['migration-plan'],root,serviceProbe,()=>({status:'COMPLETE',process_count:3,root_count:1,descendant_process_count:0,known_hook_process_count:0,relevant_process_count:3}));
+ assert.ok(present.blockers.includes('CURSOR_PROCESS_TREE_PRESENT'));
+ assert.equal(present.evidence.cursor_process_tree.status,'COMPLETE');
+ assert.equal(present.evidence.cursor_process_tree.process_count,3);
+ const absent=cli.main(['migration-plan'],root,serviceProbe,()=>({status:'COMPLETE',process_count:0,root_count:0,
+  descendant_process_count:0,known_hook_process_count:0,relevant_process_count:0}));
+ assert.ok(!absent.blockers.includes('CURSOR_PROCESS_TREE_PRESENT'));
+ assert.equal(absent.evidence.cursor_process_tree.status,'COMPLETE');
+ const unknown=cli.main(['migration-plan'],root,serviceProbe,()=>({status:'INCOMPLETE',process_count:null,root_count:null,descendant_process_count:null,known_hook_process_count:null,relevant_process_count:null}));
+ assert.ok(unknown.blockers.includes('CURSOR_PROCESS_INVENTORY_NOT_COMPLETE'));
+ assert.ok(unknown.blockers.includes('CURSOR_PROCESS_TREE_WRITE_STOP_NOT_PROVEN'));
 });
 
 test('maintenance transaction binds the latch and audit reference, is idempotent, and never claims Cursor authorization',t=>{
