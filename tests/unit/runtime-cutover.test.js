@@ -233,6 +233,38 @@ test('an invalid operator archive never suppresses an unresolved task', (t) => {
   assert.deepEqual(active.errors, []);
 });
 
+test('a matching canonical task state supersedes its historical alias and event archives are not task state', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-state-alias-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const token = 'TASK_TOKEN_TIMEOUT_123';
+  const taskId = 'TASK_TIMEOUT';
+  fs.mkdirSync(path.join(root, 'batch-ledgers'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'batch-ledgers', 'TASK_BATCH_TIMEOUT.json'), JSON.stringify({
+    batch_id: 'TASK_BATCH_TIMEOUT', status: 'OPEN', tasks: [{ task_id: taskId, task_token: token, state: 'RUNNING' }]
+  }));
+  fs.writeFileSync(path.join(root, 'state', `${token}.json`), JSON.stringify({
+    task_id: taskId, task_token: token, state: 'TIMEOUT'
+  }));
+  fs.writeFileSync(path.join(root, 'state', 'legacy-task-copy.pre-controller-interruption.json'), JSON.stringify({
+    task_id: taskId, task_token: token, state: 'DISPATCHED'
+  }));
+  fs.writeFileSync(path.join(root, 'state', 'historical-root-event-archive-20261103.json'), '{not task state');
+
+  const active = runtimePathScope.inspectActiveTasks(root);
+  assert.equal(active.count, 0);
+  assert.deepEqual(active.errors, []);
+});
+
+test('an unreadable canonical task-state record remains a cutover error', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-unreadable-state-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'state', 'TASK_STATE_UNREADABLE_123.json'), '{bad');
+  const active = runtimePathScope.inspectActiveTasks(root);
+  assert.ok(active.errors.includes('TASK_STATE_SCAN_FAILED'));
+});
+
 test('active task scan excludes wake bindings and fails closed on conflicting task state records', (t) => {
   const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-state-identity-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -248,10 +280,17 @@ test('active task scan excludes wake bindings and fails closed on conflicting ta
   fs.writeFileSync(path.join(root, 'state', 'legacy-name.json'), JSON.stringify({
     task_token: 'TASK_TOKEN_DUPLICATE', state: 'DISPATCHED'
   }));
+  fs.writeFileSync(path.join(root, 'state', 'orphan-a.json'), JSON.stringify({
+    task_token: 'TASK_TOKEN_ORPHAN', state: 'DISPATCHED'
+  }));
+  fs.writeFileSync(path.join(root, 'state', 'orphan-b.json'), JSON.stringify({
+    task_token: 'TASK_TOKEN_ORPHAN', state: 'TIMEOUT'
+  }));
 
   const active = runtimePathScope.inspectActiveTasks(root);
   assert.ok(active.errors.includes('TASK_STATE_FILENAME_IDENTITY_MISMATCH'));
   assert.ok(active.errors.includes('TASK_STATE_SOURCE_MISMATCH'));
+  assert.deepEqual(active.by_state, { DISPATCHED: 1 });
 });
 
 test('Build terminal scope requires the observed generation', (t) => {
