@@ -517,7 +517,8 @@ function terminalBuildModelMismatchEvidence(root,prior){
   invocation.expected_model===expectedModel&&invocation.conversation_id===prior.conversation_id&&
   workspaceMatches(invocation.workspace)&&invocation.plan_sha256===prior.build_plan_sha256&&
   path.resolve(invocation.plan_file||'')===path.resolve(prior.build_plan_file||'')&&
-  invocation.plan_ready_confirmation===(manualPlanReady?'MANUAL_USER_MESSAGE':'AUTOMATIC_WAKE_CONFIRMED')&&
+  (manualPlanReady?invocation.plan_ready_confirmation==='MANUAL_USER_MESSAGE':
+   invocation.plan_ready_confirmation==null||invocation.plan_ready_confirmation==='AUTOMATIC_WAKE_CONFIRMED')&&
   (invocation.plan_generation_id||prior.build_armed_from_generation)===prior.build_armed_from_generation,
   'BUILD_FAILURE_INVOCATION_NOT_CONFIRMED');
  assert(!readMaybe(path.join(root,'state','cursor-wake-recipient-receipts',prior.task_token+'.BuildComplete.json')),
@@ -538,18 +539,20 @@ function terminalBuildModelMismatchEvidence(root,prior){
    'BUILD_FAILURE_CLOSURE_EVIDENCE_MISMATCH');
  }else assert(ledger.status==='OPEN'&&!membership.row.resolution,
   'BUILD_FAILURE_BATCH_MEMBERSHIP_NOT_SETTLEABLE');
+ const sourceSha256={binding:shaFile(path.join(root,'state','cursor-wake-binding.json')),
+  task:shaFile(taskFile),state:shaFile(stateFile),collection:shaFile(collectionFile),
+  build_invocation:shaFile(invocationFile),plan_claim:sha(JSON.stringify(plan))};
+ if(manualPlanReady)sourceSha256.manual_plan_receipt=shaFile(manualReceiptFile);
+ if(ledger.status==='CLOSED')sourceSha256.batch=sha(JSON.stringify(ledger));
+ else sourceSha256.batch_membership=sha(JSON.stringify({batch_id:membership.batch_id,
+  task_id:membership.row.task_id,task_token:prior.task_token}));
  const proof={schema_version:1,kind:'TERMINAL_BUILD_MODEL_MISMATCH',no_retry:true,
   task_id:prior.task_id,task_token:prior.task_token,plan_token:prior.plan_token,
   workspace:path.resolve(prior.expected_workspace),conversation_id:prior.conversation_id,
   plan_generation_id:plan.generation_id,build_generation_id:identity.generation_id,
   expected_model:expectedModel,observed_model:observedModel,batch_id:task.batch_id,
   collection_sha256:state.collection_sha256,build_plan_sha256:prior.build_plan_sha256,
-  source_sha256:{binding:shaFile(path.join(root,'state','cursor-wake-binding.json')),
-   task:shaFile(taskFile),state:shaFile(stateFile),collection:shaFile(collectionFile),
-   build_invocation:shaFile(invocationFile),plan_claim:sha(JSON.stringify(plan)),
-   manual_plan_receipt:manualPlanReady?shaFile(manualReceiptFile):null,
-   batch_membership:sha(JSON.stringify({batch_id:membership.batch_id,
-    task_id:membership.row.task_id,task_token:prior.task_token}))}};
+  source_sha256:sourceSha256};
  return {proof,evidence_sha256:sha(JSON.stringify(proof))};
 }
 function inspectFailedBuild(m,e,{root=ROOT,workspace=e.workspace}={}){
