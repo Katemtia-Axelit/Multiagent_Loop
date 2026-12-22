@@ -251,6 +251,38 @@ test('maintenance manifest accepts the existing bounded runtime record volume ab
  assert.match(manifest.digest,/^[a-f0-9]{64}$/);
 });
 
+test('maintenance can refresh only allowlisted volatile telemetry while draining',t=>{
+ const root=fixture(t);
+ const health=path.join(root,'state','controller-runtime-health-last.json');
+ fs.mkdirSync(path.dirname(health),{recursive:true});
+ fs.writeFileSync(health,'{"ok":true,"observed_at":"before"}\n');
+ const begun=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ const probe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))});
+ const cursorProbe=()=>({status:'COMPLETE',process_count:0,root_count:0,descendant_process_count:0,
+  known_hook_process_count:0,relevant_process_count:0});
+ const first=maintenanceTransaction.prepare(root,{maintenanceId:begun.maintenance_id,
+  authorizationReference:'ML32-E2E-1219-2116',processProbe:probe});
+ fs.writeFileSync(health,'{"ok":true,"observed_at":"after"}\n');
+ const refreshed=cli.main(['transaction-refresh-telemetry',begun.maintenance_id,'REFRESH_KNOWN_RUNTIME_TELEMETRY'],
+  root,probe,cursorProbe);
+ assert.equal(refreshed.refreshed_key_count,1);
+ assert.notEqual(refreshed.manifest_digest,first.record_manifest_digest);
+ const current=maintenanceTransaction.readTransaction(root,begun.maintenance_id);
+ assert.equal(current.manifest_refreshes.length,1);
+ assert.equal(current.manifest_refreshes[0].previous_manifest_digest,first.record_manifest_digest);
+ assert.equal(current.manifest_refreshes[0].reason,'KNOWN_VOLATILE_RUNTIME_TELEMETRY_ONLY');
+ assert.equal(maintenanceTransaction.recordManifest(root).digest,current.record_manifest_digest);
+ const taskFile=path.join(root,'tasks','NEW_TASK_RECORD.json');
+ fs.mkdirSync(path.dirname(taskFile),{recursive:true});
+ fs.writeFileSync(taskFile,'{"state":"DISPATCHED"}\n');
+ const transactionBytes=fs.readFileSync(maintenanceTransaction.transactionPath(root,begun.maintenance_id));
+ assert.throws(()=>cli.main(['transaction-refresh-telemetry',begun.maintenance_id,'REFRESH_KNOWN_RUNTIME_TELEMETRY'],
+  root,probe,cursorProbe),
+ /MAINTENANCE_RECORD_SNAPSHOT_CHANGED/);
+ assert.deepEqual(fs.readFileSync(maintenanceTransaction.transactionPath(root,begun.maintenance_id)),transactionBytes);
+});
+
 test('maintenance transaction flags any post-snapshot record growth before rollback',t=>{
  const root=fixture(t);
  const begun=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});

@@ -171,6 +171,9 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
   if (action === 'transaction-prepare' && args.length === 2) return maintenanceTransaction.prepare(root, {
     maintenanceId: args[0], authorizationReference: args[1], processProbe
   });
+  if (action === 'transaction-refresh-telemetry' && args.length === 2) return maintenanceTransaction.refreshTelemetrySnapshot(root, {
+    maintenanceId: args[0], confirmation: args[1], processProbe, cursorProcessProbe
+  });
   if (action === 'transaction-inspect' && args.length === 1) return maintenanceTransaction.inspect(root, {
     maintenanceId: args[0], processProbe
   });
@@ -218,7 +221,7 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
     }
     return quiescence.resume(root, args[0]);
   }
-  throw Error('USAGE: runtime-quiescence-cli.js status | migration-plan | begin REASON_CODE | pre-stop MAINTENANCE_ID | resume MAINTENANCE_ID | transaction-prepare MAINTENANCE_ID AUTHORIZATION_REF | transaction-inspect MAINTENANCE_ID | isolate-approved-legacy MAINTENANCE_ID AUTHORIZATION_REF USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY');
+  throw Error('USAGE: runtime-quiescence-cli.js status | migration-plan | begin REASON_CODE | pre-stop MAINTENANCE_ID | resume MAINTENANCE_ID | transaction-prepare MAINTENANCE_ID AUTHORIZATION_REF | transaction-refresh-telemetry MAINTENANCE_ID REFRESH_KNOWN_RUNTIME_TELEMETRY | transaction-inspect MAINTENANCE_ID | isolate-approved-legacy MAINTENANCE_ID AUTHORIZATION_REF USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY');
 }
 
 if (require.main === module) {

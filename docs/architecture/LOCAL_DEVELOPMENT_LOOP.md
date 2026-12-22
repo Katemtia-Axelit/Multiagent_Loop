@@ -490,6 +490,20 @@ The manifest is hash-only and bounded; unreadable or oversized input fails
 closed. Neither command stops or starts services, closes Cursor, changes task
 records or starts a dispatch.
 
+If the prepared manifest changes only because the three exact volatile
+telemetry records below were rewritten while draining, the operator may run
+`runtime-quiescence-cli.js transaction-refresh-telemetry <MAINTENANCE_ID>
+REFRESH_KNOWN_RUNTIME_TELEMETRY`. The command requires the same DRAINING
+transaction, an empty send/receiver drain, no UI lease, a complete service
+inventory and a complete all-zero Cursor process tree. It records the prior
+and refreshed manifest digests plus changed key hashes. Only
+`state/controller-watchdog/tracker.json`,
+`state/controller-watchdog/last-inspection.json`, and
+`state/controller-runtime-health-last.json` are eligible; any task, intent,
+dispatch or other record change remains a hard refusal. This is a bounded
+snapshot refresh, not an archive, terminal-state inference, or permission to
+ignore other drift.
+
 Source inspection found no cooperative shutdown handlers in the four
 registered resident services. The existing PowerShell helper uses
 `Stop-Process -Force` after a PID-file check; it is not a graceful maintenance
@@ -541,5 +555,9 @@ admission is still closed. The script verifies all four processes resolve to
 repository entries and that the pre-cutover snapshot still matches, then
 resumes that exact maintenance ID. Any failed gate leaves admission closed;
 do not remove the isolation record or resume as a workaround. This path is
-implemented and isolated tests exercise the public CLI, but no production
-latch, service stop, archive, or cutover has been executed in this session.
+implemented and isolated tests exercise the public CLI. The first live
+maintenance attempt on 2026-12-22 closed admission and prepared a transaction,
+then the pre-stop gate rejected a three-record telemetry drift. No legacy task
+was isolated and no repository service was started. Continue from the exact
+prepared maintenance transaction only after the bounded telemetry refresh and
+a fresh pre-stop proof; do not create a second latch or replay any task.

@@ -17,6 +17,11 @@ const MAX_RECORDS = 5000;
 // The live runtime record set is about 77 MB across canonical directories.
 // Keep a bounded snapshot while accommodating that already-existing dataset.
 const MAX_TOTAL_BYTES = 128 * 1024 * 1024;
+const REFRESHABLE_TELEMETRY = new Set([
+  'state/controller-watchdog/tracker.json',
+  'state/controller-watchdog/last-inspection.json',
+  'state/controller-runtime-health-last.json'
+]);
 const EXCLUDED = new Set(['state/runtime-maintenance.json',
   'state/runtime-maintenance-control.lock','state/runtime-maintenance-admission.lock',
   'state/legacy-task-isolation.json']);
@@ -180,6 +185,56 @@ function prepare(root, { maintenanceId, authorizationReference, operator = 'oper
     };
     quiescence.writeAtomic(transactionPath(root, maintenanceId), transaction);
     return transaction;
+  } finally { lock.release(); }
+}
+
+function refreshTelemetrySnapshot(root, { maintenanceId, confirmation,
+  processProbe = require('./cutover-cli.js').processes,
+  cursorProcessProbe = cursorProcessInventory.inspect, now = () => new Date() } = {}) {
+  if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
+  if (confirmation !== 'REFRESH_KNOWN_RUNTIME_TELEMETRY') throw Error('MAINTENANCE_TELEMETRY_REFRESH_CONFIRMATION_REQUIRED');
+  const lock = quiescence.acquireMaintenanceControl(root, 'maintenance-telemetry-snapshot-refresh');
+  try {
+    const transaction = readTransaction(root, maintenanceId);
+    if (!transaction || transaction.phase !== 'PREPARED_NOT_QUIESCENT' || transaction.new_runtime_admission_opened_at) {
+      throw Error('MAINTENANCE_TRANSACTION_NOT_REFRESHABLE');
+    }
+    const latch = quiescence.inspect(root);
+    if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId ||
+        latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
+        latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents ||
+        latch.shared_ui_lease !== 'ABSENT') throw Error('MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN');
+    let services;
+    try { services = processProbe(); } catch { throw Error('MAINTENANCE_SERVICE_INVENTORY_INCOMPLETE'); }
+    const expected = runtimeServices.SERVICES.map((service) => service.id).sort();
+    const rows = Array.isArray(services?.services) ? services.services : [];
+    if (services?.process_inventory_status !== 'COMPLETE' ||
+        JSON.stringify(rows.map((row) => row.id).sort()) !== JSON.stringify(expected) ||
+        rows.some((row) => !['IDENTIFIED_RUNNING', 'PROVEN_ABSENT'].includes(row.probe_status))) {
+      throw Error('MAINTENANCE_SERVICE_IDENTITY_UNVERIFIED');
+    }
+    let cursor;
+    try { cursor = cursorProcessProbe(); } catch { throw Error('MAINTENANCE_CURSOR_PROCESS_INVENTORY_INCOMPLETE'); }
+    if (!cursorProcessInventory.isQuiescent(cursor)) throw Error('MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT');
+    const current = recordManifest(root);
+    if (current.unreadable || !current.digest) throw Error('MAINTENANCE_RECORD_SNAPSHOT_UNREADABLE');
+    const previous = new Map(transaction.record_manifest.map((record) => [record.key_sha256, record.content_sha256]));
+    const next = new Map(current.records.map((record) => [record.key_sha256, record.content_sha256]));
+    const allowedKeys = new Set(Array.from(REFRESHABLE_TELEMETRY, (relative) => digest(relative)));
+    const changed = new Set();
+    for (const [key, value] of previous) if (!next.has(key) || next.get(key) !== value) changed.add(key);
+    for (const key of next.keys()) if (!previous.has(key)) changed.add(key);
+    if (Array.from(changed).some((key) => !allowedKeys.has(key))) throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
+    if (changed.size === 0) return { ...transaction, idempotent: true, refreshed_record_count: 0 };
+    const refresh = { observed_at: now().toISOString(), previous_manifest_digest: transaction.record_manifest_digest,
+      refreshed_manifest_digest: current.digest, refreshed_key_sha256: Array.from(changed).sort(),
+      reason: 'KNOWN_VOLATILE_RUNTIME_TELEMETRY_ONLY' };
+    const updated = { ...transaction, record_manifest: current.records,
+      record_manifest_digest: current.digest, record_count: current.records.length,
+      manifest_refreshes: [...(Array.isArray(transaction.manifest_refreshes) ? transaction.manifest_refreshes : []), refresh] };
+    quiescence.writeAtomic(transactionPath(root, maintenanceId), updated);
+    return { maintenance_id: maintenanceId, refreshed_key_count: changed.size,
+      manifest_digest: current.digest, reason: refresh.reason, observed_at: refresh.observed_at };
   } finally { lock.release(); }
 }
 
@@ -379,5 +434,5 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   };
 }
 
-module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare,
+module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare, refreshTelemetrySnapshot,
   maintenanceGate, preStop, verifyStarted, inspect, hookFenceConfigured };
