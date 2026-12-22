@@ -1445,8 +1445,12 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  const driver=driverFactory({workspace:normalizedWorkspace,root,modelProfile:buildProfile(m)});
  let targetCheck;
  try{
-  if(typeof driver.configureModelProfile==='function')await driver.configureModelProfile();
-  else assert(JSON.stringify(buildProfile(m))===JSON.stringify(planProfile(m)),
+  if(typeof driver.configurePlanBuildModelProfile==='function')await driver.configurePlanBuildModelProfile();
+  else if(typeof driver.configureModelProfile==='function'){
+   assert(JSON.stringify(buildProfile(m))===JSON.stringify(planProfile(m)),
+    'BUILD_MODEL_SWITCH_UNSUPPORTED');
+   await driver.configureModelProfile();
+  }else assert(JSON.stringify(buildProfile(m))===JSON.stringify(planProfile(m)),
    'BUILD_MODEL_SWITCH_UNSUPPORTED');
   targetCheck=await driver.inspectPlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
    planSha256,taskId:m.task_id});

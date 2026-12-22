@@ -71,20 +71,29 @@ function label(p){
   (m.reasoningInLabel||m.effortHeader?' '+p.reasoning:'')+(p.fast?' Fast':'');
 }
 class CursorModelProfileController{
- constructor(driver){this.driver=driver;}
+ constructor(driver,{scope='composer'}={}){
+  if(!['composer','plan-build'].includes(scope))throw Error('MODEL_PROFILE_SCOPE_INVALID');
+  this.driver=driver;this.scope=scope;
+  this.pickerSelector=scope==='plan-build'
+   ?'.plan-breadcrumb-controls button:has(.vscode-model-picker__trigger-text)'
+   :'.composer-bar-input-buttons button:has(.vscode-model-picker__trigger-text)';
+  this.pickerContainer=scope==='plan-build'?'.plan-breadcrumb-controls':'.composer-bar-input-buttons';
+ }
  async state(){
   const p=await this.driver.getPage();
-  return p.evaluate(()=>({
-   model:[...document.querySelectorAll('button')].filter(x=>x.querySelector('.vscode-model-picker__trigger-text')&&x.closest('.composer-bar-input-buttons')).map(x=>(x.querySelector('.vscode-model-picker__trigger-text')?.innerText||'').replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').trim()),
+  return p.evaluate(({pickerContainer})=>({
+   model:[...document.querySelectorAll(`${pickerContainer} button`)].filter(x=>x.querySelector('.vscode-model-picker__trigger-text')&&
+    x.getBoundingClientRect().width>0&&x.getBoundingClientRect().height>0)
+    .map(x=>(x.querySelector('.vscode-model-picker__trigger-text')?.innerText||'').replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').trim()),
    editors:[...document.querySelectorAll('.aislash-editor-input')].map(x=>(x.innerText||'').trim()),
    busy:!!document.querySelector('[aria-label="Stop generating"],[title="Stop generating"],[aria-label="Stop"]')
-  }));
+  }),{pickerContainer:this.pickerContainer});
  }
  async safe(){
   this.driver.osGuard();
   const s=await this.state();
   if(s.model.length!==1||s.editors.length!==1||s.editors[0]!==''||s.busy)
-   throw Error('MODEL_PROFILE_COMPOSER_NOT_SAFE:'+JSON.stringify(s));
+   throw Error('MODEL_PROFILE_TARGET_NOT_SAFE:'+JSON.stringify(s));
   return s;
  }
  async clickUniqueVisible(selector,errorCode){
@@ -108,11 +117,11 @@ class CursorModelProfileController{
    await wait(180);
   }
   if(await isRow())return;
-  const triggers=await p.evaluate(()=>[...document.querySelectorAll('.composer-bar-input-buttons button')]
-   .filter(x=>x.querySelector('.vscode-model-picker__trigger-text')&&x.getBoundingClientRect().width>0).length);
-  if(triggers!==1)throw Error('MODEL_PICKER_TRIGGER_NOT_UNIQUE:'+triggers);
-  await this.clickUniqueVisible('.composer-bar-input-buttons button:has(.vscode-model-picker__trigger-text)',
-   'MODEL_PICKER_TRIGGER_NOT_UNIQUE');
+  const triggers=await p.evaluate(({pickerContainer})=>[...document.querySelectorAll(`${pickerContainer} button`)]
+   .filter(x=>x.querySelector('.vscode-model-picker__trigger-text')&&x.getBoundingClientRect().width>0).length,
+   {pickerContainer:this.pickerContainer});
+  if(triggers!==1)throw Error('MODEL_PROFILE_PICKER_TRIGGER_NOT_UNIQUE:'+triggers);
+  await this.clickUniqueVisible(this.pickerSelector,'MODEL_PROFILE_PICKER_TRIGGER_NOT_UNIQUE');
   await wait(280);
   if(await isVisible('.vscode-model-picker__max-confirm-back')){
    await this.clickUniqueVisible('.vscode-model-picker__max-confirm-back','MODEL_MAX_CONFIRM_BACK_NOT_UNIQUE');
@@ -234,7 +243,7 @@ class CursorModelProfileController{
   if(initial.model[0]===label(profile)&&!MODELS[profile.model].thinkingControl)
    return {label:initial.model[0],context:profile.context,
     reasoning:profile.reasoning,fast:profile.fast,verified:true,
-    evidence:'EXACT_ACTIVE_COMPOSER_LABEL'};
+    evidence:this.scope==='plan-build'?'EXACT_ACTIVE_PLAN_BUILD_LABEL':'EXACT_ACTIVE_COMPOSER_LABEL'};
   if(profile.model==='Auto'){
    await this.close();await this.menu();
    const p=await this.driver.getPage();
