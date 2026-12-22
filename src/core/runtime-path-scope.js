@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {readActiveBinding}=require('./cursor-wake-binding-store.js');
+const {readActiveBinding,bindingDigest}=require('./cursor-wake-binding-store.js');
 const paths = require('./paths.js');
 const runtimeServices = require('./runtime-services.js');
 const { canonicalBatchFiles, rowToken } = require('./batch-token-ownership.js');
@@ -13,6 +13,34 @@ const ACTIVE_TASK_STATES = new Set(['DISPATCHED', 'RUNNING', 'NEEDS_CONTROLLER_D
 const TERMINAL_TASK_STATES = new Set(['CONTROLLER_READY', 'DISPATCH_FAILED', 'NO_HANDOFF',
   'DUPLICATE_HANDOFF', 'TOKEN_MISMATCH', 'POLICY_VIOLATION_INTERNAL_SUBAGENT', 'TIMEOUT',
   'DISPATCH_EVIDENCE_MISMATCH', 'DISPATCH_RECEIPT_CONFIRMED', 'RECIPIENT_RECEIPT_CONFIRMED']);
+
+function hasVerifiedUnknownArchive(dataRoot, taskId, token) {
+  if (!taskId || !token) return false;
+  try {
+    const archiveFile = path.join(dataRoot, 'state', 'cursor-wake-binding-archives', `${token}.json`);
+    const snapshotFile = path.join(dataRoot, 'state', 'cursor-wake-bindings', `${token}.json`);
+    const archiveStat = fs.lstatSync(archiveFile);
+    const snapshotStat = fs.lstatSync(snapshotFile);
+    if (!archiveStat.isFile() || archiveStat.isSymbolicLink() || archiveStat.size > 128 * 1024 ||
+        !snapshotStat.isFile() || snapshotStat.isSymbolicLink() || snapshotStat.size > 64 * 1024) return false;
+    const archive = JSON.parse(fs.readFileSync(archiveFile, 'utf8'));
+    const snapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
+    const binding = snapshot?.binding;
+    return archive?.schema_version === 1 && archive.kind === 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' &&
+      archive.task_id === taskId && archive.task_token === token && archive.delivery_outcome === 'UNKNOWN' &&
+      archive.no_retry === true && archive.authorization?.confirmation === 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' &&
+      typeof archive.archived_at === 'string' && typeof archive.binding_sha256 === 'string' &&
+      /^[a-f0-9]{64}$/i.test(archive.binding_sha256) && archive.source_snapshot &&
+      snapshot?.schema_version === 1 && snapshot.scope_version === 1 && snapshot.record_kind === 'BINDING_SNAPSHOT' &&
+      snapshot.task_id === taskId && snapshot.task_token === token && snapshot.workspace === archive.workspace &&
+      binding?.state === 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY' && binding.no_retry === true &&
+      binding.task_id === taskId && binding.task_token === token && binding.expected_workspace === archive.workspace &&
+      binding.operator_archived_at === archive.archived_at &&
+      binding.operator_archive_sha256 === bindingDigest(archive);
+  } catch {
+    return false;
+  }
+}
 
 function isWithin(root, candidate) {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
@@ -24,6 +52,7 @@ function inspectActiveTasks(dataRoot) {
   const errors = [];
   const seen = new Map();
   const stateByToken = new Map();
+  const archivedTokens = new Set();
   const stateDir = path.join(dataRoot, 'state');
 
   // Per-task state records are the current lifecycle source. Batch ledgers
@@ -38,6 +67,11 @@ function inspectActiveTasks(dataRoot) {
       // The armed Cursor wake binding also carries a task_token, but is not a
       // lifecycle state record and intentionally has its own fixed filename.
       if (record?.state === 'ARMED' && record?.task_id && record?.expected_workspace) continue;
+      if (name === 'cursor-wake-binding.json' && record?.state === 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY') {
+        if (hasVerifiedUnknownArchive(dataRoot, record.task_id, record.task_token)) archivedTokens.add(record.task_token);
+        else errors.push('OPERATOR_BINDING_ARCHIVE_RECORD_INVALID');
+        continue;
+      }
       let token;
       try { token = rowToken(record); } catch { errors.push('TASK_STATE_IDENTITY_INVALID'); continue; }
       if (!token) continue; // e.g. non-task runtime bindings in state/.
@@ -61,6 +95,10 @@ function inspectActiveTasks(dataRoot) {
     let token;
     try { token = rowToken(row); } catch { errors.push('TASK_TOKEN_IDENTITY_INVALID'); return; }
     if (!token) { errors.push('OPEN_TASK_TOKEN_MISSING'); return; }
+    if (hasVerifiedUnknownArchive(dataRoot, row.task_id, token)) {
+      archivedTokens.add(token);
+      return;
+    }
     const state = stateByToken.get(token) || String(row.state || 'RUNNING').toUpperCase();
     if (seen.has(token)) {
       return;
@@ -100,6 +138,7 @@ function inspectActiveTasks(dataRoot) {
   }
 
   for (const [token, state] of stateByToken) {
+    if (archivedTokens.has(token)) continue;
     if (ACTIVE_TASK_STATES.has(state) && !seen.has(token)) add({ task_token: token, state });
   }
   return { count: Object.values(byState).reduce((sum, count) => sum + count, 0), by_state: byState, errors };
