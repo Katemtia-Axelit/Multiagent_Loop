@@ -472,13 +472,6 @@ function terminalBuildModelMismatchEvidence(root,prior){
   typeof response.final_response_text==='string'&&
   response.final_response_text.trimEnd().split(/\r?\n/).at(-1)==='TASK_TOKEN: '+prior.task_token,
   'BUILD_FAILURE_TERMINAL_RESPONSE_NOT_PROVEN');
- assert(invocation?.schema_version===1&&invocation.no_retry===true&&
-  invocation.status==='BUILD_CLICK_SUBMITTED'&&invocation.task_id===prior.task_id&&
-  invocation.task_token===prior.task_token&&invocation.plan_token===prior.plan_token&&
-  invocation.expected_model===expectedModel&&invocation.conversation_id===prior.conversation_id&&
-  workspaceMatches(invocation.workspace)&&invocation.plan_sha256===prior.build_plan_sha256&&
-  path.resolve(invocation.plan_file||'')===path.resolve(prior.build_plan_file||''),
-  'BUILD_FAILURE_INVOCATION_NOT_CONFIRMED');
  const planFile=prior.build_plan_file;
  assert(typeof planFile==='string'&&fs.existsSync(planFile),'BUILD_FAILURE_PLAN_ARTIFACT_MISSING');
  const planStat=fs.lstatSync(planFile);
@@ -493,36 +486,77 @@ function terminalBuildModelMismatchEvidence(root,prior){
  assert(claims.length===1&&planClaims.length===1&&buildClaims.length===0,
   'BUILD_FAILURE_EVENT_CLAIMS_CONFLICT');
  const plan=planClaims[0],planModel=prior.plan_expected_model||prior.expected_model;
- assert(plan.status==='WAKE_CONFIRMED'&&plan.no_retry===true&&plan.receiver_exit_code===0&&
-  plan.task_id===prior.task_id&&plan.task_token===prior.task_token&&plan.conversation_id===prior.conversation_id&&
-  plan.generation_id===prior.build_armed_from_generation&&plan.model===planModel&&
-  workspaceMatches(plan.workspace)&&plan.event?.hook_event_name==='afterAgentResponse'&&
-  plan.event.conversation_id===plan.conversation_id&&plan.event.generation_id===plan.generation_id,
-  'BUILD_FAILURE_PLAN_BINDING_MISMATCH');
+ const planIdentityMatches=plan.task_id===prior.task_id&&plan.task_token===prior.task_token&&
+  plan.conversation_id===prior.conversation_id&&plan.generation_id===prior.build_armed_from_generation&&
+  plan.model===planModel&&workspaceMatches(plan.workspace)&&
+  plan.event?.hook_event_name==='afterAgentResponse'&&plan.event.conversation_id===plan.conversation_id&&
+  plan.event.generation_id===plan.generation_id;
+ const autoPlanReady=plan.status==='WAKE_CONFIRMED'&&plan.no_retry===true&&plan.receiver_exit_code===0;
+ const manualReceiptFile=path.join(root,'state','cursor-wake-manual-receipts',prior.task_token+'.json');
+ const manualReceipt=readMaybe(manualReceiptFile);
+ const noSendStages=Array.isArray(plan.receiver_stages)&&plan.receiver_stages.includes('target_thread_busy_waiting')&&
+  !plan.receiver_stages.some(stage=>['uia_send_button_invoke_start','uia_send_button_invoke_returned',
+   'message_marker_readback_verified'].includes(stage));
+ const manualPlanReady=plan.status==='TARGET_BUSY_IDLE_TIMEOUT'&&
+  plan.receiver_status==='TARGET_BUSY_IDLE_TIMEOUT'&&plan.receiver_exit_code===5&&plan.no_retry===true&&
+  plan.receiver_ok===false&&noSendStages&&manualReceipt?.schema_version===1&&
+  manualReceipt.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&manualReceipt.no_retry===true&&
+  manualReceipt.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
+  manualReceipt.task_id===prior.task_id&&manualReceipt.task_token===prior.task_token&&
+  manualReceipt.plan_token===prior.plan_token&&manualReceipt.codex_thread_id===prior.codex_thread_id&&
+  UUID.test(manualReceipt.codex_review_turn_id||'')&&manualReceipt.conversation_id===prior.conversation_id&&
+  manualReceipt.generation_id===prior.build_armed_from_generation&&
+  canonicalWorkspace(manualReceipt.workspace)===canonicalWorkspace(prior.expected_workspace)&&
+  manualReceipt.model===planModel&&manualReceipt.auto_receiver_status===plan.status&&
+  manualReceipt.auto_receiver_exit_code===plan.receiver_exit_code&&
+  manualReceipt.plan_file===prior.build_plan_file&&manualReceipt.plan_sha256===prior.build_plan_sha256;
+ assert(planIdentityMatches&&(autoPlanReady||manualPlanReady),'BUILD_FAILURE_PLAN_BINDING_MISMATCH');
+ assert(invocation?.schema_version===1&&invocation.no_retry===true&&
+  invocation.status==='BUILD_CLICK_SUBMITTED'&&invocation.task_id===prior.task_id&&
+  invocation.task_token===prior.task_token&&invocation.plan_token===prior.plan_token&&
+  invocation.expected_model===expectedModel&&invocation.conversation_id===prior.conversation_id&&
+  workspaceMatches(invocation.workspace)&&invocation.plan_sha256===prior.build_plan_sha256&&
+  path.resolve(invocation.plan_file||'')===path.resolve(prior.build_plan_file||'')&&
+  (manualPlanReady?invocation.plan_ready_confirmation==='MANUAL_USER_MESSAGE':
+   invocation.plan_ready_confirmation==null||invocation.plan_ready_confirmation==='AUTOMATIC_WAKE_CONFIRMED')&&
+  (invocation.plan_generation_id||prior.build_armed_from_generation)===prior.build_armed_from_generation,
+  'BUILD_FAILURE_INVOCATION_NOT_CONFIRMED');
  assert(!readMaybe(path.join(root,'state','cursor-wake-recipient-receipts',prior.task_token+'.BuildComplete.json')),
   'BUILD_FAILURE_RECIPIENT_RECEIPT_CONFLICT');
  const memberships=findCanonicalMembership(root,prior.task_token);
  assert(memberships.length===1&&memberships[0].batch_id===task.batch_id&&
-  memberships[0].ledger.status==='CLOSED'&&memberships[0].row.task_id===prior.task_id&&
-  ['COMPLETED_WITH_FOLLOWUP','NEEDS_FOLLOWUP'].includes(memberships[0].row.resolution)&&
-  Array.isArray(memberships[0].ledger.closure_snapshot)&&
-  memberships[0].ledger.closure_digest===sha(JSON.stringify(memberships[0].ledger.closure_snapshot)),
-  'BUILD_FAILURE_TASK_NOT_TERMINALLY_CLOSED');
- const snapshot=memberships[0].ledger.closure_snapshot.filter(x=>x.task_token===prior.task_token);
- assert(snapshot.length===1&&snapshot[0].task_id===prior.task_id&&
-  snapshot[0].current_collection_sha256===state.collection_sha256&&
-  snapshot[0].task_state==='CONTROLLER_READY',
-  'BUILD_FAILURE_CLOSURE_EVIDENCE_MISMATCH');
+  memberships[0].row.task_id===prior.task_id,'BUILD_FAILURE_BATCH_MEMBERSHIP_MISMATCH');
+ const membership=memberships[0],ledger=membership.ledger;
+ if(ledger.status==='CLOSED'){
+  assert(['COMPLETED_WITH_FOLLOWUP','NEEDS_FOLLOWUP'].includes(membership.row.resolution)&&
+   Array.isArray(ledger.closure_snapshot)&&
+   ledger.closure_digest===sha(JSON.stringify(ledger.closure_snapshot)),
+   'BUILD_FAILURE_TASK_NOT_TERMINALLY_CLOSED');
+  const snapshot=ledger.closure_snapshot.filter(x=>x.task_token===prior.task_token);
+  assert(snapshot.length===1&&snapshot[0].task_id===prior.task_id&&
+   snapshot[0].current_collection_sha256===state.collection_sha256&&
+   snapshot[0].task_state==='CONTROLLER_READY',
+   'BUILD_FAILURE_CLOSURE_EVIDENCE_MISMATCH');
+ }else assert(ledger.status==='OPEN'&&!membership.row.resolution,
+  'BUILD_FAILURE_BATCH_MEMBERSHIP_NOT_SETTLEABLE');
+ const sourceSha256={binding:shaFile(path.join(root,'state','cursor-wake-binding.json')),
+  task:shaFile(taskFile),state:shaFile(stateFile),collection:shaFile(collectionFile),
+  build_invocation:shaFile(invocationFile),plan_claim:sha(JSON.stringify(plan))};
+ if(manualPlanReady)sourceSha256.manual_plan_receipt=shaFile(manualReceiptFile);
+ const priorSettlement=readMaybe(path.join(root,'state','cursor-wake-failure-settlements',
+  prior.task_token+'.BuildComplete.json'));
+ const stableBatchMembership=priorSettlement?.evidence?.source_sha256?.batch_membership!==undefined||
+  (!priorSettlement&&ledger.status==='OPEN');
+ if(stableBatchMembership)sourceSha256.batch_membership=sha(JSON.stringify({batch_id:membership.batch_id,
+  task_id:membership.row.task_id,task_token:prior.task_token}));
+ else sourceSha256.batch=sha(JSON.stringify(ledger));
  const proof={schema_version:1,kind:'TERMINAL_BUILD_MODEL_MISMATCH',no_retry:true,
   task_id:prior.task_id,task_token:prior.task_token,plan_token:prior.plan_token,
   workspace:path.resolve(prior.expected_workspace),conversation_id:prior.conversation_id,
   plan_generation_id:plan.generation_id,build_generation_id:identity.generation_id,
   expected_model:expectedModel,observed_model:observedModel,batch_id:task.batch_id,
   collection_sha256:state.collection_sha256,build_plan_sha256:prior.build_plan_sha256,
-  source_sha256:{binding:shaFile(path.join(root,'state','cursor-wake-binding.json')),
-   task:shaFile(taskFile),state:shaFile(stateFile),collection:shaFile(collectionFile),
-   build_invocation:shaFile(invocationFile),plan_claim:sha(JSON.stringify(plan)),
-   batch:sha(JSON.stringify(memberships[0].ledger))}};
+  source_sha256:sourceSha256};
  return {proof,evidence_sha256:sha(JSON.stringify(proof))};
 }
 function inspectFailedBuild(m,e,{root=ROOT,workspace=e.workspace}={}){

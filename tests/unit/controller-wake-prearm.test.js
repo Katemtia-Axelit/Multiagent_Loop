@@ -117,6 +117,7 @@ function terminalBuildMismatchFixture(f,overrides={},workspace=f.workspace){
  fs.mkdirSync(path.join(f.root,'state'),{recursive:true});fs.writeFileSync(path.join(f.root,'state',taskToken+'.json'),JSON.stringify(state));
  const invocation={schema_version:1,no_retry:true,task_id:taskId,task_token:taskToken,plan_token:planToken,
   expected_model:'gemini-4-neon-high',conversation_id:conversation,workspace,status:'BUILD_CLICK_SUBMITTED',
+  plan_generation_id:planGeneration,plan_ready_confirmation:'AUTOMATIC_WAKE_CONFIRMED',
   plan_file:planFile,plan_sha256:planSha};
  fs.mkdirSync(path.join(f.root,'state','cursor-build-invocations'),{recursive:true});
  fs.writeFileSync(path.join(f.root,'state','cursor-build-invocations',taskToken+'.json'),JSON.stringify(invocation));
@@ -629,6 +630,102 @@ check('terminal wrong-model Build accepts Cursor /drive:/ workspace identity and
  assert.equal(fs.readFileSync(path.join(f.root,'state','cursor-wake-event-claims',prior.taskToken+'.PlanReady.json'),'utf8'),
   JSON.stringify(prior.claim));
  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-event-claims',prior.taskToken+'.BuildComplete.json')),false);
+});
+
+check('terminal wrong-model Build settles after exact controller-reviewed PlanReady recovery without changing the timed-out claim',f=>{
+ const prior=terminalBuildMismatchFixture(f),m={task_id:prior.binding.task_id,task_token:prior.taskToken,
+  plan_token:prior.binding.plan_token,mode:'Plan',model_profile:profile,
+  build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}},e={mode:'Plan',workspace:f.workspace};
+ const claimFile=path.join(f.root,'state','cursor-wake-event-claims',prior.taskToken+'.PlanReady.json'),
+  claim={...prior.claim,status:'TARGET_BUSY_IDLE_TIMEOUT',
+  receiver_status:'TARGET_BUSY_IDLE_TIMEOUT',receiver_exit_code:5,receiver_ok:false,receiver_send_attempted:null,
+  receiver_stages:['expected_generation_found','transcript_success_verified','target_thread_busy_waiting']};
+ fs.writeFileSync(claimFile,JSON.stringify(claim));
+ const claimBefore=fs.readFileSync(claimFile,'utf8');
+ const manualFile=path.join(f.root,'state','cursor-wake-manual-receipts',prior.taskToken+'.json');
+ fs.mkdirSync(path.dirname(manualFile),{recursive:true});
+ fs.writeFileSync(manualFile,JSON.stringify({schema_version:1,task_id:prior.binding.task_id,task_token:prior.taskToken,
+  plan_token:prior.binding.plan_token,status:'MANUAL_PLAN_READY_ACKNOWLEDGED',no_retry:true,
+  source:'CONTROLLER_VERIFIED_CODEX_REVIEW',codex_thread_id:prior.binding.codex_thread_id,
+  codex_review_turn_id:'d1b2c3d4-1234-4234-8234-123456789abc',conversation_id:prior.binding.conversation_id,
+  generation_id:prior.binding.build_armed_from_generation,workspace:f.workspace,
+  model:'claude-opus-5-5-xhigh-fast',plan_file:prior.planFile,plan_sha256:prior.planSha,
+  auto_receiver_status:'TARGET_BUSY_IDLE_TIMEOUT',auto_receiver_exit_code:5}));
+ const invocationFile=path.join(f.root,'state','cursor-build-invocations',prior.taskToken+'.json');
+ const invocation=JSON.parse(fs.readFileSync(invocationFile,'utf8'));
+ invocation.plan_ready_confirmation='MANUAL_USER_MESSAGE';invocation.plan_generation_id=prior.binding.build_armed_from_generation;
+ fs.writeFileSync(invocationFile,JSON.stringify(invocation));
+ const inspected=inspectFailedBuild(m,e,{root:f.root});
+ assert.equal(inspected.stage,'TERMINAL_BUILD_MODEL_MISMATCH_READY');
+ const settled=settleFailedBuild(m,e,{root:f.root});
+ assert.equal(settled.stage,'TERMINAL_BUILD_FAILURE_SETTLED');
+ assert.equal(fs.readFileSync(claimFile,'utf8'),claimBefore,'historical receiver claim is immutable');
+ const record=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-failure-settlements',prior.taskToken+'.BuildComplete.json'),'utf8'));
+ assert.match(record.evidence.source_sha256.manual_plan_receipt,/^[A-F0-9]{64}$/);
+ assert.equal(record.no_retry,true);
+});
+
+check('terminal model rejection can be separately settled while its batch remains open and unreviewed',f=>{
+ const prior=terminalBuildMismatchFixture(f),m={task_id:prior.binding.task_id,task_token:prior.taskToken,
+  plan_token:prior.binding.plan_token,mode:'Plan',model_profile:profile,
+  build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}},e={mode:'Plan',workspace:f.workspace};
+ const batchFile=path.join(f.root,'batch-ledgers',prior.ledger.batch_id+'.json');
+ const openLedger=JSON.parse(fs.readFileSync(batchFile,'utf8'));
+ openLedger.status='OPEN';delete openLedger.closed_at;delete openLedger.closure_snapshot;delete openLedger.closure_digest;
+ delete openLedger.tasks[0].resolution;delete openLedger.tasks[0].resolution_note;
+ fs.writeFileSync(batchFile,JSON.stringify(openLedger));
+ assert.equal(inspectFailedBuild(m,e,{root:f.root}).stage,'TERMINAL_BUILD_MODEL_MISMATCH_READY');
+ const settled=settleFailedBuild(m,e,{root:f.root});
+ assert.equal(settled.stage,'TERMINAL_BUILD_FAILURE_SETTLED');
+ const settlementFile=path.join(f.root,'state','cursor-wake-failure-settlements',prior.taskToken+'.BuildComplete.json');
+ const record=JSON.parse(fs.readFileSync(settlementFile,'utf8'));
+ assert.equal(record.status,'TERMINAL_BUILD_FAILED_MODEL_MISMATCH');
+ assert.ok(record.evidence.source_sha256.batch_membership);
+ assert.equal(JSON.parse(fs.readFileSync(batchFile,'utf8')).status,'OPEN','failure settlement does not close or accept the batch');
+ const changedLedger=JSON.parse(fs.readFileSync(batchFile,'utf8'));changedLedger.updated_at='later';
+ fs.writeFileSync(batchFile,JSON.stringify(changedLedger));
+ assert.equal(inspectFailedBuild(m,e,{root:f.root}).stage,'TERMINAL_BUILD_FAILURE_ALREADY_SETTLED');
+ const closedLedger={...changedLedger,status:'CLOSED',closed_at:'2026-12-22T00:00:00.000Z',
+  tasks:[{...changedLedger.tasks[0],resolution:'NEEDS_FOLLOWUP',resolution_note:'Build model mismatch'}],
+  closure_snapshot:prior.ledger.closure_snapshot};
+ closedLedger.closure_digest=crypto.createHash('sha256').update(JSON.stringify(closedLedger.closure_snapshot)).digest('hex').toUpperCase();
+ fs.writeFileSync(batchFile,JSON.stringify(closedLedger));
+ assert.equal(inspectFailedBuild(m,e,{root:f.root}).stage,'TERMINAL_BUILD_FAILURE_ALREADY_SETTLED',
+  'later ordinary batch closure does not invalidate a prior failure settlement');
+});
+
+for(const [name,alter] of [
+ ['wrong reviewing thread',receipt=>receipt.codex_thread_id='a1b2c3d4-1234-4234-8234-123456789abc'],
+ ['malformed reviewing turn',receipt=>receipt.codex_review_turn_id='not-a-turn'],
+ ['wrong Plan hash',receipt=>receipt.plan_sha256='0'.repeat(64)],
+ ['send-start evidence',receipt=>receipt.codex_review_turn_id=receipt.codex_review_turn_id]
+])check('controller-reviewed terminal settlement rejects '+name,f=>{
+ const prior=terminalBuildMismatchFixture(f),m={task_id:prior.binding.task_id,task_token:prior.taskToken,
+  plan_token:prior.binding.plan_token,mode:'Plan',model_profile:profile,
+  build_model_profile:{model:'Gemini 4 Neon',context:'default',reasoning:'High',fast:false}},e={mode:'Plan',workspace:f.workspace};
+ const claim={...prior.claim,status:'TARGET_BUSY_IDLE_TIMEOUT',receiver_status:'TARGET_BUSY_IDLE_TIMEOUT',
+  receiver_exit_code:5,receiver_ok:false,receiver_send_attempted:null,
+  receiver_stages:['expected_generation_found','transcript_success_verified','target_thread_busy_waiting']};
+ if(name==='send-start evidence')claim.receiver_stages.push('uia_send_button_invoke_start');
+ alter(claim);
+ const claimFile=path.join(f.root,'state','cursor-wake-event-claims',prior.taskToken+'.PlanReady.json');
+ fs.writeFileSync(claimFile,JSON.stringify(claim));
+ const manualFile=path.join(f.root,'state','cursor-wake-manual-receipts',prior.taskToken+'.json');
+ fs.mkdirSync(path.dirname(manualFile),{recursive:true});
+ const receipt={schema_version:1,task_id:prior.binding.task_id,task_token:prior.taskToken,plan_token:prior.binding.plan_token,
+  status:'MANUAL_PLAN_READY_ACKNOWLEDGED',no_retry:true,source:'CONTROLLER_VERIFIED_CODEX_REVIEW',
+  codex_thread_id:prior.binding.codex_thread_id,codex_review_turn_id:'d1b2c3d4-1234-4234-8234-123456789abc',
+  conversation_id:prior.binding.conversation_id,generation_id:prior.binding.build_armed_from_generation,
+  workspace:f.workspace,model:'claude-opus-5-5-xhigh-fast',plan_file:prior.planFile,plan_sha256:prior.planSha,
+  auto_receiver_status:'TARGET_BUSY_IDLE_TIMEOUT',auto_receiver_exit_code:5};
+ if(name!=='send-start evidence')alter(receipt);
+ fs.writeFileSync(manualFile,JSON.stringify(receipt));
+ const invocationFile=path.join(f.root,'state','cursor-build-invocations',prior.taskToken+'.json');
+ const invocation=JSON.parse(fs.readFileSync(invocationFile,'utf8'));
+ invocation.plan_ready_confirmation='MANUAL_USER_MESSAGE';invocation.plan_generation_id=prior.binding.build_armed_from_generation;
+ fs.writeFileSync(invocationFile,JSON.stringify(invocation));
+ assert.throws(()=>settleFailedBuild(m,e,{root:f.root}),/BUILD_FAILURE_PLAN_BINDING_MISMATCH/);
+ assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-failure-settlements',prior.taskToken+'.BuildComplete.json')),false);
 });
 
 for(const [name,overrides,expected] of [

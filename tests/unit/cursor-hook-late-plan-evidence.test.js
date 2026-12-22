@@ -89,6 +89,12 @@ cp.spawnSync = (command, args, options) => {
     stderr: 'UIA_WAKE_STAGE:uia_send_button_invoke_start\n'
   };
   const validateOnly = args.some(value => String(value).toLowerCase() === '-validateonly');
+  if (process.env.FIXTURE_RESULT === 'BUSY_TIMEOUT' && !validateOnly) return {
+    status: 5, signal: null,
+    stdout: JSON.stringify({ code: 'TARGET_BUSY_IDLE_TIMEOUT', ok: false, send_attempted: false }) + '\n',
+    stderr: 'UIA_WAKE_STAGE:expected_generation_found\nUIA_WAKE_STAGE:transcript_success_verified\n'+
+      'UIA_WAKE_STAGE:target_selection_readback_complete\nUIA_WAKE_STAGE:target_thread_busy_waiting\n'
+  };
   const result = realSpawnSync('pwsh.exe', validateOnly ? args : [...args, '-ValidateOnly'], options);
   if (result.status === 0) {
     const rows = String(result.stdout || '').split(/\r?\n/).filter(Boolean);
@@ -109,10 +115,10 @@ cp.spawnSync = (command, args, options) => {
 };
 `);
 
-function invoke(event, result) {
+function invoke(event, result, selectedRoot = dataRoot) {
   const env = {
     ...process.env,
-    CONTROLLER_LOOP_ROOT: dataRoot,
+    CONTROLLER_LOOP_ROOT: selectedRoot,
     FIXTURE_CALLS_FILE: callsFile,
     FIXTURE_CAPTURES_FILE: capturesFile,
     FIXTURE_RESULT: result,
@@ -131,10 +137,10 @@ function invoke(event, result) {
   return JSON.parse(stdout.trim());
 }
 
-function runExistingWatchdogOnce(result = 'NORMAL', command = 'once') {
+function runExistingWatchdogOnce(result = 'NORMAL', command = 'once', selectedRoot = dataRoot) {
   const env = {
     ...process.env,
-    CONTROLLER_LOOP_ROOT: dataRoot,
+    CONTROLLER_LOOP_ROOT: selectedRoot,
     CONTROLLER_LOOP_TRACE_ROOT: traceRoot,
     FIXTURE_CALLS_FILE: callsFile,
     FIXTURE_CAPTURES_FILE: capturesFile,
@@ -239,4 +245,69 @@ test('ambiguous send outcome never retries the receiver', t => {
   assert.equal(run().status, 'DUPLICATE_EVENT_NO_RETRY');
   assert.equal(JSON.parse(fs.readFileSync(callsFile, 'utf8')).length, 1);
   assert.equal(fs.existsSync(capturesFile), false);
+});
+
+test('watchdog retries an explicitly no-send busy timeout once for the same event after exact Plan validation', t => {
+  const busyRoot = path.join(root, 'busy-data');
+  fs.mkdirSync(path.join(busyRoot, 'state'), { recursive: true });
+  fs.mkdirSync(path.join(busyRoot, 'plans'), { recursive: true });
+  const busyBinding=JSON.parse(fs.readFileSync(path.join(dataRoot, 'state', 'cursor-wake-binding.json'),'utf8'));
+  busyBinding.plans_directory=path.join(busyRoot,'plans');
+  fs.writeFileSync(path.join(busyRoot, 'state', 'cursor-wake-binding.json'),JSON.stringify(busyBinding));
+  fs.writeFileSync(path.join(busyRoot, 'plans', 'busy.plan.md'), [
+    'TASK_ID: DOT-INFRA-LATE-PLAN-20261220-01', `TASK_TOKEN: ${token}`, `PLAN_TOKEN: ${planToken}`, ''
+  ].join('\n'));
+  fs.writeFileSync(callsFile, '[]');
+  if (fs.existsSync(capturesFile)) fs.unlinkSync(capturesFile);
+
+  const first = invoke(hookEvent(), 'BUSY_TIMEOUT', busyRoot);
+  assert.equal(first.status, 'TARGET_BUSY_IDLE_TIMEOUT');
+  const claim = JSON.parse(fs.readFileSync(first.claim_file, 'utf8'));
+  assert.equal(claim.receiver_send_attempted, false);
+  assert.equal(claim.receiver_exit_code, 5);
+  assert.equal(claim.receiver_stages.includes('target_thread_busy_waiting'), true);
+  assert.equal(claim.receiver_stages.includes('uia_send_button_invoke_start'), false);
+  assert.equal(claim.receiver_failure_details.component_sha256.length, 64);
+  assert.equal(JSON.parse(fs.readFileSync(callsFile, 'utf8')).length, 1);
+
+  const retried = runExistingWatchdogOnce('NORMAL', 'once', busyRoot);
+  assert.equal(retried.late_plan_reconciliation.busy_timeout_retry, 1,
+    JSON.stringify({summary:retried.late_plan_reconciliation,claim:JSON.parse(fs.readFileSync(first.claim_file,'utf8'))}));
+  assert.equal(JSON.parse(fs.readFileSync(callsFile, 'utf8')).length, 3,
+    'exact Plan validation and one receiver invocation');
+  const retriedClaim = JSON.parse(fs.readFileSync(first.claim_file, 'utf8'));
+  assert.equal(retriedClaim.safe_no_send_retry_count, 1);
+  assert.equal(retriedClaim.safe_no_send_retry_reason, 'TARGET_BUSY_IDLE_TIMEOUT');
+  assert.deepEqual(JSON.parse(fs.readFileSync(capturesFile, 'utf8')).map(row => row.generation_id), [generation]);
+
+  runExistingWatchdogOnce('NORMAL', 'once', busyRoot);
+  assert.equal(JSON.parse(fs.readFileSync(callsFile, 'utf8')).length, 3,
+    'a second reconciliation pass must not invoke the same event again');
+});
+
+test('old null send evidence and send-start evidence are never upgraded into retry eligibility', t => {
+  const unknownRoot = path.join(root, 'unknown-send-data');
+  fs.mkdirSync(path.join(unknownRoot, 'state'), { recursive: true });
+  fs.copyFileSync(path.join(dataRoot, 'state', 'cursor-wake-binding.json'),
+    path.join(unknownRoot, 'state', 'cursor-wake-binding.json'));
+  fs.writeFileSync(callsFile, '[]');
+  const first = invoke(hookEvent(), 'BUSY_TIMEOUT', unknownRoot);
+  const claim = JSON.parse(fs.readFileSync(first.claim_file, 'utf8'));
+  claim.receiver_send_attempted = null;
+  fs.writeFileSync(first.claim_file, JSON.stringify(claim));
+  runExistingWatchdogOnce('NORMAL', 'once', unknownRoot);
+  assert.equal(JSON.parse(fs.readFileSync(callsFile, 'utf8')).length, 1);
+  const unchanged = JSON.parse(fs.readFileSync(first.claim_file, 'utf8'));
+  assert.equal(unchanged.receiver_send_attempted, null);
+  assert.equal(unchanged.safe_no_send_retry_count, 0);
+
+  const sendRoot = path.join(root, 'send-start-data');
+  fs.mkdirSync(path.join(sendRoot, 'state'), { recursive: true });
+  fs.copyFileSync(path.join(dataRoot, 'state', 'cursor-wake-binding.json'),
+    path.join(sendRoot, 'state', 'cursor-wake-binding.json'));
+  fs.writeFileSync(callsFile, '[]');
+  const uncertain = invoke(hookEvent(), 'SEND_UNCERTAIN', sendRoot);
+  runExistingWatchdogOnce('NORMAL', 'once', sendRoot);
+  assert.equal(JSON.parse(fs.readFileSync(callsFile, 'utf8')).length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(uncertain.claim_file, 'utf8')).receiver_send_attempted, true);
 });
