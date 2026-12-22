@@ -27,6 +27,7 @@ function hasVerifiedUnknownArchive(dataRoot, taskId, token) {
     const snapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
     const binding = snapshot?.binding;
     return archive?.schema_version === 1 && archive.kind === 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' &&
+      typeof archive.task_id === 'string' && archive.task_id.length > 0 &&
       (!taskId || archive.task_id === taskId) && archive.task_id === snapshot?.task_id &&
       archive.task_token === token && archive.delivery_outcome === 'UNKNOWN' &&
       archive.no_retry === true && archive.authorization?.confirmation === 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' &&
