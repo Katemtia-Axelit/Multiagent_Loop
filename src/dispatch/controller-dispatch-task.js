@@ -380,12 +380,16 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
    runtime_file:runtimeFile,log_file:logFile,no_retry:true,error:String(err?.message||err).slice(0,500)};
  }
 }
-function run(m,e){
- return runtimeQuiescence.withAdmission(ROOT,'dispatch-task-run',()=>{
-  const ready=preflight(m,e);
-  if(e.mode==='Plan')preparePlanWakeBinding(m,e);
+function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWakeBinding,
+ startWorkerFn=startSendWorker}={}){
+ // The official primary runner takes the same admission lease for preflight.
+ // Do that first, then reacquire admission only for the durable intent. Holding
+ // the lease around preflight deadlocks by contract: the child sees EEXIST.
+ const ready=preflightFn(m,e,{root});
+ runtimeQuiescence.withAdmission(root,'dispatch-task-run',()=>{
+  if(e.mode==='Plan')prepareBindingFn(m,e,{root});
   // Persist intent BEFORE the official primary runner can alter the GUI.
-  const intent=jsonFile('state/dispatch-auto',m.task_token);
+  const intent=path.join(root,'state','dispatch-auto',m.task_token+'.json');
   fs.mkdirSync(path.dirname(intent),{recursive:true});
   fs.writeFileSync(intent,JSON.stringify({
    schema_version:1,task_token:m.task_token,task_id:m.task_id,
@@ -394,8 +398,10 @@ function run(m,e){
    requested_build_model_profile:buildProfile(m),
    status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
   },null,2)+'\n',{encoding:'utf8',flag:'wx'});
-  return startSendWorker(m,ready);
  });
+ // The detached worker acquires the same lease before sending. Spawn it after
+ // releasing the intent lease so it cannot race its parent and fail busy.
+ return startWorkerFn(m,ready,{root});
 }
 const HOOK_MODEL_PREFIX={
  'Claude Opus 5.5':'claude-opus-5-5','Gemini 4 Argon':'gemini-4-argon',
@@ -1552,6 +1558,7 @@ if(require.main===module){
 }
 module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
+ run,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,
  invokeBuildOnce,hookModelId,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
