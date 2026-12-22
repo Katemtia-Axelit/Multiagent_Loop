@@ -61,6 +61,10 @@ function inspectActiveTasks(dataRoot) {
   // conflict; an unreadable or identity-conflicting state record still is.
   try {
     for (const name of fs.readdirSync(stateDir).filter((entry) => entry.toLowerCase().endsWith('.json'))) {
+      // This dated file family is an event archive, not a task lifecycle
+      // record. It can be malformed without making the active-task set
+      // ambiguous because task-state files are keyed by exact task token.
+      if (/^historical-root-event-archive-\d{8}\.json$/i.test(name)) continue;
       let record;
       try { record = JSON.parse(fs.readFileSync(path.join(stateDir, name), 'utf8')); }
       catch { errors.push('TASK_STATE_SCAN_FAILED'); continue; }
@@ -75,7 +79,25 @@ function inspectActiveTasks(dataRoot) {
       let token;
       try { token = rowToken(record); } catch { errors.push('TASK_STATE_IDENTITY_INVALID'); continue; }
       if (!token) continue; // e.g. non-task runtime bindings in state/.
-      if (name.slice(0, -5) !== token) errors.push('TASK_STATE_FILENAME_IDENTITY_MISMATCH');
+      if (name.slice(0, -5) !== token) {
+        // A prior task-state copy may carry the same token under a historical
+        // filename. The exact token-named file is authoritative; ignore the
+        // alias only when that canonical record is readable and identity
+        // compatible. Otherwise preserve the mismatch as a fail-closed error.
+        let canonical = null;
+        try {
+          const canonicalFile = path.join(stateDir, `${token}.json`);
+          const stat = fs.lstatSync(canonicalFile);
+          if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 1024 * 1024) {
+            canonical = JSON.parse(fs.readFileSync(canonicalFile, 'utf8'));
+          }
+        } catch {}
+        let canonicalToken = null;
+        try { canonicalToken = rowToken(canonical); } catch {}
+        if (canonicalToken === token &&
+            (!record.task_id || !canonical.task_id || record.task_id === canonical.task_id)) continue;
+        errors.push('TASK_STATE_FILENAME_IDENTITY_MISMATCH');
+      }
       const state = String(record.state || '').toUpperCase();
       if (!state) { errors.push('TASK_STATE_VALUE_MISSING'); continue; }
       if (!ACTIVE_TASK_STATES.has(state) && !TERMINAL_TASK_STATES.has(state) && state !== 'READY') {
