@@ -66,3 +66,37 @@ test('model parameter submenu is found by its accessible label',async()=>{
   if(previous===undefined)delete global.document;else global.document=previous;
  }
 });
+
+test('model parameter changes can find the submenu by its accessible label',async()=>{
+ let menuOpen=false,editOpen=false,fastChecked=false,parameterClicks=0;
+ const trigger={querySelector:()=>({}),getBoundingClientRect:()=>({width:1,height:1}),click(){menuOpen=true}};
+ const editButton={innerText:'Edit',click(){editOpen=true}};
+ const modelRow={innerText:'Claude Opus 5.5',getBoundingClientRect:()=>({width:1,height:1}),
+  querySelectorAll:selector=>selector==='button'?[editButton]:[]};
+ const fastRow={innerText:'Fast',getAttribute:name=>name==='aria-checked'?(fastChecked?'true':'false'):null,
+  click(){parameterClicks++;fastChecked=!fastChecked}};
+ const parameterMenu={innerText:'Claude Opus 5.5 parameters Context 1M Effort Extra High Fast',
+  getAttribute:name=>name==='aria-label'?'claude-opus-5-5 parameters':null,
+  getBoundingClientRect:()=>({width:1,height:1}),
+  querySelectorAll:selector=>selector==='li[role="menuitemcheckbox"]'?[fastRow]:[]};
+ const previous=global.document;
+ global.document={querySelectorAll(selector){
+  if(selector.startsWith('.composer-bar-input-buttons button'))return [trigger];
+  if(selector==='li[data-testid^="model-item-"]')return menuOpen?[modelRow]:[];
+  if(selector==='[role="menu"]')return editOpen?[parameterMenu]:[];
+  return [];
+ }};
+ const page={
+  $eval:async()=>{throw Error('not visible')},
+  evaluate:async(fn,...args)=>fn(...args),
+  keyboard:{press:async()=>{}}
+ };
+ try{
+  const controller=new CursorModelProfileController({getPage:async()=>page});
+  await controller.setParameter({model:'Claude Opus 5.5',context:'1M',reasoning:'Extra High',fast:true},'fast',true);
+  assert.equal(parameterClicks,1,'the accessible-label-only parameter menu received exactly one click');
+  assert.equal(fastChecked,true);
+ }finally{
+  if(previous===undefined)delete global.document;else global.document=previous;
+ }
+});

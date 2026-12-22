@@ -176,6 +176,9 @@ function inspect(root){
  const quiescing=state?.state==='DRAINING';
  return {state:state?.state||'OPEN',maintenance_id:state?.maintenance_id||null,
   admission:quiescing?'CLOSED':'OPEN',admission_lock:admissionLock,
+  task_dispatch_gate:quiescing?'CLOSED_MAINTENANCE':admissionLock==='ABSENT'
+   ?'OPEN_TASK_PREFLIGHT_REQUIRED':'BUSY_OR_UNKNOWN',
+  task_preflight_required:true,
   active_send_records:send.count,unreadable_send_records:send.unknown,
   send_intent_records:intents.count,unmatched_send_intents:intents.unresolved,
   unreadable_send_intents:intents.unknown,

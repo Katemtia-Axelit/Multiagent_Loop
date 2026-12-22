@@ -181,7 +181,8 @@ class CursorModelProfileController{
   const desired=checkbox?profile[parameter]:true;
   if(actual!==desired){
    await p.evaluate(({menuName,parameter,wanted,checkbox})=>{
-    const ms=[...document.querySelectorAll('[role="menu"]')].filter(x=>x.getBoundingClientRect().width>0&&x.innerText.includes(menuName));
+    const ms=[...document.querySelectorAll('[role="menu"]')].filter(x=>x.getBoundingClientRect().width>0&&
+     (x.getAttribute('aria-label')===menuName||(x.innerText||'').includes(menuName)));
     const m=ms.at(-1);if(!m)throw Error('PARAM_MENU_GONE');
     const rows=[...m.querySelectorAll(checkbox?'li[role="menuitemcheckbox"]':'li[role="menuitem"]')]
       .filter(x=>x.innerText.trim()===(checkbox||wanted));
