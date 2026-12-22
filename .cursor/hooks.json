@@ -3,7 +3,19 @@
   "hooks": {
     "afterAgentResponse": [
       {
-        "command": "node src/watchers/cursor-hook-wake-consumer.js",
+        "command": "node src/watchers/cursor-lifecycle-hook.js",
+        "timeout": 900
+      }
+    ],
+    "stop": [
+      {
+        "command": "node src/watchers/cursor-lifecycle-hook.js",
+        "timeout": 900
+      }
+    ],
+    "sessionEnd": [
+      {
+        "command": "node src/watchers/cursor-lifecycle-hook.js",
         "timeout": 900
       }
     ]

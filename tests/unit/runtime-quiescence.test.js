@@ -225,6 +225,21 @@ test('maintenance transaction flags any post-snapshot record growth before rollb
  assert.ok(inspected.blockers.includes('LATE_EVENT_FENCE_NOT_PROVEN'));
 });
 
+test('task-scoped Cursor terminal evidence is separately verified and does not look like a new business write',t=>{
+ const root=fixture(t);
+ const begun=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ const probe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))});
+ maintenanceTransaction.prepare(root,{maintenanceId:begun.maintenance_id,
+  authorizationReference:'ML32-E2E-1219-2116',processProbe:probe});
+ const evidenceFile=path.join(root,'state','cursor-terminal-evidence','proof.json');
+ fs.mkdirSync(path.dirname(evidenceFile),{recursive:true});
+ fs.writeFileSync(evidenceFile,'{"schema_version":1,"no_wake":true,"no_retry":true}\n');
+ const inspected=maintenanceTransaction.inspect(root,{maintenanceId:begun.maintenance_id,processProbe:probe});
+ assert.equal(inspected.records.unchanged_digest,true);
+ assert.equal(inspected.post_snapshot_record_growth_detected,false);
+});
+
 test('reopening admission durably marks the conservative rollback boundary before sends resume',t=>{
  const root=fixture(t);
  const begun=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});

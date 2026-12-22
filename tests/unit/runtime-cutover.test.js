@@ -63,7 +63,7 @@ test('runtime path scope allows only configured project and runtime roots', (t) 
   const dataRoot = path.join(root, 'runtime');
   const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
   fs.mkdirSync(path.dirname(hookFile), { recursive: true });
-  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], stop: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], sessionEnd: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }] } }));
   const services = [{ id: 'fixture', source: 'src/watchers/fixture.js', legacy: 'fixture.js', pid_file: 'fixture.pid' }];
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot, traceRoot: path.join(root, 'traces'), projectsRoot: path.join(root, 'projects'),
@@ -85,7 +85,7 @@ test('runtime path scope explicitly blocks a maintenance drain without claiming 
   const dataRoot = path.join(root, 'runtime');
   const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
   fs.mkdirSync(path.dirname(hookFile), { recursive: true });
-  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], stop: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], sessionEnd: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }] } }));
   require('../../src/core/runtime-quiescence.js').begin(dataRoot, { reason: 'FIXTURE_DRAIN' });
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot, traceRoot: path.join(root, 'traces'), projectsRoot: path.join(root, 'projects'),
@@ -122,7 +122,7 @@ test('runtime path scope fails closed on unverified root overrides', (t) => {
   const codeRoot = path.join(root, 'repo');
   const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
   fs.mkdirSync(path.dirname(hookFile), { recursive: true });
-  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], stop: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], sessionEnd: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }] } }));
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
     projectsRoot: path.join(root, 'projects'), hookFile, services: [], binding: null, activeTasks: { count: 0, by_state: {}, errors: [] },
@@ -149,7 +149,7 @@ test('runtime scope blocks an armed binding without conversation identity', (t) 
   const codeRoot = path.join(root, 'repo');
   const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
   fs.mkdirSync(path.dirname(hookFile), { recursive: true });
-  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], stop: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], sessionEnd: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }] } }));
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
     projectsRoot: path.join(root, 'projects'), hookFile, services: [], activeTasks: { count: 0, by_state: {}, errors: [] },
@@ -167,7 +167,7 @@ test('PlanReady scope does not require a generation that only exists after the e
   const codeRoot = path.join(root, 'repo');
   const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
   fs.mkdirSync(path.dirname(hookFile), { recursive: true });
-  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], stop: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], sessionEnd: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }] } }));
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
     projectsRoot: path.join(root, 'projects'), hookFile, services: [], activeTasks: { count: 0, by_state: {}, errors: [] },
@@ -386,7 +386,7 @@ test('Build terminal scope requires the observed generation', (t) => {
   const codeRoot = path.join(root, 'repo');
   const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
   fs.mkdirSync(path.dirname(hookFile), { recursive: true });
-  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], stop: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }], sessionEnd: [{ command: 'node src/watchers/cursor-lifecycle-hook.js' }] } }));
   const report = runtimePathScope.inspectRuntimePathScope({
     codeRoot, dataRoot: path.join(root, 'runtime'), traceRoot: path.join(root, 'traces'),
     projectsRoot: path.join(root, 'projects'), hookFile, services: [],
@@ -686,7 +686,10 @@ test('the project-scoped afterAgentResponse hook routes to the repository consum
   const config = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.strictEqual(config.version, 1);
   assert.deepEqual(config.hooks.afterAgentResponse, [
-    {command:'node src/watchers/cursor-hook-wake-consumer.js',timeout:900}
+    {command:'node src/watchers/cursor-lifecycle-hook.js',timeout:900}
+  ]);
+  for (const name of ['stop', 'sessionEnd']) assert.deepEqual(config.hooks[name], [
+    {command:'node src/watchers/cursor-lifecycle-hook.js',timeout:900}
   ]);
   assert(fs.existsSync(path.join(CODE_ROOT, 'src/watchers/cursor-hook-wake-consumer.js')));
 });
@@ -699,14 +702,17 @@ test('a registered workspace may invoke only the repository consumer by a worksp
   const hookDir = path.join(workspace, '.cursor');
   fs.mkdirSync(hookDir, { recursive: true });
   const consumer = path.join(CODE_ROOT, 'src/watchers/cursor-hook-wake-consumer.js');
-  const relative = path.relative(workspace, consumer).split(path.sep).join('/');
+  const adapter = path.join(CODE_ROOT, 'src/watchers/cursor-lifecycle-hook.js');
+  const relative = path.relative(workspace, adapter).split(path.sep).join('/');
   const hooksFile = path.join(hookDir, 'hooks.json');
   const config = { version: 1, hooks: { preToolUse: [{ command: 'node .cursor/hooks/redline-guard.js', matcher: 'Write|Edit', failClosed: true, timeout: 5 }],
-    afterAgentResponse: [{ command: `node "${relative}"`, timeout: 900 }] } };
+    afterAgentResponse: [{ command: `node "${relative}"`, timeout: 900 }],
+    stop: [{ command: `node "${relative}"`, timeout: 900 }],
+    sessionEnd: [{ command: `node "${relative}"`, timeout: 900 }] } };
   fs.writeFileSync(hooksFile, JSON.stringify(config));
   const { verifyWakeHook } = require('../../src/dispatch/controller-dispatch-task.js');
   assert.equal(verifyWakeHook(workspace, CODE_ROOT).consumer, consumer);
-  config.hooks.afterAgentResponse[0].command = 'node ../../outside/cursor-hook-wake-consumer.js';
+  config.hooks.afterAgentResponse[0].command = 'node ../../outside/cursor-lifecycle-hook.js';
   fs.writeFileSync(hooksFile, JSON.stringify(config));
   assert.throws(() => verifyWakeHook(workspace, CODE_ROOT), /WAKE_HOOK_NOT_REGISTERED/);
 });

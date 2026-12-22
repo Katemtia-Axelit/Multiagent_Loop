@@ -1,0 +1,183 @@
+'use strict';
+
+// Durable, task-scoped terminal evidence and late-event fence for Cursor hooks.
+// Hook events are evidence only; they never change delivery outcome or wake Codex.
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { readActiveBinding, bindingDigest } = require('./cursor-wake-binding-store.js');
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const TOKEN = /^[A-Z0-9_]{12,110}$/;
+const TERMINAL_HOOKS = new Set(['stop', 'sessionEnd']);
+const TERMINAL_STATUS = new Set(['completed', 'aborted', 'error']);
+const MAX_PROOFS = 10000;
+
+function normalizeWorkspace(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  let result = value.trim().replace(/^\/([a-z]):\//i, '$1:/').replace(/\//g, '\\');
+  try { return path.resolve(result).replace(/[\\/]+$/, '').toLowerCase(); } catch { return ''; }
+}
+function directory(root) { return path.join(root, 'state', 'cursor-terminal-evidence'); }
+function key(conversationId, generationId, hookName = 'generation') {
+  return crypto.createHash('sha256').update(`${conversationId}\n${generationId}\n${hookName}`).digest('hex');
+}
+function fileFor(root, conversationId, generationId, hookName = 'generation') {
+  return path.join(directory(root), key(conversationId, generationId, hookName) + '.json');
+}
+function atomicCreate(file, record) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const bytes = JSON.stringify(record, null, 2) + '\n';
+  try {
+    const fd = fs.openSync(file, 'wx');
+    try { fs.writeFileSync(fd, bytes, 'utf8'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    return { created: true };
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    let existing;
+    try { existing = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { throw Error('CURSOR_TERMINAL_EVIDENCE_CONFLICT'); }
+    if (existing?.schema_version !== record.schema_version || existing.task_token !== record.task_token ||
+        existing.conversation_id !== record.conversation_id || existing.generation_id !== record.generation_id ||
+        existing.binding_sha256 !== record.binding_sha256 || existing.event_sha256 !== record.event_sha256 ||
+        existing.hook_event_name !== record.hook_event_name || existing.terminal_status !== record.terminal_status) {
+      throw Error('CURSOR_TERMINAL_EVIDENCE_CONFLICT');
+    }
+    return { created: false, duplicate: true };
+  }
+}
+function validateTerminalEvent(event, binding) {
+  if (!event || !TERMINAL_HOOKS.has(event.hook_event_name)) return 'TERMINAL_HOOK_UNSUPPORTED';
+  if (!UUID.test(event.conversation_id || '') || !UUID.test(event.generation_id || '')) return 'TERMINAL_IDENTITY_MISSING';
+  if (!TERMINAL_STATUS.has(event.status)) return 'TERMINAL_STATUS_UNVERIFIED';
+  if (!binding || binding.state !== 'ARMED' || binding.no_retry !== true || !TOKEN.test(binding.task_token || '') ||
+      typeof binding.task_id !== 'string' || !binding.task_id || !binding.expected_workspace || !binding.expected_model) {
+    return 'TERMINAL_TASK_BINDING_INVALID';
+  }
+  if (!binding.conversation_id || event.conversation_id !== binding.conversation_id) return 'TERMINAL_CONVERSATION_MISMATCH';
+  const eventTime = Date.parse(event.timestamp || '');
+  const bindingStart = Date.parse(binding.task_started_utc || binding.build_armed_at || '');
+  if (!Number.isFinite(eventTime) || !Number.isFinite(bindingStart) || eventTime < bindingStart) {
+    return 'TERMINAL_TIME_BINDING_UNVERIFIED';
+  }
+  if (event.model !== binding.expected_model) return 'TERMINAL_MODEL_MISMATCH';
+  if (!Array.isArray(event.workspace_roots) || event.workspace_roots.length !== 1 ||
+      normalizeWorkspace(event.workspace_roots[0]) !== normalizeWorkspace(binding.expected_workspace)) {
+    return 'TERMINAL_WORKSPACE_MISMATCH';
+  }
+  return null;
+}
+function recordTerminal(root, raw, { now = () => new Date(), binding: suppliedBinding } = {}) {
+  const event = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return { status: 'TERMINAL_EVENT_INVALID_NO_PROOF' };
+  const binding = suppliedBinding || readActiveBinding(root);
+  const reason = validateTerminalEvent(event, binding);
+  if (reason) return { status: reason, no_wake: true, no_retry: true };
+  let names;
+  try { names = fs.readdirSync(directory(root)).filter(name => name.endsWith('.json')); }
+  catch (error) { if (error.code !== 'ENOENT') return { status: 'TERMINAL_EVIDENCE_READ_FAILED_NO_PROOF' }; names = []; }
+  if (names.length >= MAX_PROOFS) return { status: 'TERMINAL_EVIDENCE_CAP_REACHED_NO_PROOF' };
+  const at = now().toISOString();
+  const safe = { schema_version: 1, task_id: binding.task_id, task_token: binding.task_token,
+    workspace: binding.expected_workspace, model: binding.expected_model,
+    conversation_id: event.conversation_id, generation_id: event.generation_id,
+    hook_event_name: event.hook_event_name, terminal_status: event.status,
+    event_timestamp: event.timestamp, observed_at: at, binding_sha256: bindingDigest(binding),
+    event_sha256: crypto.createHash('sha256').update(JSON.stringify({
+      hook_event_name: event.hook_event_name, conversation_id: event.conversation_id,
+      generation_id: event.generation_id, status: event.status, model: event.model,
+      workspace_roots: event.workspace_roots
+    })).digest('hex'), no_wake: true, no_retry: true };
+  try {
+    const result = atomicCreate(fileFor(root, event.conversation_id, event.generation_id, event.hook_event_name), safe);
+    return { status: result.duplicate ? 'TERMINAL_EVIDENCE_DUPLICATE' : 'TERMINAL_EVIDENCE_RECORDED',
+      task_token: binding.task_token, conversation_id: event.conversation_id,
+      generation_id: event.generation_id, hook_event_name: event.hook_event_name,
+      terminal_status: event.status, no_wake: true, no_retry: true };
+  } catch (error) {
+    return { status: 'TERMINAL_EVIDENCE_WRITE_FAILED_NO_PROOF',
+      error_code: String(error.code || error.message || 'WRITE_FAILED').replace(/[^A-Z0-9_]/gi, '').slice(0, 48) };
+  }
+}
+function isFenced(root, event) {
+  if (!UUID.test(event?.conversation_id || '') || !UUID.test(event?.generation_id || '')) return false;
+  for (const hookName of TERMINAL_HOOKS) {
+    const file = fileFor(root, event.conversation_id, event.generation_id, hookName);
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024) return true;
+      const proof = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (proof?.schema_version !== 1 || proof.conversation_id !== event.conversation_id ||
+          proof.generation_id !== event.generation_id || proof.no_wake !== true || proof.no_retry !== true ||
+          !TOKEN.test(proof.task_token || '') || !/^[a-f0-9]{64}$/i.test(proof.binding_sha256 || '') ||
+          !/^[a-f0-9]{64}$/i.test(proof.event_sha256 || '') || proof.hook_event_name !== hookName ||
+          !TERMINAL_STATUS.has(proof.terminal_status)) return true;
+      // The immutable identity pair is the deny key. Even if the original task
+      // snapshot was later archived or damaged, fail closed for this generation.
+      return true;
+    } catch (error) {
+      if (error.code !== 'ENOENT') return true;
+    }
+  }
+  return false;
+}
+
+function findSessionEndProof(root, binding) {
+  if (!binding || !TOKEN.test(binding.task_token || '') || typeof binding.task_id !== 'string' ||
+      !UUID.test(binding.conversation_id || '')) return { status: 'UNBOUND_TASK_NO_STOP_PROOF' };
+  let names;
+  try { names = fs.readdirSync(directory(root)).filter(name => name.endsWith('.json')); }
+  catch (error) { return error.code === 'ENOENT' ? { status: 'NO_STOP_PROOF' } : { status: 'STOP_PROOF_SCAN_FAILED' }; }
+  for (const name of names) {
+    try {
+      const file = path.join(directory(root), name), stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024) continue;
+      const proof = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (proof?.schema_version === 1 && proof.hook_event_name === 'sessionEnd' &&
+          TERMINAL_STATUS.has(proof.terminal_status) && proof.no_wake === true && proof.no_retry === true &&
+          proof.task_id === binding.task_id && proof.task_token === binding.task_token &&
+          proof.workspace === binding.expected_workspace && proof.model === binding.expected_model &&
+          proof.conversation_id === binding.conversation_id && UUID.test(proof.generation_id || '') &&
+          proof.binding_sha256 === bindingDigest(binding) && /^[a-f0-9]{64}$/i.test(proof.event_sha256 || '') &&
+          name === path.basename(fileFor(root, proof.conversation_id, proof.generation_id, 'sessionEnd'))) {
+        const at = Date.parse(proof.event_timestamp || ''), started = Date.parse(binding.task_started_utc || binding.build_armed_at || '');
+        if (Number.isFinite(at) && Number.isFinite(started) && at >= started) {
+          return { status: 'SESSION_END_PROVEN', generation_id: proof.generation_id,
+            observed_at: proof.observed_at, proof_sha256: crypto.createHash('sha256')
+              .update(fs.readFileSync(file)).digest('hex') };
+        }
+      }
+    } catch { return { status: 'STOP_PROOF_RECORD_INVALID' }; }
+  }
+  return { status: 'NO_STOP_PROOF' };
+}
+
+function inspectActiveTaskProofs(root, activeTasks) {
+  const taskRows = Array.isArray(activeTasks?.tasks) ? activeTasks.tasks : [];
+  const completeInventory = Number.isInteger(activeTasks?.count) && activeTasks.count === taskRows.length &&
+    !(activeTasks.errors || []).length;
+  const tasks = taskRows.slice();
+  let activeBinding = null;
+  try { activeBinding = require('./cursor-wake-binding-store.js').readActiveBinding(root); } catch {}
+  if (activeBinding?.state === 'ARMED' && !tasks.some(task => task.task_token === activeBinding.task_token)) {
+    tasks.push({ task_id: activeBinding.task_id, task_token: activeBinding.task_token, state: 'ACTIVE_BINDING' });
+  }
+  const results = tasks.map(task => {
+    let binding = null;
+    try { binding = require('./cursor-wake-binding-store.js').readTaskBinding(root, task.task_token); } catch {}
+    if (!binding || (task.task_id && binding.task_id !== task.task_id) || binding.task_token !== task.task_token) {
+      return { task_token: task.task_token, status: 'TASK_BINDING_UNAVAILABLE' };
+    }
+    const proof = findSessionEndProof(root, binding);
+    return { task_token: task.task_token, status: proof.status,
+      ...(proof.status === 'SESSION_END_PROVEN' ? { generation_id: proof.generation_id,
+        observed_at: proof.observed_at, proof_sha256: proof.proof_sha256 } : {}) };
+  });
+  const allStopped = completeInventory && tasks.length > 0 && results.length === tasks.length &&
+    results.every(result => result.status === 'SESSION_END_PROVEN');
+  return { complete_inventory: completeInventory, active_task_count: activeTasks?.count ?? null,
+    stopped_task_count: results.filter(result => result.status === 'SESSION_END_PROVEN').length,
+    all_active_sessions_ended: allStopped, tasks: results };
+}
+
+module.exports = { validateTerminalEvent, recordTerminal, isFenced, findSessionEndProof,
+  inspectActiveTaskProofs, fileFor };

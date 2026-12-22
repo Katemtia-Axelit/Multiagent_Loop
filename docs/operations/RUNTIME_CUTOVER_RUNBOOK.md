@@ -25,6 +25,8 @@
 
 训练工作区历史基线审计与常规切换分离：`training-tmp-integrity.test.js` 只使用仓库内已知内容的隔离夹具；它不读取真实训练数据。原 `training-tmp-manifest.json` 仍可通过 `node tools/operations/training-tmp-guard.cjs historical-check` 明确审计，不重写历史基线。历史审计不再作为本项目运行时切换的前置条件。`cutover-cli.js scope` 核对四个服务的仓库入口、旧入口、PID/日志位置及项目 `.cursor/hooks.json`，并从规范账本只统计活动状态，不输出任务文本或 token；它将运行记录根列为可读写，将 Cursor trace 与 projects 根列为只读范围。此报告基于登记配置，不是操作系统级文件访问跟踪。活动任务存在、活动 Plan 缺会话绑定、Build 终态缺实际 generation、账本扫描不完整、服务触及未知根、快照失败或回滚不可用时都必须停止切换。generation 只能接收后对账，不能预先猜测。运行期快照只记录 `DATA_ROOT` 下八个规范记录目录的文件数。
 
+Cursor 的项目 Hook 将 `stop` 与 `sessionEnd` 路由到同一个消费器。它们只写任务 token、工作区/模型、conversation/generation ID、事件状态、时间及哈希；不唤醒 Codex，也不改变派发结果。带完整且绑定一致的 `sessionEnd` 证据可作为该任务会话结束证据；缺字段、错会话/模型/工作区、过早时间或记录损坏均保持 UNKNOWN。已记录的确切 conversation/generation 会被拒绝为迟到响应，不创建 wake claim。Hook 注册文件本身不证明当前 Cursor 已加载配置；维护检查必须看到真实 Hook 证据，不能用静默、窗口 idle 或配置存在替代。`sessionEnd` 在目标 Cursor 版本是否会触发仍需真实读取验证，未触发时切换保持阻塞。
+
 每次切换须使用新的快照文件名，快照落在 `DATA_ROOT/recovery-backups`，避免触及系统临时目录或覆盖旧证据：
 
 ```powershell
