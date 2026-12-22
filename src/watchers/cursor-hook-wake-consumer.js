@@ -8,6 +8,7 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const cp=require('node:child_process');
 const {DATA_ROOT,CODE_ROOT,TRACE_ROOT,PROJECTS_ROOT}=require('../core/paths.js');
+const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const {readActiveBinding}=require('../core/cursor-wake-binding-store.js');
 
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
@@ -307,7 +308,7 @@ function retryProvenNoSendClaim(claimFile,binding,event,options={}){
     try{fs.unlinkSync(lockFile)}catch{}
   }
 }
-function reconcileLatePlanClaims(root=DATA_ROOT,options={}){
+function reconcileLatePlanClaimsUnlocked(root=DATA_ROOT,options={}){
   let binding;
   try{binding=loadBinding(root)}catch{return {checked:0,eligible:0,plan_pending:0,
     wake_confirmed:0,validated_no_send:0,no_retry:0,unknown:1,reason_code:'BINDING_INVALID'};}
@@ -340,6 +341,13 @@ function reconcileLatePlanClaims(root=DATA_ROOT,options={}){
     else summary.unknown++;
   }
   return summary;
+}
+function reconcileLatePlanClaims(root=DATA_ROOT,options={}){
+ try{return runtimeQuiescence.withAdmission(root,'cursor-hook-late-plan-reconcile',
+  ()=>reconcileLatePlanClaimsUnlocked(root,options));}
+ catch(error){return {checked:0,eligible:0,plan_pending:0,wake_confirmed:0,validated_no_send:0,
+  no_retry:0,unknown:1,reason_code:error.message==='RUNTIME_QUIESCING_NO_SEND'?
+   'RUNTIME_QUIESCING_NO_SEND':'RUNTIME_ADMISSION_UNAVAILABLE_NO_SEND'};}
 }
 function readJson(file){
   const value=JSON.parse(fs.readFileSync(file,'utf8'));
@@ -460,7 +468,7 @@ function runClaim(claimFile,options={}){
   updateJson(claimFile,completed);
   return completed;
 }
-function consume(raw,options={}){
+function consumeUnlocked(raw,options={}){
   const root=options.dataRoot||DATA_ROOT;
   const event=parseEvent(raw);
   const binding=loadBinding(root);
@@ -531,6 +539,16 @@ function consume(raw,options={}){
     return {status:'RECEIVER_LAUNCH_FAILED_NO_RETRY',task_token:binding.task_token,
       phase:binding.phase,claim_file:claims,error:String(error?.message||error).slice(0,300)};
   }
+}
+function consume(raw,options={}){
+ if(options.validateOnly)return consumeUnlocked(raw,options);
+ const root=options.dataRoot||DATA_ROOT;
+ try{return runtimeQuiescence.withAdmission(root,'cursor-hook-wake-consumer',
+  ()=>consumeUnlocked(raw,options));}
+ catch(error){
+  return {status:error.message==='RUNTIME_QUIESCING_NO_SEND'?'RUNTIME_QUIESCING_NO_SEND':'RUNTIME_ADMISSION_UNAVAILABLE_NO_SEND',
+   no_retry:true,error_code:String(error.code||error.message||'ADMISSION_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,48)};
+ }
 }
 
 if(require.main===module){

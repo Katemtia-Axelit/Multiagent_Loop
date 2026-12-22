@@ -31,6 +31,7 @@ const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.
 const {checkProfile}=require('../core/cursor-model-profile.js');
 const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
 const {workspacePath,workspaceIdFor}=require('../core/workspace-registry.js');
+const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const {activeBindingPath,forceArchivePath,readActiveBinding,writeActiveBinding,
  archiveActiveBinding,bindingDigest}=require('../core/cursor-wake-binding-store.js');
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
@@ -380,19 +381,21 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  }
 }
 function run(m,e){
- const ready=preflight(m,e);
- if(e.mode==='Plan')preparePlanWakeBinding(m,e);
- // Persist intent BEFORE the official primary runner can alter the GUI.
- const intent=jsonFile('state/dispatch-auto',m.task_token);
- fs.mkdirSync(path.dirname(intent),{recursive:true});
- fs.writeFileSync(intent,JSON.stringify({
-  schema_version:1,task_token:m.task_token,task_id:m.task_id,
-  envelope_sha256:ready.sha256,requested_mode:e.mode,
-  requested_model_profile:planProfile(m),requested_plan_model_profile:planProfile(m),
-  requested_build_model_profile:buildProfile(m),
-  status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
- },null,2)+'\n',{encoding:'utf8',flag:'wx'});
- return startSendWorker(m,ready);
+ return runtimeQuiescence.withAdmission(ROOT,'dispatch-task-run',()=>{
+  const ready=preflight(m,e);
+  if(e.mode==='Plan')preparePlanWakeBinding(m,e);
+  // Persist intent BEFORE the official primary runner can alter the GUI.
+  const intent=jsonFile('state/dispatch-auto',m.task_token);
+  fs.mkdirSync(path.dirname(intent),{recursive:true});
+  fs.writeFileSync(intent,JSON.stringify({
+   schema_version:1,task_token:m.task_token,task_id:m.task_id,
+   envelope_sha256:ready.sha256,requested_mode:e.mode,
+   requested_model_profile:planProfile(m),requested_plan_model_profile:planProfile(m),
+   requested_build_model_profile:buildProfile(m),
+   status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
+  },null,2)+'\n',{encoding:'utf8',flag:'wx'});
+  return startSendWorker(m,ready);
+ });
 }
 const HOOK_MODEL_PREFIX={
  'Claude Opus 5.5':'claude-opus-5-5','Gemini 4 Argon':'gemini-4-argon',
@@ -1246,7 +1249,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
 }
-function armBuildWakeBinding(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
+function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
  assert(e.mode==='Plan','BUILD_WAKE_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const normalizedWorkspace=path.resolve(workspace);
@@ -1336,7 +1339,11 @@ function armBuildWakeBinding(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Da
   plan_sha256:planSha256,plan_ready_confirmation:next.plan_ready_confirmation,
   next_action:'Invoke the matching Cursor Build control once; do not replay on uncertain delivery.'};
 }
-async function invokeBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
+function armBuildWakeBinding(m,e,options={}){
+ return runtimeQuiescence.withAdmission(options.root||ROOT,'controller-dispatch-task:arm-build',
+  ()=>armBuildWakeBindingUnlocked(m,e,options));
+}
+async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
  driverFactory=opts=>new PrimaryCursorCDPDriver(opts)}={}){
  assert(e.mode==='Plan','BUILD_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
@@ -1441,6 +1448,10 @@ async function invokeBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>new 
    error:String(error?.message||error).slice(0,240)});
   throw Error('BUILD_CLICK_UNCERTAIN_NO_RETRY');
  }finally{try{await driver?.close?.()}catch{}}
+}
+async function invokeBuildOnce(m,e,options={}){
+ const lease=runtimeQuiescence.acquireAdmission(options.root||ROOT,'controller-dispatch-task:invoke-build');
+ try{return await invokeBuildOnceUnlocked(m,e,options)}finally{lease.release()}
 }
 function safePlanToken(value){return typeof value==='string'&&TOKEN.test(value)}
 function routingAdvice(m,e){

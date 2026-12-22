@@ -5,8 +5,9 @@ const path=require('node:path');
 const os=require('node:os');
 const cp=require('node:child_process');
 const {execPath}=require('node:process');
-const {bindingPath,consume,runClaim,summarizeReceiverStages,traceRootForWorkspace}=require('../../src/watchers/cursor-hook-wake-consumer.js');
+const {bindingPath,consume,runClaim,reconcileLatePlanClaims,summarizeReceiverStages,traceRootForWorkspace}=require('../../src/watchers/cursor-hook-wake-consumer.js');
 const consumerPath=require.resolve('../../src/watchers/cursor-hook-wake-consumer.js');
+const runtimeQuiescence=require('../../src/core/runtime-quiescence.js');
 
 const uuidA='e9f00000-0000-4000-8000-000000000004';
 const uuidB='e9f00000-0000-4000-8000-000000000005';
@@ -89,6 +90,16 @@ function run(){
     assert.equal(consume(event,{dataRoot,wakerPath:waker,runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}}).status,'VALIDATED_NO_SEND');
     assert.equal(consume(event,{dataRoot,wakerPath:waker,runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}}).status,'DUPLICATE_EVENT_NO_RETRY');
     assert.equal(fake.calls.length,1);assert.equal(countClaims(dataRoot),1);
+  });
+  check('maintenance latch blocks a matching production hook before receiver claim',()=>{
+    const dataRoot=setup();
+    runtimeQuiescence.begin(dataRoot,{reason:'TEST_MAINTENANCE'});
+    const result=consume(JSON.stringify(event),{dataRoot,wakerPath:waker,
+      runClaimFn:()=>{throw Error('receiver must not run')}});
+    assert.equal(result.status,'RUNTIME_QUIESCING_NO_SEND');
+    assert.equal(result.no_retry,true);
+    assert.equal(countClaims(dataRoot),0);
+    assert.equal(reconcileLatePlanClaims(dataRoot).reason_code,'RUNTIME_QUIESCING_NO_SEND');
   });
   check('workspace-scoped trace root follows the recorder project directory',()=>{
     assert.equal(traceRootForWorkspace('D:\\Axelit\\.工作\\Multiagent_Loop',path.join(root,'traces')),

@@ -6,6 +6,7 @@ const path = require('node:path');
 const {readActiveBinding,bindingDigest}=require('./cursor-wake-binding-store.js');
 const paths = require('./paths.js');
 const runtimeServices = require('./runtime-services.js');
+const runtimeQuiescence = require('./runtime-quiescence.js');
 const { canonicalBatchFiles, rowToken } = require('./batch-token-ownership.js');
 
 const ACTIVE_TASK_STATES = new Set(['DISPATCHED', 'RUNNING', 'NEEDS_CONTROLLER_DECISION', 'HANDOFF_FOUND',
@@ -179,6 +180,15 @@ function inspectRuntimePathScope(options = {}) {
   const errors = [];
   const serviceScopes = [];
   const activeTasks = options.activeTasks || inspectActiveTasks(dataRoot);
+  let maintenance;
+  try { maintenance = runtimeQuiescence.inspect(dataRoot); }
+  catch { maintenance = { state: 'UNKNOWN', admission: 'UNKNOWN', cutover_ready: false }; }
+  if (maintenance.state === 'DRAINING') errors.push('RUNTIME_QUIESCENCE_IN_PROGRESS');
+  if (maintenance.state === 'UNKNOWN' || maintenance.admission === 'UNKNOWN') errors.push('RUNTIME_QUIESCENCE_STATE_UNKNOWN');
+  if (maintenance.active_send_records > 0 || maintenance.running_receiver_claims > 0 ||
+      maintenance.unmatched_send_intents > 0) errors.push('RUNTIME_WORK_IN_FLIGHT');
+  if (maintenance.unreadable_send_records > 0 || maintenance.unreadable_send_intents > 0 ||
+      maintenance.unreadable_receiver_claims > 0) errors.push('RUNTIME_WORK_STATE_UNKNOWN');
   if (activeTasks.count > 0) errors.push('ACTIVE_TASKS_PRESENT');
   if (activeTasks.errors?.length) errors.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
 
@@ -278,6 +288,7 @@ function inspectRuntimePathScope(options = {}) {
       generation_bound: !!binding.generation_id
     } : { state: binding ? 'NON_ARMED' : 'ABSENT' },
     active_tasks: activeTasks,
+    maintenance,
     operations: [
       { component: 'start/rollback scripts', reads: ['CODE_ROOT configuration', 'DATA_ROOT PID and legacy entries'], writes: ['DATA_ROOT PID and logs'], process_control: true },
       { component: 'watchdogs and hook consumer', reads: ['DATA_ROOT task/binding records', 'TRACE_ROOT trace/handoff candidates (read-only; task filters apply where identity is available)', 'PROJECTS_ROOT directory discovery and exact transcript lookup'], writes: ['DATA_ROOT records only'], process_control: false }
