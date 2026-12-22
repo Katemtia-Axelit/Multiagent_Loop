@@ -426,6 +426,17 @@ admission and separately establish supported evidence for Cursor generation
 quiescence; this source change alone does not do either. No production latch,
 service, task record, or Cursor window was changed during this implementation.
 
+`status` is a maintenance view, not a task-specific readiness verdict. Its
+`cutover_ready=false` field means that this status command has not established a
+safe migration; it must never be used to decide whether to send a task. Use
+`task_dispatch_gate` only for the runtime latch: `OPEN_TASK_PREFLIGHT_REQUIRED`
+means the latch permits a task-specific check, `CLOSED_MAINTENANCE` means new
+dispatch is blocked, and `BUSY_OR_UNKNOWN` means the admission lock is present
+or cannot be verified. `task_preflight_required=true` is always returned. A
+task may be submitted only after the registered token passes
+`node src/dispatch/controller-dispatch-task.js preflight TOKEN`; an open gate
+does not prove Cursor/CDP, workspace, model, or task contract readiness.
+
 **2026-12-22 migration evidence refinement.** `cutover-cli.js processes` now
 enumerates Node processes and matches the registered repository or legacy
 entry-point paths, instead of treating a missing/stale PID file as proof that a

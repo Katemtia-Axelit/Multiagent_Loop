@@ -50,11 +50,26 @@ test('maintenance closes admission while an already admitted operation remains v
 test('quiescence status never claims Cursor write-stop without supported evidence',t=>{
  const root=fixture(t);
  quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
- const status=quiescence.inspect(root);
+ const status=cli.main(['status'],root,()=>({services:[],process_inventory_status:'COMPLETE'}));
  assert.equal(status.cursor_writes,'UNVERIFIED_NO_SUPPORTED_GENERATION_STOP_PROOF');
  assert.equal(status.cutover_ready,false);
+ assert.equal(status.task_dispatch_gate,'CLOSED_MAINTENANCE');
+ assert.equal(status.task_preflight_required,true);
  assert.equal(status.updated_source_admission_drained,true);
  assert.equal(status.legacy_services_gate_aware,false);
+});
+
+test('quiescence status distinguishes open task admission from task-specific preflight',t=>{
+ const root=fixture(t);
+ let status=quiescence.inspect(root);
+ assert.equal(status.task_dispatch_gate,'OPEN_TASK_PREFLIGHT_REQUIRED');
+ assert.equal(status.task_preflight_required,true);
+ const lease=quiescence.acquireAdmission(root,'preflight-status-test');
+ try{
+  status=quiescence.inspect(root);
+  assert.equal(status.task_dispatch_gate,'BUSY_OR_UNKNOWN');
+ }finally{lease.release()}
+ assert.equal(quiescence.inspect(root).task_dispatch_gate,'OPEN_TASK_PREFLIGHT_REQUIRED');
 });
 
 test('shared UI lease probe distinguishes missing, readable, locked, and unavailable evidence',t=>{
