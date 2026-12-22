@@ -111,7 +111,7 @@ function normalizePathForMatch(value) {
 
 function enumerateNodeProcesses() {
   if (process.platform === 'win32') {
-    const script = "$ErrorActionPreference='Stop'; $rows=@(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Select-Object ProcessId,CommandLine); ConvertTo-Json -InputObject $rows -Compress";
+    const script = "$ErrorActionPreference='Stop'; $utf8=[System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$utf8; $OutputEncoding=$utf8; $rows=@(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Select-Object ProcessId,CommandLine); ConvertTo-Json -InputObject $rows -Compress";
     const output = cp.execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
       encoding: 'utf8', windowsHide: true, timeout: 15000, maxBuffer: 8 * 1024 * 1024
     });
