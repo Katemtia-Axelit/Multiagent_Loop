@@ -215,6 +215,42 @@ test('a verified operator-archived unknown binding is not counted as an active w
   assert.deepEqual(active.errors, []);
 });
 
+test('a verified archived task-state-only token stays excluded after the active pointer moves', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-archived-state-only-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const token = 'TASK_TOKEN_ARCHIVED_456';
+  const taskId = 'TASK_ARCHIVED_OLD';
+  const workspace = path.join(root, 'workspace');
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(path.join(stateDir, 'cursor-wake-binding-archives'), { recursive: true });
+  fs.mkdirSync(path.join(stateDir, 'cursor-wake-bindings'), { recursive: true });
+  const { bindingDigest } = require('../../src/core/cursor-wake-binding-store.js');
+  const archive = {
+    schema_version: 1, kind: 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY', task_id: taskId,
+    task_token: token, workspace, binding_sha256: 'b'.repeat(64), delivery_outcome: 'UNKNOWN',
+    no_retry: true, archived_at: '2026-12-22T03:11:00.000Z',
+    authorization: { confirmation: 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' },
+    source_snapshot: { sources: {}, lifecycle: {} }
+  };
+  const archiveSha = bindingDigest(archive);
+  fs.writeFileSync(path.join(stateDir, 'cursor-wake-binding-archives', `${token}.json`), JSON.stringify(archive));
+  const archivedBinding = {
+    schema_version: 1, state: 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY', no_retry: true,
+    task_id: taskId, task_token: token, expected_workspace: workspace,
+    operator_archived_at: archive.archived_at, operator_archive_sha256: archiveSha
+  };
+  fs.writeFileSync(path.join(stateDir, 'cursor-wake-bindings', `${token}.json`), JSON.stringify({
+    schema_version: 1, scope_version: 1, record_kind: 'BINDING_SNAPSHOT', task_id: taskId,
+    task_token: token, workspace, binding: archivedBinding
+  }));
+  // The current active pointer has moved; this old lifecycle state has no task_id.
+  fs.writeFileSync(path.join(stateDir, `${token}.json`), JSON.stringify({ task_token: token, state: 'DISPATCHED' }));
+
+  const active = runtimePathScope.inspectActiveTasks(root);
+  assert.equal(active.count, 0);
+  assert.deepEqual(active.errors, []);
+});
+
 test('an invalid operator archive never suppresses an unresolved task', (t) => {
   const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-invalid-archive-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
