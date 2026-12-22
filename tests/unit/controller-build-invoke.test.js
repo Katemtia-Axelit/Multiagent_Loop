@@ -33,7 +33,7 @@ function fixture(){
   task_token:task.task_token,phase:'PlanReady',status:'WAKE_CONFIRMED',no_retry:true,
   receiver_exit_code:0,receiver_status:'UIA_WAKE_CONFIRMED',workspace,model:'claude-opus-5-5-xhigh-fast',conversation_id:conversation,
   generation_id:generation,event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,
-   generation_id:generation}}));
+   generation_id:generation,model:'claude-opus-5-5-xhigh-fast',workspace_roots:[workspace]}}));
  const e={mode:'Plan',workspace,model_profile:profile};
  const envelopeFile=path.join(root,'envelopes',task.task_token+'.json');
  fs.mkdirSync(path.dirname(envelopeFile),{recursive:true});

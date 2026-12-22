@@ -77,7 +77,8 @@ function planReadyFixture(f){
   receiver_exit_code:0,receiver_status:'UIA_WAKE_CONFIRMED',conversation_id:'a1b2c3d4-1234-4234-8234-123456789abc',
   generation_id:'b1b2c3d4-1234-4234-8234-123456789abc',workspace:f.workspace,model:'claude-opus-5-5-xhigh-fast',
   event:{hook_event_name:'afterAgentResponse',conversation_id:'a1b2c3d4-1234-4234-8234-123456789abc',
-   generation_id:'b1b2c3d4-1234-4234-8234-123456789abc'}};
+   generation_id:'b1b2c3d4-1234-4234-8234-123456789abc',model:'claude-opus-5-5-xhigh-fast',
+   workspace_roots:[cursorWorkspacePath(f.workspace)]}};
  const claimFile=path.join(claimDir,'plan-ready.json');
  fs.writeFileSync(claimFile,JSON.stringify(claim));
  return {...x,binding,claim,claimFile};
@@ -549,6 +550,38 @@ check('controller-verified review receipt resumes exact busy-timeout Plan withou
  const receipt=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-manual-receipts',x.m.task_token+'.json'),'utf8'));
  assert.equal(receipt.source,'CONTROLLER_VERIFIED_CODEX_REVIEW');assert.equal(receipt.codex_thread_id,thread);
  assert.equal(receipt.codex_review_turn_id,turn);
+});
+
+check('controller-verified review resumes exact pre-send session model mismatch without rewriting receiver claim',f=>{
+ const x=planReadyFixture(f),thread=f.template.codex_thread_id,turn='e1b2c3d4-1234-4234-8234-123456789abc';
+ x.claim.status='SESSION_MODEL_MISMATCH';x.claim.receiver_status='SESSION_MODEL_MISMATCH';
+ x.claim.receiver_exit_code=2;x.claim.receiver_ok=false;x.claim.receiver_send_attempted=null;
+ x.claim.receiver_stages=['script_started','trace_root_verified','plans_root_verified'];
+ fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));const before=fs.readFileSync(x.claimFile,'utf8');
+ recordManualPlanReadyAck(x.m,x.e,{...x.options,conversationId:x.claim.conversation_id,
+  generationId:x.claim.generation_id,codexReviewTurnId:turn,controllerConfirmed:true});
+ const armed=armBuildWakeBinding(x.m,x.e,x.options);
+ assert.equal(armed.plan_ready_confirmation,'MANUAL_USER_MESSAGE');
+ assert.equal(fs.readFileSync(x.claimFile,'utf8'),before);
+ const receipt=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-manual-receipts',x.m.task_token+'.json'),'utf8'));
+ assert.equal(receipt.source,'CONTROLLER_VERIFIED_CODEX_REVIEW');assert.equal(receipt.codex_thread_id,thread);
+ assert.equal(receipt.codex_review_turn_id,turn);assert.equal(receipt.auto_receiver_status,'SESSION_MODEL_MISMATCH');
+});
+
+check('session model mismatch cannot be manually resumed when the exact event model differs or sending started',f=>{
+ for(const sabotage of ['wrong-event-model','send-started']){
+  const x=planReadyFixture(f),turn='f1b2c3d4-1234-4234-8234-123456789abc';
+  x.claim.status='SESSION_MODEL_MISMATCH';x.claim.receiver_status='SESSION_MODEL_MISMATCH';
+  x.claim.receiver_exit_code=2;x.claim.receiver_ok=false;x.claim.receiver_send_attempted=null;
+  x.claim.receiver_stages=['script_started','trace_root_verified','plans_root_verified'];
+  if(sabotage==='wrong-event-model')x.claim.event.model='other-model';
+  else{x.claim.receiver_send_attempted=true;x.claim.receiver_stages.push('uia_send_button_invoke_start');}
+  fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));const before=fs.readFileSync(x.claimFile,'utf8');
+  assert.throws(()=>recordManualPlanReadyAck(x.m,x.e,{...x.options,conversationId:x.claim.conversation_id,
+   generationId:x.claim.generation_id,codexReviewTurnId:turn,controllerConfirmed:true}),/MANUAL_PLAN_ACK_EVENT_MISMATCH/);
+  assert.equal(fs.readFileSync(x.claimFile,'utf8'),before);
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-manual-receipts',x.m.task_token+'.json')),false);
+ }
 });
 
 check('a closed receipt-only PlanReady binding is replaced only after exact prior-token reconciliation',f=>{
