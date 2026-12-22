@@ -25,6 +25,29 @@ const runtimeServices = require('../../src/core/runtime-services.js');
 const runtimeEquivalence = require('../../src/core/runtime-equivalence.js');
 const runtimeRecords = require('../../src/core/runtime-records.js');
 const runtimePathScope = require('../../src/core/runtime-path-scope.js');
+const cutoverCli = require('../../src/core/cutover-cli.js');
+
+test('service process classification requires complete inventory before proving absence', () => {
+  const service = { id: 'fixture', source: 'src/fixture.js', legacy: 'fixture.js' };
+  const codeRoot = 'C:/repo';
+  const dataRoot = 'C:/runtime';
+  const missing = cutoverCli.classifyServiceProcesses(service, { complete: false, processes: [] }, codeRoot, dataRoot);
+  assert.equal(missing.probe_status, 'UNKNOWN');
+  assert.equal(missing.running, false);
+  const absent = cutoverCli.classifyServiceProcesses(service, { complete: true, processes: [] }, codeRoot, dataRoot);
+  assert.equal(absent.probe_status, 'PROVEN_ABSENT');
+  const legacy = cutoverCli.classifyServiceProcesses(service, { complete: true, processes: [
+    { pid: 123, command_line: 'node C:\\runtime\\fixture.js serve' }
+  ] }, codeRoot, dataRoot);
+  assert.equal(legacy.probe_status, 'IDENTIFIED_RUNNING');
+  assert.equal(legacy.from_repo, false);
+  const duplicate = cutoverCli.classifyServiceProcesses(service, { complete: true, processes: [
+    { pid: 123, command_line: 'node C:\\runtime\\fixture.js' },
+    { pid: 124, command_line: 'node C:\\repo\\src\\fixture.js' }
+  ] }, codeRoot, dataRoot);
+  assert.equal(duplicate.probe_status, 'MULTIPLE_MATCHES');
+  assert.equal(duplicate.matching_processes, 2);
+});
 
 test('runtime path scope allows only configured project and runtime roots', (t) => {
   const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-scope-fixture-'));

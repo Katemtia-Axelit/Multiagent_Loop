@@ -425,3 +425,21 @@ historical records. A future deployment must first physically stop legacy
 admission and separately establish supported evidence for Cursor generation
 quiescence; this source change alone does not do either. No production latch,
 service, task record, or Cursor window was changed during this implementation.
+
+**2026-12-22 migration evidence refinement.** `cutover-cli.js processes` now
+enumerates Node processes and matches the registered repository or legacy
+entry-point paths, instead of treating a missing/stale PID file as proof that a
+service is absent. Each service reports `IDENTIFIED_RUNNING`,
+`MULTIPLE_MATCHES`, `PROVEN_ABSENT`, or `UNKNOWN`; an incomplete process-table
+read cannot yield `PROVEN_ABSENT`. The maintenance status only reports all four
+legacy services stopped when each has that explicit proof. A real read-only
+Windows run identified all four services running from legacy entry points;
+the latch remained `OPEN`. At that read, the existing scanner also observed
+zero active send records and receiver claims, 144 durable send intents (99
+without a matching runtime record), and no unreadable intent files. Those
+counts are reconciliation evidence, not proof that old tasks are stopped, and
+were not modified. No service, Cursor window or task record was changed. This
+is stronger service-process evidence, not Cursor generation quiescence. No
+history candidate was isolated and no migration was run; the
+Cursor stop/generation proof provider and an approved candidate allowlist are
+still required before a reversible migration can be applied.
