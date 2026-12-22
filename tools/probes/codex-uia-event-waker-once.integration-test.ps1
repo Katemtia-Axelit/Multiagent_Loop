@@ -17,7 +17,9 @@
 # last_scan_diagnostics counters below prove the UTC timestamp scanner actually ran;
 # the fast ExpectedGenerationId validation alone would exit before that scan.
 #
-# Cases 2-5 are fail-closed negatives through -ValidateOnly -ExpectedGenerationId:
+# Case 1 also proves the sessionStart model may be stale after a model switch;
+# the matching generation row remains authoritative. Cases 2-5 are fail-closed
+# negatives through -ValidateOnly -ExpectedGenerationId:
 # row-level wrong workspace, row-level wrong model, invalid task token, duplicate
 # generation. None of them may reach a UIA window lookup or a UI send.
 #
@@ -256,7 +258,7 @@ try {
   $transcript = Join-Path $paths.trace 'transcript.jsonl'
   $planName = 'dot-infra-36-e2e.plan.md'
   Write-Transcript $transcript
-  Write-Jsonl (Join-Path $paths.trace 'session.jsonl') @((New-SessionRow $conversation $workspace $model ([DateTime]::UtcNow.AddMinutes(-5).ToString('o'))))
+  Write-Jsonl (Join-Path $paths.trace 'session.jsonl') @((New-SessionRow $conversation $workspace 'fixture-session-start-model' ([DateTime]::UtcNow.AddMinutes(-5).ToString('o'))))
   Write-Jsonl (Join-Path $paths.trace 'responses.jsonl') @()
 
   $successArgs = New-WakerArguments ([ordered]@{
