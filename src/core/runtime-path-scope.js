@@ -54,6 +54,7 @@ function isWithin(root, candidate) {
 function inspectActiveTasks(dataRoot) {
   const byState = {};
   const errors = [];
+  const tasks = [];
   const seen = new Map();
   const stateByToken = new Map();
   const archivedTokens = new Set();
@@ -130,7 +131,11 @@ function inspectActiveTasks(dataRoot) {
       return;
     }
     seen.set(token, state);
-    if (ACTIVE_TASK_STATES.has(state)) byState[state] = (byState[state] || 0) + 1;
+    if (ACTIVE_TASK_STATES.has(state)) {
+      byState[state] = (byState[state] || 0) + 1;
+      tasks.push({ task_id: typeof row.task_id === 'string' ? row.task_id : null,
+        task_token: token, state });
+    }
     else if (!TERMINAL_TASK_STATES.has(state) && state !== 'READY') errors.push('OPEN_TASK_STATE_UNKNOWN');
   };
 
@@ -167,7 +172,8 @@ function inspectActiveTasks(dataRoot) {
     if (archivedTokens.has(token) || hasVerifiedUnknownArchive(dataRoot, null, token)) continue;
     if (ACTIVE_TASK_STATES.has(state) && !seen.has(token)) add({ task_token: token, state });
   }
-  return { count: Object.values(byState).reduce((sum, count) => sum + count, 0), by_state: byState, errors };
+  return { count: Object.values(byState).reduce((sum, count) => sum + count, 0), by_state: byState,
+    tasks: tasks.sort((a,b)=>a.task_token.localeCompare(b.task_token)), errors };
 }
 
 function inspectRuntimePathScope(options = {}) {
@@ -235,19 +241,21 @@ function inspectRuntimePathScope(options = {}) {
   } catch {
     errors.push('CURSOR_HOOK_CONFIG_UNREADABLE');
   }
-  const hookRows = hook?.hooks?.afterAgentResponse;
-  if (!Array.isArray(hookRows) || hookRows.length !== 1) {
-    errors.push('CURSOR_HOOK_ENTRY_NOT_EXACTLY_ONE');
-  } else {
+  for (const hookName of ['afterAgentResponse', 'stop', 'sessionEnd']) {
+    const hookRows = hook?.hooks?.[hookName];
+    if (!Array.isArray(hookRows) || hookRows.length !== 1) {
+      errors.push('CURSOR_HOOK_ENTRY_NOT_EXACTLY_ONE');
+      continue;
+    }
     const command = String(hookRows[0]?.command || '').trim().replace(/\s+/g, ' ');
     const match = command.match(/^(?:node|node\.exe)\s+(.+)$/i);
     if (!match) {
       errors.push('CURSOR_HOOK_COMMAND_UNSUPPORTED');
-    } else {
-      const hookEntry = path.resolve(codeRoot, match[1].replace(/^"|"$/g, ''));
-      if (!isWithin(codeRoot, hookEntry) || hookEntry !== path.join(codeRoot, 'src', 'watchers', 'cursor-hook-wake-consumer.js')) {
-        errors.push('CURSOR_HOOK_ENTRY_OUTSIDE_APPROVED_CODE_ROOT');
-      }
+      continue;
+    }
+    const hookEntry = path.resolve(codeRoot, match[1].replace(/^"|"$/g, ''));
+    if (!isWithin(codeRoot, hookEntry) || hookEntry !== path.join(codeRoot, 'src', 'watchers', 'cursor-lifecycle-hook.js')) {
+      errors.push('CURSOR_HOOK_ENTRY_OUTSIDE_APPROVED_CODE_ROOT');
     }
   }
 

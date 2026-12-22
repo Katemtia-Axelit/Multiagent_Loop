@@ -6,6 +6,8 @@ const crypto = require('node:crypto');
 const quiescence = require('./runtime-quiescence.js');
 const runtimeServices = require('./runtime-services.js');
 const runtimePathScope = require('./runtime-path-scope.js');
+const terminalEvidence = require('./cursor-terminal-evidence.js');
+const { CODE_ROOT } = require('./paths.js');
 
 const SCOPE = 'REGISTERED_RUNTIME_SERVICES_AND_EXISTING_DATA_ROOT';
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -61,8 +63,9 @@ function recordManifest(root) {
       try {
         const relative = item.relative.replace(/\\/g, '/');
         const stat = fs.lstatSync(item.absolute);
-        if (EXCLUDED.has(relative) || relative.startsWith('state/runtime-maintenance-transactions/')) continue;
         if (stat.isSymbolicLink()) throw Error('INVALID');
+        if (EXCLUDED.has(relative) || relative.startsWith('state/runtime-maintenance-transactions/') ||
+            relative.startsWith('state/cursor-terminal-evidence/')) continue;
         if (stat.isDirectory()) {
           for (const name of fs.readdirSync(item.absolute).sort()) stack.push({
             absolute: path.join(item.absolute, name), relative: path.join(item.relative, name)
@@ -84,6 +87,18 @@ function recordManifest(root) {
 
 function digest(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function hookFenceConfigured() {
+  try {
+    const file = path.join(CODE_ROOT, '.cursor', 'hooks.json');
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 128 * 1024) return false;
+    const hooks = JSON.parse(fs.readFileSync(file, 'utf8')).hooks || {};
+    return ['afterAgentResponse', 'stop', 'sessionEnd'].every(name =>
+      Array.isArray(hooks[name]) && hooks[name].some(entry =>
+        entry.command === 'node src/watchers/cursor-lifecycle-hook.js'));
+  } catch { return false; }
 }
 
 function serviceRegistryDigest() {
@@ -187,6 +202,8 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   let activeTasks;
   try { activeTasks = runtimePathScope.inspectActiveTasks(root); }
   catch { activeTasks = { count: 0, by_state: {}, errors: ['ACTIVE_TASK_SCAN_FAILED'] }; }
+  const activeTaskSessionEnds = terminalEvidence.inspectActiveTaskProofs(root, activeTasks);
+  const lateEventFenceConfigured = hookFenceConfigured();
   const blockers = [];
   if (maintenance.state !== 'DRAINING' || maintenance.maintenance_id !== transaction.maintenance_id) {
     blockers.push('MAINTENANCE_BINDING_NOT_ACTIVE');
@@ -203,15 +220,19 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   if (maintenance.active_send_records || maintenance.unreadable_send_records ||
       maintenance.running_receiver_claims || maintenance.unreadable_receiver_claims ||
       maintenance.admission_lock !== 'ABSENT') blockers.push('SEND_OR_RECEIVER_DRAIN_NOT_PROVEN');
-  if (activeTasks.count > 0) blockers.push('ACTIVE_TASKS_PRESENT');
+  if (activeTasks.count > 0 && !activeTaskSessionEnds.all_active_sessions_ended) blockers.push('ACTIVE_TASKS_PRESENT');
   if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
   if (currentManifest.unreadable > 0) blockers.push('CURRENT_RECORD_SNAPSHOT_UNREADABLE');
   if (maintenance.unreadable_send_intents > 0) blockers.push('LEGACY_INTENT_SCAN_NOT_CLEAR');
   if (newWrite) blockers.push('POST_SNAPSHOT_PRODUCTION_WRITE_DETECTED');
   if (preservationDrift) blockers.push('PRESERVED_RUNTIME_RECORD_SET_CHANGED');
   if (maintenance.shared_ui_lease !== 'ABSENT') blockers.push('SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
-  if (maintenance.cursor_writes !== 'PROVEN_STOPPED') blockers.push('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN');
-  blockers.push('LATE_EVENT_FENCE_NOT_PROVEN');
+  if (!activeTaskSessionEnds.all_active_sessions_ended) {
+    blockers.push('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN');
+  }
+  if (!lateEventFenceConfigured || !activeTaskSessionEnds.all_active_sessions_ended) {
+    blockers.push('LATE_EVENT_FENCE_NOT_PROVEN');
+  }
   return {
     ok: true,
     transaction_id: transaction.transaction_id,
@@ -225,14 +246,22 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
     service_registry_matches: serviceRegistryMatches,
     service_registry_digest_matches: registryDigestMatches,
     active_tasks: activeTasks,
+    active_task_session_end_evidence: activeTaskSessionEnds,
+    late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :
+      activeTaskSessionEnds.all_active_sessions_ended
+        ? 'ACTIVE_TASK_GENERATIONS_FENCED_BY_VERIFIED_SESSION_END_EVIDENCE'
+        : 'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED',
     service_control: servicesAbsent ? 'NO_SERVICE_STOP_REQUIRED; ALL_REGISTERED_SERVICES_PROVEN_ABSENT' :
       'CURRENT_STOP_HELPER_USES_FORCE; NO_COOPERATIVE_SHUTDOWN_PROTOCOL',
-    cursor_control: 'NO_SUPPORTED_IDENTITY_BOUND_SAVE_AND_GENERATION_STOP_PROVIDER',
+    cursor_control: activeTaskSessionEnds.all_active_sessions_ended
+      ? 'TASK_SCOPED_SESSION_END_HOOK_EVIDENCE_VERIFIED'
+      : 'WAIT_FOR_MATCHING_TASK_SCOPED_SESSION_END_HOOK_EVIDENCE',
     authorization_gate: 'REFERENCE_ONLY; MAINTENANCE_WINDOW_APPROVAL_NOT_VERIFIED_BY_CLI',
     manual_actions_required: [
       'Obtain the authorized maintenance window outside this CLI; the reference string is audit metadata, not approval.',
       ...(!servicesAbsent ? ['Do not use the current force-stop helper as a graceful drain; a cooperative service shutdown or separately authorized exact-process stop is required.'] : []),
-      'For Cursor, identify the exact bound workspace/session, save its workspace normally, close only that target through the normal UI, and obtain independent generation-stop evidence; this repository has no supported targeted save/close provider.'
+      ...(!activeTaskSessionEnds.all_active_sessions_ended
+        ? ['For each active task, save normally and end only its exact bound Cursor session; this CLI does not close Cursor or infer stop from silence.'] : [])
     ],
     records: {
       baseline_count: transaction.record_count,
@@ -258,4 +287,4 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   };
 }
 
-module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare, inspect };
+module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare, inspect, hookFenceConfigured };

@@ -988,20 +988,32 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
  try{config=JSON.parse(fs.readFileSync(hooksFile,'utf8'))}catch{fail('WAKE_HOOK_CONFIG_UNAVAILABLE')}
  const entries=config?.hooks?.afterAgentResponse;
  const consumer=path.join(codeRoot,'src','watchers','cursor-hook-wake-consumer.js');
+ const hookAdapter=path.join(codeRoot,'src','watchers','cursor-lifecycle-hook.js');
  const registered=Array.isArray(entries)&&entries.some(x=>{
   if(!Number.isInteger(x?.timeout)||x.timeout<720||typeof x.command!=='string')return false;
   const match=x.command.match(/^(?:node|node\.exe)\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/i);
   if(!match)return false;
   const target=path.resolve(workspace,match[1]||match[2]||match[3]);
-  return target.toLowerCase()===consumer.toLowerCase();
+  return target.toLowerCase()===hookAdapter.toLowerCase();
  });
  assert(registered,'WAKE_HOOK_NOT_REGISTERED');
+ for(const name of ['stop','sessionEnd']){
+  const terminalEntries=config?.hooks?.[name];
+  const terminalRegistered=Array.isArray(terminalEntries)&&terminalEntries.some(x=>{
+   if(!Number.isInteger(x?.timeout)||x.timeout<720||typeof x.command!=='string')return false;
+   const match=x.command.match(/^(?:node|node\.exe)\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/i);
+   if(!match)return false;
+   const target=path.resolve(workspace,match[1]||match[2]||match[3]);
+   return target.toLowerCase()===hookAdapter.toLowerCase();
+  });
+  assert(terminalRegistered,'CURSOR_TERMINAL_HOOK_NOT_REGISTERED');
+ }
  const receiver=path.join(codeRoot,'tools','probes','codex-uia-event-waker-once.ps1');
- for(const file of [consumer,receiver]){
+ for(const file of [consumer,hookAdapter,receiver]){
   const st=fs.lstatSync(file);
   assert(st.isFile()&&!st.isSymbolicLink(),'WAKE_RECEIVER_UNAVAILABLE');
  }
- return {hooks_file:hooksFile,consumer,receiver};
+ return {hooks_file:hooksFile,consumer,hook_adapter:hookAdapter,receiver};
 }
 function previousBindingSettled(root,prior,resolvesPriorTaskToken){
  const operatorArchive=verifyOperatorArchive(root,prior,resolvesPriorTaskToken);

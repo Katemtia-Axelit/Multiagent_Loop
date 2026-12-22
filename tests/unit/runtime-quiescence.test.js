@@ -152,6 +152,7 @@ test('migration dry plan preserves unmatched intents and cannot turn missing evi
  assert.ok(plan.blockers.includes('MAINTENANCE_LATCH_NOT_DRAINING'));
  assert.ok(plan.blockers.includes('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN'));
  assert.ok(plan.blockers.includes('LATE_EVENT_FENCE_NOT_PROVEN'));
+ assert.equal(plan.evidence.late_event_fence,'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED');
  assert.equal(plan.legacy_intents.total,1);
  assert.equal(plan.legacy_intents.unmatched,1);
  assert.equal(plan.legacy_intents.per_record_mutation_required,false);
@@ -223,6 +224,21 @@ test('maintenance transaction flags any post-snapshot record growth before rollb
  assert.equal(inspected.post_snapshot_record_growth_detected,true);
  assert.equal(inspected.rollback_boundary,'NEW_RUNTIME_ADMISSION_OPENED_OR_POST_SNAPSHOT_WRITE_DETECTED; PRESERVE_AND_RECONCILE_NEW_RUN_AND_RECEIPT_EVIDENCE_BEFORE_ROLLBACK');
  assert.ok(inspected.blockers.includes('LATE_EVENT_FENCE_NOT_PROVEN'));
+});
+
+test('task-scoped Cursor terminal evidence is separately verified and does not look like a new business write',t=>{
+ const root=fixture(t);
+ const begun=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ const probe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))});
+ maintenanceTransaction.prepare(root,{maintenanceId:begun.maintenance_id,
+  authorizationReference:'ML32-E2E-1219-2116',processProbe:probe});
+ const evidenceFile=path.join(root,'state','cursor-terminal-evidence','proof.json');
+ fs.mkdirSync(path.dirname(evidenceFile),{recursive:true});
+ fs.writeFileSync(evidenceFile,'{"schema_version":1,"no_wake":true,"no_retry":true}\n');
+ const inspected=maintenanceTransaction.inspect(root,{maintenanceId:begun.maintenance_id,processProbe:probe});
+ assert.equal(inspected.records.unchanged_digest,true);
+ assert.equal(inspected.post_snapshot_record_growth_detected,false);
 });
 
 test('reopening admission durably marks the conservative rollback boundary before sends resume',t=>{

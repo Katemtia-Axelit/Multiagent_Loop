@@ -5,6 +5,7 @@ const { DATA_ROOT } = require('./paths.js');
 const quiescence = require('./runtime-quiescence.js');
 const maintenanceTransaction = require('./runtime-maintenance-transaction.js');
 const runtimePathScope = require('./runtime-path-scope.js');
+const terminalEvidence = require('./cursor-terminal-evidence.js');
 
 function migrationPlan(root, processProbe) {
   const status = quiescence.inspect(root);
@@ -30,17 +31,23 @@ function migrationPlan(root, processProbe) {
   let activeTasks;
   try { activeTasks = runtimePathScope.inspectActiveTasks(root); }
   catch { activeTasks = { count: 0, by_state: {}, errors: ['ACTIVE_TASK_SCAN_FAILED'] }; }
+  const activeTaskSessionEnds = terminalEvidence.inspectActiveTaskProofs(root, activeTasks);
+  const lateEventFenceConfigured = maintenanceTransaction.hookFenceConfigured();
   const blockers = [];
   if (status.state !== 'DRAINING') blockers.push('MAINTENANCE_LATCH_NOT_DRAINING');
   if (!serviceStopProven) blockers.push('LEGACY_SERVICE_STOP_NOT_PROVEN');
   if (serviceProcessPresent) blockers.push('LEGACY_GRACEFUL_STOP_PATH_UNAVAILABLE');
   if (!receiverDrainProven) blockers.push('SEND_OR_RECEIVER_DRAIN_NOT_PROVEN');
-  if (activeTasks.count > 0) blockers.push('ACTIVE_TASKS_PRESENT');
+  if (activeTasks.count > 0 && !activeTaskSessionEnds.all_active_sessions_ended) blockers.push('ACTIVE_TASKS_PRESENT');
   if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
   if (status.unreadable_send_intents > 0) blockers.push('LEGACY_INTENT_SCAN_NOT_CLEAR');
   if (status.shared_ui_lease !== 'ABSENT') blockers.push('SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
-  if (status.cursor_writes !== 'PROVEN_STOPPED') blockers.push('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN');
-  blockers.push('LATE_EVENT_FENCE_NOT_PROVEN');
+  if (!activeTaskSessionEnds.all_active_sessions_ended) {
+    blockers.push('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN');
+  }
+  if (!lateEventFenceConfigured || !activeTaskSessionEnds.all_active_sessions_ended) {
+    blockers.push('LATE_EVENT_FENCE_NOT_PROVEN');
+  }
 
   return {
     schema_version: 1,
@@ -59,6 +66,11 @@ function migrationPlan(root, processProbe) {
       send_records: { active: status.active_send_records, unreadable: status.unreadable_send_records },
       receiver_claims: { running: status.running_receiver_claims, unreadable: status.unreadable_receiver_claims },
       active_tasks: activeTasks,
+      active_task_session_end_evidence: activeTaskSessionEnds,
+      late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :
+        activeTaskSessionEnds.all_active_sessions_ended
+          ? 'ACTIVE_TASK_GENERATIONS_FENCED_BY_VERIFIED_SESSION_END_EVIDENCE'
+          : 'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED',
       shared_ui_lease: status.shared_ui_lease,
       cursor_writes: status.cursor_writes
     },
