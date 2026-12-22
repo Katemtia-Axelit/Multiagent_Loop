@@ -51,6 +51,20 @@ test('binding scope inspection preserves an unresolved binding owned by another 
   assert.equal(fs.readFileSync(f.bindingFile, 'utf8'), f.contents);
 });
 
+test('BuildComplete inspection reports the armed Plan generation as bound', (t) => {
+  const f = fixture(t);
+  const binding = { ...f.binding, phase: 'BuildComplete',
+    conversation_id: '22222222-2222-4222-8222-222222222222',
+    build_armed_from_generation: '33333333-3333-4333-8333-333333333333' };
+  fs.writeFileSync(f.bindingFile, JSON.stringify(binding));
+  const result = inspectBindingScope(binding.expected_workspace, { root: f.root });
+  assert.equal(result.phase, 'BuildComplete');
+  assert.equal(result.conversation_bound, true);
+  assert.equal(result.generation_bound, true);
+  assert.equal(result.active_binding, true);
+  assert.equal(result.can_replace, false);
+});
+
 test('inspect-binding-scope CLI resolves a registered workspace and does not mutate state', (t) => {
   const f = fixture(t);
   const requested = path.join(f.root, 'learning-workspace');

@@ -162,6 +162,58 @@ async function run(){
   assert.equal(JSON.parse(fs.readFileSync(claimFile,'utf8')).status,'SEND_UNCERTAIN_NO_RETRY');
   assert.equal(JSON.parse(fs.readFileSync(built.intent_file,'utf8')).plan_ready_confirmation,'MANUAL_USER_MESSAGE');
  });
+ await test('controller-reviewed session-model mismatch receipt authorizes the exact reviewed Plan once',async f=>{
+  const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');
+  const binding=JSON.parse(fs.readFileSync(bindingFile,'utf8'));
+  binding.phase='PlanReady';binding.conversation_id=null;
+  delete binding.build_armed_from_generation;delete binding.build_plan_file;delete binding.build_plan_sha256;
+  delete binding.plan_ready_confirmation;fs.writeFileSync(bindingFile,JSON.stringify(binding));
+  const claimFile=path.join(f.root,'state','cursor-wake-event-claims','plan.json');
+  const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+  claim.status='SESSION_MODEL_MISMATCH';claim.receiver_status='SESSION_MODEL_MISMATCH';
+  claim.receiver_exit_code=2;claim.receiver_ok=false;claim.receiver_send_attempted=null;
+  claim.receiver_stages=['script_started','trace_root_verified','plans_root_verified'];
+  fs.writeFileSync(claimFile,JSON.stringify(claim));const before=fs.readFileSync(claimFile,'utf8');
+  const turn='c1b2c3d4-1234-4234-8234-123456789abc';
+  recordManualPlanReadyAck(f.m,f.e,{root:f.root,workspace:f.workspace,conversationId:conversation,
+   generationId:generation,codexReviewTurnId:turn,controllerConfirmed:true});
+  const armed=armBuildWakeBinding(f.m,f.e,{root:f.root,workspace:f.workspace});
+  assert.equal(armed.plan_ready_confirmation,'MANUAL_USER_MESSAGE');
+  const behavior={};
+  const built=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)});
+  assert.equal(built.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');
+  assert.equal(behavior.calls.length,1);
+  assert.equal(fs.readFileSync(claimFile,'utf8'),before);
+  const intent=JSON.parse(fs.readFileSync(built.intent_file,'utf8'));
+  assert.equal(intent.plan_ready_confirmation,'MANUAL_USER_MESSAGE');
+  assert.equal(intent.plan_generation_id,generation);
+ });
+ await test('controller review receipt from another thread cannot authorize Build after session-model mismatch',async f=>{
+  const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');
+  const binding=JSON.parse(fs.readFileSync(bindingFile,'utf8'));
+  binding.phase='PlanReady';binding.conversation_id=null;
+  delete binding.build_armed_from_generation;delete binding.build_plan_file;delete binding.build_plan_sha256;
+  delete binding.plan_ready_confirmation;fs.writeFileSync(bindingFile,JSON.stringify(binding));
+  const claimFile=path.join(f.root,'state','cursor-wake-event-claims','plan.json');
+  const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+  claim.status='SESSION_MODEL_MISMATCH';claim.receiver_status='SESSION_MODEL_MISMATCH';
+  claim.receiver_exit_code=2;claim.receiver_ok=false;claim.receiver_send_attempted=null;
+  claim.receiver_stages=['script_started','trace_root_verified','plans_root_verified'];
+  fs.writeFileSync(claimFile,JSON.stringify(claim));
+  recordManualPlanReadyAck(f.m,f.e,{root:f.root,workspace:f.workspace,conversationId:conversation,
+   generationId:generation,codexReviewTurnId:'c1b2c3d4-1234-4234-8234-123456789abc',controllerConfirmed:true});
+  armBuildWakeBinding(f.m,f.e,{root:f.root,workspace:f.workspace});
+  const receiptFile=path.join(f.root,'state','cursor-wake-manual-receipts',f.m.task_token+'.json');
+  const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.codex_thread_id='f9f00000-0000-4000-8000-000000000002';
+  fs.writeFileSync(receiptFile,JSON.stringify(receipt));
+  const behavior={};
+  await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)}),/BUILD_PLAN_READY_EVENT_MISMATCH_NO_RETRY/);
+  assert.equal((behavior.calls||[]).length,0);
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')),false);
+ });
  await test('recipient-thread PlanReady evidence permits one Build while preserving uncertain sender claim',async f=>{
   const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');
   const binding=JSON.parse(fs.readFileSync(bindingFile,'utf8'));

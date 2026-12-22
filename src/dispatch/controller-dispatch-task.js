@@ -920,6 +920,21 @@ function settledPlanWakeMismatch(root,prior,claim,resolvesPriorTaskToken){
   'PRIOR_PLAN_FAILURE_HAS_DOWNSTREAM_WORK');
  return 'PLAN_WAKE_FAILURE_INFRASTRUCTURE_SETTLED';
 }
+function controllerReviewedPlanReadyFailure(claim,codexThreadId,reviewTurnId){
+ if(!UUID.test(codexThreadId||'')||!UUID.test(reviewTurnId||''))return false;
+ if(claim?.status==='SESSION_MODEL_MISMATCH'){
+  const stages=['script_started','trace_root_verified','plans_root_verified'];
+  return claim.receiver_status==='SESSION_MODEL_MISMATCH'&&claim.receiver_exit_code===2&&
+   claim.receiver_send_attempted!==true&&Array.isArray(claim.receiver_stages)&&
+   stages.every(stage=>claim.receiver_stages.includes(stage))&&
+   claim.receiver_stages.every(stage=>stages.includes(stage));
+ }
+ return claim?.status==='TARGET_BUSY_IDLE_TIMEOUT'&&claim.receiver_status==='TARGET_BUSY_IDLE_TIMEOUT'&&
+  claim.receiver_exit_code===5&&Array.isArray(claim.receiver_stages)&&
+  claim.receiver_stages.includes('target_thread_busy_waiting')&&
+  !claim.receiver_stages.includes('uia_send_button_invoke_start')&&
+  !claim.receiver_stages.includes('message_marker_readback_verified');
+}
 function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversationId,generationId,
  codexReviewTurnId=null,controllerConfirmed=false,
  now=()=>new Date()}={}){
@@ -934,19 +949,8 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
  const claims=claimRows(root,m.task_token);
  assert(claims.length===1,'MANUAL_PLAN_ACK_CLAIM_NOT_UNIQUE');
  const claim=claims[0];
- const earlyModelMismatchStages=['script_started','trace_root_verified','plans_root_verified'];
- const safePreSendModelMismatch=claim.status==='SESSION_MODEL_MISMATCH'&&
-  claim.receiver_status==='SESSION_MODEL_MISMATCH'&&claim.receiver_exit_code===2&&
-  claim.receiver_send_attempted!==true&&Array.isArray(claim.receiver_stages)&&
-  earlyModelMismatchStages.every(stage=>claim.receiver_stages.includes(stage))&&
-  claim.receiver_stages.every(stage=>earlyModelMismatchStages.includes(stage));
- const controllerReview=UUID.test(codexReviewTurnId||'')&&controllerConfirmed===true&&
-  (safePreSendModelMismatch||(
-  claim.status==='TARGET_BUSY_IDLE_TIMEOUT'&&claim.receiver_status==='TARGET_BUSY_IDLE_TIMEOUT'&&
-  claim.receiver_exit_code===5&&Array.isArray(claim.receiver_stages)&&
-  claim.receiver_stages.includes('target_thread_busy_waiting')&&
-  !claim.receiver_stages.includes('uia_send_button_invoke_start')&&
-  !claim.receiver_stages.includes('message_marker_readback_verified')));
+ const controllerReview=controllerConfirmed===true&&controllerReviewedPlanReadyFailure(claim,
+  binding.codex_thread_id,codexReviewTurnId);
  const eventWorkspaceRoots=claim.event?.workspace_roots;
  const eventWorkspaceMatches=Array.isArray(eventWorkspaceRoots)&&eventWorkspaceRoots.length===1&&
   canonicalWorkspacePath(eventWorkspaceRoots[0])===canonicalWorkspacePath(normalizedWorkspace);
@@ -1231,7 +1235,7 @@ function inspectBindingScope(workspace,{root=ROOT}={}){
   requested_workspace_id:workspaceIdFor(requested),bound_workspace_id:workspaceIdFor(bound),
   task_id:binding.task_id||null,task_token:binding.task_token,phase:binding.phase||null,
   conversation_bound:UUID.test(binding.conversation_id||''),
-  generation_bound:UUID.test(binding.generation_id||''),no_retry:true,
+  generation_bound:UUID.test(binding.generation_id||binding.build_armed_from_generation||''),no_retry:true,
   active_binding:!archived,prior_disposition:priorDisposition,can_replace:false,
   reason_code:archived?'EXPLICIT_RESOLVES_PRIOR_TASK_TOKEN_REQUIRED':
    sameWorkspace?'INSPECT_ONLY_NO_TASK_CONTEXT':'WAKE_TARGET_WORKSPACE_MISMATCH',no_write:true};
@@ -1362,10 +1366,9 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
  const autoConfirmed=claimIdentity&&claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED';
  const controllerReviewedRecovery=manualReceipt?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
-  manualReceipt.codex_thread_id===binding.codex_thread_id&&UUID.test(manualReceipt.codex_review_turn_id||'')&&
-  manualReceipt.auto_receiver_status===claim.status&&manualReceipt.auto_receiver_exit_code===claim.receiver_exit_code&&
-  ((claim.status==='TARGET_BUSY_IDLE_TIMEOUT'&&claim.receiver_exit_code===5)||
-   (claim.status==='SESSION_MODEL_MISMATCH'&&claim.receiver_exit_code===2));
+  manualReceipt.codex_thread_id===binding.codex_thread_id&&
+  controllerReviewedPlanReadyFailure(claim,manualReceipt.codex_thread_id,manualReceipt.codex_review_turn_id)&&
+  manualReceipt.auto_receiver_status===claim.status&&manualReceipt.auto_receiver_exit_code===claim.receiver_exit_code;
  const manualConfirmed=claimIdentity&&((claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5)||
   controllerReviewedRecovery)&&
   manualReceipt?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&manualReceipt.no_retry===true&&
@@ -1463,9 +1466,12 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  const manualReceipt=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
  const autoConfirmed=claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED';
+ const controllerReviewedRecovery=manualReceipt?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
+  manualReceipt.codex_thread_id===binding.codex_thread_id&&
+  controllerReviewedPlanReadyFailure(claim,manualReceipt.codex_thread_id,manualReceipt.codex_review_turn_id)&&
+  manualReceipt.auto_receiver_status===claim.status&&manualReceipt.auto_receiver_exit_code===claim.receiver_exit_code;
  const manualConfirmed=((claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5)||
-  (claim.status==='TARGET_BUSY_IDLE_TIMEOUT'&&manualReceipt?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
-   manualReceipt.codex_thread_id===binding.codex_thread_id&&UUID.test(manualReceipt.codex_review_turn_id||'')))&&
+  controllerReviewedRecovery)&&
   manualReceipt?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&manualReceipt.no_retry===true&&
   ['CURRENT_CODEX_USER_MESSAGE','CONTROLLER_VERIFIED_CODEX_REVIEW'].includes(manualReceipt.source)&&manualReceipt.task_id===m.task_id&&
   manualReceipt.task_token===m.task_token&&manualReceipt.conversation_id===claim.conversation_id&&
