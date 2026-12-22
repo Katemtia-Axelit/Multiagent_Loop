@@ -135,3 +135,39 @@ test('missing service evidence cannot be mistaken for a verified stopped service
  assert.equal(status.legacy_services_stopped,false);
  assert.equal(status.legacy_services[1].probe_status,'UNKNOWN');
 });
+
+test('migration dry plan preserves unmatched intents and cannot turn missing evidence into readiness',t=>{
+ const root=fixture(t);
+ const intentDir=path.join(root,'state','dispatch-auto');
+ fs.mkdirSync(intentDir,{recursive:true});
+ const intentFile=path.join(intentDir,'TOKEN_MIGRATION_UNKNOWN.json');
+ const original='{"task_id":"DOT-INFRA-MIGRATION-TEST","task_token":"TOKEN_MIGRATION_UNKNOWN","status":"SEND_INTENT_NO_AUTO_RETRY"}\n';
+ fs.writeFileSync(intentFile,original);
+ const plan=cli.main(['migration-plan'],root,()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))}));
+ assert.equal(plan.mode,'READ_ONLY_DRY_PLAN');
+ assert.equal(plan.ready_to_migrate,false);
+ assert.ok(plan.blockers.includes('MAINTENANCE_LATCH_NOT_DRAINING'));
+ assert.ok(plan.blockers.includes('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN'));
+ assert.ok(plan.blockers.includes('LATE_EVENT_FENCE_NOT_PROVEN'));
+ assert.equal(plan.legacy_intents.total,1);
+ assert.equal(plan.legacy_intents.unmatched,1);
+ assert.equal(plan.legacy_intents.per_record_mutation_required,false);
+ assert.equal(plan.legacy_intents.treatment,'PRESERVE_UNCHANGED_UNKNOWN_NO_RETRY');
+ assert.equal(fs.readFileSync(intentFile,'utf8'),original);
+ assert.equal(fs.existsSync(quiescence.statePath(root)),false,'dry plan must not create a maintenance latch');
+ assert.deepEqual(plan.side_effects,[]);
+});
+
+test('migration dry plan requires a complete process inventory and reports unreadable intent evidence',t=>{
+ const root=fixture(t);
+ const intentDir=path.join(root,'state','dispatch-auto');
+ fs.mkdirSync(intentDir,{recursive:true});
+ fs.writeFileSync(path.join(intentDir,'BROKEN.json'),'{');
+ const plan=cli.main(['migration-plan'],root,()=>({process_inventory_status:'INCOMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))}));
+ assert.equal(plan.ready_to_migrate,false);
+ assert.ok(plan.blockers.includes('LEGACY_SERVICE_STOP_NOT_PROVEN'));
+ assert.equal(plan.legacy_intents.unreadable,1);
+ assert.equal(plan.legacy_intents.migration_effect,'BLOCKED_UNREADABLE_RECORDS_MUST_BE_PRESERVED_AND_REVIEWED');
+});

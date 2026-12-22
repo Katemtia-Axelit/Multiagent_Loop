@@ -443,3 +443,28 @@ is stronger service-process evidence, not Cursor generation quiescence. No
 history candidate was isolated and no migration was run; the
 Cursor stop/generation proof provider and an approved candidate allowlist are
 still required before a reversible migration can be applied.
+
+**2026-12-22 read-only migration plan.** The formal command
+`node src/core/runtime-quiescence-cli.js migration-plan` now composes the
+maintenance state, the complete process inventory, send/receiver drain counts,
+the shared UI lease state and the Cursor write-stop evidence into an ordered,
+read-only migration plan. It never begins the latch, changes service state,
+archives or rewrites records, or dispatches work. Unmatched
+`SEND_INTENT_NO_AUTO_RETRY` records remain byte-for-byte `UNKNOWN/no-retry`;
+they are not proof of a live writer and need no per-record terminal mutation.
+They still cannot authorize cutover: the old writers must be independently
+proven stopped and a supported late-event fence must show that old task tokens
+cannot claim or mutate a new run. An approved per-record candidate list is
+needed only if a future maintenance action proposes changing or isolating
+specific records; this dry plan proposes no such mutation. Unreadable records
+remain an explicit blocker.
+
+The real dry-plan run observed all four legacy services running, complete
+process inventory, zero active send records and receiver claims, 144 intents
+with 99 unmatched, no unreadable intent files, no verified shared UI lease and
+no Cursor generation stop proof. The plan correctly returned
+`ready_to_migrate=false`; blockers were the open latch, running legacy
+services, unproven UI lease, unproven Cursor generation stop, and missing late
+event fence. No production state changed. Rollback is only a direct restore
+before the first new production write; after that boundary the new Run and
+receipt evidence must be preserved and reconciled before any rollback.
