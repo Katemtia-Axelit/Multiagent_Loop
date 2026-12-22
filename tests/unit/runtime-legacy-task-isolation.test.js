@@ -50,10 +50,17 @@ test('formal maintenance CLI isolates only the exact ten after all current write
     const file = path.join(root, 'state', row.task_token + '.json');
     return [file, fs.readFileSync(file, 'utf8')];
   });
-  const intent = path.join(root, 'state', 'dispatch-auto', 'UNKNOWN_OLD_INTENT.json');
-  fs.mkdirSync(path.dirname(intent), { recursive: true });
-  const intentBytes = '{"status":"SEND_INTENT_NO_AUTO_RETRY","task_token":"UNKNOWN_OLD_INTENT"}\n';
-  fs.writeFileSync(intent, intentBytes);
+  const intentDir = path.join(root, 'state', 'dispatch-auto');
+  fs.mkdirSync(intentDir, { recursive: true });
+  const intentSnapshots = new Map();
+  for (let index = 0; index < 99; index++) {
+    const token = `UNKNOWN_OLD_INTENT_${String(index + 1).padStart(2, '0')}`;
+    const intent = path.join(intentDir, token + '.json');
+    const intentBytes = JSON.stringify({ status: 'SEND_INTENT_NO_AUTO_RETRY', task_token: token,
+      legacy_marker: `preserve-${index + 1}` }) + '\n';
+    fs.writeFileSync(intent, intentBytes);
+    intentSnapshots.set(intent, intentBytes);
+  }
   const maintenanceId = quiescence.begin(root, { reason: 'APPROVED_CUTOVER' }).maintenance_id;
   transaction.prepare(root, { maintenanceId, authorizationReference: 'USER_APPROVED_EXACT_TEN', processProbe: serviceProbe });
   const args = ['isolate-approved-legacy', maintenanceId, 'USER_APPROVED_EXACT_TEN', 'USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY'];
@@ -64,12 +71,14 @@ test('formal maintenance CLI isolates only the exact ten after all current write
   assert.equal(record.no_retry, true);
   assert.equal(runtimeTaskCount(root), 0);
   for (const [file, bytes] of sourceFiles) assert.equal(fs.readFileSync(file, 'utf8'), bytes);
-  assert.equal(fs.readFileSync(intent, 'utf8'), intentBytes);
+  for (const [intent, intentBytes] of intentSnapshots) {
+    assert.equal(fs.readFileSync(intent, 'utf8'), intentBytes, `legacy intent changed: ${path.basename(intent)}`);
+  }
   assert.equal(isolation.read(root).status, 'VALID');
   const plan = cli.main(['migration-plan'], root, serviceProbe,
     cursorGone);
   assert.equal(plan.ready_to_migrate, true, JSON.stringify(plan.blockers));
-  assert.equal(plan.legacy_intents.unmatched, 1);
+  assert.equal(plan.legacy_intents.unmatched, 99);
   assert.equal(plan.legacy_intents.treatment, 'PRESERVE_UNCHANGED_UNKNOWN_NO_RETRY');
   const again = cli.main(args, root,
     serviceProbe, cursorGone);
