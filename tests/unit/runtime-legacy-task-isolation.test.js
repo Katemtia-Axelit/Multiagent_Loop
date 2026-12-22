@@ -44,6 +44,15 @@ function prepared(root) {
   return begun.maintenance_id;
 }
 
+test('approved UIA readback scope matches the exact registered task token', () => {
+  const row = isolation.APPROVED_RECORDS.find((item) => item.task_id === 'DOT-INFRA-36-UIA-READBACK-20261219-07');
+  assert.deepEqual(row, {
+    task_token: 'DOT_INFRA_36_UIA_READBACK_20261219_07',
+    task_id: 'DOT-INFRA-36-UIA-READBACK-20261219-07',
+    state: 'DISPATCHED'
+  });
+});
+
 test('formal maintenance CLI isolates only the exact ten after all current writers are proven absent', (t) => {
   const root = fixture(t);
   const sourceFiles = isolation.APPROVED_RECORDS.map((row) => {
