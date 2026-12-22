@@ -9,6 +9,7 @@ const {checkProfile,label}=require('../core/cursor-model-profile.js');
 const {acquireSharedCursorLock}=require('../core/cursor-shared-lock.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
+const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const registry=require('../core/workspace-registry.js');
 // Workspaces and external tools resolve through src/core/workspace-registry.json
 // (the single manifest allowed to name a machine path). Never hardcode them here.
@@ -292,7 +293,7 @@ function buildReceipt(e,j,digest,journalPath){
   phase_model_profiles:e.phase_model_profiles||{plan:e.model_profile||null,build:e.model_profile||null},
   updated_at:new Date().toISOString()};
 }
-async function run(action,token){
+async function runUnlocked(action,token){
  check(['validate','preflight','send','verify-recovery'].includes(action),
   'USAGE: validate|preflight|send|verify-recovery TASK_TOKEN');
  const {file,e,digest}=readInput(token);
@@ -347,5 +348,10 @@ if(require.main===module){
   process.stdout.write(JSON.stringify({ok:false,error:String(err.message||err).slice(0,450),no_retry:true})+'\n');
   process.exitCode=1;
  });
+}
+async function run(action,token){
+ if(action==='validate')return runUnlocked(action,token);
+ const lease=runtimeQuiescence.acquireAdmission(ROOT,'cursor-primary-task-runner:'+action);
+ try{return await runUnlocked(action,token)}finally{lease.release()}
 }
 module.exports={run,buildReceipt,validateTask,validateWorkspaceBinding,boundedFile,gateBatch,noReuse,userTranscript,userQueryMatches,submissionUiAck,WORKSPACE};

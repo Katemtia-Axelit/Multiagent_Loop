@@ -398,3 +398,30 @@ node --test tests/unit/cursor-wake-binding-store.test.js tests/unit/controller-w
 npm test
 npm run verify
 ```
+# Runtime maintenance quiescence (source capability; not yet a cutover proof)
+
+The project now has a task-runtime admission latch exposed by
+`node src/core/runtime-quiescence-cli.js status|begin REASON_CODE|resume MAINTENANCE_ID`.
+The latch serializes maintenance against the repository's formal task dispatcher,
+primary Cursor task runner, Build invocation and Hook receiver. Once `DRAINING`
+is durably written, those updated entry points reject new sends, UI mutations,
+Build clicks and wake claims. `resume` requires the exact maintenance ID.
+Unreadable state or a held lock fails closed; a stale lock is not deleted
+automatically.
+
+This is an admission barrier, not proof that already admitted operations have
+finished. `begin` closes future admissions even while an already admitted action
+holds the shared gate; `updated_source_admission_drained` stays false until that
+action releases the gate and its durable send/receiver records reconcile. This
+field only covers the instrumented
+repository entry points. It does not stop or drain an already running legacy
+service or a Cursor generation, and it cannot certify that Cursor has stopped writing.
+Status always reports `cursor_writes=UNVERIFIED_NO_SUPPORTED_GENERATION_STOP_PROOF`
+and `cutover_ready=false`. Cutover scope now rejects an active or unreadable
+maintenance record, while preserving its existing active-task checks. The four
+legacy resident services do not yet enforce this latch. Therefore do not use
+`begin` as authorization to stop/switch production services or to reconcile
+historical records. A future deployment must first physically stop legacy
+admission and separately establish supported evidence for Cursor generation
+quiescence; this source change alone does not do either. No production latch,
+service, task record, or Cursor window was changed during this implementation.

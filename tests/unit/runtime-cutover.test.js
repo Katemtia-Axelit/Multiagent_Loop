@@ -44,6 +44,27 @@ test('runtime path scope allows only configured project and runtime roots', (t) 
   assert.equal(report.roots.runtime_data.access, 'READ_WRITE');
   assert.equal(report.roots.cursor_traces.access, 'READ_ONLY');
   assert.match(report.limitation, /not operating-system syscall tracing/);
+  assert.equal(report.maintenance.cursor_writes, 'UNVERIFIED_NO_SUPPORTED_GENERATION_STOP_PROOF');
+  assert.equal(report.maintenance.cutover_ready, false);
+});
+
+test('runtime path scope explicitly blocks a maintenance drain without claiming Cursor quiescence', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-quiescence-fixture-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const codeRoot = path.join(root, 'repo');
+  const dataRoot = path.join(root, 'runtime');
+  const hookFile = path.join(codeRoot, '.cursor', 'hooks.json');
+  fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+  fs.writeFileSync(hookFile, JSON.stringify({ hooks: { afterAgentResponse: [{ command: 'node src/watchers/cursor-hook-wake-consumer.js' }] } }));
+  require('../../src/core/runtime-quiescence.js').begin(dataRoot, { reason: 'FIXTURE_DRAIN' });
+  const report = runtimePathScope.inspectRuntimePathScope({
+    codeRoot, dataRoot, traceRoot: path.join(root, 'traces'), projectsRoot: path.join(root, 'projects'),
+    hookFile, services: [], binding: null, activeTasks: { count: 0, by_state: {}, errors: [] }
+  });
+  assert.equal(report.ok, false);
+  assert.ok(report.errors.includes('RUNTIME_QUIESCENCE_IN_PROGRESS'));
+  assert.equal(report.maintenance.cursor_writes, 'UNVERIFIED_NO_SUPPORTED_GENERATION_STOP_PROOF');
+  assert.equal(report.maintenance.cutover_ready, false);
 });
 
 test('runtime path scope fails closed for escaped service paths and hook commands', (t) => {
