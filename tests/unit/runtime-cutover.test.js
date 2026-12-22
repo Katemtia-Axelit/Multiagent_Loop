@@ -174,6 +174,65 @@ test('active task scan uses per-task lifecycle state over a stale ledger snapsho
   assert.deepEqual(active.errors, ['TASK_STATE_VALUE_UNKNOWN']);
 });
 
+test('a verified operator-archived unknown binding is not counted as an active writer', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-archived-unknown-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const token = 'TASK_TOKEN_ARCHIVED_123';
+  const taskId = 'TASK_ARCHIVED';
+  const workspace = path.join(root, 'workspace');
+  const batchDir = path.join(root, 'batch-ledgers');
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(batchDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(batchDir, 'TASK_BATCH_ARCHIVE.json'), JSON.stringify({
+    batch_id: 'TASK_BATCH_ARCHIVE', status: 'OPEN', tasks: [{ task_id: taskId, task_token: token, state: 'RUNNING' }]
+  }));
+  const { bindingDigest } = require('../../src/core/cursor-wake-binding-store.js');
+  const archive = {
+    schema_version: 1, kind: 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY', task_id: taskId,
+    task_token: token, workspace, binding_sha256: 'a'.repeat(64), delivery_outcome: 'UNKNOWN',
+    no_retry: true, archived_at: '2026-12-22T03:10:00.000Z',
+    authorization: { confirmation: 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' },
+    source_snapshot: { sources: {}, lifecycle: {} }
+  };
+  const archiveSha = bindingDigest(archive);
+  fs.mkdirSync(path.join(stateDir, 'cursor-wake-binding-archives'), { recursive: true });
+  fs.mkdirSync(path.join(stateDir, 'cursor-wake-bindings'), { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'cursor-wake-binding-archives', `${token}.json`), JSON.stringify(archive));
+  const archivedBinding = {
+    schema_version: 1, state: 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY', no_retry: true,
+    task_id: taskId, task_token: token, expected_workspace: workspace,
+    operator_archived_at: archive.archived_at, operator_archive_sha256: archiveSha
+  };
+  fs.writeFileSync(path.join(stateDir, 'cursor-wake-binding.json'), JSON.stringify(archivedBinding));
+  fs.writeFileSync(path.join(stateDir, 'cursor-wake-bindings', `${token}.json`), JSON.stringify({
+    schema_version: 1, scope_version: 1, record_kind: 'BINDING_SNAPSHOT', task_id: taskId,
+    task_token: token, workspace, binding: archivedBinding
+  }));
+
+  const active = runtimePathScope.inspectActiveTasks(root);
+  assert.equal(active.count, 0);
+  assert.deepEqual(active.errors, []);
+});
+
+test('an invalid operator archive never suppresses an unresolved task', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-invalid-archive-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const token = 'TASK_TOKEN_INVALID_ARCHIVE_123';
+  fs.mkdirSync(path.join(root, 'batch-ledgers'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state', 'cursor-wake-binding-archives'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'batch-ledgers', 'TASK_BATCH_INVALID.json'), JSON.stringify({
+    batch_id: 'TASK_BATCH_INVALID', status: 'OPEN', tasks: [{ task_id: 'TASK_INVALID', task_token: token, state: 'RUNNING' }]
+  }));
+  fs.writeFileSync(path.join(root, 'state', 'cursor-wake-binding-archives', `${token}.json`), JSON.stringify({
+    schema_version: 1, kind: 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY', task_id: 'OTHER_TASK',
+    task_token: token, delivery_outcome: 'UNKNOWN', no_retry: true
+  }));
+  const active = runtimePathScope.inspectActiveTasks(root);
+  assert.equal(active.count, 1);
+  assert.deepEqual(active.errors, []);
+});
+
 test('active task scan excludes wake bindings and fails closed on conflicting task state records', (t) => {
   const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-state-identity-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
