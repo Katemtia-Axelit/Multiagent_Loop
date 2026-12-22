@@ -57,7 +57,10 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   assert(returnMs<1000,'parent dispatch call must not wait for worker completion');
   supervisorPid=started.supervisor_pid;
   assert(supervisorPid,'detached supervisor PID should be returned when available');
-  const deadline=Date.now()+12000;
+  // Hosted Windows runners can take longer to schedule a detached process
+  // even though the same supervisor completes in tens of milliseconds locally.
+  // Keep the real receipt assertion, but allow one bounded 30-second startup.
+  const deadline=Date.now()+30000;
   let runtime=null;
   while(Date.now()<deadline){
    try{runtime=JSON.parse(fs.readFileSync(started.runtime_file,'utf8'))}catch{}

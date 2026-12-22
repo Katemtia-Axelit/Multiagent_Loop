@@ -108,15 +108,30 @@ test('a malformed maintenance record fails closed',t=>{
 
 test('the supported CLI exposes read status, explicit begin and exact-id resume',t=>{
  const root=fixture(t);
- const probe=()=>({services:[{id:'a',pid:null,running:false,from_repo:null,command_line:'private'}]});
+ const probe=()=>({process_inventory_status:'INCOMPLETE',services:[{id:'a',pid:null,running:false,from_repo:null,probe_status:'UNKNOWN',matching_processes:0,command_line:'private'}]});
  const initial=cli.main(['status'],root,probe);
  assert.equal(initial.state,'OPEN');
- assert.equal(initial.service_probe_status,'OBSERVED');
+ assert.equal(initial.service_probe_status,'INCOMPLETE');
  assert.equal(initial.legacy_services_stopped,false);
+ assert.equal(initial.legacy_services[0].probe_status,'UNKNOWN');
+ assert.equal(initial.process_inventory_status,'INCOMPLETE');
+ assert.equal(initial.legacy_services[0].matching_processes,0);
  assert.equal(Object.hasOwn(initial.legacy_services[0],'command_line'),false);
  const begun=cli.main(['begin','PLANNED_CUTOVER'],root,probe);
  assert.equal(begun.state,'DRAINING');
  assert.equal(cli.main(['status'],root,probe).maintenance_id,begun.maintenance_id);
  assert.equal(cli.main(['resume',begun.maintenance_id],root,probe).state,'OPEN');
  assert.throws(()=>cli.main(['resume','wrong'],root,probe),/RUNTIME_NOT_QUIESCING/);
+});
+
+test('missing service evidence cannot be mistaken for a verified stopped service',t=>{
+ const root=fixture(t);
+ const probe=()=>({services:[
+  {id:'a',pid:null,running:false,from_repo:null,probe_status:'PROVEN_ABSENT'},
+  {id:'b',pid:null,running:false,from_repo:null,probe_status:'UNKNOWN'}
+ ]});
+ const status=cli.main(['status'],root,probe);
+ assert.equal(status.service_probe_status,'INCOMPLETE');
+ assert.equal(status.legacy_services_stopped,false);
+ assert.equal(status.legacy_services[1].probe_status,'UNKNOWN');
 });

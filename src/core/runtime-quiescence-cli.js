@@ -14,12 +14,20 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
     return { ...quiescence.inspect(root), observed_at: new Date().toISOString(),
       legacy_services: Array.isArray(entries) ? entries.map((entry) => ({
         id: entry.id, pid: Number.isInteger(entry.pid) ? entry.pid : null,
-        running: entry.running === true, from_repo: entry.from_repo === true
+        running: entry.running === true, from_repo: entry.from_repo === true,
+        probe_status: ['IDENTIFIED_RUNNING','PROVEN_ABSENT','UNKNOWN','MULTIPLE_MATCHES'].includes(entry.probe_status)
+          ? entry.probe_status : 'UNKNOWN',
+        matching_processes: Number.isInteger(entry.matching_processes) ? entry.matching_processes : null
       })) : null,
       legacy_services_stopped: Array.isArray(entries) &&
         entries.length === require('./runtime-services.js').SERVICES.length &&
-        entries.every((entry) => entry.running === false),
-      service_probe_status: Array.isArray(entries) ? 'OBSERVED' : 'UNKNOWN',
+        entries.every((entry) => entry.running === false && entry.probe_status === 'PROVEN_ABSENT'),
+      service_probe_status: Array.isArray(entries)
+        ? (processes.process_inventory_status === 'INCOMPLETE' ||
+          entries.some((entry) => entry.probe_status === 'UNKNOWN') ? 'INCOMPLETE' : 'OBSERVED')
+        : 'UNKNOWN',
+      process_inventory_status: ['COMPLETE','INCOMPLETE'].includes(processes.process_inventory_status)
+        ? processes.process_inventory_status : 'UNKNOWN',
       service_probe_error_code: processes.probe_error_code || null };
   }
   if (action === 'begin' && args.length >= 1) return quiescence.begin(root, { reason: args.join(' ') });

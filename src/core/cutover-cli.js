@@ -59,28 +59,80 @@ function snapshot() {
 }
 
 /**
- * Which code root is each service running from?
+ * Which code root is each service running from? This scans the process table
+ * as well as PID files: a missing or stale PID file is not proof that the
+ * resident service is absent.
  *
  * @returns {object}
  */
 function processes() {
+  const inventory = enumerateNodeProcesses();
   const entries = [];
   for (const service of runtimeServices.SERVICES) {
-    const proc = findProcess(service);
-    entries.push({
-      id: service.id,
-      pid: proc ? proc.pid : null,
-      running: !!proc,
-      from_repo: proc ? proc.from_repo : null,
-      command_line: proc ? proc.command_line : null
-    });
+    entries.push(classifyServiceProcesses(service, inventory, CODE_ROOT, DATA_ROOT));
   }
   return {
     generated_at: new Date().toISOString(),
     code_root: CODE_ROOT,
     services: entries,
-    all_from_repo: entries.every((e) => e.running && e.from_repo)
+    process_inventory_status: inventory.complete ? 'COMPLETE' : 'INCOMPLETE',
+    all_from_repo: allServicesFromRepo(entries, inventory.complete)
   };
+}
+
+function allServicesFromRepo(entries, inventoryComplete) {
+  return inventoryComplete && entries.every((entry) =>
+    entry.probe_status === 'IDENTIFIED_RUNNING' && entry.from_repo);
+}
+
+function classifyServiceProcesses(service, inventory, codeRoot, dataRoot) {
+  const repoEntry = path.join(codeRoot, service.source);
+  const legacyEntry = path.join(dataRoot, service.legacy);
+  const needles = [repoEntry, legacyEntry].map(normalizePathForMatch);
+  const matches = inventory.processes.filter((proc) => {
+    const command = normalizePathForMatch(proc.command_line || '');
+    return needles.some((needle) => command.includes(needle));
+  });
+  const proc = matches[0] || null;
+  return {
+    id: service.id,
+    pid: proc ? proc.pid : null,
+    running: matches.length > 0,
+    from_repo: proc ? normalizePathForMatch(proc.command_line).includes(normalizePathForMatch(repoEntry)) : null,
+    probe_status: matches.length > 1 ? 'MULTIPLE_MATCHES' : proc ? 'IDENTIFIED_RUNNING' :
+      inventory.complete ? 'PROVEN_ABSENT' : 'UNKNOWN',
+    matching_processes: matches.length
+  };
+}
+
+function normalizePathForMatch(value) {
+  return String(value || '').replace(/\\/g, '/').toLowerCase();
+}
+
+function enumerateNodeProcesses() {
+  if (process.platform === 'win32') {
+    const script = "$ErrorActionPreference='Stop'; $rows=@(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Select-Object ProcessId,CommandLine); ConvertTo-Json -InputObject $rows -Compress";
+    const output = cp.execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8', windowsHide: true, timeout: 15000, maxBuffer: 8 * 1024 * 1024
+    });
+    const raw = String(output || '').trim();
+    const values = raw ? JSON.parse(raw) : [];
+    const rows = Array.isArray(values) ? values : [values];
+    return { complete: rows.every((row) => Number.isInteger(Number(row.ProcessId)) && typeof row.CommandLine === 'string'),
+      processes: rows.filter((row) => Number.isInteger(Number(row.ProcessId))).map((row) => ({
+        pid: Number(row.ProcessId), command_line: typeof row.CommandLine === 'string' ? row.CommandLine : ''
+      })) };
+  }
+  const output = cp.execFileSync('ps', ['-eo', 'pid=,comm=,args='], { encoding: 'utf8', timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
+  const processes = [];
+  let complete = true;
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const match = line.trim().match(/^(\d+)\s+(\S+)(?:\s+(.*))?$/);
+    if (!match || !/^(?:node|nodejs)(?:\.exe)?$/i.test(match[2])) continue;
+    if (!match[3]) { complete = false; continue; }
+    processes.push({ pid: Number(match[1]), command_line: match[3] });
+  }
+  return { complete, processes };
 }
 
 /**
@@ -88,24 +140,17 @@ function processes() {
  * @param {object} service
  * @returns {object|null}
  */
-function findProcess(service) {
-  const pidFile = path.join(DATA_ROOT, service.pid_file);
-  let pidValue = null;
-  try {
-    pidValue = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
-  } catch {
-    pidValue = null;
-  }
-  if (!Number.isInteger(pidValue) || pidValue <= 0) return null;
-  const commandLine = commandLineOf(pidValue);
-  if (!commandLine) return null;
-  if (!commandLine.includes(service.id)) return null;
-  const repoPath = path.join(CODE_ROOT, service.source);
-  return {
-    pid: pidValue,
-    command_line: commandLine,
-    from_repo: commandLine.includes(repoPath)
-  };
+function findProcess(service, inventory = enumerateNodeProcesses(), codeRoot = CODE_ROOT, dataRoot = DATA_ROOT) {
+  const classified = classifyServiceProcesses(service, inventory, codeRoot, dataRoot);
+  if (classified.probe_status === 'PROVEN_ABSENT') return null;
+  if (classified.probe_status === 'UNKNOWN') return { ...classified, command_line: null };
+  const repoEntry = normalizePathForMatch(path.join(codeRoot, service.source));
+  const legacyEntry = normalizePathForMatch(path.join(dataRoot, service.legacy));
+  const proc = inventory.processes.find((entry) => {
+    const command = normalizePathForMatch(entry.command_line || '');
+    return command.includes(repoEntry) || command.includes(legacyEntry);
+  });
+  return { ...classified, command_line: proc?.command_line || null };
 }
 
 /**
@@ -215,4 +260,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { main, precheck, snapshot, processes, findProcess };
+module.exports = { main, precheck, snapshot, processes, findProcess, enumerateNodeProcesses, classifyServiceProcesses, allServicesFromRepo };
