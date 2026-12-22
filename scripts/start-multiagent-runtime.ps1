@@ -109,8 +109,8 @@ foreach ($svc in $registry) {
 $failed = @($results | Where-Object { !$_.ok })
 if ($MaintenanceId -and $failed.Count -eq 0) {
     $refreshCli = Join-Path $codeRoot 'src\core\runtime-quiescence-cli.js'
-    $refreshOutput = & node $refreshCli transaction-refresh-telemetry $MaintenanceId REFRESH_KNOWN_RUNTIME_TELEMETRY 2>&1
-    if ($LASTEXITCODE -ne 0) { $refreshOutput | ForEach-Object { Write-Output $_ }; throw 'RUNTIME_MAINTENANCE_TELEMETRY_REFRESH_BLOCKED' }
+    $refreshOutput = & node $refreshCli transaction-reconcile-review-events $MaintenanceId RECONCILE_STALE_REVIEW_EVENTS_NO_REDISPATCH 2>&1
+    if ($LASTEXITCODE -ne 0) { $refreshOutput | ForEach-Object { Write-Output $_ }; throw 'RUNTIME_MAINTENANCE_EVENT_RECONCILIATION_BLOCKED' }
     $refreshOutput | ForEach-Object { Write-Output $_ }
     $resumeCli = Join-Path $codeRoot 'src\core\runtime-quiescence-cli.js'
     $resumeOutput = & node $resumeCli resume $MaintenanceId 2>&1
