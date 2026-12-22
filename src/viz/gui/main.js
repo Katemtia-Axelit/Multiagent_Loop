@@ -4,8 +4,10 @@
  * ---------------------------------------------------------------------------
  * The Electron MAIN process of the M3 visualization front end (V3).
  *
- * WHAT THIS PROCESS DOES: it reads the read-only snapshot and hands it
- * to the renderer over a whitelisted IPC channel. That is all.
+ * WHAT THIS PROCESS DOES: it reads the read-only snapshot for the V3
+ * visualization window and hosts a separate, sandboxed CU preference
+ * window. The latter writes only user intent through its own exact IPC
+ * bridge; it is not part of the A-26 read-only contract below.
  *
  * WHAT THIS PROCESS DOES NOT DO:
  *
@@ -13,9 +15,11 @@
  *     anywhere under `src/viz/gui/`. The A-16 assertion scans for it.
  *   - It never starts, restarts or probes a component. Opening the GUI
  *     must not change the system it observes.
- *   - It never writes to the runtime state. The only write in the whole
- *     GUI is the repair audit trail, which is the existing
- *     `DATA_ROOT/events/` trail and is written by `repair-audit.js`.
+ *   - The visualization window never writes runtime state. Its only
+ *     existing write is the repair audit trail in `DATA_ROOT/events/`.
+ *   - The isolated CU preference window may write only the user's
+ *     versioned preference under `DATA_ROOT/preferences/`; it cannot
+ *     write task, dispatch or runtime outcome records.
  *
  * The renderer is sandboxed: `contextIsolation: true`,
  * `nodeIntegration: false`, `sandbox: true`. It receives exactly the
@@ -32,6 +36,7 @@ const guiSnapshot = require('../gui-snapshot.js');
 const ipcContract = require('../ipc-contract.js');
 const repairAudit = require('../repair-audit.js');
 const authorizationUi = require('../authorization-ui.js');
+const cuPolicyWindow = require('./cu-policy-window.js');
 
 /** The window title. */
 const TITLE = 'Multiagent_Loop · 基础设施可视化';
@@ -140,12 +145,16 @@ function registerHandlers(target) {
   }
 }
 
+const controlWindow = cuPolicyWindow.createController({ BrowserWindow, ipcMain });
+
 app.whenReady().then(() => {
   registerHandlers(ipcMain);
   createWindow();
+  controlWindow.open();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    controlWindow.open();
   });
 });
 

@@ -45,8 +45,8 @@ npm run viz:gui       # 启动 M3 可视化前端（Electron）
 Node 要求 `>= 22`（本机验证于 v24.16.0）。
 
 > `npm run viz:gui` 需要先 `npm install`（Electron 是 `devDependencies`）。
-> GUI 是**只读**的：它不启动、不重启、不探测任何组件，也不写入运行时状态。
-> 关掉窗口不损失任何可观测性——同样的数据随时可以从 CLI 取：
+> Electron 启动时包含两个隔离窗口：V3 诊断视图仍只读；CU 小窗只保存用户的屏幕焦点偏好到 `DATA_ROOT/preferences/`，不启动、不重启或探测组件，也不写任务/派发状态。保存偏好不代表 Agent 已收到或受硬性拦截。
+> 关闭窗口不损失任何可观测性——诊断数据随时可以从 CLI 取：
 >
 > ```bash
 > node src/viz/gui-cli.js comp --pretty   # V-COMP 组件健康
@@ -130,7 +130,7 @@ Node 要求 `>= 22`（本机验证于 v24.16.0）。
 
 **尚未实现或未验证的能力**（不要当作已验收功能引用）：圆桌真实会话注入通道（R9 未验证）、第三方跨平台适配器实测准入（恒返回 `UNVERIFIED_NO_EXPERIMENT`）、合入门禁自动合入流程。
 
-> **可视化前端（M3 / V3）已实现**：Electron GUI 位于 `src/viz/gui/`，只读消费 `src/viz/gui-snapshot.js` 产出的快照。
+> **可视化前端（M3 / V3）已实现**：Electron GUI 位于 `src/viz/gui/`；V3 只读消费 `src/viz/gui-snapshot.js` 产出的快照，独立 CU 小窗只维护屏幕焦点用户偏好。
 > 选型裁决见 [`docs/decisions/M3_VISUALIZATION_STACK_DECISION.md`](docs/decisions/M3_VISUALIZATION_STACK_DECISION.md)。
 > 抽象层（`tier` / `topology` / `carrier` / 协调预算 / 席位家族 / 圆桌 / 多模型调用）**尚未实现**，GUI 中一律渲染为 `UNKNOWN` + 副标签——这是诚实呈现，不是缺陷。
 

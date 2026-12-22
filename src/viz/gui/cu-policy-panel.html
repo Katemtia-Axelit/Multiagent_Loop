@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self';">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CU 屏幕使用策略</title>
+  <link rel="stylesheet" href="cu-policy-panel.css">
+</head>
+<body>
+  <main>
+    <h1>CU 屏幕使用</h1>
+    <label class="sr-only" for="policy">屏幕焦点策略</label>
+    <input id="policy" type="range" min="0" max="2" step="1" value="0"
+           aria-label="屏幕焦点策略" aria-valuetext="未选择，按绝不处理" disabled>
+    <div class="labels" aria-hidden="true">
+      <span>绝不</span><span>必要时</span><span>任意</span>
+    </div>
+    <p id="status" role="status" aria-live="polite">正在读取本机策略…</p>
+  </main>
+  <script src="cu-policy-panel.js"></script>
+</body>
+</html>
