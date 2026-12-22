@@ -137,6 +137,70 @@ test('a legacy terminal batch is skipped',(t)=>{
  assert.equal(watch.inspect(root,NOW).length,0,'terminal batch skipped');
 });
 
+test('an isolated historical task is not emitted as an active long-running review',(t)=>{
+ const {root,put}=makeRoot();
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const isolation=require('../../src/core/runtime-legacy-task-isolation.js');
+ const historical=isolation.APPROVED_RECORDS[0];
+ const stateDir=path.join(root,'state');
+ const original=[];
+ for(const row of isolation.APPROVED_RECORDS){
+  const file=path.join(stateDir,row.task_token+'.json');
+  fs.mkdirSync(stateDir,{recursive:true});
+  fs.writeFileSync(file,JSON.stringify({task_id:row.task_id,task_token:row.task_token,state:row.state})+'\n');
+  original.push([file,fs.readFileSync(file,'utf8')]);
+ }
+ put('dispatches',historical.task_token,dispatchRecord(NOW));
+ put('batch-ledgers',BATCH,canonicalLedger(NOW,{tasks:isolation.APPROVED_RECORDS.map((row,index)=>({sequence:index+1,
+  task_token:row.task_token,task_id:row.task_id,state:row.state,mode:'Agent',resolution:null}))}));
+ const quiescence=require('../../src/core/runtime-quiescence.js');
+ const transaction=require('../../src/core/runtime-maintenance-transaction.js');
+ const services=require('../../src/core/runtime-services.js').SERVICES;
+ const serviceProbe=()=>({process_inventory_status:'COMPLETE',services:services.map(s=>({id:s.id,probe_status:'PROVEN_ABSENT'}))});
+ const cursorGone=()=>({status:'COMPLETE',process_count:0,root_count:0,descendant_process_count:0,
+  known_hook_process_count:0,relevant_process_count:0});
+ const maintenanceId=quiescence.begin(root,{reason:'TEST'}).maintenance_id;
+ transaction.prepare(root,{maintenanceId,authorizationReference:'TEST',processProbe:serviceProbe});
+ require('../../src/core/runtime-quiescence-cli.js').main(['isolate-approved-legacy',maintenanceId,'TEST',
+  'USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY'],root,serviceProbe,cursorGone);
+ assert.equal(watch.inspect(root,NOW).length,0);
+ const bridge=require('../../src/transport/focus-free-bridge.js');
+ const event={event_type:'BATCH_LONG_RUNNING_REVIEW_REQUIRED',batch_id:BATCH,
+  detail:{task_token:historical.task_token,review_only:true,no_auto_stop:true}};
+ assert.equal(bridge.actionability(event,root).code,'INACTIVE_TASK_SCOPE');
+ const crypto=require('node:crypto');
+ const eventId='STALE_REVIEW_TEST_EVENT';
+ const dispatchAt=new Date(NOW-50*60000).toISOString();
+ const observedAt=new Date(Date.now()+1000).toISOString();
+ const persisted={event_id:eventId,event_type:'BATCH_LONG_RUNNING_REVIEW_REQUIRED',batch_id:BATCH,
+  emitted_at:observedAt,detail:{batch_id:BATCH,task_token:historical.task_token,
+   dispatch_at:dispatchAt,review_only:true,no_auto_stop:true}};
+ const eventsDir=path.join(root,'events');fs.mkdirSync(eventsDir,{recursive:true});
+ fs.writeFileSync(path.join(eventsDir,eventId+'.json'),JSON.stringify(persisted)+'\n');
+ const markerHash=crypto.createHash('sha256').update(persisted.event_type+'|'+BATCH+'|'+historical.task_token+'|'+dispatchAt)
+  .digest('hex').slice(0,20);
+ fs.writeFileSync(path.join(eventsDir,`.marker_${BATCH}_${persisted.event_type}_${markerHash}`),observedAt+'\n');
+ const sampleDir=path.join(root,'state','controller-watchdog','trace-samples');
+ fs.mkdirSync(sampleDir,{recursive:true});
+ fs.writeFileSync(path.join(sampleDir,`${historical.task_token}.2026-12-22.jsonl`),JSON.stringify({
+  task_token:historical.task_token,sampled_at:observedAt,status:'UNAVAILABLE',trace_content_read:false})+'\n');
+ const reconciliation=transaction.reconcileObservedReviewEvents(root,{maintenanceId,
+  confirmation:'RECONCILE_STALE_REVIEW_EVENTS_NO_REDISPATCH',processProbe:serviceProbe,cursorProcessProbe:cursorGone,
+  now:()=>new Date(observedAt)});
+ assert.equal(reconciliation.reconciled_event_count,1);
+ assert.equal(reconciliation.reconciled_trace_sample_count,1);
+ assert.equal(reconciliation.delivery,'NO_SENT_NO_INFLIGHT_NO_JOURNAL');
+ fs.appendFileSync(path.join(sampleDir,`${historical.task_token}.2026-12-22.jsonl`),JSON.stringify({
+  task_token:historical.task_token,sampled_at:new Date(Date.parse(observedAt)+1000).toISOString(),
+  status:'UNCHANGED',trace_content_read:false})+'\n');
+ const refreshedSample=transaction.reconcileObservedReviewEvents(root,{maintenanceId,
+  confirmation:'RECONCILE_STALE_REVIEW_EVENTS_NO_REDISPATCH',processProbe:serviceProbe,cursorProcessProbe:cursorGone,
+  now:()=>new Date(Date.parse(observedAt)+2000)});
+ assert.equal(refreshedSample.reconciled_event_count,0);
+ assert.equal(refreshedSample.reconciled_trace_sample_count,1);
+ for(const [file,bytes] of original)assert.equal(fs.readFileSync(file,'utf8'),bytes);
+});
+
 test('rowsFromLedger ignores rows without a usable token',()=>{
  assert.deepEqual(watch.rowsFromLedger('B',{tasks:[{sequence:1}]}),[]);
  assert.deepEqual(watch.rowsFromLedger('B',{tasks:'not-an-array'}),[]);

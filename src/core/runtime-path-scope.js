@@ -314,4 +314,4 @@ function inspectRuntimePathScope(options = {}) {
   };
 }
 
-module.exports = { isWithin, inspectActiveTasks, inspectRuntimePathScope };
+module.exports = { isWithin, inspectActiveTasks, inspectRuntimePathScope, hasVerifiedUnknownArchive };

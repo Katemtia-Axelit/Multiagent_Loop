@@ -56,6 +56,18 @@ test('service process classification requires complete inventory before proving 
   assert.equal(cutoverCli.allServicesFromRepo([repo], true), true);
 });
 
+test('service process classification preserves a non-ASCII repository root', () => {
+  const service = { id: 'fixture', source: 'src/fixture.js', legacy: 'fixture.js' };
+  const codeRoot = 'D:\\Axelit\\.工作\\Multiagent_Loop';
+  const inventory = { complete: true, processes: [
+    { pid: 987, command_line: `"C:\\Program Files\\nodejs\\node.exe" ${codeRoot}\\src\\fixture.js` }
+  ] };
+  const row = cutoverCli.classifyServiceProcesses(service, inventory, codeRoot, 'C:\\runtime');
+  assert.equal(row.probe_status, 'IDENTIFIED_RUNNING');
+  assert.equal(row.from_repo, true);
+  assert.equal(row.pid, 987);
+});
+
 test('runtime path scope allows only configured project and runtime roots', (t) => {
   const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-scope-fixture-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

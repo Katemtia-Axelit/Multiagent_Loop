@@ -306,6 +306,201 @@ function verifyStarted(root, options = {}) {
     side_effects: ['MAINTENANCE_TRANSACTION_VERIFICATION_RECORDED'] };
 }
 
+function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
+  processProbe = require('./cutover-cli.js').processes,
+  cursorProcessProbe = cursorProcessInventory.inspect, now = () => new Date() } = {}) {
+  if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
+  if (confirmation !== 'RECONCILE_STALE_REVIEW_EVENTS_NO_REDISPATCH') {
+    throw Error('MAINTENANCE_REVIEW_EVENT_RECONCILIATION_CONFIRMATION_REQUIRED');
+  }
+  const lock = quiescence.acquireMaintenanceControl(root, 'maintenance-review-event-reconciliation');
+  try {
+    const transaction = readTransaction(root, maintenanceId);
+    if (!transaction || transaction.phase !== 'PREPARED_NOT_QUIESCENT' || transaction.new_runtime_admission_opened_at) {
+      throw Error('MAINTENANCE_TRANSACTION_NOT_RECONCILABLE');
+    }
+    const latch = quiescence.inspect(root);
+    if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId ||
+        latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
+        latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents ||
+        latch.shared_ui_lease !== 'ABSENT') throw Error('MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN');
+    let processes;
+    try { processes = processProbe(); } catch { throw Error('MAINTENANCE_SERVICE_INVENTORY_INCOMPLETE'); }
+    const expectedServices = runtimeServices.SERVICES.map((row) => row.id).sort();
+    const serviceRows = Array.isArray(processes?.services) ? processes.services : [];
+    if (processes.process_inventory_status !== 'COMPLETE' ||
+        JSON.stringify(serviceRows.map((row) => row.id).sort()) !== JSON.stringify(expectedServices) ||
+        serviceRows.some((row) => !['PROVEN_ABSENT', 'IDENTIFIED_RUNNING'].includes(row.probe_status) ||
+          (row.probe_status === 'IDENTIFIED_RUNNING' && (row.from_repo !== true || row.matching_processes !== 1)))) {
+      throw Error('MAINTENANCE_SERVICE_IDENTITY_UNVERIFIED');
+    }
+    let cursor;
+    try { cursor = cursorProcessProbe(); } catch { throw Error('MAINTENANCE_CURSOR_PROCESS_INVENTORY_INCOMPLETE'); }
+    if (!cursorProcessInventory.isQuiescent(cursor)) throw Error('MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT');
+    const isolation = legacyTaskIsolation.read(root);
+    if (isolation.status !== 'VALID' || isolation.record.maintenance_id !== maintenanceId ||
+        isolation.record.authorization_reference !== transaction.authorization_reference ||
+        !legacyTaskIsolation.isBound(root, isolation.record) ||
+        transaction.legacy_task_isolation_sha256 !== isolation.record.record_sha256) {
+      throw Error('MAINTENANCE_LEGACY_ISOLATION_NOT_BOUND');
+    }
+    const isolatedTokens = new Set(isolation.record.records.map((row) => row.task_token));
+    const taskIsQuarantined = (token, taskId) => isolatedTokens.has(token) ||
+      runtimePathScope.hasVerifiedUnknownArchive(root, taskId || null, token);
+    const active = runtimePathScope.inspectActiveTasks(root);
+    if (active.errors?.length || active.count !== 0) throw Error('MAINTENANCE_TASK_SCOPE_NOT_QUIESCENT');
+    const before = new Map(transaction.record_manifest.map((row) => [row.key_sha256, row.content_sha256]));
+    const current = recordManifest(root);
+    if (current.unreadable || !current.digest) throw Error('MAINTENANCE_RECORD_SNAPSHOT_UNREADABLE');
+    const after = new Map(current.records.map((row) => [row.key_sha256, row.content_sha256]));
+    const removed = [...before.keys()].filter((key) => !after.has(key));
+    const changed = [...before].filter(([key, value]) => after.has(key) && after.get(key) !== value).map(([key]) => key);
+    const added = [...after.keys()].filter((key) => !before.has(key));
+    const refreshable = new Set(Array.from(REFRESHABLE_TELEMETRY, (relative) => digest(relative)));
+    const traceSampleKey = (key) => {
+      const file = path.join(root, 'state', 'controller-watchdog', 'trace-samples');
+      let names;
+      try { names = fs.readdirSync(file); } catch { return false; }
+      return names.some((name) => digest(path.join('state', 'controller-watchdog', 'trace-samples', name)
+        .replace(/\\/g, '/')) === key && /^[A-Za-z0-9_.-]{8,160}\.\d{4}-\d{2}-\d{2}\.jsonl$/.test(name));
+    };
+    if (removed.length || changed.some((key) => !refreshable.has(key) && !traceSampleKey(key))) {
+      throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
+    }
+    const deltaSet = new Set([...added, ...changed]);
+    const priorEventReconciled = (transaction.post_snapshot_reconciliations || []).some((row) => row.event_count > 0);
+    if (deltaSet.size === 0 && priorEventReconciled) {
+      return { ok: true, maintenance_id: maintenanceId, reconciled_event_count: 0,
+        reconciled_trace_sample_count: 0, actionability: 'INACTIVE_TASK_SCOPE',
+        delivery: 'NO_SENT_NO_INFLIGHT_NO_JOURNAL', no_task_or_intent_mutation: true,
+        manifest_digest: current.digest, observed_at: now().toISOString(), idempotent: true };
+    }
+    const eventRoot = path.join(root, 'events');
+    const candidates = [];
+    try {
+      for (const name of fs.readdirSync(eventRoot)) {
+        if (!name.endsWith('.json') || name.startsWith('.marker_')) continue;
+        const relative = path.join('events', name).replace(/\\/g, '/');
+        const key = digest(relative);
+        if (!deltaSet.has(key)) continue;
+        const file = path.join(eventRoot, name);
+        const stat = fs.lstatSync(file);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 128 * 1024) {
+          throw Error('MAINTENANCE_REVIEW_EVENT_INVALID');
+        }
+        const event = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const token = event?.detail?.task_token;
+        if (event?.event_type !== 'BATCH_LONG_RUNNING_REVIEW_REQUIRED' ||
+            event.event_id !== path.basename(name, '.json') || event.detail?.review_only !== true ||
+            event.detail?.no_auto_stop !== true || typeof token !== 'string' ||
+            !/^[A-Za-z0-9_.-]{8,160}$/.test(token) || !taskIsQuarantined(token, event.detail?.task_id) ||
+            !Number.isFinite(Date.parse(event.emitted_at)) ||
+            Date.parse(event.emitted_at) < Date.parse(isolation.record.isolated_at)) {
+          throw Error('MAINTENANCE_REVIEW_EVENT_INVALID');
+        }
+        const scopedTasks = runtimePathScope.inspectActiveTasks(root);
+        if (scopedTasks.errors?.length || scopedTasks.tasks.some((row) => row.task_token === token)) {
+          throw Error('MAINTENANCE_REVIEW_EVENT_NOT_FENCED');
+        }
+        const sent = path.join(eventRoot, 'sent', event.event_id + '.sent.json');
+        const inflight = path.join(eventRoot, 'inflight', name);
+        const journal = path.join(root, 'state', 'visible-extension', name + '.json');
+        if (fs.existsSync(sent) || fs.existsSync(inflight) || fs.existsSync(journal)) {
+          throw Error('MAINTENANCE_REVIEW_EVENT_DELIVERY_NOT_PROVEN_ABSENT');
+        }
+        const markerHash = crypto.createHash('sha256')
+          .update(event.event_type + '|' + event.detail.batch_id + '|' + token + '|' + event.detail.dispatch_at)
+          .digest('hex').slice(0, 20);
+        const safeBatch = String(event.detail.batch_id || '').replace(/[^A-Za-z0-9_.-]+/g, '_');
+        const markerName = `.marker_${safeBatch}_${event.event_type}_${markerHash}`;
+        const markerRelative = path.join('events', markerName).replace(/\\/g, '/');
+        const markerKey = digest(markerRelative);
+        const markerFile = path.join(eventRoot, markerName);
+        if (!safeBatch || !fs.existsSync(markerFile) || (!before.has(markerKey) && !deltaSet.has(markerKey))) {
+          throw Error('MAINTENANCE_REVIEW_EVENT_MARKER_MISMATCH');
+        }
+        const markerStat = fs.lstatSync(markerFile);
+        if (!markerStat.isFile() || markerStat.isSymbolicLink() || markerStat.size > 128) {
+          throw Error('MAINTENANCE_REVIEW_EVENT_MARKER_INVALID');
+        }
+        const markerContent = fs.readFileSync(markerFile, 'utf8').trim();
+        if (!Number.isFinite(Date.parse(markerContent))) throw Error('MAINTENANCE_REVIEW_EVENT_MARKER_INVALID');
+        candidates.push({ event_id_sha256: digest(event.event_id), event_sha256: digest(fs.readFileSync(file)),
+          task_token_sha256: digest(token), marker_key_sha256: markerKey,
+          actionability: 'INACTIVE_TASK_SCOPE', delivery: 'NO_SENT_NO_INFLIGHT_NO_JOURNAL' });
+        deltaSet.delete(key);
+        if (!before.has(markerKey)) deltaSet.delete(markerKey);
+      }
+    } catch (error) {
+      if (error.message?.startsWith('MAINTENANCE_')) throw error;
+      throw Error('MAINTENANCE_REVIEW_EVENT_SCAN_FAILED');
+    }
+    const sampleRoot = path.join(root, 'state', 'controller-watchdog', 'trace-samples');
+    try {
+      for (const name of fs.readdirSync(sampleRoot)) {
+        if (!name.endsWith('.jsonl')) continue;
+        const relative = path.join('state', 'controller-watchdog', 'trace-samples', name).replace(/\\/g, '/');
+        const key = digest(relative);
+        if (!deltaSet.has(key)) continue;
+        const match = name.match(/^([A-Za-z0-9_.-]{8,160})\.\d{4}-\d{2}-\d{2}\.jsonl$/);
+        if (!match || !taskIsQuarantined(match[1])) throw Error('MAINTENANCE_TRACE_SAMPLE_SCOPE_MISMATCH');
+        const file = path.join(sampleRoot, name);
+        const stat = fs.lstatSync(file);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) {
+          throw Error('MAINTENANCE_TRACE_SAMPLE_INVALID');
+        }
+        const bytes = fs.readFileSync(file);
+        const lines = bytes.toString('utf8').split(/\r?\n/).filter(Boolean);
+        if (!lines.length || lines.length > 2048) throw Error('MAINTENANCE_TRACE_SAMPLE_INVALID');
+        const statuses = new Set();
+        for (const line of lines) {
+          let sample;
+          try { sample = JSON.parse(line); } catch { throw Error('MAINTENANCE_TRACE_SAMPLE_INVALID'); }
+          if (sample.task_token !== match[1] || sample.trace_content_read !== false ||
+              !['GROWING', 'UNCHANGED', 'UNAVAILABLE', 'ROTATED'].includes(sample.status) ||
+              !Number.isFinite(Date.parse(sample.sampled_at)) ||
+              Date.parse(sample.sampled_at) < Date.parse(isolation.record.isolated_at)) {
+            throw Error('MAINTENANCE_TRACE_SAMPLE_SCOPE_MISMATCH');
+          }
+          statuses.add(sample.status);
+        }
+        candidates.push({ sample_path_sha256: key, sample_sha256: digest(bytes), task_token_sha256: digest(match[1]),
+          row_count: lines.length, statuses: [...statuses].sort(), trace_content_read: false });
+        deltaSet.delete(key);
+      }
+    } catch (error) {
+      if (error.message?.startsWith('MAINTENANCE_')) throw error;
+      if (error.code !== 'ENOENT') throw Error('MAINTENANCE_TRACE_SAMPLE_SCAN_FAILED');
+    }
+    const eventCandidates = candidates.filter((row) => row.event_id_sha256);
+    const traceCandidates = candidates.filter((row) => row.sample_path_sha256);
+    if ((eventCandidates.length === 0 && traceCandidates.length === 0 && !priorEventReconciled) ||
+        [...deltaSet].some((key) => !refreshable.has(key)) ||
+        new Set(eventCandidates.map((row) => row.task_token_sha256)).size !== eventCandidates.length) {
+      throw Error('MAINTENANCE_REVIEW_EVENT_SET_MISMATCH');
+    }
+    const confirmationManifest = recordManifest(root);
+    if (confirmationManifest.unreadable || confirmationManifest.digest !== current.digest) {
+      throw Error('MAINTENANCE_RECORD_SNAPSHOT_UNSTABLE');
+    }
+    const reconciliation = {
+      observed_at: now().toISOString(), previous_manifest_digest: transaction.record_manifest_digest,
+      reconciled_manifest_digest: current.digest, reason: 'POST_SNAPSHOT_QUARANTINED_EVENTS_AND_TRACE_TELEMETRY_NO_REDISPATCH',
+      event_count: candidates.filter((row) => row.event_id_sha256).length,
+      trace_sample_count: candidates.filter((row) => row.sample_path_sha256).length, events: candidates
+    };
+    quiescence.writeAtomic(transactionPath(root, maintenanceId), { ...transaction,
+      record_manifest: current.records, record_manifest_digest: current.digest, record_count: current.records.length,
+      post_snapshot_reconciliations: [...(Array.isArray(transaction.post_snapshot_reconciliations)
+        ? transaction.post_snapshot_reconciliations : []), reconciliation] });
+    return { ok: true, maintenance_id: maintenanceId,
+      reconciled_event_count: candidates.filter((row) => row.event_id_sha256).length,
+      reconciled_trace_sample_count: candidates.filter((row) => row.sample_path_sha256).length,
+      actionability: 'INACTIVE_TASK_SCOPE', delivery: 'NO_SENT_NO_INFLIGHT_NO_JOURNAL',
+      no_task_or_intent_mutation: true, manifest_digest: current.digest, observed_at: reconciliation.observed_at };
+  } finally { lock.release(); }
+}
+
 function ensureRuntimePreflight(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes } = {}) {
   if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
   const latch = quiescence.inspect(root);
@@ -475,4 +670,4 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
 }
 
 module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare, refreshTelemetrySnapshot,
-  maintenanceGate, preStop, verifyStarted, ensureRuntimePreflight, inspect, hookFenceConfigured };
+  maintenanceGate, preStop, verifyStarted, reconcileObservedReviewEvents, ensureRuntimePreflight, inspect, hookFenceConfigured };

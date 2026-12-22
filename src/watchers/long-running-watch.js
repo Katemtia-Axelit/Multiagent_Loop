@@ -16,6 +16,7 @@
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
 const { rowToken } = require('../core/batch-token-ownership.js');
+const runtimePathScope = require('../core/runtime-path-scope.js');
 const THRESHOLD_MINUTES=45, POLL_MS=20000;
 const eventType='BATCH_LONG_RUNNING_REVIEW_REQUIRED';
 const read=p=>{try{return JSON.parse(fs.readFileSync(p,'utf8'))}catch{return null}};
@@ -68,6 +69,9 @@ function rowsFromLegacy(batch){
 function inspect(root,now=Date.now()){
  const results=[];
  const seen=new Set();
+ const activeScope=runtimePathScope.inspectActiveTasks(root);
+ if(activeScope.errors?.length)throw Error('LONG_RUNNING_ACTIVE_TASK_SCOPE_UNVERIFIED');
+ const activeTokens=new Set(activeScope.tasks.map(row=>row.task_token));
  const ledgersDir=path.join(root,'batch-ledgers');
  if(fs.existsSync(ledgersDir)){
   for(const filename of fs.readdirSync(ledgersDir).filter(x=>x.endsWith('.json')).sort()){
@@ -75,6 +79,7 @@ function inspect(root,now=Date.now()){
    if(!ledger||ledger.status!=='OPEN'&&ledger.status!=='RUNNING')continue;
    const batchId=ledger.batch_id||filename.replace(/\.json$/,'');
    for(const row of rowsFromLedger(batchId,ledger)){
+    if(!activeTokens.has(row.task_token))continue;
     const item=evaluate(root,now,batchId,row);
     if(item){results.push(item);seen.add(item.task_token)}
    }
@@ -88,6 +93,7 @@ function inspect(root,now=Date.now()){
    const batch=read(path.join(legacyDir,filename));
    if(!batch||!['RUNNING','OPEN'].includes(batch.status))continue;
    for(const row of rowsFromLegacy(batch)){
+    if(!activeTokens.has(row.task_token))continue;
     if(seen.has(row.task_token))continue;
     const item=evaluate(root,now,batch.batch_id||filename.replace(/\.json$/,''),row);
     if(item){results.push(item);seen.add(item.task_token)}

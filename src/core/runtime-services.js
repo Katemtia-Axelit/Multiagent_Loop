@@ -117,15 +117,17 @@ const SERVICES = [
         id: 'S0_CANONICAL_LEDGER',
         covers: 'ALL',
         legacy_sha256: 'AF011CEB05C7FE00B1BC94B2B293C1F38C45A25FA03E190D3BBAA380F70B8573',
-        current_sha256: 'DEBD64CC52E38598856AA4EF8C7E99DF83BF7BD48B14248E1035154B58BB7227',
+        current_sha256: '673E04A5AB18E61089C790752E3CF47E3811D77C313E7EAF1B7FAFC5325934BF',
         reason:
           'S0 fixed a silent failure: the watcher read the legacy `batches/<ID>.json` ' +
           '(`workers[]` rows) while the canonical ledger is `batch-ledgers/<ID>.json` ' +
           '(`tasks[]` rows). Reading only the legacy layout produced a permanent ' +
           'pending=0 and made the watcher useless. The repository copy reads the ' +
           'canonical ledger first and falls back to the legacy layout only for ' +
-          'ledgers that have not been migrated.',
-        evidence: 'docs/PLAN_MULTIAGENT_LOOP.md §1.1 D11; tests/unit/long-running-watch.test.js'
+          'ledgers that have not been migrated. It also emits review events only for ' +
+          'task tokens present in the authoritative active-task scope, preventing ' +
+          'isolated/archived legacy tasks from re-entering the relay.',
+        evidence: 'docs/PLAN_MULTIAGENT_LOOP.md §1.1 D11; tests/unit/long-running-watch.test.js; tests/unit/runtime-legacy-task-isolation.test.js'
       }
     ]
   }

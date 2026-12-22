@@ -5,6 +5,7 @@
  * No direct network API, cookie transfers, OS input or focus operations.
  */
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
+const runtimePathScope=require('../core/runtime-path-scope.js');
 const sha256File=f=>crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').toUpperCase();
 const t=require('./focus-free-transport.js');
 const ROOT=t.ROOT;
@@ -47,6 +48,11 @@ function actionability(e,root=ROOT){
     return statuses[e.event_type].has(b.status)?{code:'ACTIONABLE'}:{code:'STALE'};
   }
   if(e.event_type==='BATCH_LONG_RUNNING_REVIEW_REQUIRED'){
+    const token=e.detail?.task_token;
+    if(typeof token!=='string'||!/^[A-Za-z0-9_.-]{8,160}$/.test(token))return {code:'UNSUPPORTED_EVENT'};
+    const active=runtimePathScope.inspectActiveTasks(root);
+    if(active.errors?.length)return {code:'TASK_SCOPE_UNVERIFIED'};
+    if(!active.tasks.some(row=>row.task_token===token))return {code:'INACTIVE_TASK_SCOPE'};
     const b=read(path.join(batchesRoot,e.batch_id+'.json'));
     if(!b)return {code:'MISSING_BATCH'};
     if(b.status!=='RUNNING')return {code:'STALE'};
