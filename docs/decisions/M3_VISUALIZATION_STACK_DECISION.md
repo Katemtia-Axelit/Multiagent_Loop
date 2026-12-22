@@ -81,6 +81,10 @@ Electron 满足全部四条输入：无新增常驻监控守护进程、无新�
 - **不新建第二个监控守护进程** —— `SERVICES` 仍为 4 项。
 - **不碰 `src/core/`** —— 本轮未修改 `src/core/` 的任何文件。
 
+## 7. 2026-12-22 后续控制意图窗口（#84）
+
+本节是后续增量，不改写上面的历史技术选型。V3 诊断窗口的 A-26 只读 IPC 保持不变；同一 Electron 主进程另建独立 sandbox/preload 小窗，仅读写 CU 屏幕焦点偏好。它新增唯一用户意图文件 `DATA_ROOT/preferences/cu-screen-policy.json`，不操作任务、派发、组件或运行结果。缺失/损坏时 fail-closed 为「绝不」。首个切片只证明本机偏好保存；Dot、Codex、receiver、Runner 的消费及受控 CU 动作门禁仍待接入和逐消费者验收。
+
 ---
 
 ## 相关文档
