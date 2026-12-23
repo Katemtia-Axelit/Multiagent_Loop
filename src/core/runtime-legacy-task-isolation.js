@@ -127,16 +127,41 @@ function inheritPrior(root, { maintenanceId, authorizationReference, confirmatio
   }
   if (!generationStopProven) throw Error('MAINTENANCE_CURSOR_GENERATION_NOT_QUIESCENT');
   const current = recordManifest(root);
-  if (current.unreadable || current.digest !== transaction.record_manifest_digest)
+  if (current.unreadable) throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
+  const before = new Map(transaction.record_manifest.map((row) => [row.key_sha256, row.content_sha256]));
+  const after = new Map(current.records.map((row) => [row.key_sha256, row.content_sha256]));
+  const added = [...after.keys()].filter((key) => !before.has(key));
+  const removed = [...before.keys()].filter((key) => !after.has(key));
+  const changed = [...before].filter(([key, value]) => after.has(key) && after.get(key) !== value)
+    .map(([key]) => key);
+  const knownTelemetry = new Set(['state/controller-watchdog/tracker.json',
+    'state/controller-watchdog/last-inspection.json', 'state/controller-runtime-health-last.json']
+    .map((relative) => digest(relative)));
+  const traceSampleDir = path.join(root, 'state', 'controller-watchdog', 'trace-samples');
+  let traceSampleKeys = new Set();
+  try { traceSampleKeys = new Set(fs.readdirSync(traceSampleDir)
+    .filter((name) => /^[A-Za-z0-9_.-]{8,160}\.\d{4}-\d{2}-\d{2}\.jsonl$/.test(name))
+    .map((name) => digest(path.join('state', 'controller-watchdog', 'trace-samples', name).replace(/\\/g, '/')))); }
+  catch (error) { if (error.code !== 'ENOENT') throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED'); }
+  if (added.length || removed.length || changed.some((key) => !knownTelemetry.has(key) && !traceSampleKeys.has(key)))
     throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
   const txFile = path.join(root, 'state', 'runtime-maintenance-transactions', maintenanceId + '.json');
+  const reconciliation = changed.length ? { observed_at: new Date().toISOString(),
+    previous_manifest_digest: transaction.record_manifest_digest, refreshed_manifest_digest: current.digest,
+    changed_key_sha256: changed.sort(), reason: 'KNOWN_WATCHDOG_TELEMETRY_ONLY',
+    no_task_or_intent_mutation: true } : null;
   const updated = { ...transaction, authorization_reference_status: 'INHERITED_OPERATOR_CONFIRMED_EXACT_SCOPE',
     legacy_task_isolation_sha256: prior.record.record_sha256,
     legacy_task_isolation_inherited_from: prior.record.maintenance_id,
-    legacy_isolation_inherited_at: new Date().toISOString() };
+    legacy_isolation_inherited_at: new Date().toISOString(),
+    ...(changed.length ? { record_manifest: current.records, record_manifest_digest: current.digest,
+      record_count: current.records.length,
+      post_snapshot_reconciliations: [...(Array.isArray(transaction.post_snapshot_reconciliations)
+        ? transaction.post_snapshot_reconciliations : []), reconciliation] } : {}) };
   quiescence.writeAtomic(txFile, updated);
   return { ...prior.record, inherited: true, inherited_by_maintenance_id: maintenanceId,
-    legacy_task_isolation_sha256: prior.record.record_sha256, records_modified: false };
+    legacy_task_isolation_sha256: prior.record.record_sha256, records_modified: false,
+    reconciled_volatile_records: changed.length, current_manifest_digest: current.digest };
 }
 
 function apply(root, { maintenanceId, authorizationReference, transaction,
