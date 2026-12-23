@@ -5,7 +5,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { parseProxyConfiguration, readControlStatus } = require('../../src/viz/gui/control-status.js');
+const { parseProxyConfiguration, readControlStatus, readRuntimeServiceAttestations } = require('../../src/viz/gui/control-status.js');
+const { readRecentControlEvents } = require('../../src/viz/gui/control-events.js');
+const runtimeServices = require('../../src/core/runtime-services.js');
+const runtimeAttestation = require('../../src/core/runtime-service-attestation.js');
 
 function writeJson(root, relative, value) {
   const file = path.join(root, relative);
@@ -100,6 +103,66 @@ test('non-loopback proxy is never probed and stale health remains unknown', asyn
     assert.equal(status.runner.watchdog_health.state, 'UNKNOWN');
     assert.equal(status.runner.watchdog_health.reason, 'OBSERVATION_STALE_OR_UNTIMED');
     assert.equal(status.policy_consumption.state, 'UNKNOWN');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(codeRoot, { recursive: true, force: true });
+  }
+});
+
+test('recent control event projection joins existing sources and omits private bodies and free-form detail', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'control-events-'));
+  try {
+    writeJson(root, 'events/event.json', { event_id: 'event-1', event_type: 'TASK_CONTROLLER_STALL_WATCHDOG',
+      task_token: 'TASK_TOKEN_A', emitted_at: '2026-12-23T10:00:00.000Z',
+      detail: { task_id: 'TASK-A', phase: 'BuildComplete', status: 'WAITING', code: 'WAKE_RECEIVER_STALLED',
+        reason: 'private composer text must not escape' } });
+    writeJson(root, 'dispatches/task.json', { task_id: 'TASK-A', task_token: 'TASK_TOKEN_A',
+      status: 'SUBMITTED', updated_at: '2026-12-23T10:01:00.000Z', prompt: 'private prompt text' });
+    writeJson(root, 'dispatcher/messages/message.json', { message_id: 'message-1', kind: 'task_receipt',
+      task_id: 'TASK-A', created_at: '2026-12-23T10:02:00.000Z', delivery_state: 'RECIPIENT_RECEIVED',
+      original_body: 'private receipt text', final_body: 'private final text' });
+    writeJson(root, 'health/watchdog.json', { component: 'watchdog', state: 'HEALTHY',
+      observed_at: '2026-12-23T10:03:00.000Z', evidence: 'private evidence text' });
+    const traceDir = path.join(root, 'state', 'controller-watchdog', 'trace-samples');
+    fs.mkdirSync(traceDir, { recursive: true });
+    fs.writeFileSync(path.join(traceDir, 'TASK_TOKEN_A.2026-12-23.jsonl'), [
+      JSON.stringify({ event_id: 'trace-1', task_id: 'TASK-A', task_token: 'TASK_TOKEN_A', phase: 'BuildComplete',
+        interaction_status: 'NETWORK_ERROR', status: 'OBSERVED', reason_code: 'CONNECTION_FAILED',
+        sampled_at: '2026-12-23T10:04:00.000Z', sample_interval_ms: 60000, raw_text: 'private question text' })
+    ].join('\n'));
+
+    const result = readRecentControlEvents({ dataRoot: root });
+    assert.equal(result.state, 'OBSERVED');
+    assert.ok(result.items.some((item) => item.source === 'event-log' && item.phase === 'BuildComplete' &&
+      item.error_code === 'WAKE_RECEIVER_STALLED'));
+    assert.ok(result.items.some((item) => item.source === 'dispatch-record' && item.status === 'SUBMITTED'));
+    assert.ok(result.items.some((item) => item.source === 'dispatcher' && item.status === 'RECIPIENT_RECEIVED'));
+    assert.ok(result.items.some((item) => item.source === 'health-record' && item.status === 'HEALTHY'));
+    assert.ok(result.items.some((item) => item.source === 'minute-trace' && item.sample_interval_ms === 60000 &&
+      item.error_code === 'CONNECTION_FAILED'));
+    assert.doesNotMatch(JSON.stringify(result), /private composer|private prompt|private receipt|private final|private evidence|private question/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('runtime service panel shows source-attestation evidence without claiming process liveness', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'control-runtime-attest-'));
+  const codeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'control-runtime-code-'));
+  try {
+    for (const service of runtimeServices.SERVICES) {
+      const source = path.join(codeRoot, service.source);
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.writeFileSync(source, 'test service source');
+      runtimeAttestation.recordReady(root, service.id, source);
+    }
+    const rows = readRuntimeServiceAttestations(root, codeRoot);
+    assert.equal(rows.length, runtimeServices.SERVICES.length);
+    assert.ok(rows.every((row) => row.loaded_source === 'START_ATTESTATION_SOURCE_MATCH'));
+    assert.ok(rows.every((row) => row.process_state === 'UNKNOWN'));
+    assert.ok(rows.every((row) => row.reason === 'START_ATTESTATION_DOES_NOT_PROVE_CURRENT_PROCESS_LIVENESS'));
+    assert.doesNotMatch(JSON.stringify(rows), /test service source|source_path|command_line/);
+    fs.writeFileSync(path.join(codeRoot, runtimeServices.SERVICES[0].source), 'changed service source');
+    const changed = readRuntimeServiceAttestations(root, codeRoot);
+    assert.equal(changed[0].loaded_source, 'SOURCE_CHANGED_SINCE_ATTESTATION');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(codeRoot, { recursive: true, force: true });

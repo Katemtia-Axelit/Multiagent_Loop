@@ -13,7 +13,7 @@ const { readControlStatus } = require('./control-status.js');
 const READ_CHANNEL = 'cu-policy:read';
 const SET_CHANNEL = 'cu-policy:set';
 const STATUS_CHANNEL = 'cu-policy:status';
-const TITLE = 'Multiagent Loop · CU 屏幕使用策略';
+const TITLE = 'Multiagent Loop · 本机控制面';
 
 function withPresentation(preference) {
   return {
@@ -55,12 +55,12 @@ function createController({ BrowserWindow, ipcMain, store = createStore(), statu
       return window;
     }
     window = new BrowserWindow({
-      width: 620,
-      height: 460,
-      minWidth: 560,
-      minHeight: 400,
-      maxWidth: 760,
-      maxHeight: 600,
+      width: 820,
+      height: 760,
+      minWidth: 600,
+      minHeight: 520,
+      maxWidth: 1000,
+      maxHeight: 960,
       resizable: true,
       title: TITLE,
       backgroundColor: '#101418',

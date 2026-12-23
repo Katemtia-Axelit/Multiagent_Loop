@@ -9,6 +9,18 @@
   const runnerStatus = document.getElementById('runner-status');
   const consumptionStatus = document.getElementById('consumption-status');
   const observedAt = document.getElementById('observed-at');
+  const serviceList = document.getElementById('runtime-services');
+  const eventCount = document.getElementById('event-count');
+  const eventList = document.getElementById('event-list');
+  const filters = {
+    task: document.getElementById('filter-task'),
+    phase: document.getElementById('filter-phase'),
+    status: document.getElementById('filter-status'),
+    source: document.getElementById('filter-source'),
+    timeFrom: document.getElementById('filter-time-from'),
+    timeTo: document.getElementById('filter-time-to')
+  };
+  let recentEvents = [];
   let preference = null;
   let busy = false;
 
@@ -52,6 +64,54 @@
     return new Date(value).toLocaleString();
   }
 
+  function matchesFilter(value, needle) {
+    return !needle || String(value || '').toLocaleLowerCase().includes(needle.toLocaleLowerCase());
+  }
+
+  function renderEvents(snapshot) {
+    const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
+    recentEvents = items;
+    const task = filters.task.value.trim();
+    const phase = filters.phase.value.trim();
+    const state = filters.status.value.trim();
+    const source = filters.source.value.trim();
+    const timeFrom = filters.timeFrom.value ? Date.parse(filters.timeFrom.value) : null;
+    const timeTo = filters.timeTo.value ? Date.parse(filters.timeTo.value) : null;
+    const shown = items.filter((item) =>
+      matchesFilter(item.task_id + ' ' + item.task_token, task) &&
+      matchesFilter(item.phase, phase) &&
+      matchesFilter(item.status + ' ' + item.error_code + ' ' + item.event_type, state) &&
+      matchesFilter(item.source, source) &&
+      (timeFrom === null || (Number.isFinite(Date.parse(item.at || '')) && Date.parse(item.at) >= timeFrom)) &&
+      (timeTo === null || (Number.isFinite(Date.parse(item.at || '')) && Date.parse(item.at) <= timeTo)));
+    eventCount.textContent = snapshot?.state === 'OBSERVED'
+      ? '显示 ' + shown.length + ' / ' + snapshot.count + ' 条；读取 ' + time(snapshot.observed_at)
+      : 'UNKNOWN (' + (snapshot?.reason || '没有可用结构化记录') + ')';
+    eventList.replaceChildren();
+    if (!shown.length) {
+      const empty = document.createElement('li');
+      empty.textContent = items.length ? '没有符合筛选条件的记录。' : 'UNKNOWN：没有可用结构化记录。';
+      eventList.appendChild(empty);
+      return;
+    }
+    for (const item of shown) {
+      const entry = document.createElement('li');
+      const primary = document.createElement('div'); primary.className = 'event-primary';
+      const stamp = document.createElement('span'); stamp.textContent = time(item.at);
+      const taskId = document.createElement('strong'); taskId.textContent = item.task_id || item.task_token || '无任务标识';
+      const stateText = document.createElement('span'); stateText.textContent = item.status || 'UNKNOWN';
+      primary.append(stamp, taskId, stateText);
+      const metadata = document.createElement('div'); metadata.className = 'event-meta';
+      const parts = [item.phase || 'UNKNOWN', item.source || 'UNKNOWN', item.event_type || null,
+        item.error_code ? '错误码 ' + item.error_code : null,
+        item.sample_interval_ms ? '采样间隔 ' + Math.round(item.sample_interval_ms / 1000) + ' 秒' : null,
+        item.reference ? '记录 ' + item.reference : null].filter(Boolean);
+      metadata.textContent = parts.join(' · ');
+      entry.append(primary, metadata);
+      eventList.appendChild(entry);
+    }
+  }
+
   async function loadStatus() {
     refresh.disabled = true;
     try {
@@ -93,6 +153,22 @@
         (health.reason ? ' (' + health.reason + ')' : '') +
         '；入口来源/观测：' + (runner.entry_source || 'UNKNOWN') + ' / ' + time(runner.entry_observed_at);
 
+      serviceList.replaceChildren();
+      const services = Array.isArray(runner.runtime_services) ? runner.runtime_services : [];
+      if (!services.length) {
+        const missing = document.createElement('li'); missing.textContent = 'UNKNOWN (没有服务启动证明)';
+        serviceList.appendChild(missing);
+      }
+      for (const service of services) {
+        const item = document.createElement('li');
+        item.textContent = (service.service_id || 'UNKNOWN') + '：' +
+          (service.loaded_source || 'UNKNOWN') + '；进程 ' + (service.process_state || 'UNKNOWN') +
+          '；启动证明 ' + time(service.observed_at) +
+          (service.source_hash_prefix ? '；源码摘要 ' + service.source_hash_prefix : '') +
+          (service.reason ? '；' + service.reason : '');
+        serviceList.appendChild(item);
+      }
+
       const consumed = value.policy_consumption || {};
       consumptionStatus.textContent = consumed.state === 'EXACT_READBACK_CONFIRMED'
         ? '最近策略消费：精确正文读回 v' + consumed.policy_revision + ' (' +
@@ -101,14 +177,23 @@
         : '最近策略消费：UNKNOWN (' + (consumed.reason || '尚无精确正文读回记录') + ')';
       observedAt.textContent = '观测时间：' + time(value.observed_at) +
         '；所有在线状态只代表列出的证据，不会启停后台。';
+      renderEvents(value.recent_events);
     } catch {
       proxyStatus.textContent = dispatcherStatus.textContent = runnerStatus.textContent = 'UNKNOWN (读取失败)';
       consumptionStatus.textContent = '最近策略消费：UNKNOWN (读取失败)';
       observedAt.textContent = '观测时间：UNKNOWN';
+      serviceList.replaceChildren();
+      const unknown = document.createElement('li'); unknown.textContent = 'UNKNOWN (读取失败)';
+      serviceList.appendChild(unknown);
+      renderEvents({ state: 'UNKNOWN', reason: '读取失败', items: [] });
     } finally { refresh.disabled = false; }
   }
 
   refresh.addEventListener('click', loadStatus);
+  for (const input of Object.values(filters)) input.addEventListener('input', () => renderEvents({
+    state: recentEvents.length ? 'OBSERVED' : 'UNKNOWN', count: recentEvents.length,
+    observed_at: null, items: recentEvents
+  }));
 
   slider.addEventListener('change', async () => {
     if (!preference || busy || (preference.status !== 'UNSET' && preference.status !== 'READY')) return;

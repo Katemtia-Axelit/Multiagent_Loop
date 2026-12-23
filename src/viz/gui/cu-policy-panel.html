@@ -5,12 +5,13 @@
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'none'; script-src 'self'; style-src 'self';">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CU 屏幕使用策略</title>
+  <title>MAL 本机控制面</title>
   <link rel="stylesheet" href="cu-policy-panel.css">
 </head>
 <body>
   <main>
-    <h1>CU 屏幕使用</h1>
+    <h1>MAL 本机控制面</h1>
+    <p class="event-note">用户配置与运行证据集中在本地；状态读取不会启动、停止或重启后台。</p>
     <label class="sr-only" for="policy">屏幕焦点策略</label>
     <input id="policy" type="range" min="0" max="2" step="1" value="0"
            aria-label="屏幕焦点策略" aria-valuetext="未选择，按绝不处理" disabled>
@@ -24,9 +25,23 @@
         <article><h3>代理</h3><p id="proxy-status">未知</p></article>
         <article><h3>Dispatcher</h3><p id="dispatcher-status">未知</p></article>
         <article><h3>Runner</h3><p id="runner-status">未知</p></article>
+        <article><h3>服务版本</h3><ul id="runtime-services" class="service-list"><li>UNKNOWN</li></ul></article>
       </div>
       <p id="consumption-status" class="consumption">最近策略消费：未知</p>
       <p id="observed-at" class="observed-at">观测时间：未知</p>
+    </section>
+    <section class="event-section" aria-label="任务事件与运行记录">
+      <div class="section-heading"><h2>任务事件与运行记录</h2><span id="event-count" class="observed-at">UNKNOWN</span></div>
+      <p class="event-note">只显示结构化状态和每分钟采样；不显示提示词、问题或回复正文。</p>
+      <div class="event-filters" role="search" aria-label="筛选运行记录">
+        <label>任务<input id="filter-task" type="search" autocomplete="off" placeholder="任务 ID 或 token"></label>
+        <label>阶段<input id="filter-phase" type="search" autocomplete="off" placeholder="PlanReady / BuildComplete"></label>
+        <label>状态<input id="filter-status" type="search" autocomplete="off" placeholder="状态或错误码"></label>
+        <label>来源<input id="filter-source" type="search" autocomplete="off" placeholder="event-log / minute-trace"></label>
+        <label>起始时间<input id="filter-time-from" type="datetime-local"></label>
+        <label>结束时间<input id="filter-time-to" type="datetime-local"></label>
+      </div>
+      <ol id="event-list" class="event-list" aria-live="polite"><li>正在读取记录…</li></ol>
     </section>
   </main>
   <script src="cu-policy-panel.js"></script>
