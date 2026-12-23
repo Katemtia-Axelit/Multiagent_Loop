@@ -55,10 +55,7 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
     const manifest = maintenanceTransaction.recordManifest(root);
     manifestMatches = !!transaction && manifest.unreadable === 0 && manifest.digest === transaction.record_manifest_digest;
   } catch {}
-  const isolationBound = legacyIsolation.status === 'VALID' && !!transaction &&
-    legacyIsolation.record.maintenance_id === status.maintenance_id &&
-    transaction.authorization_reference_status === 'OPERATOR_CONFIRMED_EXACT_SCOPE' &&
-    transaction.legacy_task_isolation_sha256 === legacyIsolation.record.record_sha256;
+  const isolationBound = !!transaction && legacyTaskIsolation.isBoundForTransaction(root, transaction);
   const taskStopProven = (activeTasks.count === 0 && activeTaskSessionEnds.all_active_generations_quiescent) ||
     (cursorProcessTreeAbsent && isolationBound && activeTasks.count === 0 &&
       activeTaskSessionEnds.tasks.length === 0);
@@ -191,6 +188,15 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
   if (action === 'transaction-start-preflight' && args.length === 1) return maintenanceTransaction.startPreflight(root, {
     maintenanceId: args[0], processProbe, cursorProcessProbe
   });
+  if (action === 'inherit-prior-legacy-isolation' && args.length === 3) {
+    const transaction = maintenanceTransaction.readTransaction(root, args[0]);
+    return legacyTaskIsolation.inheritPrior(root, {
+      maintenanceId: args[0], authorizationReference: args[1], confirmation: args[2], transaction,
+      processProbe, cursorProcessProbe, activeTaskInspector: runtimePathScope.inspectActiveTasks,
+      activeTaskProofInspector: terminalEvidence.inspectActiveTaskProofs,
+      recordManifest: maintenanceTransaction.recordManifest
+    });
+  }
   if (action === 'isolate-approved-legacy' && args.length === 3) {
     const transaction = maintenanceTransaction.readTransaction(root, args[0]);
     return legacyTaskIsolation.apply(root, {
@@ -237,7 +243,7 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
     }
     return quiescence.resume(root, args[0]);
   }
-  throw Error('USAGE: runtime-quiescence-cli.js status | migration-plan | begin REASON_CODE | pre-stop MAINTENANCE_ID | resume MAINTENANCE_ID | transaction-prepare MAINTENANCE_ID AUTHORIZATION_REF | transaction-refresh-telemetry MAINTENANCE_ID REFRESH_KNOWN_RUNTIME_TELEMETRY | transaction-reconcile-review-events MAINTENANCE_ID RECONCILE_STALE_REVIEW_EVENTS_NO_REDISPATCH | transaction-start-preflight MAINTENANCE_ID | ensure-preflight MAINTENANCE_ID | transaction-inspect MAINTENANCE_ID | isolate-approved-legacy MAINTENANCE_ID AUTHORIZATION_REF USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY');
+  throw Error('USAGE: runtime-quiescence-cli.js status | migration-plan | begin REASON_CODE | pre-stop MAINTENANCE_ID | resume MAINTENANCE_ID | transaction-prepare MAINTENANCE_ID AUTHORIZATION_REF | transaction-refresh-telemetry MAINTENANCE_ID REFRESH_KNOWN_RUNTIME_TELEMETRY | transaction-reconcile-review-events MAINTENANCE_ID RECONCILE_STALE_REVIEW_EVENTS_NO_REDISPATCH | transaction-start-preflight MAINTENANCE_ID | ensure-preflight MAINTENANCE_ID | transaction-inspect MAINTENANCE_ID | inherit-prior-legacy-isolation MAINTENANCE_ID AUTHORIZATION_REF INHERIT_PRIOR_EXACT_TEN_SCOPE_NO_RECORD_CHANGES | isolate-approved-legacy MAINTENANCE_ID AUTHORIZATION_REF USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY');
 }
 
 if (require.main === module) {
