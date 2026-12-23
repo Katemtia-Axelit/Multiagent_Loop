@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const { ingestEnvelope, readMessage, queueMarker } = require('./message-store.js');
 const { publishSystemEvent } = require('./system-event-outbox.js');
+const { recordDotReadback } = require('./recipient-receipt.js');
 
 function main(argv) {
   const [action, value, extra] = argv;
@@ -22,11 +23,16 @@ function main(argv) {
     if (!Number.isSafeInteger(issue)) return { ok: false, code: 'GITHUB_ISSUE_INVALID' };
     return publishSystemEvent(value, extra, issue);
   }
+  if (action === 'record-dot-readback' && value && extra && argv[3] && !argv[4]) {
+    const commentId = Number(extra);
+    return recordDotReadback(value, commentId, argv[3]);
+  }
   return { ok: false, code: 'USAGE', usage: [
     'node src/dispatcher/dispatcher-cli.js ingest ENVELOPE_JSON_PATH',
     'node src/dispatcher/dispatcher-cli.js read MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js queue-marker MESSAGE_UUID',
-    'node src/dispatcher/dispatcher-cli.js publish-system-event MESSAGE_UUID Katemtia-Axelit/Multiagent_Loop PR_NUMBER'
+    'node src/dispatcher/dispatcher-cli.js publish-system-event MESSAGE_UUID Katemtia-Axelit/Multiagent_Loop PR_NUMBER',
+    'node src/dispatcher/dispatcher-cli.js record-dot-readback EVENT_MESSAGE_UUID COMMENT_ID DOT_EVENT_UUID'
   ] };
 }
 

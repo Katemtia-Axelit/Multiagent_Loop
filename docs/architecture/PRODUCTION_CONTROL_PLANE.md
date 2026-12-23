@@ -69,7 +69,7 @@ Dispatcher 未启用、维护或确认故障时，降级通道记录原因、实
 
 **首个本地收件切片**：`tools/dispatcher/README.md` 描述 `src/dispatcher/dispatcher-cli.js ingest/read` 的版本化文件入口。它把原正文和最新 #84 角色策略确定性保存到受限本机记录，并以 `ACCEPTED_LOCAL_NOT_SENT` 回执 message ID/哈希；没有常驻服务。Dot 已从其授权本机执行入口对临时非操作事件实测 `ingest/read`，并核对原文、尾部策略与 hash，收件端记录仍为 `recipient_received=false` / `recipient_processed=false`。另有仅限非敏感 marker 的 `queue-marker` 候选；它在真实一次尝试中返回 exit 1，记录为 `SEND_OUTCOME_UNKNOWN_NO_RETRY`，没有目标读回，也没有重试。该候选传正文于进程参数，不适用于真实私密消息。因而 Dot→本机 Dispatcher 收件首边已证实，但 Dispatcher→目标 Codex 收件/处理与反向 Codex→Dot、系统事件→Dot 三项仍未通。
 
-**受限反向系统事件切片**：Dispatcher 可对已持久化的 Dot ingress 收件事件或 marker 队列结果生成有独立 message ID 的本地 `system_event` 记录，经 GitHub CLI API 适配器发到授权项目的工作 PR；发送前只读确认该项目 PR 仍 open、base 为 `master`、标题含 `DOT-INFRA-86`。评论只含来源、事件 ID、消息 ID、稳定记录哈希和结果码，不含源消息正文。发送意图先落盘，非零/响应不匹配保持 `GITHUB_COMMENT_OUTCOME_UNKNOWN_NO_RETRY`。经 API 读回的评论记录为 `GITHUB_COMMENT_CREATED_UNREAD`，`recipient_received/processed` 仍为 false，直到 Dot 独立确认；评论存在本身不证明唤醒或处理。该切片不建立常驻服务，不替代原生双向 Dispatcher。真实源记录已存在于本机数据根，真实评论投递尚待验证。
+**受限反向系统事件切片**：Dispatcher 可对已持久化的 Dot ingress 收件事件或 marker 队列结果生成有独立 message ID 的本地 `system_event` 记录，经 GitHub CLI API 适配器发到授权项目的工作 PR；发送前只读确认该项目 PR 仍 open、base 为 `master`、标题含 `DOT-INFRA-86`。评论只含来源、事件 ID、消息 ID、稳定记录哈希和结果码，不含源消息正文。发送意图先落盘，非零/响应不匹配保持 `GITHUB_COMMENT_OUTCOME_UNKNOWN_NO_RETRY`。真实运行已将 Dot ingress `d5e209fb-8e78-4a49-92d9-612ae6ec6b3f` 转成事件 `824560fe-8cc0-538d-b8ea-f4b7d2f30205`，由 GitHub 返回评论 `7986197472`；Dot 后续报告事件唤醒且已本机读取，现有入口仍未记录该读回。下一薄切片是把明确来源的 Dot 读回附加到事件记录，不重复发评论。该回执仍不证明正向 Dispatcher→Codex 或全链闭环。
 
 ### 已排除的范围
 
