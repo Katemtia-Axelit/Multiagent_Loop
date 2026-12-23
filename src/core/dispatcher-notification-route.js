@@ -17,11 +17,12 @@ function targetAllowed(repo, number, pull, requiredTitleMarker = null) {
   if (!usable || typeof pull?.title !== 'string') return false;
   if (repo === INFRA) return pull.base?.ref === 'master' &&
     (pull.title.includes('DOT-INFRA-84') || pull.title.includes('DOT-INFRA-86'));
-  if (repo !== LEARNING || pull.base?.ref !== 'main') return false;
+  if (repo !== LEARNING) return false;
   const registered = LEARNING_ROUTE_REGISTRY.find(rule => rule.repo === repo);
-  return !!registered && (registered.fallback_prs.includes(number) ||
+  if (!registered || pull.base?.ref !== registered.base) return false;
+  return registered.fallback_prs.includes(number) ||
     (typeof requiredTitleMarker === 'string' && requiredTitleMarker.length > 0 &&
-      pull.title.includes(requiredTitleMarker)));
+      pull.title.includes(requiredTitleMarker));
 }
 function messageRoute(record, repo, number) {
   if (repo === INFRA) {
