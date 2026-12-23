@@ -760,6 +760,78 @@ check('controller-verified review resumes exact pre-send session model mismatch 
  assert.equal(receipt.codex_review_turn_id,turn);assert.equal(receipt.auto_receiver_status,'SESSION_MODEL_MISMATCH');
 });
 
+check('controller-reviewed COMPOSER_NOT_EMPTY resumes only with explicit preserve disposition and exact no-send evidence',f=>{
+ const x=planReadyFixture(f),turn='e2b2c3d4-1234-4234-8234-123456789abc';
+ x.claim.status='COMPOSER_NOT_EMPTY';x.claim.receiver_status='COMPOSER_NOT_EMPTY';
+ x.claim.receiver_exit_code=4;x.claim.receiver_ok=false;x.claim.receiver_send_attempted=null;x.claim.receiver_send_method=null;
+ x.claim.receiver_stages=['session_binding_verified','expected_generation_found','transcript_success_verified',
+  'plan_binding_verified','bound_generation_validated','target_thread_idle_readback_complete',
+  'target_thread_and_composer_verified','post_idle_composer_pattern_verified'];
+ fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));const before=fs.readFileSync(x.claimFile,'utf8');
+ const review={...x.options,conversationId:x.claim.conversation_id,generationId:x.claim.generation_id,
+  codexReviewTurnId:turn,controllerConfirmed:true};
+ assert.throws(()=>recordManualPlanReadyAck(x.m,x.e,review),/MANUAL_PLAN_ACK_COMPOSER_DISPOSITION_REQUIRED/);
+ recordManualPlanReadyAck(x.m,x.e,{...review,composerDisposition:'PRESERVE_UNINSPECTED'});
+ const armed=armBuildWakeBinding(x.m,x.e,x.options);
+ assert.equal(armed.plan_ready_confirmation,'MANUAL_USER_MESSAGE');
+ assert.equal(fs.readFileSync(x.claimFile,'utf8'),before);
+ const receipt=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-manual-receipts',x.m.task_token+'.json'),'utf8'));
+ assert.equal(receipt.composer_status,'COMPOSER_NOT_EMPTY');
+ assert.equal(receipt.composer_disposition,'PRESERVE_UNINSPECTED');
+ assert.equal(Object.hasOwn(receipt,'composer_text'),false);
+});
+
+check('COMPOSER_NOT_EMPTY review receipt rejects send-attempt or incomplete target/composer evidence',f=>{
+ for(const change of ['send-attempted','missing-idle-readback']){
+  const x=planReadyFixture(f),turn='f2b2c3d4-1234-4234-8234-123456789abc';
+  x.claim.status='COMPOSER_NOT_EMPTY';x.claim.receiver_status='COMPOSER_NOT_EMPTY';
+  x.claim.receiver_exit_code=4;x.claim.receiver_ok=false;x.claim.receiver_send_attempted=null;x.claim.receiver_send_method=null;
+  x.claim.receiver_stages=['session_binding_verified','expected_generation_found','transcript_success_verified',
+   'plan_binding_verified','bound_generation_validated','target_thread_idle_readback_complete',
+   'target_thread_and_composer_verified','post_idle_composer_pattern_verified'];
+  if(change==='send-attempted'){
+   x.claim.receiver_send_attempted=true;x.claim.receiver_stages.push('uia_send_button_invoke_start');
+  }else x.claim.receiver_stages=x.claim.receiver_stages.filter(stage=>stage!=='target_thread_idle_readback_complete');
+  fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));const before=fs.readFileSync(x.claimFile,'utf8');
+  assert.throws(()=>recordManualPlanReadyAck(x.m,x.e,{...x.options,conversationId:x.claim.conversation_id,
+   generationId:x.claim.generation_id,codexReviewTurnId:turn,controllerConfirmed:true,
+   composerDisposition:'PRESERVE_UNINSPECTED'}),/MANUAL_PLAN_ACK_EVENT_MISMATCH/);
+  assert.equal(fs.readFileSync(x.claimFile,'utf8'),before);
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-manual-receipts',x.m.task_token+'.json')),false);
+ }
+});
+
+check('controller-reviewed pre-send recovery uses the shared evidence contract for a new error code',f=>{
+ const x=planReadyFixture(f),turn='e3b2c3d4-1234-4234-8234-123456789abc';
+ x.claim.status='FUTURE_PRE_SEND_FAILURE';x.claim.receiver_status=x.claim.status;
+ x.claim.receiver_exit_code=7;x.claim.receiver_ok=false;x.claim.receiver_send_attempted=null;x.claim.receiver_send_method=null;
+ x.claim.receiver_stages=['script_started','trace_root_verified','plans_root_verified'];
+ fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));const before=fs.readFileSync(x.claimFile,'utf8');
+ recordManualPlanReadyAck(x.m,x.e,{...x.options,conversationId:x.claim.conversation_id,
+  generationId:x.claim.generation_id,codexReviewTurnId:turn,controllerConfirmed:true});
+ const armed=armBuildWakeBinding(x.m,x.e,x.options);
+ assert.equal(armed.plan_ready_confirmation,'MANUAL_USER_MESSAGE');
+ assert.equal(fs.readFileSync(x.claimFile,'utf8'),before);
+});
+
+check('shared pre-send evidence contract rejects unknown send or no verified checkpoint',f=>{
+ for(const change of ['send-start','no-checkpoint','nonterminal-checkpoint']){
+  const x=planReadyFixture(f),turn='f3b2c3d4-1234-4234-8234-123456789abc';
+  x.claim.status='FUTURE_PRE_SEND_FAILURE';x.claim.receiver_status=x.claim.status;
+  x.claim.receiver_exit_code=7;x.claim.receiver_ok=false;x.claim.receiver_send_attempted=null;x.claim.receiver_send_method=null;
+  x.claim.receiver_stages=['script_started','trace_root_verified','plans_root_verified'];
+  if(change==='send-start'){
+   x.claim.receiver_stages.push('uia_send_button_invoke_start');
+  }else if(change==='no-checkpoint')x.claim.receiver_stages=['script_started'];
+  else x.claim.receiver_stages.push('diagnostic_only_stage');
+  fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));const before=fs.readFileSync(x.claimFile,'utf8');
+  assert.throws(()=>recordManualPlanReadyAck(x.m,x.e,{...x.options,conversationId:x.claim.conversation_id,
+   generationId:x.claim.generation_id,codexReviewTurnId:turn,controllerConfirmed:true}),/MANUAL_PLAN_ACK_EVENT_MISMATCH/);
+  assert.equal(fs.readFileSync(x.claimFile,'utf8'),before);
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-manual-receipts',x.m.task_token+'.json')),false);
+ }
+});
+
 check('session model mismatch cannot be manually resumed when the exact event model differs or sending started',f=>{
  for(const sabotage of ['wrong-event-model','send-started']){
   const x=planReadyFixture(f),turn='f1b2c3d4-1234-4234-8234-123456789abc';

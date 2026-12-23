@@ -990,21 +990,40 @@ function settledPlanWakeMismatch(root,prior,claim,resolvesPriorTaskToken){
 }
 function controllerReviewedPlanReadyFailure(claim,codexThreadId,reviewTurnId){
  if(!UUID.test(codexThreadId||'')||!UUID.test(reviewTurnId||''))return false;
- if(claim?.status==='SESSION_MODEL_MISMATCH'){
-  const stages=['script_started','trace_root_verified','plans_root_verified'];
-  return claim.receiver_status==='SESSION_MODEL_MISMATCH'&&claim.receiver_exit_code===2&&
-   claim.receiver_send_attempted!==true&&Array.isArray(claim.receiver_stages)&&
-   stages.every(stage=>claim.receiver_stages.includes(stage))&&
-   claim.receiver_stages.every(stage=>stages.includes(stage));
+ const stages=claim?.receiver_stages;
+ if(typeof claim?.status!=='string'||!claim.status||claim.receiver_status!==claim.status||
+  !Number.isInteger(claim.receiver_exit_code)||claim.receiver_exit_code<=0||claim.receiver_ok!==false||
+  claim.no_retry!==true||claim.receiver_send_attempted===true||claim.receiver_send_method!=null||
+  !Array.isArray(stages))return false;
+ const sendStages=/(?:uia_)?send_button_invoke_(?:start|returned)|enter_sent|message_marker_readback_verified|send_attempted/i;
+ if(stages.some(stage=>sendStages.test(stage)))return false;
+ // Any one complete checkpoint branch proves the receiver failed before its send boundary.
+ // New pre-send error names can use this contract without adding a status-specific allow-list.
+ const checkpointBranches=[
+  ['script_started','trace_root_verified','plans_root_verified'],
+  ['expected_generation_found','transcript_success_verified','plan_binding_verified','bound_generation_validated'],
+  ['target_selection_readback_complete','target_thread_busy_waiting'],
+  ['target_thread_idle_readback_complete','target_thread_and_composer_verified'],
+  ['target_thread_and_composer_verified','post_idle_composer_pattern_verified'],
+  ['draft_readback_verified']
+ ];
+ const terminalPreSendStages=new Set(['plans_root_verified','bound_generation_validated',
+  'target_thread_busy_waiting','post_idle_composer_pattern_verified','draft_readback_verified']);
+ if(!terminalPreSendStages.has(stages.at(-1))||
+  !checkpointBranches.some(branch=>branch.every(stage=>stages.includes(stage))))return false;
+ if(claim.status==='COMPOSER_NOT_EMPTY'){
+  return ['target_thread_idle_readback_complete','target_thread_and_composer_verified',
+   'post_idle_composer_pattern_verified'].every(stage=>stages.includes(stage));
  }
- return claim?.status==='TARGET_BUSY_IDLE_TIMEOUT'&&claim.receiver_status==='TARGET_BUSY_IDLE_TIMEOUT'&&
-  claim.receiver_exit_code===5&&Array.isArray(claim.receiver_stages)&&
-  claim.receiver_stages.includes('target_thread_busy_waiting')&&
-  !claim.receiver_stages.includes('uia_send_button_invoke_start')&&
-  !claim.receiver_stages.includes('message_marker_readback_verified');
+ return true;
+}
+function controllerReviewedComposerDispositionMatches(claim,receipt){
+ return claim?.status!=='COMPOSER_NOT_EMPTY'||
+  (receipt?.composer_status==='COMPOSER_NOT_EMPTY'&&receipt.composer_disposition==='PRESERVE_UNINSPECTED');
 }
 function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversationId,generationId,
  codexReviewTurnId=null,controllerConfirmed=false,
+ composerDisposition=null,
  now=()=>new Date()}={}){
  assert(e.mode==='Plan','MANUAL_PLAN_ACK_MODE_REQUIRED');
  assert(UUID.test(conversationId||'')&&UUID.test(generationId||''),'MANUAL_PLAN_ACK_EVENT_ID_REQUIRED');
@@ -1019,6 +1038,9 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
  const claim=claims[0];
  const controllerReview=controllerConfirmed===true&&controllerReviewedPlanReadyFailure(claim,
   binding.codex_thread_id,codexReviewTurnId);
+ const composerFailure=claim?.status==='COMPOSER_NOT_EMPTY';
+ assert(!composerFailure||composerDisposition==='PRESERVE_UNINSPECTED',
+  'MANUAL_PLAN_ACK_COMPOSER_DISPOSITION_REQUIRED');
  const eventWorkspaceRoots=claim.event?.workspace_roots;
  const eventWorkspaceMatches=Array.isArray(eventWorkspaceRoots)&&eventWorkspaceRoots.length===1&&
   canonicalWorkspacePath(eventWorkspaceRoots[0])===canonicalWorkspacePath(normalizedWorkspace);
@@ -1047,6 +1069,7 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
   codex_review_turn_id:controllerReview?codexReviewTurnId:null,
   conversation_id:conversationId,generation_id:generationId,workspace:normalizedWorkspace,
   model:expectedModel,plan_file:plans[0],plan_sha256:shaFile(plans[0]),
+  ...(composerFailure?{composer_status:'COMPOSER_NOT_EMPTY',composer_disposition:composerDisposition}:{}),
   auto_receiver_status:claim.status,auto_receiver_exit_code:claim.receiver_exit_code,
   acknowledged_at:now().toISOString()};
  let fd;
@@ -1329,6 +1352,7 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
    const controllerReviewedRecovery=manualPlan?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
     manualPlan.codex_thread_id===prior.codex_thread_id&&
     controllerReviewedPlanReadyFailure(plan,manualPlan.codex_thread_id,manualPlan.codex_review_turn_id)&&
+    controllerReviewedComposerDispositionMatches(plan,manualPlan)&&
     manualPlan.auto_receiver_status===plan.status&&manualPlan.auto_receiver_exit_code===plan.receiver_exit_code;
    const reviewedPlanIdentityMatches=plan.phase==='PlanReady'&&plan.task_id===prior.task_id&&
     plan.task_token===prior.task_token&&plan.no_retry===true&&UUID.test(plan.conversation_id||'')&&
@@ -1575,6 +1599,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
  const controllerReviewedRecovery=manualReceipt?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
   manualReceipt.codex_thread_id===binding.codex_thread_id&&
   controllerReviewedPlanReadyFailure(claim,manualReceipt.codex_thread_id,manualReceipt.codex_review_turn_id)&&
+  controllerReviewedComposerDispositionMatches(claim,manualReceipt)&&
   manualReceipt.auto_receiver_status===claim.status&&manualReceipt.auto_receiver_exit_code===claim.receiver_exit_code;
  const manualConfirmed=claimIdentity&&((claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5)||
   controllerReviewedRecovery)&&
@@ -1582,7 +1607,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   ['CURRENT_CODEX_USER_MESSAGE','CONTROLLER_VERIFIED_CODEX_REVIEW'].includes(manualReceipt.source)&&manualReceipt.task_id===m.task_id&&
   manualReceipt.task_token===m.task_token&&manualReceipt.conversation_id===claim.conversation_id&&
   manualReceipt.generation_id===claim.generation_id&&manualReceipt.workspace===normalizedWorkspace&&
-  manualReceipt.model===planExpectedModel;
+  manualReceipt.model===planExpectedModel&&controllerReviewedComposerDispositionMatches(claim,manualReceipt);
  const recipientReceipt=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,
   normalizedWorkspace,planExpectedModel);
  const recipientConfirmed=!!recipientReceipt;
@@ -1677,6 +1702,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  const controllerReviewedRecovery=manualReceipt?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
   manualReceipt.codex_thread_id===binding.codex_thread_id&&
   controllerReviewedPlanReadyFailure(claim,manualReceipt.codex_thread_id,manualReceipt.codex_review_turn_id)&&
+  controllerReviewedComposerDispositionMatches(claim,manualReceipt)&&
   manualReceipt.auto_receiver_status===claim.status&&manualReceipt.auto_receiver_exit_code===claim.receiver_exit_code;
  const manualConfirmed=((claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5)||
   controllerReviewedRecovery)&&
@@ -1684,7 +1710,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   ['CURRENT_CODEX_USER_MESSAGE','CONTROLLER_VERIFIED_CODEX_REVIEW'].includes(manualReceipt.source)&&manualReceipt.task_id===m.task_id&&
   manualReceipt.task_token===m.task_token&&manualReceipt.conversation_id===claim.conversation_id&&
   manualReceipt.generation_id===claim.generation_id&&manualReceipt.workspace===normalizedWorkspace&&
-  manualReceipt.model===planExpectedModel;
+  manualReceipt.model===planExpectedModel&&controllerReviewedComposerDispositionMatches(claim,manualReceipt);
  const recipientReceipt=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,
   normalizedWorkspace,planExpectedModel);
  const recipientConfirmed=!!recipientReceipt;
@@ -1800,10 +1826,12 @@ async function main(argv){
    distinction:'task_id is the human-readable hyphenated ID; Runner commands use the exact registered task_token.'},
   dispatch:'Use mode in manifest only for a task needing formal Batch/Token; omit mode for legacy Agent. Do not submit example tokens.'};
  if(action==='ack-manual-plan-ready'){
-  assert(TOKEN.test(token||'')&&(argv.length===4||argv.length===6),'USAGE: ack-manual-plan-ready TOKEN CONVERSATION_UUID GENERATION_UUID [CODEX_REVIEW_TURN_UUID CONTROLLER_CONFIRMED]');
+  assert(TOKEN.test(token||'')&&(argv.length===4||argv.length===6||argv.length===7),
+   'USAGE: ack-manual-plan-ready TOKEN CONVERSATION_UUID GENERATION_UUID [CODEX_REVIEW_TURN_UUID CONTROLLER_CONFIRMED [PRESERVE_UNINSPECTED]]');
   const {m,e}=load(token);
   return {ok:true,token,...recordManualPlanReadyAck(m,e,{conversationId:argv[2],generationId:argv[3],
-   codexReviewTurnId:argv[4]||null,controllerConfirmed:argv[5]==='CONTROLLER_CONFIRMED'})};
+   codexReviewTurnId:argv[4]||null,controllerConfirmed:argv[5]==='CONTROLLER_CONFIRMED',
+   composerDisposition:argv[6]||null})};
  }
  if(action==='record-recipient-wake'){
   assert(TOKEN.test(token||'')&&argv.length===10,

@@ -252,6 +252,34 @@ async function run(){
   assert.equal(intent.plan_ready_confirmation,'MANUAL_USER_MESSAGE');
   assert.equal(intent.plan_generation_id,generation);
  });
+ await test('controller-reviewed COMPOSER_NOT_EMPTY preserves unknown composer and allows only the exact reviewed Plan once',async f=>{
+  const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');
+  const binding=JSON.parse(fs.readFileSync(bindingFile,'utf8'));
+  binding.phase='PlanReady';binding.conversation_id=null;
+  delete binding.build_armed_from_generation;delete binding.build_plan_file;delete binding.build_plan_sha256;
+  delete binding.plan_ready_confirmation;fs.writeFileSync(bindingFile,JSON.stringify(binding));
+  const claimFile=path.join(f.root,'state','cursor-wake-event-claims','plan.json');
+  const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+  claim.status='COMPOSER_NOT_EMPTY';claim.receiver_status='COMPOSER_NOT_EMPTY';
+  claim.receiver_exit_code=4;claim.receiver_ok=false;claim.receiver_send_attempted=null;claim.receiver_send_method=null;
+  claim.receiver_stages=['session_binding_verified','expected_generation_found','transcript_success_verified',
+   'plan_binding_verified','bound_generation_validated','target_thread_idle_readback_complete',
+   'target_thread_and_composer_verified','post_idle_composer_pattern_verified'];
+  fs.writeFileSync(claimFile,JSON.stringify(claim));const before=fs.readFileSync(claimFile,'utf8');
+  const turn='d1b2c3d4-1234-4234-8234-123456789abc';
+  recordManualPlanReadyAck(f.m,f.e,{root:f.root,workspace:f.workspace,conversationId:conversation,
+   generationId:generation,codexReviewTurnId:turn,controllerConfirmed:true,
+   composerDisposition:'PRESERVE_UNINSPECTED'});
+  const armed=armBuildWakeBinding(f.m,f.e,{root:f.root,workspace:f.workspace});
+  assert.equal(armed.plan_ready_confirmation,'MANUAL_USER_MESSAGE');
+  const behavior={};const built=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)});
+  assert.equal(built.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');assert.equal(behavior.calls.length,1);
+  assert.equal(fs.readFileSync(claimFile,'utf8'),before);
+  const receipt=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-manual-receipts',task.task_token+'.json'),'utf8'));
+  assert.equal(receipt.composer_disposition,'PRESERVE_UNINSPECTED');
+  assert.equal(Object.hasOwn(receipt,'composer_text'),false);
+ });
  await test('controller review receipt from another thread cannot authorize Build after session-model mismatch',async f=>{
   const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');
   const binding=JSON.parse(fs.readFileSync(bindingFile,'utf8'));
