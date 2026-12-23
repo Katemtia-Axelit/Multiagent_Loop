@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const { DATA_ROOT, CODE_ROOT } = require('../../core/paths.js');
+const { readMihomoPanelStatus } = require('../../dev-env/mihomo-dev-scope.js');
 
 const STATUS_MAX_AGE_MS = 2 * 60 * 1000;
 const SOCKET_TIMEOUT_MS = 500;
@@ -115,6 +116,9 @@ async function readControlStatus(options = {}) {
   const listener = config.state === 'CONFIGURED' && config.loopback
     ? await probeLoopback(config.host, config.port, options.connect || defaultConnect)
     : { state: 'UNKNOWN', reason: config.state === 'CONFIGURED' ? 'NON_LOOPBACK_NOT_PROBED' : config.reason };
+  const mihomoReader = options.mihomoStatusReader || readMihomoPanelStatus;
+  const mihomo = await mihomoReader({ dataRoot, now: () => observedAt, discoverPipe: options.discoverMihomoPipe,
+    getJson: options.mihomoGetJson, connect: options.mihomoConnect });
   const cli = path.join(codeRoot, 'src', 'dispatcher', 'dispatcher-cli.js');
   const runner = path.join(codeRoot, 'src', 'dispatch', 'controller-dispatch-task.js');
   const messageDirectory = path.join(dataRoot, 'dispatcher', 'messages');
@@ -145,6 +149,7 @@ async function readControlStatus(options = {}) {
       configuration: { state: config.state, source: config.source, endpoint: config.endpoint_label || null,
         port: config.port || null },
       local_listener: { ...listener, process_identity: 'UNKNOWN' },
+      mihomo,
       external_connectivity: { state: 'UNKNOWN', reason: 'NO_FRESH_PROXY_SPECIFIC_EGRESS_OBSERVATION',
         source: 'no proxy-specific egress record', observed_at: null }
     },
