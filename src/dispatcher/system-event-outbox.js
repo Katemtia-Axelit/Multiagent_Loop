@@ -144,9 +144,6 @@ function publishQueueOutcome(messageId, repo, issueNumber, options = {}) {
     error_code: responseMatchesTarget ? null : String(sent?.code || 'GITHUB_COMMENT_RESPONSE_UNVERIFIED').slice(0, 80),
     recipient_received: false, recipient_processed: false };
   try {
-    const recordToWrite = { ...updated.record, system_event_delivery: delivery };
-    delete recordToWrite.identity_bound;
-    writeRecord(filePath, recordToWrite);
     const eventId = delivery.event_message_id;
     const eventRead = readMessage(eventId, { dataRoot });
     if (!eventRead.ok) throw Object.assign(new Error('EVENT_RECORD_READ_FAILED'), { code: eventRead.code });
@@ -155,6 +152,9 @@ function publishQueueOutcome(messageId, repo, issueNumber, options = {}) {
       system_event_delivery: { ...delivery } };
     delete eventToWrite.identity_bound;
     writeRecord(recordPath(dataRoot, eventId), eventToWrite);
+    const recordToWrite = { ...updated.record, system_event_delivery: delivery };
+    delete recordToWrite.identity_bound;
+    writeRecord(filePath, recordToWrite);
   }
   catch (error) { return { ok: false, code: 'SYSTEM_EVENT_OUTCOME_UNKNOWN_NO_RETRY',
     error_code: error?.code || 'RECORD_UPDATE_FAILED', message_id: messageId }; }
