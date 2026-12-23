@@ -204,6 +204,7 @@ test('dispatcher CLI exposes the native intent and readback protocol without put
     const envelope = fixture(root, {
       message_id: 'b9331945-b0e9-4da3-aaf9-9ea811e784ea',
       target: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' },
+      task_id: 'DOT-INFRA-86-CLI-TEST-20261224-01',
       body: 'A private full body stays in the persistent record and the official tool payload.'
     });
     const envelopePath = path.join(root, 'envelope.json');
@@ -216,7 +217,10 @@ test('dispatcher CLI exposes the native intent and readback protocol without put
       });
       return { ...result, argv, value: JSON.parse(result.stdout) };
     };
-    assert.equal(run('ingest', envelopePath).value.code, 'ACCEPTED_LOCAL_NOT_SENT');
+    const { main } = require('../../src/dispatcher/dispatcher-cli.js');
+    const routeOptions = { dataRoot: root, taskRouteOptions: { verifyTarget: () => ({ ok: true,
+      code: 'GITHUB_TARGET_VERIFIED' }) } };
+    assert.equal(main(['ingest', envelopePath], routeOptions).code, 'ACCEPTED_LOCAL_NOT_SENT');
     const targetObservation = run('native-target-observed', envelope.message_id, envelope.target.id, 'IDLE',
       'snapshot-cli-idle', '01a2a25e-3161-7a01-8e1e-49986b27bed8');
     assert.equal(targetObservation.value.code, 'NATIVE_TARGET_IDLE_OBSERVED_NO_SEND');
@@ -243,11 +247,12 @@ test('dispatcher CLI exposes the native intent and readback protocol without put
     const ingressEnvelope = fixture(root, {
       message_id: 'c9331945-b0e9-4da3-aaf9-9ea811e784ea', kind: 'task_handoff',
       source: { role: 'main_controller', id: '6b1c34be-72f8-83ec-bf17-96ca792aa0be' },
+      task_id: 'DOT-INFRA-86-CLI-TEST-20261224-02',
       target: envelope.target, body: 'CLI native ingress command coverage.'
     });
     const ingressPath = path.join(root, 'ingress-envelope.json');
     fs.writeFileSync(ingressPath, JSON.stringify(ingressEnvelope), 'utf8');
-    const ingressAccepted = run('ingest', ingressPath).value;
+    const ingressAccepted = main(['ingest', ingressPath], routeOptions);
     const ingressStored = readMessage(ingressAccepted.message_id, { dataRoot: root }).record;
     const recipientTurn = '03a2a25e-3161-7a01-8e1e-49986b27bed8';
     const priorTurn = '02a2a25e-3161-7a01-8e1e-49986b27bed8';
@@ -858,6 +863,46 @@ test('registered learning receipt routes #117 and later task ids only from the r
   assert.equal(verifyPullRequestTarget(repo, 118, { requiredTitleMarker: 'DOT-LEARN-118',
     run: () => ({ status: 0, stdout: JSON.stringify({ state: 'open',
       title: 'unrelated learning work', base: { ref: 'main' } }) }) }).ok, false);
+});
+
+test('task handoff route is preflighted against the authorized receipt project and PR before ingest', () => {
+  const { taskHandoffRoute, preflightTaskHandoffRoute } = require('../../src/core/dispatcher-notification-route.js');
+  const envelope = { kind: 'task_handoff', source: { role: 'dot', id: 'main-controller' },
+    target: { role: 'sub_controller', id: '01a2785c-625d-79a1-b728-68899efd09e7' },
+    project_id: 'Multiagent_Loop', task_id: 'DOT-INFRA-86-32-84-LIVE-CONTROL-20261224-0645' };
+  assert.deepEqual(taskHandoffRoute(envelope), { repo: 'Katemtia-Axelit/Multiagent_Loop', issue: 86,
+    marker: 'DOT-INFRA-86-DISPATCHER-20261222', title_marker: 'DOT-INFRA-86-DISPATCHER-20261222', fallback_prs: [125] });
+  let checked;
+  const allowed = preflightTaskHandoffRoute(envelope, { verifyTarget: (repo, number, options) => {
+    checked = { repo, number, marker: options.requiredTitleMarker };
+    return { ok: true, code: 'GITHUB_TARGET_VERIFIED' };
+  } });
+  assert.equal(allowed.code, 'TASK_HANDOFF_ROUTE_PREFLIGHT_OK');
+  assert.deepEqual(checked, { repo: 'Katemtia-Axelit/Multiagent_Loop', number: 125,
+    marker: 'DOT-INFRA-86-DISPATCHER-20261222' });
+  for (const altered of [
+    { ...envelope, project_id: 'super-automation-learning-tool' },
+    { ...envelope, source: { role: 'sub_controller', id: envelope.target.id } },
+    { ...envelope, task_id: 'DOT-INFRA-32-OBSERVABILITY-20261224-0625' },
+    { ...envelope, target: { role: 'sub_controller', id: 'not-a-thread' } }
+  ]) assert.equal(taskHandoffRoute(altered), null);
+  assert.equal(preflightTaskHandoffRoute(envelope, { verifyTarget: () => ({ ok: false,
+    code: 'GITHUB_TARGET_NOT_SUBSCRIBED_NO_SEND' }) }).code, 'GITHUB_TARGET_NOT_SUBSCRIBED_NO_SEND');
+});
+
+test('CLI task_handoff ingest rejects an unverified route before persisting a message', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-handoff-route-'));
+  try {
+    const envelope = fixture(root, { message_id: require('crypto').randomUUID(),
+      target: { role: 'sub_controller', id: '01a2785c-625d-79a1-b728-68899efd09e7' },
+      task_id: 'DOT-INFRA-86-32-84-LIVE-CONTROL-20261224-0645' });
+    const file = path.join(root, 'handoff.json'); fs.writeFileSync(file, JSON.stringify(envelope));
+    const { main } = require('../../src/dispatcher/dispatcher-cli.js');
+    const result = main(['ingest', file], { taskRouteOptions: { verifyTarget: () => ({ ok: false,
+      code: 'GITHUB_TARGET_READ_FAILED' }) } });
+    assert.equal(result.code, 'GITHUB_TARGET_READ_FAILED');
+    assert.equal(readMessage(envelope.message_id, { dataRoot: root }).code, 'MESSAGE_NOT_FOUND');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('MAL #84 task receipts use the subscribed infrastructure PR marker, not the generic #86 route', () => {
