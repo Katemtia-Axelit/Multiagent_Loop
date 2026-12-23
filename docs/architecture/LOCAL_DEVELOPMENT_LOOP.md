@@ -549,15 +549,21 @@ OS process table for Cursor, its descendants, and known detached Hook/receiver
 command markers. The source returns only inventory completeness and aggregate
 counts; it does not expose command lines, task text, or window titles. A
 complete all-zero sample proves only that no relevant process was observed at
-that instant. An incomplete query or any remaining process keeps migration
-blocked. This is not a
-task/session terminal event, does not replace the exact ten-record isolation
-transaction, and does not authorize closing a remaining Cursor window. It is
-a point-in-time prerequisite for a later maintenance apply path. The latest
-read-only sample observed zero Cursor processes, descendants, and known Hook
-or receiver commands; this observation does not explain why the processes are
-absent and did not stop any process. Four old registered services were still
-running in that sample.
+that instant. A nonzero process count alone is not proof of an active task.
+When registered active-task inventory is complete and empty, the maintenance
+provider may instead accept a unique, exact `BuildComplete` claim whose
+`afterAgentResponse` identity matches task token, workspace, conversation,
+generation and model and whose receiver verified the transcript, Plan and
+generation binding. This proves only that the matched task generation reached
+its terminal response; it does not claim that the Cursor window or all other
+conversations are closed. The generation identity remains fenced from late
+duplicate events. Missing, duplicate, malformed or mismatched claims remain
+unknown and block this task-scoped path. If neither this exact terminal proof
+nor a complete all-zero process sample exists, migration remains blocked.
+This does not replace the exact ten-record isolation transaction or authorize
+closing a remaining Cursor window. The older read-only sample that observed
+zero Cursor processes did not explain why they were absent and did not stop
+any process; four old registered services were still running in that sample.
 
 **Exact legacy isolation and cutover entry.** Keep the latch `DRAINING`
 throughout: `begin`, `transaction-prepare`, run `pre-stop <MAINTENANCE_ID>` or

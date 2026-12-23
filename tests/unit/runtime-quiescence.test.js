@@ -217,6 +217,43 @@ test('migration dry plan independently requires a complete Cursor process invent
  assert.ok(unknown.blockers.includes('CURSOR_PROCESS_TREE_WRITE_STOP_NOT_PROVEN'));
 });
 
+test('an exact BuildComplete generation proof allows maintenance without treating an idle Cursor process as a writer',t=>{
+ const root=fixture(t);
+ const conversation='a1111111-1111-4111-8111-111111111111';
+ const generation='b2222222-2222-4222-8222-222222222222';
+ const taskId='DOT-LEARN-TERMINAL-TEST-20261223-01';
+ const token='DOT_LEARN_TERMINAL_TEST_20261223_01';
+ const start='2026-12-22T12:00:00.000Z';
+ const binding={state:'ARMED',no_retry:true,task_id:taskId,task_token:token,phase:'BuildComplete',
+  expected_workspace:'D:\\workspace\\repo',expected_model:'gemini-4-neon-high',conversation_id:conversation,
+  task_started_utc:start,build_armed_at:start,codex_thread_id:'c3333333-3333-4333-8333-333333333333',
+  codex_thread_title:'fixture'};
+ require('../../src/core/cursor-wake-binding-store.js').writeActiveBinding(root,binding);
+ const claim={schema_version:1,task_id:taskId,task_token:token,phase:'BuildComplete',conversation_id:conversation,
+  generation_id:generation,workspace:binding.expected_workspace,model:binding.expected_model,
+  status:'SEND_UNCERTAIN_NO_RETRY',no_retry:true,claimed_at:'2026-12-22T12:01:00.000Z',
+  completed_at:'2026-12-22T12:01:05.000Z',binding,event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,
+   generation_id:generation,timestamp:null,model:binding.expected_model,workspace_roots:['/D:/workspace/repo']},
+  receiver_stages:['session_binding_verified','expected_generation_found','transcript_success_verified',
+   'plan_binding_verified','bound_generation_validated']};
+ const claimDir=path.join(root,'state','cursor-wake-event-claims');
+ fs.mkdirSync(claimDir,{recursive:true});
+ fs.writeFileSync(path.join(claimDir,'build-complete.json'),JSON.stringify(claim));
+ quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ const serviceProbe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(service=>({id:service.id,probe_status:'PROVEN_ABSENT'}))});
+ const prepared=maintenanceTransaction.prepare(root,{maintenanceId:quiescence.inspect(root).maintenance_id,
+  authorizationReference:'FIXTURE_AUTHORIZATION',processProbe:serviceProbe});
+ assert.equal(prepared.phase,'PREPARED_NOT_QUIESCENT');
+ const proof=maintenanceTransaction.preStop(root,{maintenanceId:prepared.maintenance_id,processProbe:serviceProbe,
+  cursorProcessProbe:()=>({status:'COMPLETE',process_count:18,root_count:1,descendant_process_count:5,
+   known_hook_process_count:0,relevant_process_count:23})});
+ assert.equal(proof.ok,true);
+ assert.equal(proof.cursor_process_tree.process_count,18);
+ assert.equal(proof.cursor_task_generation_proof[0].task_token,token);
+ assert.equal(proof.cursor_task_generation_proof[0].status,'GENERATION_RESPONSE_END_PROVEN');
+});
+
 test('maintenance transaction binds the latch and audit reference, is idempotent, and never claims Cursor authorization',t=>{
  const root=fixture(t);
  const intentFile=path.join(root,'state','dispatch-auto','TOKEN_TX_TEST.json');

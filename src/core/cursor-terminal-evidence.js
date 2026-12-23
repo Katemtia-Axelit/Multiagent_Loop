@@ -118,6 +118,20 @@ function isFenced(root, event) {
       if (error.code !== 'ENOENT') return true;
     }
   }
+  let claimNames;
+  try { claimNames = fs.readdirSync(path.join(root, 'state', 'cursor-wake-event-claims')).filter(name => name.endsWith('.json')); }
+  catch (error) { if (error.code !== 'ENOENT') return true; claimNames = []; }
+  for (const name of claimNames) {
+    try {
+      const file = path.join(root, 'state', 'cursor-wake-event-claims', name), stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 128 * 1024) return true;
+      const claim = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (claim?.phase === 'BuildComplete' && claim.event?.hook_event_name === 'afterAgentResponse' &&
+          claim.event?.conversation_id === event.conversation_id && claim.event?.generation_id === event.generation_id) {
+        return true;
+      }
+    } catch { return true; }
+  }
   return false;
 }
 
@@ -151,6 +165,53 @@ function findSessionEndProof(root, binding) {
   return { status: 'NO_STOP_PROOF' };
 }
 
+function findBuildCompleteResponseProof(root, binding) {
+  if (!binding || !TOKEN.test(binding.task_token || '') || typeof binding.task_id !== 'string' ||
+      !UUID.test(binding.conversation_id || '') || !binding.expected_workspace || !binding.expected_model) {
+    return { status: 'UNBOUND_TASK_NO_STOP_PROOF' };
+  }
+  let names;
+  try { names = fs.readdirSync(path.join(root, 'state', 'cursor-wake-event-claims')).filter(name => name.endsWith('.json')); }
+  catch (error) { return error.code === 'ENOENT' ? { status: 'NO_STOP_PROOF' } : { status: 'STOP_PROOF_SCAN_FAILED' }; }
+  const matching = [];
+  for (const name of names) {
+    try {
+      const file = path.join(root, 'state', 'cursor-wake-event-claims', name), stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 128 * 1024) return { status: 'STOP_PROOF_SCAN_FAILED' };
+      const claim = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (claim?.phase !== 'BuildComplete' || claim.task_id !== binding.task_id ||
+          claim.task_token !== binding.task_token) continue;
+      const event = claim.event || {}, source = claim.binding || {};
+      const stages = new Set(Array.isArray(claim.receiver_stages) ? claim.receiver_stages : []);
+      const start = Date.parse(binding.task_started_utc || binding.build_armed_at || '');
+      const claimed = Date.parse(claim.claimed_at || ''), completed = Date.parse(claim.completed_at || '');
+      const eventRoot = Array.isArray(event.workspace_roots) && event.workspace_roots.length === 1
+        ? normalizeWorkspace(event.workspace_roots[0]) : '';
+      const valid = claim.no_retry === true && source.state === 'ARMED' && source.no_retry === true &&
+        source.task_id === binding.task_id && source.task_token === binding.task_token &&
+        source.conversation_id === binding.conversation_id &&
+        normalizeWorkspace(source.expected_workspace) === normalizeWorkspace(binding.expected_workspace) &&
+        source.expected_model === binding.expected_model &&
+        claim.conversation_id === binding.conversation_id && UUID.test(claim.generation_id || '') &&
+        claim.workspace && normalizeWorkspace(claim.workspace) === normalizeWorkspace(binding.expected_workspace) &&
+        claim.model === binding.expected_model && event.hook_event_name === 'afterAgentResponse' &&
+        event.conversation_id === binding.conversation_id && event.generation_id === claim.generation_id &&
+        event.model === binding.expected_model && eventRoot === normalizeWorkspace(binding.expected_workspace) &&
+        Number.isFinite(start) && Number.isFinite(claimed) && Number.isFinite(completed) && claimed >= start && completed >= claimed &&
+        ['session_binding_verified', 'expected_generation_found', 'transcript_success_verified',
+          'plan_binding_verified', 'bound_generation_validated'].every(stage => stages.has(stage));
+      if (valid) matching.push({ claim, file });
+      else if (claim.generation_id === binding.generation_id && binding.generation_id) {
+        return { status: 'STOP_PROOF_RECORD_INVALID' };
+      }
+    } catch { return { status: 'STOP_PROOF_SCAN_FAILED' }; }
+  }
+  if (matching.length !== 1) return { status: matching.length > 1 ? 'MULTIPLE_BUILD_COMPLETE_STOP_PROOFS' : 'NO_STOP_PROOF' };
+  const { claim, file } = matching[0];
+  return { status: 'GENERATION_RESPONSE_END_PROVEN', generation_id: claim.generation_id,
+    observed_at: claim.completed_at, proof_sha256: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
+}
+
 function inspectActiveTaskProofs(root, activeTasks) {
   const taskRows = Array.isArray(activeTasks?.tasks) ? activeTasks.tasks : [];
   const completeInventory = Number.isInteger(activeTasks?.count) && activeTasks.count === taskRows.length &&
@@ -167,17 +228,22 @@ function inspectActiveTaskProofs(root, activeTasks) {
     if (!binding || (task.task_id && binding.task_id !== task.task_id) || binding.task_token !== task.task_token) {
       return { task_token: task.task_token, status: 'TASK_BINDING_UNAVAILABLE' };
     }
-    const proof = findSessionEndProof(root, binding);
+    const sessionProof = findSessionEndProof(root, binding);
+    const proof = sessionProof.status === 'SESSION_END_PROVEN'
+      ? sessionProof : findBuildCompleteResponseProof(root, binding);
     return { task_token: task.task_token, status: proof.status,
-      ...(proof.status === 'SESSION_END_PROVEN' ? { generation_id: proof.generation_id,
+      ...(['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN'].includes(proof.status) ? { generation_id: proof.generation_id,
         observed_at: proof.observed_at, proof_sha256: proof.proof_sha256 } : {}) };
   });
   const allStopped = completeInventory && tasks.length > 0 && results.length === tasks.length &&
+    results.every(result => ['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN'].includes(result.status));
+  const allSessionsEnded = completeInventory && tasks.length > 0 && results.length === tasks.length &&
     results.every(result => result.status === 'SESSION_END_PROVEN');
   return { complete_inventory: completeInventory, active_task_count: activeTasks?.count ?? null,
     stopped_task_count: results.filter(result => result.status === 'SESSION_END_PROVEN').length,
-    all_active_sessions_ended: allStopped, tasks: results };
+    generation_quiescent_count: results.filter(result => ['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN'].includes(result.status)).length,
+    all_active_sessions_ended: allSessionsEnded, all_active_generations_quiescent: allStopped, tasks: results };
 }
 
-module.exports = { validateTerminalEvent, recordTerminal, isFenced, findSessionEndProof,
+module.exports = { validateTerminalEvent, recordTerminal, isFenced, findSessionEndProof, findBuildCompleteResponseProof,
   inspectActiveTaskProofs, fileFor };
