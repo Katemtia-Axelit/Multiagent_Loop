@@ -51,7 +51,12 @@ function makeDriver(f,behavior={}){
   async configurePlanBuildModelProfile(){behavior.planBuildModelProfiles=(behavior.planBuildModelProfiles||0)+1},
   async inspectPlanBuild(args){behavior.inspections=(behavior.inspections||[]).concat([args]);
    if(behavior.notReady)throw Error('fixture target unavailable');return {ready:true,clicked:false,
-    conversation_id:args.conversationId,plan_name:path.basename(args.planFile),task_id:args.taskId}},
+    conversation_id:args.conversationId,plan_name:path.basename(args.planFile),task_id:args.taskId,
+    plan_tab_selected:!behavior.unselected||behavior.selected===true,
+    requires_plan_selection:!!behavior.unselected&&behavior.selected!==true}},
+  async selectPlanBuildTab(args){behavior.selections=(behavior.selections||[]).concat([args]);
+   behavior.selected=true;return {selected:true,conversation_id:args.conversationId,
+    plan_name:path.basename(args.planFile)}},
   async invokePlanBuild(args){behavior.calls=(behavior.calls||[]).concat([args]);
    if(behavior.error)throw Error('fixture uncertain');return {clicked:true,conversation_id:args.conversationId}},
   async close(){behavior.closed=(behavior.closed||0)+1}
@@ -73,6 +78,22 @@ async function run(){
   const intent=JSON.parse(fs.readFileSync(out.intent_file,'utf8'));
   assert.equal(intent.status,'BUILD_CLICK_SUBMITTED');assert.equal(intent.plan_generation_id,generation);
   assert.equal(intent.build_mutation,'READ_ONLY');assert.deepEqual(intent.build_write_scope,[]);
+ });
+ await test('a unique unselected exact Plan reaches the guarded single invocation',async f=>{
+  const behavior={unselected:true};
+  const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)});
+  assert.equal(out.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');
+  assert.equal(behavior.inspections.length,2);
+  assert.equal(behavior.inspections[0].conversationId,conversation);
+  assert.equal(behavior.selections.length,1);
+  assert.equal(behavior.inspections[1].conversationId,conversation);
+  assert.equal(behavior.calls.length,1);
+  const intent=JSON.parse(fs.readFileSync(out.intent_file,'utf8'));
+  assert.equal(intent.status,'BUILD_CLICK_SUBMITTED');
+  assert.equal(intent.target_check.initial_plan_tab_selected,false);
+  assert.equal(intent.target_check.plan_tab_selection.selected,true);
+  assert.equal(intent.target_check.plan_tab_selected,true);
  });
  await test('same-session proven no-send claim is preserved while one successful PlanReady arms and invokes once',async f=>{
   const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');

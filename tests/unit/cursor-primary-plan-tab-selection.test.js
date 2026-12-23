@@ -1,0 +1,81 @@
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const os=require('node:os');
+const path=require('node:path');
+const crypto=require('node:crypto');
+const {PrimaryCursorCDPDriver,classifyPlanBuildTabs}=require('../../src/driver/cursor-primary-cdp-driver.js');
+
+const conversationId='11111111-1111-4111-8111-111111111111';
+const planName='exact-plan.plan.md';
+const taskId='DOT-TEST-PLAN-TAB';
+function tabs(planSelected=false,duplicatePlan=false){
+ const make=(resourceName,selected)=>({resourceName,selected,
+  getAttribute(name){return name==='data-resource-name'?this.resourceName:name==='aria-selected'?(this.selected?'true':'false'):null},
+  click(){this.selected=true}});
+ const result=[make(conversationId,true),make(planName,planSelected)];
+ if(duplicatePlan)result.push(make(planName,false));
+ return result;
+}
+function pageFor(tabRows,actions){
+ const model={innerText:'Gemini 4 Neon High'};
+ const build={innerText:'Build',disabled:false,getAttribute:()=>null,getClientRects:()=>[{}],
+  click(){actions.build++}};
+ const card={textContent:taskId};
+ return {evaluate:async(fn,arg)=>{
+  const prior=global.document;
+  global.document={querySelectorAll(selector){
+   if(selector==='[role="tab"][data-resource-name]')return tabRows;
+   if(selector==='.composer-rendered-message')return [card];
+   if(selector==='.plan-breadcrumb-controls button')return [{
+    querySelector:()=>model,getBoundingClientRect:()=>({width:1,height:1})}];
+   if(selector==='button')return [build];
+   return [];
+  },querySelector:()=>null};
+  try{return await fn(arg)}finally{global.document=prior;}
+ }};
+}
+async function run(){
+ let checks=0;
+ const equal=(a,b)=>{assert.equal(a,b);checks++};
+ assert.deepEqual(classifyPlanBuildTabs(tabs(false),{conversationId,planName}),
+  {ok:true,plan_selected:false,conversation_selected:true,plan_match_count:1,conversation_match_count:1});checks++;
+ equal(classifyPlanBuildTabs(tabs(false,true),{conversationId,planName}).code,'BUILD_PLAN_TAB_NOT_UNIQUE');
+ equal(classifyPlanBuildTabs([tabs(false)[1]],{conversationId,planName}).code,'BUILD_CONVERSATION_TAB_NOT_UNIQUE');
+ equal(classifyPlanBuildTabs([{resourceName:conversationId,selected:false},
+  {resourceName:planName,selected:false}],{conversationId,planName}).code,'BUILD_CONVERSATION_TAB_NOT_SELECTED');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'primary-plan-tab-'));
+ try{
+  const planFile=path.join(root,planName);fs.writeFileSync(planFile,`TASK_ID: ${taskId}\n`);
+  const planSha256=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
+  const actions={build:0},tabRows=tabs(false),driver=Object.create(PrimaryCursorCDPDriver.prototype);
+  driver.workspace=root;driver.expectedModel='Gemini 4 Neon High';driver.boundInstance=null;
+  driver.assertStealthWindow=()=>({main_is_foreground:false,main_minimized:true});
+  driver.osGuard=()=>({main_is_foreground:false,main_minimized:true});
+  driver.guardPlanBuildModel=async()=>driver.expectedModel;
+  driver.getPage=async()=>pageFor(tabRows,actions);
+  const inspected=await driver.inspectPlanBuild({conversationId,planFile,planSha256,taskId});
+  equal(inspected.ready,true);equal(inspected.clicked,false);equal(inspected.requires_plan_selection,true);
+  equal(tabRows[1].selected,false);equal(actions.build,0);
+  const selection=await driver.selectPlanBuildTab({conversationId,planFile,planSha256});
+  equal(selection.selected,true);equal(selection.conversation_id,conversationId);
+  equal(tabRows[1].selected,true);equal(actions.build,0);
+  const reinspected=await driver.inspectPlanBuild({conversationId,planFile,planSha256,taskId});
+  equal(reinspected.ready,true);equal(reinspected.clicked,false);equal(reinspected.plan_tab_selected,true);
+  const invoked=await driver.invokePlanBuild({conversationId,planFile,planSha256,taskId});
+  equal(invoked.ready,true);equal(invoked.clicked,true);equal(invoked.plan_tab_selected,true);
+  equal(tabRows[1].selected,true);equal(actions.build,1);
+  const duplicate=Object.create(PrimaryCursorCDPDriver.prototype);
+  duplicate.workspace=root;duplicate.expectedModel=driver.expectedModel;
+  duplicate.assertStealthWindow=driver.assertStealthWindow;duplicate.osGuard=driver.osGuard;
+  duplicate.guardPlanBuildModel=driver.guardPlanBuildModel;
+  const duplicateRows=tabs(false,true);duplicate.getPage=async()=>pageFor(duplicateRows,actions);
+  await assert.rejects(duplicate.invokePlanBuild({conversationId,planFile,planSha256,taskId}),
+   /BUILD_PLAN_TAB_NOT_UNIQUE/);checks++;
+  equal(actions.build,1);
+ }finally{fs.rmSync(root,{recursive:true,force:true})}
+ console.log(JSON.stringify({ok:true,checks,synthetic_only:true,
+  unique_unselected_plan_is_read_only_until_invoke:true,invoke_selects_and_reads_back_before_single_build:true,
+  wrong_or_ambiguous_targets_rejected:true}));
+}
+run().catch(error=>{console.error(error.stack);process.exitCode=1});

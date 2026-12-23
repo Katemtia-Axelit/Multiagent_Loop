@@ -1660,6 +1660,18 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   targetCheck=await driver.inspectPlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
    planSha256,taskId:m.task_id});
   assert(targetCheck?.ready===true&&targetCheck.clicked===false,'BUILD_TARGET_NOT_READY');
+  if(targetCheck.requires_plan_selection===true){
+   assert(typeof driver.selectPlanBuildTab==='function','BUILD_PLAN_TAB_SELECTION_UNSUPPORTED');
+   const selection=await driver.selectPlanBuildTab({conversationId:claim.conversation_id,
+    planFile:planFiles[0],planSha256});
+   assert(selection?.selected===true&&selection.conversation_id===claim.conversation_id&&
+    selection.plan_name===path.basename(planFiles[0]),'BUILD_PLAN_TAB_SELECTION_UNCONFIRMED');
+   targetCheck=await driver.inspectPlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
+    planSha256,taskId:m.task_id});
+   assert(targetCheck?.ready===true&&targetCheck.clicked===false&&targetCheck.plan_tab_selected===true,
+    'BUILD_PLAN_TAB_NOT_SELECTED');
+   targetCheck={...targetCheck,initial_plan_tab_selected:false,plan_tab_selection:selection};
+  }
  }catch(error){try{await driver?.close?.()}catch{};throw error}
  const intentFile=path.join(root,'state','cursor-build-invocations',m.task_token+'.json');
  fs.mkdirSync(path.dirname(intentFile),{recursive:true});

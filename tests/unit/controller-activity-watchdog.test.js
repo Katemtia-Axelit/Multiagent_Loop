@@ -465,3 +465,29 @@ test('watchdog records waiting-for-answer separately and suppresses only that st
    'ordinary stall monitoring resumes after a question is answered');
  }finally{f.cleanup()}
 });
+
+test('transcript absence does not claim that Cursor native Questions are clear',()=>{
+ const f=fixture(8);
+ try{
+  const project='study-project',conversation='00000000-0000-4000-8000-000000000082';
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json');
+  const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.task_id='TEST_NATIVE_QUESTION_UNKNOWN';receipt.workspace='C:\\safe-workspace\\'+project;
+  receipt.conversation_id=conversation;write(receiptFile,receipt);
+  write(path.join(f.root,'tasks',TOKEN+'.json'),{task_token:TOKEN,task_id:receipt.task_id,
+   workspace:receipt.workspace,deliverables:[]});
+  const projectsRoot=path.join(f.root,'projects');
+  const transcript=path.join(projectsRoot,project,'agent-transcripts',conversation,conversation+'.jsonl');
+  write(transcript,JSON.stringify({role:'assistant',message:{content:[{type:'text',text:'working'}]}})+'\n');
+  const result=w.cycle(f.root,now,false,{traceRoot:path.join(f.root,'traces'),projectsRoot});
+  assert.equal(result.jobs[0].interaction_status,'NO_TRANSCRIPT_ASKQUESTION');
+  assert.equal(result.jobs[0].waiting_for_answer,false);
+  assert.equal(result.jobs[0].native_question_surface,'NOT_OBSERVED');
+  assert.equal(result.jobs[0].question_observation_source,'CURSOR_AGENT_TRANSCRIPT');
+  const sampleFile=path.join(f.root,'state','controller-watchdog','trace-samples',TOKEN+'.2026-10-23.jsonl');
+  const sample=JSON.parse(fs.readFileSync(sampleFile,'utf8').trim());
+  assert.equal(sample.question_observation_source,'CURSOR_AGENT_TRANSCRIPT');
+  assert.equal(sample.native_question_surface,'NOT_OBSERVED');
+  assert.equal(JSON.stringify(result).includes('working'),false);
+ }finally{f.cleanup()}
+});

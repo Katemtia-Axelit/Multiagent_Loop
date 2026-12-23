@@ -510,7 +510,11 @@ function detectPendingAskQuestion(filePath) {
       lastAskIndex = i;
     }
   }
-  if (!lastAsk) return { status: 'NO_PENDING_QUESTION', pending: false };
+  // This source only observes the agent transcript. Cursor's native Questions
+  // surface is not represented by AskQuestion tool_use rows, so absence here
+  // must never be reported as proof that the UI is clear.
+  if (!lastAsk) return { status: 'NO_TRANSCRIPT_ASKQUESTION', pending: null,
+    evidence_source: 'CURSOR_AGENT_TRANSCRIPT', native_questions_surface: 'NOT_OBSERVED' };
 
   let progressedAfterAsk = false;
   for (let i = lastAskIndex + 1; i < rows.length; i++) {
