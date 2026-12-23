@@ -64,15 +64,24 @@ test('a fresh maintenance transaction can inherit the exact unchanged ten-row is
   const isolationFile = isolation.filePath(root);
   const before = fs.readFileSync(isolationFile, 'utf8');
   const currentId = quiescence.begin(root, { reason: 'APPROVED_RUNTIME_CUTOVER' }).maintenance_id;
+  const watchdog = path.join(root, 'state', 'controller-watchdog');
+  fs.mkdirSync(watchdog, { recursive: true });
+  const tracker = path.join(watchdog, 'tracker.json');
+  fs.writeFileSync(tracker, '{"sample":1}\n');
   transaction.prepare(root, { maintenanceId: currentId,
     authorizationReference: 'USER_APPROVED_FRESH_CUTOVER', processProbe: serviceProbe });
+  fs.writeFileSync(tracker, '{"sample":2}\n');
   const inherited = cli.main(['inherit-prior-legacy-isolation', currentId, 'USER_APPROVED_FRESH_CUTOVER',
     'INHERIT_PRIOR_EXACT_TEN_SCOPE_NO_RECORD_CHANGES'], root, serviceProbe, cursorGone);
   assert.equal(inherited.inherited, true);
   assert.equal(inherited.inherited_by_maintenance_id, currentId);
   assert.equal(inherited.records_modified, false);
+  assert.equal(inherited.reconciled_volatile_records, 1);
   assert.equal(fs.readFileSync(isolationFile, 'utf8'), before);
-  assert.equal(isolation.isBoundForTransaction(root, transaction.readTransaction(root, currentId)), true);
+  const inheritedTransaction = transaction.readTransaction(root, currentId);
+  assert.equal(isolation.isBoundForTransaction(root, inheritedTransaction), true);
+  assert.equal(inheritedTransaction.post_snapshot_reconciliations[0].reason, 'KNOWN_WATCHDOG_TELEMETRY_ONLY');
+  assert.equal(inheritedTransaction.post_snapshot_reconciliations[0].no_task_or_intent_mutation, true);
   const plan = cli.main(['migration-plan'], root, serviceProbe, cursorGone);
   assert.equal(plan.ready_to_migrate, true, JSON.stringify(plan.blockers));
 });
