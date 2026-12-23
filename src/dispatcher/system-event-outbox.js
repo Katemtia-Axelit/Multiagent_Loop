@@ -45,11 +45,23 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
         ['phase', 'phase'], ['run_id', 'run_id'], ['conversation_id', 'conversation_id'],
         ['generation_id', 'generation_id'], ['claim_id', 'claim_id'],
         ['receiver_status', 'receiver_status'], ['receiver_exit_code', 'receiver_exit_code'],
-        ['send_state', 'send_state']
+        ['send_state', 'send_state'], ['receiver_stage', 'receiver_stage']
       ]) {
         const value = details[key];
         if (typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value)) lines.push(`${label}: ${value}`);
         else if (label === 'receiver_exit_code' && Number.isInteger(value)) lines.push(`${label}: ${value}`);
+      }
+      const source = details.composer_diagnostics;
+      if (source && typeof source === 'object' && !Array.isArray(source)) {
+        const composer = {};
+        for (const key of ['composer_count', 'composer_value_length'])
+          if (Number.isInteger(source[key]) && source[key] >= 0) composer[key] = source[key];
+        if (['EMPTY', 'WHITESPACE_ONLY', 'NONEMPTY', 'READ_FAILED'].includes(source.composer_value_state))
+          composer.value_state = source.composer_value_state;
+        for (const [sourceKey, targetKey] of [['composer_unique', 'unique'], ['value_pattern_available', 'value_pattern_available'],
+          ['composer_visible', 'visible'], ['composer_enabled', 'enabled'], ['composer_read_only', 'read_only']])
+          if (typeof source[sourceKey] === 'boolean') composer[targetKey] = source[sourceKey];
+        if (Object.keys(composer).length) lines.push(`composer_diagnostics: ${JSON.stringify(composer)}`);
       }
     }
   }

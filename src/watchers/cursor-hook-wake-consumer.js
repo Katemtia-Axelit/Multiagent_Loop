@@ -395,7 +395,19 @@ function summarizeReceiverDiagnostics(value){
   for(const key of ['title_matches','title_present','mode_matches','composer_unique','value_pattern_available']){
     if(typeof value[key]==='boolean')summary[key]=value[key];
   }
+  for(const key of ['composer_visible','composer_enabled','composer_read_only']){
+    if(typeof value[key]==='boolean')summary[key]=value[key];
+  }
   if(Number.isInteger(value.composer_count)&&value.composer_count>=0)summary.composer_count=value.composer_count;
+  if(Number.isInteger(value.composer_value_length)&&value.composer_value_length>=0)
+    summary.composer_value_length=value.composer_value_length;
+  for(const key of ['composer_value_read_state','composer_value_state'])
+    if(['READABLE','READ_FAILED','EMPTY','WHITESPACE_ONLY','NONEMPTY'].includes(value[key]))summary[key]=value[key];
+  const observedAt=typeof value.observed_at_utc==='string'&&Number.isFinite(Date.parse(value.observed_at_utc))?
+    new Date(value.observed_at_utc).toISOString():null;
+  if(observedAt)summary.observed_at_utc=observedAt;
+  if(typeof value.composer_control_type==='string'&&/^[A-Za-z0-9_.]{1,80}$/.test(value.composer_control_type))
+    summary.composer_control_type=value.composer_control_type;
   if(typeof value.expected_title==='string')summary.expected_title=value.expected_title.slice(0,180).replace(/[\u0000-\u001f\u007f]/g,' ');
   if(typeof value.observed_title==='string')summary.observed_title=value.observed_title.slice(0,180).replace(/[\u0000-\u001f\u007f]/g,' ');
   if(typeof value.observed_mode==='string')summary.observed_mode=value.observed_mode.slice(0,80).replace(/[\u0000-\u001f\u007f]/g,' ');

@@ -15,6 +15,9 @@ test('wake failure escalation publishes one metadata-only, identity-bound system
     fs.mkdirSync(path.dirname(claimFile), { recursive: true });
     const claim = { schema_version: 1, status: 'COMPOSER_NOT_EMPTY', receiver_status: 'COMPOSER_NOT_EMPTY',
       receiver_exit_code: 4, receiver_send_attempted: false, no_retry: true,
+      receiver_stages: ['post_idle_composer_pattern_verified'],
+      receiver_diagnostics: { composer_count: 1, composer_value_state: 'NONEMPTY',
+        composer_value_length: 37, composer_visible: true, user_text: 'never copy this' },
       task_id: 'DOT-LEARN-117-AR03-BACKEND-20261224-0140', task_token: 'DOT_LEARN_117_AR03_BACKEND_20261224_0140',
       phase: 'PlanReady', run_id: 'run-117', event: { conversation_id: 'e9f00000-0000-4000-8000-000000000004',
         generation_id: 'e9f00000-0000-4000-8000-000000000006' } };
@@ -37,7 +40,10 @@ test('wake failure escalation publishes one metadata-only, identity-bound system
     assert.match(comment, /receiver_status: COMPOSER_NOT_EMPTY/);
     assert.match(comment, /receiver_exit_code: 4/);
     assert.match(comment, /send_state: NOT_SENT/);
+    assert.match(comment, /receiver_stage: post_idle_composer_pattern_verified/);
+    assert.match(comment, /composer_diagnostics: \{"composer_count":1,"composer_value_length":37,"value_state":"NONEMPTY","visible":true\}/);
     assert.match(comment, /recipient_received: UNVERIFIED/);
+    assert.doesNotMatch(comment, /never copy this/);
     assert.ok(comment.endsWith('【系统信息】 无'));
     assert.doesNotMatch(comment, /composer contents|stderr|trace path/i);
     const source = readMessage(first.event_message_id, { dataRoot });
@@ -45,6 +51,9 @@ test('wake failure escalation publishes one metadata-only, identity-bound system
     assert.equal(source.record.source.role, 'runner');
     assert.equal(source.record.task_id, claim.task_id);
     assert.equal(source.record.system_event_delivery.state, 'GITHUB_COMMENT_CREATED_UNREAD');
+    const details = JSON.parse(source.record.original_body);
+    assert.equal(details.composer_diagnostics.composer_value_length, 37);
+    assert.equal(Object.hasOwn(details.composer_diagnostics, 'user_text'), false);
     const second = escalateWakeFailure(claim, claimFile, options);
     assert.equal(second.code, 'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY');
     assert.equal(second.send_state, 'NOT_SENT');
