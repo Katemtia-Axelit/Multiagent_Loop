@@ -72,4 +72,73 @@ function recordDotReadback(messageId, commentId, sourceEventId, options = {}) {
   } finally { try { fs.closeSync(lockFd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
-module.exports = { recordDotReadback };
+function recordDotTaskReceiptReadback(sourceMessageId, eventMessageId, commentId, sourceEventId,
+  finalBodySha256, options = {}) {
+  if (!UUID.test(sourceMessageId || '') || !UUID.test(eventMessageId || '') || !UUID.test(sourceEventId || '') ||
+      !Number.isSafeInteger(commentId) || commentId < 1 || !/^[A-F0-9]{64}$/.test(finalBodySha256 || ''))
+    return { ok: false, code: 'TASK_RECEIPT_READBACK_ARGUMENT_INVALID_NO_WRITE' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, sourceMessageId);
+  const sourceLoaded = readMessage(sourceMessageId, { dataRoot });
+  if (!sourceLoaded.ok) return sourceLoaded;
+  const source = sourceLoaded.record;
+  const eventLoaded = readMessage(eventMessageId, { dataRoot });
+  if (!eventLoaded.ok) return eventLoaded;
+  const event = eventLoaded.record;
+  const commentMatches = record => Number.isSafeInteger(record.system_event_delivery?.target_issue) &&
+    record.system_event_delivery?.target_repo === 'Katemtia-Axelit/Multiagent_Loop' &&
+    record.system_event_delivery?.comment_id === commentId &&
+    record.system_event_delivery?.comment_url ===
+      `https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/${record.system_event_delivery.target_issue}#issuecomment-${commentId}`;
+  const sourceMatches = source.kind === 'task_receipt' && source.source?.role === 'sub_controller' &&
+    source.target?.role === 'dot' && source.final_body_sha256 === finalBodySha256 &&
+    source.system_event_delivery?.event_message_id === eventMessageId &&
+    source.system_event_delivery?.state === 'GITHUB_COMMENT_CREATED_UNREAD' && commentMatches(source);
+  const eventReceipt = event.recipient_receipts?.find(receipt => receipt.comment_id === commentId &&
+    receipt.source_event_id === sourceEventId && receipt.confirmed_by === 'dot');
+  const eventMatches = event.kind === 'system_event' && event.target?.role === 'dot' &&
+    event.event_source_message_id === sourceMessageId && event.delivery_state === 'DOT_READBACK_CONFIRMED' &&
+    commentMatches(event) && eventReceipt;
+  if (!sourceMatches || !eventMatches)
+    return { ok: false, code: source.final_body_sha256 !== finalBodySha256 ?
+      'TASK_RECEIPT_READBACK_BODY_MISMATCH_NO_WRITE' : 'TASK_RECEIPT_READBACK_BINDING_MISMATCH_NO_WRITE' };
+  const receiptId = crypto.createHash('sha256')
+    .update(`${sourceMessageId}|${eventMessageId}|${commentId}|${sourceEventId}|${finalBodySha256}|dot-task-receipt`)
+    .digest('hex').toUpperCase();
+  const existing = source.recipient_receipts?.find(receipt => receipt.receipt_id === receiptId);
+  if (source.delivery_state === 'DOT_TASK_RECEIPT_READBACK_CONFIRMED' && existing)
+    return { ok: true, code: 'TASK_RECEIPT_READBACK_ALREADY_RECORDED', message_id: sourceMessageId,
+      recipient_received: true, recipient_processed: false };
+  if (source.recipient_receipts?.length || source.recipient_received)
+    return { ok: false, code: 'TASK_RECEIPT_READBACK_CONFLICT_NO_WRITE' };
+  const lockPath = filePath + '.recipient-receipt.lock';
+  let lockFd;
+  try { lockFd = fs.openSync(lockPath, 'wx', 0o600); }
+  catch (error) {
+    return { ok: false, code: error?.code === 'EEXIST' ? 'TASK_RECEIPT_READBACK_LOCKED_NO_WRITE' :
+      'TASK_RECEIPT_READBACK_LOCK_FAILED_NO_WRITE' };
+  }
+  try {
+    const latest = readMessage(sourceMessageId, { dataRoot });
+    if (!latest.ok || latest.record.identity_sha256 !== source.identity_sha256 ||
+        latest.record.final_body_sha256 !== finalBodySha256 || latest.record.recipient_receipts?.length ||
+        latest.record.system_event_delivery?.event_message_id !== eventMessageId ||
+        latest.record.system_event_delivery?.comment_id !== commentId ||
+        latest.record.system_event_delivery?.state !== 'GITHUB_COMMENT_CREATED_UNREAD' ||
+        !commentMatches(latest.record))
+      return { ok: false, code: 'TASK_RECEIPT_READBACK_STATE_CHANGED_NO_WRITE' };
+    const receipt = { receipt_id: receiptId, source: 'DIRECT_DOT_CONTROLLER_MESSAGE',
+      system_event_message_id: eventMessageId, comment_id: commentId, dot_event_id: sourceEventId,
+      final_body_sha256: finalBodySha256, confirmed_by: 'dot',
+      confirmation_basis: 'explicit_reported_exact_message_text_and_system_information_readback',
+      recorded_at: (options.now || (() => new Date().toISOString()))() };
+    writeRecord(filePath, { ...latest.record, delivery_state: 'DOT_TASK_RECEIPT_READBACK_CONFIRMED',
+      recipient_received: true, recipient_processed: false, recipient_receipts: [receipt] });
+    return { ok: true, code: 'TASK_RECEIPT_READBACK_CONFIRMED', message_id: sourceMessageId,
+      receipt_id: receiptId, recipient_received: true, recipient_processed: false };
+  } catch (error) {
+    return { ok: false, code: 'TASK_RECEIPT_READBACK_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
+  } finally { try { fs.closeSync(lockFd); } catch {} try { fs.unlinkSync(lockPath); } catch {} }
+}
+
+module.exports = { recordDotReadback, recordDotTaskReceiptReadback };

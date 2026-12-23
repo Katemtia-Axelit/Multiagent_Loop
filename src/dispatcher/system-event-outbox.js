@@ -82,12 +82,16 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
   if (!loaded.ok) return loaded;
   const filePath = recordPath(dataRoot, messageId);
   const current = loaded.record;
-  if (current.kind !== 'system_event')
+  if (!['system_event', 'task_receipt'].includes(current.kind))
     return { ok: false, code: 'SYSTEM_EVENT_SOURCE_NOT_ELIGIBLE' };
   let eventType;
-  if (current.source?.role === 'main_controller' && current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&
+  if (current.kind === 'task_receipt' && current.source?.role === 'sub_controller' &&
+      current.target?.role === 'dot' && current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&
+      current.no_auto_send === true) eventType = 'task-receipt-accepted';
+  else if (current.kind === 'system_event' && current.source?.role === 'main_controller' &&
+      current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&
       current.no_auto_send === true) eventType = 'ingress-accepted';
-  else if (current.source?.role === 'dot' &&
+  else if (current.kind === 'system_event' && current.source?.role === 'dot' &&
       ['QUEUE_ACCEPTED_UNVERIFIED', 'SEND_OUTCOME_UNKNOWN_NO_RETRY'].includes(current.delivery_state))
     eventType = 'queue-outcome';
   else
