@@ -13,8 +13,9 @@
  *
  *   - It never spawns a child process. `child_process` is not imported
  *     anywhere under `src/viz/gui/`. The A-16 assertion scans for it.
- *   - It never starts, restarts or probes a component. Opening the GUI
- *     must not change the system it observes.
+ *   - It never starts or restarts a component. The isolated control panel
+ *     may make a bounded, read-only loopback TCP check for the configured
+ *     proxy endpoint; it never probes external hosts or starts a service.
  *   - The visualization window never writes runtime state. Its only
  *     existing write is the repair audit trail in `DATA_ROOT/events/`.
  *   - The isolated CU preference window may write only the user's

@@ -8,9 +8,11 @@
 const path = require('node:path');
 const cuPolicy = require('../../core/cu-screen-policy.js');
 const { createStore } = require('../../transport/cu-screen-policy-store.js');
+const { readControlStatus } = require('./control-status.js');
 
 const READ_CHANNEL = 'cu-policy:read';
 const SET_CHANNEL = 'cu-policy:set';
+const STATUS_CHANNEL = 'cu-policy:status';
 const TITLE = 'Multiagent Loop · CU 屏幕使用策略';
 
 function withPresentation(preference) {
@@ -20,7 +22,8 @@ function withPresentation(preference) {
   };
 }
 
-function createController({ BrowserWindow, ipcMain, store = createStore() }) {
+function createController({ BrowserWindow, ipcMain, store = createStore(), statusReader = readControlStatus,
+  dataRoot, codeRoot }) {
   if (!BrowserWindow || !ipcMain || !store) throw new TypeError('CONTROL_WINDOW_DEPENDENCY_REQUIRED');
   let window = null;
 
@@ -39,6 +42,10 @@ function createController({ BrowserWindow, ipcMain, store = createStore() }) {
       ? { ...result, preference: withPresentation(result.preference) }
       : result;
   });
+  ipcMain.handle(STATUS_CHANNEL, async (event) => {
+    if (!isTrusted(event.sender)) throw new Error('UNTRUSTED_SENDER');
+    return statusReader({ dataRoot, codeRoot });
+  });
 
   function open() {
     if (window && !window.isDestroyed()) {
@@ -48,12 +55,12 @@ function createController({ BrowserWindow, ipcMain, store = createStore() }) {
       return window;
     }
     window = new BrowserWindow({
-      width: 520,
-      height: 286,
-      minWidth: 480,
-      minHeight: 260,
-      maxWidth: 640,
-      maxHeight: 360,
+      width: 620,
+      height: 460,
+      minWidth: 560,
+      minHeight: 400,
+      maxWidth: 760,
+      maxHeight: 600,
       resizable: true,
       title: TITLE,
       backgroundColor: '#101418',
@@ -73,4 +80,4 @@ function createController({ BrowserWindow, ipcMain, store = createStore() }) {
   return { open, getWindow: () => window };
 }
 
-module.exports = { READ_CHANNEL, SET_CHANNEL, TITLE, createController };
+module.exports = { READ_CHANNEL, SET_CHANNEL, STATUS_CHANNEL, TITLE, createController };

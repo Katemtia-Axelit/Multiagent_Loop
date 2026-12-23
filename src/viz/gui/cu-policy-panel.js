@@ -3,6 +3,12 @@
 (function () {
   const slider = document.getElementById('policy');
   const status = document.getElementById('status');
+  const refresh = document.getElementById('refresh');
+  const proxyStatus = document.getElementById('proxy-status');
+  const dispatcherStatus = document.getElementById('dispatcher-status');
+  const runnerStatus = document.getElementById('runner-status');
+  const consumptionStatus = document.getElementById('consumption-status');
+  const observedAt = document.getElementById('observed-at');
   let preference = null;
   let busy = false;
 
@@ -26,7 +32,7 @@
     if (value.status === 'UNSET') {
       show('未选择；当前按“绝不”处理。尚未写入或发送给 Agent。', 'warning');
     } else if (value.status === 'READY') {
-      show('已保存本机版本 v' + value.revision + '（' + label + '）；Agent 实际接收尚未确认。');
+      show('已保存本机版本 v' + value.revision + '（' + label + '）；后续 Dispatcher 交接读取此版。');
     } else {
       show('策略文件不可读或无效；当前按“绝不”处理。修复前不会保存新值。', 'warning');
     }
@@ -40,6 +46,61 @@
       show('读取失败；当前按“绝不”处理。没有 Agent 生效回执。', 'warning');
     }
   }
+
+  function time(value) {
+    if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) return '无可用时间';
+    return new Date(value).toLocaleString();
+  }
+
+  async function loadStatus() {
+    refresh.disabled = true;
+    try {
+      const value = await window.cuPolicy.status();
+      const proxy = value.proxy || {};
+      const config = proxy.configuration || {};
+      const listener = proxy.local_listener || {};
+      proxyStatus.textContent = '配置：' + (config.state === 'CONFIGURED'
+        ? config.source + '，端口 ' + config.port + (config.endpoint ? ' (' + config.endpoint + ')' : '')
+        : 'UNKNOWN (' + (config.reason || '未公开') + ')') +
+        '；本机监听：' + (listener.state || 'UNKNOWN') +
+        '；进程身份：' + (listener.process_identity || 'UNKNOWN') +
+        '；外网连通：' + (proxy.external_connectivity?.state || 'UNKNOWN') +
+        ' (' + (proxy.external_connectivity?.reason || '无新鲜代理专项观测') + ')' +
+        '；来源/观测：' + (config.source || 'UNKNOWN') + ' / ' + time(listener.observed_at || value.observed_at);
+
+      const dispatcher = value.dispatcher || {};
+      dispatcherStatus.textContent = (dispatcher.state === 'ENTRY_AVAILABLE'
+        ? '按需入口可用（不是常驻服务）' : '入口状态 UNKNOWN') +
+        '；最近本地记录文件变动：' + time(dispatcher.latest_local_record_mtime) +
+        '；收件处理：' + (dispatcher.recipient_processing || 'UNKNOWN') +
+        '；来源/观测：' + (dispatcher.source || 'UNKNOWN') + ' / ' + time(dispatcher.observed_at);
+
+      const runner = value.runner || {};
+      const dispatch = runner.latest_dispatch || {};
+      const health = runner.watchdog_health || {};
+      runnerStatus.textContent = '正式入口：' + (runner.entry_state || 'UNKNOWN') +
+        '；最近派发记录：' + (dispatch.status || 'UNKNOWN') + ' / ' + time(dispatch.updated_at) +
+        '；当前执行：' + (runner.current_execution || 'UNKNOWN') +
+        '；Watchdog：' + (health.state || 'UNKNOWN') + ' / ' + time(health.observed_at) +
+        (health.reason ? ' (' + health.reason + ')' : '') +
+        '；入口来源/观测：' + (runner.entry_source || 'UNKNOWN') + ' / ' + time(runner.entry_observed_at);
+
+      const consumed = value.policy_consumption || {};
+      consumptionStatus.textContent = consumed.state === 'EXACT_READBACK_CONFIRMED'
+        ? '最近策略消费：精确正文读回 v' + consumed.policy_revision + ' (' +
+          (consumed.mode || consumed.effective_mode) + ')，接收角色 ' + consumed.recipient_role + '，' +
+          time(consumed.confirmed_at) + '；来源：' + consumed.source
+        : '最近策略消费：UNKNOWN (' + (consumed.reason || '尚无精确正文读回记录') + ')';
+      observedAt.textContent = '观测时间：' + time(value.observed_at) +
+        '；所有在线状态只代表列出的证据，不会启停后台。';
+    } catch {
+      proxyStatus.textContent = dispatcherStatus.textContent = runnerStatus.textContent = 'UNKNOWN (读取失败)';
+      consumptionStatus.textContent = '最近策略消费：UNKNOWN (读取失败)';
+      observedAt.textContent = '观测时间：UNKNOWN';
+    } finally { refresh.disabled = false; }
+  }
+
+  refresh.addEventListener('click', loadStatus);
 
   slider.addEventListener('change', async () => {
     if (!preference || busy || (preference.status !== 'UNSET' && preference.status !== 'READY')) return;
@@ -74,4 +135,5 @@
   });
 
   load();
+  loadStatus();
 })();
