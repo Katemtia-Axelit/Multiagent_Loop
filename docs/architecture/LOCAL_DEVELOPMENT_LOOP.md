@@ -579,18 +579,32 @@ was isolated and no repository service was started. Continue from the exact
 prepared maintenance transaction only after the bounded telemetry refresh and
 a fresh pre-stop proof; do not create a second latch or replay any task.
 
-**Repository runtime keeper (2026-12-22).** The existing user-level
-`AxelitControllerLoopSafeServices` task runs a legacy ensure script every five
-minutes; stopping the four processes alone allowed it to relaunch legacy
-copies. After a successful cutover, the supported replacement action is
-`scripts/ensure-multiagent-runtime.ps1 -MaintenanceId <MAINTENANCE_ID>`. Its
-preflight requires the same open, cutover-verified maintenance transaction,
-the transaction-bound exact-ten UNKNOWN/no-retry isolation, a clear send and
-receiver drain, and an unambiguous complete service inventory. It starts only
-missing repository services, refuses legacy or ambiguous processes, and never
-changes task state or dispatches work. The existing task's triggers, principal,
-and settings should be preserved when its single action is updated. The
-original task definition must remain locally restorable.
+**Repository runtime keeper (2026-12-23).** The user-level
+`AxelitControllerLoopSafeServices` task keeps its logon and five-minute
+triggers, interactive limited principal, two-minute limit and `IgnoreNew`
+concurrency policy. Its sole action must be the GUI-subsystem
+`wscript.exe //B //Nologo <repo>\src\dev-env\controller-runtime-headless.vbs
+<MAINTENANCE_ID>`. The VBS validates and forwards the exact existing
+maintenance ID to `scripts/ensure-multiagent-runtime.ps1`; it synchronously
+waits for that script and returns the real exit code. The nested PowerShell
+uses a hidden window. Neither layer opens Cursor or dispatches a task.
+
+Use `src/dev-env/controller-runtime-headless-install.ps1` as the one
+install/update path. Default invocation is a read-only plan. `-Apply` requires
+the exact current open maintenance ID and a successful `ensure-preflight`;
+it refuses a running, disabled, ambiguous, or foreign task. On update it
+changes only the action, hashes the exported task definition without its
+Actions element before and after, reads the action back, and restores the
+prior action if verification fails. It never starts the task. Both
+`controller-runtime-schedule.ps1 -Install` and the interactive environment
+setup delegate to this installer. Do not use the historical DATA_ROOT VBS
+copy as the repository keeper target. The installer itself never starts the
+task. The interactive environment setup retains its separate existing
+`Start-ScheduledTask` step after installation; standalone maintenance updates
+should be verified by the next scheduled five-minute cycle. In either case
+verify `LastTaskResult`, the four identity-checked repository services, and
+absence of a console window; do not start another instance while the task is
+already active.
 
 **Plan and Build model controls (2026-12-22).** The composer model picker and
 the model picker in Cursor's selected Plan editor are separate controls. A
