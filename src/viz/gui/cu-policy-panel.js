@@ -59,6 +59,8 @@
       const proxy = value.proxy || {};
       const config = proxy.configuration || {};
       const listener = proxy.local_listener || {};
+      const mihomo = proxy.mihomo || {};
+      const devListener = mihomo.development_listener || {};
       proxyStatus.textContent = '配置：' + (config.state === 'CONFIGURED'
         ? config.source + '，端口 ' + config.port + (config.endpoint ? ' (' + config.endpoint + ')' : '')
         : 'UNKNOWN (' + (config.reason || '未公开') + ')') +
@@ -66,7 +68,13 @@
         '；进程身份：' + (listener.process_identity || 'UNKNOWN') +
         '；外网连通：' + (proxy.external_connectivity?.state || 'UNKNOWN') +
         ' (' + (proxy.external_connectivity?.reason || '无新鲜代理专项观测') + ')' +
-        '；来源/观测：' + (config.source || 'UNKNOWN') + ' / ' + time(listener.observed_at || value.observed_at);
+        '；Mihomo：' + (mihomo.state || 'UNKNOWN') + ' / ' + (mihomo.version || 'UNKNOWN') +
+        '，开发组：' + (mihomo.development_group_state || 'UNKNOWN') +
+        '，127.0.0.1:' + (devListener.port || 17897) + '：配置 ' + (devListener.config_state || 'UNKNOWN') +
+        ' / 监听 ' + (devListener.state || 'UNKNOWN') +
+        '，出口：' + (mihomo.external_connectivity?.state || 'UNKNOWN') +
+        ' (' + time(mihomo.external_connectivity?.observed_at) + ')' +
+        '；来源/观测：' + (mihomo.source || config.source || 'UNKNOWN') + ' / ' + time(mihomo.observed_at || listener.observed_at || value.observed_at);
 
       const dispatcher = value.dispatcher || {};
       dispatcherStatus.textContent = (dispatcher.state === 'ENTRY_AVAILABLE'

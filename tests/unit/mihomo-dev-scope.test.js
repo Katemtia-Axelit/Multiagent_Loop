@@ -3,7 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const { inspectMihomo, planDevListener } = require('../../src/dev-env/mihomo-dev-scope.js');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { discoverMihomoPipe, inspectMihomo, latestProbeStatus, planDevListener,
+  probeDevelopmentEgress, readMihomoPanelStatus, readVergeScriptStage, runDevelopmentCommand,
+  stageVergeScript } = require('../../src/dev-env/mihomo-dev-scope.js');
 
 test('read-only Mihomo status returns counts and never exposes proxy/group names', async () => {
   const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
@@ -61,6 +66,36 @@ test('invalid or missing production pipe and unreadable API fail closed', async 
   const failed = await inspectMihomo(pipe, { getJson: async () => { throw Object.assign(new Error(), { code: 'PIPE_TIMEOUT' }); } });
   assert.deepEqual({ ok: failed.ok, code: failed.code, error_code: failed.error_code },
     { ok: false, code: 'MIHOMO_READ_ONLY_QUERY_FAILED', error_code: 'PIPE_TIMEOUT' });
+});
+
+test('Mihomo pipe discovery accepts one exact service pipe and fails closed on zero, many, or errors', () => {
+  const name = 'verge-mihomo-production-' + 'a'.repeat(40);
+  assert.deepEqual(discoverMihomoPipe({ execFileSync: () => name + '\r\n' }),
+    { ok: true, pipePath: '\\\\.\\pipe\\' + name });
+  assert.deepEqual(discoverMihomoPipe({ execFileSync: () => '' }),
+    { ok: false, code: 'MIHOMO_PIPE_NOT_FOUND', match_count: 0 });
+  assert.equal(discoverMihomoPipe({ execFileSync: () => name + '\n' + name + 'b' }).code,
+    'MIHOMO_PIPE_DISCOVERY_AMBIGUOUS');
+  assert.equal(discoverMihomoPipe({ execFileSync: () => { throw Object.assign(Error(), { code: 'ETIMEDOUT' }); } }).error_code,
+    'ETIMEDOUT');
+});
+
+test('MAL panel Mihomo status separates core/group observation from loopback and external egress', async () => {
+  const pipeName = 'verge-mihomo-production-' + 'a'.repeat(40);
+  const pipe = '\\\\.\\pipe\\' + pipeName;
+  const responses = { '/version': { version: 'v1.19.33' }, '/configs': { mode: 'rule', listeners: [
+    { name: 'mal-dev-loopback', listen: '127.0.0.1', port: 17897, proxy: 'MAL-DEV-PROXY' }] },
+    '/proxies': { proxies: { 'MAL-DEV-PROXY': { name: 'MAL-DEV-PROXY', type: 'Fallback', all: ['node'] } } },
+    '/rules': { rules: [] }, '/providers/proxies': { providers: { p: { type: 'Proxy', proxies: [] } } },
+    '/providers/rules': { providers: {} } };
+  const status = await readMihomoPanelStatus({ discoverPipe: () => ({ ok: true, pipePath: pipe }),
+    getJson: async (_pipe, endpoint) => responses[endpoint], now: () => '2026-12-23T15:00:00.000Z',
+    connect: (_host, _port, done) => done('LISTENING') });
+  assert.equal(status.state, 'OBSERVED');
+  assert.equal(status.development_group_state, 'CONFIGURED');
+  assert.deepEqual(status.development_listener, { port: 17897, state: 'LISTENING',
+    observed_at: '2026-12-23T15:00:00.000Z', config_state: 'CONFIGURED', process_identity: 'UNKNOWN' });
+  assert.equal(status.external_connectivity.state, 'UNKNOWN');
 });
 
 function planningSnapshot() {
@@ -136,4 +171,102 @@ test('dry-run fails closed for version, provider, name, and occupied-port uncert
   assert.equal(planDevListener(collision, input).code, 'DEV_GROUP_ALREADY_EXISTS');
   assert.equal(planDevListener({ ok: true, mode: 'global', version: 'v1.19.33', planning_data: {} }, input).code,
     'DEV_LISTENER_REQUIRES_VERIFIED_RULE_MODE');
+});
+
+function probeResponses({ group = false } = {}) {
+  const proxyObject = { 'remote-leaf': { name: 'remote-leaf', type: 'AnyTLS', history: [] } };
+  if (group) proxyObject['MAL-DEV-PROXY'] = { name: 'MAL-DEV-PROXY', type: 'Fallback', all: ['remote-leaf'] };
+  return { '/version': { version: 'v1.19.33' }, '/configs': { mode: 'rule', listeners: group ? [
+    { name: 'mal-dev-loopback', listen: '127.0.0.1', port: 17897, proxy: 'MAL-DEV-PROXY' }] : [] },
+    '/proxies': { proxies: proxyObject }, '/rules': { rules: [] },
+    '/providers/proxies': { providers: { p: { type: 'Proxy', proxies: [{ name: 'remote-leaf' }] } } },
+    '/providers/rules': { providers: {} } };
+}
+
+test('egress probe does not send external traffic until the exact dev group and loopback listener are observed', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-probe-'));
+  try {
+    let spawned = false;
+    const result = await probeDevelopmentEgress({ dataRoot, now: () => '2026-12-23T15:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef` }),
+      getJson: async (_pipe, endpoint) => probeResponses()[endpoint], connect: (_host, _port, done) => done(false),
+      spawnSync: () => { spawned = true; throw new Error('probe should not run'); } });
+    assert.equal(result.code, 'PROBE_EVENT_RECORDED');
+    assert.equal(result.event.state, 'NOT_PROBED');
+    assert.equal(result.event.reason, 'DEV_GROUP_NOT_CONFIGURED');
+    assert.equal(spawned, false);
+    assert.equal(latestProbeStatus(dataRoot, '2026-12-23T15:00:01.000Z').state, 'NOT_PROBED');
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('configured egress probe uses only a child-scoped loopback proxy and stores bounded, deduplicated metadata', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-probe-'));
+  try {
+    let childCall;
+    const options = { dataRoot, now: () => '2026-12-23T15:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef` }),
+      getJson: async (_pipe, endpoint) => probeResponses({ group: true })[endpoint],
+      connect: (_host, _port, done) => done(true),
+      spawnSync: (node, args, config) => { childCall = { node, args, config }; return { status: 0, stdout: '{"status":204,"ok":true}' }; } };
+    const result = await probeDevelopmentEgress(options);
+    assert.equal(result.code, 'PROBE_EVENT_RECORDED');
+    assert.equal(result.event.state, 'REACHABLE');
+    assert.equal(childCall.args[0], '--use-env-proxy');
+    assert.match(childCall.args[2], /registry\.npmjs\.org\/-\/ping/);
+    assert.equal(childCall.config.env.HTTPS_PROXY, 'http://127.0.0.1:17897');
+    assert.equal(childCall.config.env.NO_PROXY, '');
+    assert.equal(Object.hasOwn(childCall.config.env, 'GITHUB_TOKEN'), false);
+    assert.equal(childCall.config.timeout, 5000);
+    assert.equal(latestProbeStatus(dataRoot, '2026-12-23T15:00:01.000Z').state, 'REACHABLE');
+    assert.equal(latestProbeStatus(dataRoot, '2026-12-23T15:06:00.000Z').state, 'UNKNOWN');
+    const repeated = await probeDevelopmentEgress(options);
+    assert.equal(repeated.code, 'PROBE_COOLDOWN_ACTIVE');
+    assert.equal(childCall.node, process.execPath);
+    const stored = JSON.parse(fs.readFileSync(path.join(dataRoot, 'health', 'dev-proxy-egress.json'), 'utf8'));
+    assert.equal(stored.events.length, 1);
+    assert.equal(JSON.stringify(stored).includes('private'), false);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('Verge script staging is one-file, hash-checked, non-installing, and never overwrites a different stage', () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-stage-'));
+  try {
+    const snapshot = planningSnapshot();
+    const input = { port: 17897, occupied_tcp_ports: [], existing_listeners: [] };
+    const staged = stageVergeScript(snapshot, input, dataRoot);
+    assert.equal(staged.code, 'DEV_SCRIPT_STAGED_NOT_INSTALLED');
+    assert.equal(staged.manifest.installed, false);
+    assert.equal(staged.manifest.persistence, 'Clash Verge Rev profile Script editor');
+    const readback = readVergeScriptStage(dataRoot);
+    assert.equal(readback.code, 'DEV_SCRIPT_STAGE_READBACK_OK');
+    assert.equal(readback.manifest.script_sha256, staged.manifest.script_sha256);
+    assert.match(readback.script, /127\.0\.0\.1/);
+    assert.equal(stageVergeScript(snapshot, { ...input, port: 17898 }, dataRoot).code, 'DEV_SCRIPT_STAGE_CONFLICT');
+    assert.equal(readVergeScriptStage(dataRoot).manifest.port, 17897);
+    const manifestFile = path.join(dataRoot, 'dev-proxy', 'verge-dev-listener.stage.json');
+    const record = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+    record.script += '// tampered\n';
+    fs.writeFileSync(manifestFile, JSON.stringify(record));
+    assert.equal(readVergeScriptStage(dataRoot).code, 'DEV_SCRIPT_STAGE_HASH_MISMATCH');
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('explicit development command is refused unless the exact routed listener is present, then env is child-scoped', async () => {
+  const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+  let spawnCount = 0;
+  const base = { discoverPipe: () => ({ ok: true, pipePath: pipe }),
+    getJson: async (_pipe, endpoint) => probeResponses({ group: true })[endpoint],
+    connect: (_host, _port, done) => done(true),
+    spawnSync: (command, args, options) => { spawnCount++; assert.equal(command, 'git');
+      assert.deepEqual(args, ['status']); assert.equal(options.env.HTTPS_PROXY, 'http://127.0.0.1:17897');
+      assert.equal(options.env.NODE_USE_ENV_PROXY, '1'); assert.equal(options.stdio, 'inherit');
+      return { status: 0, signal: null }; } };
+  const allowed = await runDevelopmentCommand('git', ['status'], base);
+  assert.deepEqual(allowed, { ok: true, code: 'DEV_CHILD_EXITED', exit_code: 0, signal: null });
+  assert.equal(spawnCount, 1);
+  const mismatch = await runDevelopmentCommand('git', ['status'], { ...base,
+    getJson: async (_pipe, endpoint) => ({ ...probeResponses({ group: true })[endpoint],
+      ...(endpoint === '/configs' ? { listeners: [{ name: 'different', listen: '127.0.0.1', port: 17897, proxy: 'MAL-DEV-PROXY' }] } : {}) }) });
+  assert.equal(mismatch.code, 'DEV_LISTENER_CONFIG_NOT_CONFIGURED');
+  assert.equal(spawnCount, 1);
 });

@@ -28,11 +28,13 @@ test('status projection uses configured proxy port and keeps local listener sepa
     let probed;
     const status = await readControlStatus({ dataRoot: root, codeRoot, now: Date.parse('2026-12-23T10:00:00Z'),
       env: { HTTPS_PROXY: 'http://user:secret@127.0.0.1:8123' },
+      mihomoStatusReader: async () => ({ state: 'UNKNOWN', reason: 'TEST_NO_MIHOMO' }),
       connect: (host, port, done) => { probed = { host, port }; done('LISTENING'); } });
     assert.deepEqual(probed, { host: '127.0.0.1', port: 8123 });
     assert.equal(status.proxy.local_listener.state, 'LISTENING');
     assert.equal(status.proxy.local_listener.process_identity, 'UNKNOWN');
     assert.equal(status.proxy.external_connectivity.state, 'UNKNOWN');
+    assert.equal(status.proxy.mihomo.reason, 'TEST_NO_MIHOMO');
     assert.equal(status.dispatcher.mode, 'ON_DEMAND');
     assert.equal(status.dispatcher.state, 'ENTRY_AVAILABLE');
     assert.equal(status.runner.entry_state, 'ENTRY_AVAILABLE');
@@ -60,7 +62,9 @@ test('status projection only reports fresh watchdog and exact policy readback me
       final_body_sha256: 'A'.repeat(64), confirmed_at: '2026-12-23T09:58:00.000Z',
       confirmation_basis: 'exact_message_text_readback' });
     const status = await readControlStatus({ dataRoot: root, codeRoot, now: Date.parse('2026-12-23T10:00:00Z'),
-      env: {} });
+      env: {}, mihomoStatusReader: async () => ({ state: 'OBSERVED', version: 'v1.19.33',
+        development_group_state: 'NOT_CONFIGURED', development_listener: { port: 17897, state: 'NOT_LISTENING' },
+        external_connectivity: { state: 'UNKNOWN' } }) });
     assert.equal(status.runner.watchdog_health.state, 'HEALTHY');
     assert.equal(status.runner.latest_dispatch.status, 'SUBMITTED');
     assert.equal(status.runner.latest_dispatch.updated_at, '2026-12-23T09:59:00.000Z');
@@ -87,7 +91,9 @@ test('non-loopback proxy is never probed and stale health remains unknown', asyn
       observed_at: '2026-12-23T09:00:00.000Z' });
     let probed = false;
     const status = await readControlStatus({ dataRoot: root, codeRoot, now: Date.parse('2026-12-23T10:00:00Z'),
-      env: { HTTPS_PROXY: 'http://proxy.example:9234' }, connect: () => { probed = true; } });
+      env: { HTTPS_PROXY: 'http://proxy.example:9234' },
+      mihomoStatusReader: async () => ({ state: 'UNKNOWN', reason: 'TEST_NO_MIHOMO' }),
+      connect: () => { probed = true; } });
     assert.equal(status.proxy.configuration.port, 9234);
     assert.equal(status.proxy.local_listener.state, 'UNKNOWN');
     assert.equal(probed, false);
