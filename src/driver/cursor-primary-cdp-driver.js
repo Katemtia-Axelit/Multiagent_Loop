@@ -4,6 +4,16 @@ const {CursorIsolatedCDPDriver}=require('./cursor-cdp-isolated-driver.js');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const EXPECTED_MODEL='Muse Wonder High'; // Cursor 3.27 active picker baseline; formal tasks override via model_profile
 const {label,CursorModelProfileController}=require('../core/cursor-model-profile.js');
+function classifyPlanBuildTabs(tabs,{conversationId,planName}){
+ const all=Array.isArray(tabs)?tabs:[];
+ const chats=all.filter(x=>x?.resourceName===conversationId);
+ const plans=all.filter(x=>x?.resourceName===planName);
+ if(chats.length!==1)return {ok:false,code:'BUILD_CONVERSATION_TAB_NOT_UNIQUE',conversation_count:chats.length};
+ if(!chats[0].selected)return {ok:false,code:'BUILD_CONVERSATION_TAB_NOT_SELECTED',conversation_count:1};
+ if(plans.length!==1)return {ok:false,code:'BUILD_PLAN_TAB_NOT_UNIQUE',plan_count:plans.length};
+ return {ok:true,plan_selected:plans[0].selected===true,conversation_selected:true,
+  plan_match_count:1,conversation_match_count:1};
+}
 class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  constructor({workspace,root,modelProfile=null}){
   super({workspace,root,port:41383,profilePath:path.join(process.env.APPDATA||'', 'Cursor')});
@@ -202,6 +212,41 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  async inspectPlanBuild({conversationId,planFile,planSha256,taskId}){
   return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,click:false});
  }
+ async selectPlanBuildTab({conversationId,planFile,planSha256}){
+  const before=this.assertStealthWindow();
+  if(typeof conversationId!=='string'||typeof planFile!=='string'||typeof planSha256!=='string')
+   throw Error('BUILD_TARGET_IDENTITY_REQUIRED');
+  const actual=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
+  if(actual!==planSha256)throw Error('BUILD_PLAN_CHANGED_BEFORE_SELECTION');
+  const planName=path.basename(planFile),identity={conversationId,planName},page=await this.getPage();
+  let state=classifyPlanBuildTabs(await page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
+   .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'}))),identity);
+  if(!state.ok)throw Error(state.code);
+  if(!state.plan_selected){
+   const result=await page.evaluate(name=>{
+    const matches=[...document.querySelectorAll('[role="tab"][data-resource-name]')]
+     .filter(x=>x.getAttribute('data-resource-name')===name);
+    if(matches.length!==1)return {ok:false,code:'BUILD_PLAN_TAB_NOT_UNIQUE'};
+    if(matches[0].getAttribute('aria-selected')==='true')return {ok:true};
+    matches[0].click();return {ok:true};
+   },planName);
+   if(!result?.ok)throw Error(result?.code||'BUILD_PLAN_TAB_SELECTION_FAILED');
+   let confirmed=false;
+   for(let attempt=0;attempt<20;attempt++){
+    await wait(100);this.osGuard();
+    state=classifyPlanBuildTabs(await page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
+     .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'}))),identity);
+    if(!state.ok)throw Error(state.code);
+    if(state.plan_selected){confirmed=true;break;}
+   }
+   if(!confirmed)throw Error('BUILD_PLAN_TAB_SELECTION_UNCONFIRMED');
+  }
+  const after=this.osGuard();
+  if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
+   throw Error('BUILD_SELECTION_FOCUS_STATE_CHANGED');
+  return {selected:true,conversation_id:conversationId,plan_name:planName,
+   unique_plan_count:state.plan_match_count,focus_state_unchanged:true};
+ }
  async invokePlanBuild({conversationId,planFile,planSha256,taskId}){
   return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,click:true});
  }
@@ -212,13 +257,25 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   const actualPlanSha256=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
   if(actualPlanSha256!==planSha256)throw Error('BUILD_PLAN_CHANGED_BEFORE_CLICK');
   const page=await this.getPage();
-  const target={conversationId,planName:path.basename(planFile),taskId,click,expectedModel:this.expectedModel};
+  const planName=path.basename(planFile),identity={conversationId,planName};
+  const readTabs=()=>page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
+   .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'})));
+  let tabState=classifyPlanBuildTabs(await readTabs(),identity);
+  if(!tabState.ok)throw Error(tabState.code);
+  if(!tabState.plan_selected&&!click){
+   const after=this.osGuard();
+   if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
+    throw Error('BUILD_INSPECT_FOCUS_STATE_CHANGED');
+   return {ready:true,clicked:false,conversation_id:conversationId,plan_name:planName,task_id:taskId,
+    plan_tab_selected:false,requires_plan_selection:true,tab_match_count:tabState.plan_match_count};
+  }
+  if(!tabState.plan_selected)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
   const result=await page.evaluate(({conversationId,planName,taskId,click,expectedModel})=>{
-   const selected=[...document.querySelectorAll('[role="tab"][aria-selected="true"][data-resource-name]')];
-   const chatTabs=selected.filter(x=>x.getAttribute('data-resource-name')===conversationId);
-   const planTabs=selected.filter(x=>x.getAttribute('data-resource-name')===planName);
-   if(chatTabs.length!==1)throw Error('BUILD_CONVERSATION_TAB_NOT_UNIQUE');
-   if(planTabs.length!==1)throw Error('BUILD_PLAN_TAB_NOT_UNIQUE');
+   const all=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
+   const chatTabs=all.filter(x=>x.getAttribute('data-resource-name')===conversationId&&x.getAttribute('aria-selected')==='true');
+   const planTabs=all.filter(x=>x.getAttribute('data-resource-name')===planName&&x.getAttribute('aria-selected')==='true');
+   if(chatTabs.length!==1)throw Error('BUILD_CONVERSATION_TAB_NOT_SELECTED');
+   if(planTabs.length!==1)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
    const cards=[...document.querySelectorAll('.composer-rendered-message')]
     .filter(x=>(x.textContent||'').includes(taskId));
    if(cards.length!==1)throw Error('BUILD_TASK_PLAN_CARD_NOT_UNIQUE');
@@ -238,8 +295,9 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
     throw Error('CURSOR_ALREADY_GENERATING_NO_RETRY');
    if(click)controls[0].click();
    return {ready:true,clicked:click,conversation_id:conversationId,plan_name:planName,task_id:taskId,
+    plan_tab_selected:true,requires_plan_selection:false,
     build_control_text:(controls[0].innerText||'').trim(),build_model:modelNames[0]};
-  },target);
+  },{conversationId,planName,taskId,click,expectedModel:this.expectedModel});
   const after=this.osGuard();
   if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
    throw Error('BUILD_CLICK_FOCUS_STATE_CHANGED_NO_RETRY');
@@ -253,4 +311,4 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   return super.submit(e);
  }
 }
-module.exports={PrimaryCursorCDPDriver,EXPECTED_MODEL};
+module.exports={PrimaryCursorCDPDriver,EXPECTED_MODEL,classifyPlanBuildTabs};

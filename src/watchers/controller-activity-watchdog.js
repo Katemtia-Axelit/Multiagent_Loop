@@ -202,6 +202,8 @@ function traceProgressSample(root,task,receipt,state,previous,now,opts={}){
   trace_identity_source:identity.source,
   sampled_at:at,sample_interval_ms:POLL_MS,component_version:COMPONENT_VERSION,
   interaction_status:opts.interactionStatus||'UNKNOWN',
+  question_observation_source:opts.questionObservationSource||'UNKNOWN',
+  native_question_surface:opts.nativeQuestionSurface||'NOT_OBSERVED',
   source:'PINNED_CURSOR_TOOLS_TRACE_STAT',trace_content_read:false};
  let current;
  if(!file)return {record:{...base,status:'UNAVAILABLE',reason_code:identity.reason_code||'TRACE_BINDING_UNAVAILABLE',
@@ -363,8 +365,12 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
    const collection=stat(path.join(root,'collections',token+'.json'));
    const question=traceIdentity.conversation_id&&source?detectPendingAskQuestion(source):null;
    const interactionStatus=question?.status||'UNKNOWN';
+   const questionObservationSource=question?.evidence_source||
+    (traceIdentity.conversation_id?'BOUND_TRANSCRIPT_UNAVAILABLE':'NO_BOUND_TRANSCRIPT');
+   const nativeQuestionSurface=question?.native_questions_surface||'NOT_OBSERVED';
    const waitingForAnswer=interactionStatus==='WAITING_FOR_ANSWER';
-   const signature=sha(JSON.stringify({state:state.state,outputs,transcript,toolsTrace,collection,interactionStatus}));
+   const signature=sha(JSON.stringify({state:state.state,outputs,transcript,toolsTrace,collection,
+    interactionStatus,questionObservationSource,nativeQuestionSurface}));
    const candidate=[start,Date.parse(state.updated_at||'')];
    for(const x of outputs)if(x.file)candidate.push(x.file.mtime);
    if(transcript)candidate.push(transcript.mtime);
@@ -374,7 +380,8 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
    // Do not wake over ancient unresolved ledgers. Long jobs with recent output still qualify.
    if(now-observedAt>48*60*60_000){historical.push({token,batch_id:batch.batch_id,last_evidence_at:stamp(observedAt)});continue}
    const old=previous[token];
-   const sampled=traceProgressSample(root,task,receipt,state,old,now,{...opts,interactionStatus});
+   const sampled=traceProgressSample(root,task,receipt,state,old,now,{...opts,interactionStatus,
+    questionObservationSource,nativeQuestionSurface});
    traceSamples.push(sampled.record);
    const transcriptSample=sampleTranscriptErrors(source,{
     ...traceIdentity,task_id:task?.task_id||receipt?.task_id||null,task_token:token},old,now);
@@ -390,11 +397,13 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
      batch_id:batch.batch_id,state:state.state,conversation_id:traceIdentity.conversation_id,
      progress_kind:waitingForAnswer?'cursor-question':collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch',
      interaction_status:interactionStatus,waiting_for_answer:waitingForAnswer,
+     question_observation_source:questionObservationSource,native_question_surface:nativeQuestionSurface,
      trace_sample:sampled.tracker,transcript_cursor:transcriptSample.cursor};
    jobs.push({token,batch_id:batch.batch_id,state:state.state,idle_seconds:Math.max(0,Math.floor(idle/1000)),
     controller_lease:active,paused,pending_event:outstanding,alarm_due:due,
     progress_kind:waitingForAnswer?'cursor-question':collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch',
-    interaction_status:interactionStatus,waiting_for_answer:waitingForAnswer});
+    interaction_status:interactionStatus,waiting_for_answer:waitingForAnswer,
+    question_observation_source:questionObservationSource,native_question_surface:nativeQuestionSurface});
    if(due){
     const event={schema_version:1,event_type:EVENT_TYPE,task_token:token,batch_id:batch.batch_id,
       detail:{reason:'NO_PROVEN_PROGRESS_FOR_FIVE_MINUTES',source_state:state.state,
