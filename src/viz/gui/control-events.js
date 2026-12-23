@@ -27,6 +27,28 @@ function safeTaskToken(value) {
   return typeof value === 'string' && /^[A-Z0-9][A-Z0-9_-]{2,127}$/.test(value) ? value : null;
 }
 
+function safeUuid(value) {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? value.toLowerCase() : null;
+}
+
+function safeComposerDiagnostics(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const result = {};
+  for (const key of ['composer_count', 'composer_value_length'])
+    if (Number.isInteger(value[key]) && value[key] >= 0) result[key] = value[key];
+  for (const key of ['composer_unique', 'value_pattern_available', 'composer_visible',
+    'composer_enabled', 'composer_read_only'])
+    if (typeof value[key] === 'boolean') result[key] = value[key];
+  for (const key of ['composer_value_read_state', 'composer_value_state'])
+    if (['READABLE', 'READ_FAILED', 'EMPTY', 'WHITESPACE_ONLY', 'NONEMPTY'].includes(value[key])) result[key] = value[key];
+  if (typeof value.observed_at_utc === 'string') {
+    const timestamp = Date.parse(value.observed_at_utc);
+    if (Number.isFinite(timestamp)) result.observed_at_utc = new Date(timestamp).toISOString();
+  }
+  return Object.keys(result).length ? result : null;
+}
+
 function safeTime(value) {
   const milliseconds = Date.parse(typeof value === 'string' ? value : '');
   return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString() : null;
@@ -53,7 +75,8 @@ function filesByRecentMtime(directory, limit = MAX_FILES_PER_SOURCE) {
   }).filter(Boolean).sort((a, b) => b.mtime - a.mtime).slice(0, limit);
 }
 
-function row({ at, taskId, taskToken, phase, status, errorCode, source, eventType, reference, intervalMs }) {
+function row({ at, taskId, taskToken, phase, status, errorCode, source, eventType, reference, intervalMs,
+  conversationId, generationId, receiverStage, composerDiagnostics }) {
   return {
     at: safeTime(at),
     task_id: safeLabel(taskId),
@@ -64,8 +87,23 @@ function row({ at, taskId, taskToken, phase, status, errorCode, source, eventTyp
     source,
     event_type: safeLabel(eventType),
     reference: safeLabel(reference),
-    sample_interval_ms: Number.isSafeInteger(intervalMs) && intervalMs > 0 ? intervalMs : null
+    sample_interval_ms: Number.isSafeInteger(intervalMs) && intervalMs > 0 ? intervalMs : null,
+    conversation_id: safeUuid(conversationId),
+    generation_id: safeUuid(generationId),
+    receiver_stage: typeof receiverStage === 'string' && /^[A-Za-z0-9_:-]{1,96}$/.test(receiverStage)
+      ? receiverStage : null,
+    composer_diagnostics: safeComposerDiagnostics(composerDiagnostics)
   };
+}
+
+function runnerWakeFailureDetails(value) {
+  if (value?.kind !== 'system_event' || value?.source?.role !== 'runner' ||
+      value?.source?.id !== 'cursor-hook-wake-consumer' || typeof value.original_body !== 'string') return null;
+  try {
+    const details = JSON.parse(value.original_body);
+    if (details?.event_type !== 'runner-wake-failure') return null;
+    return details;
+  } catch { return null; }
 }
 
 function readRecentControlEvents(options = {}) {
@@ -99,6 +137,17 @@ function readRecentControlEvents(options = {}) {
     if (!value || typeof value !== 'object') continue;
     const delivery = value.system_event_delivery && typeof value.system_event_delivery === 'object'
       ? value.system_event_delivery : {};
+    const wakeFailure = runnerWakeFailureDetails(value);
+    if (wakeFailure) {
+      push({ at: value.received_at || value.created_at, taskId: wakeFailure.task_id || value.task_id,
+        taskToken: wakeFailure.task_token || value.task_token, phase: wakeFailure.phase,
+        status: wakeFailure.receiver_status, errorCode: wakeFailure.receiver_status,
+        source: 'runner-wake-failure', eventType: 'RUNNER_WAKE_FAILURE',
+        reference: wakeFailure.claim_id || value.message_id,
+        conversationId: wakeFailure.conversation_id, generationId: wakeFailure.generation_id,
+        receiverStage: wakeFailure.receiver_stage, composerDiagnostics: wakeFailure.composer_diagnostics });
+      continue;
+    }
     push({ at: value.received_at || value.created_at, taskId: value.task_id, taskToken: value.task_token,
       phase: value.kind, status: value.delivery_state || (value.recipient_received === true ? 'RECIPIENT_RECEIVED' : 'UNKNOWN'),
       errorCode: delivery.error_code || delivery.code,

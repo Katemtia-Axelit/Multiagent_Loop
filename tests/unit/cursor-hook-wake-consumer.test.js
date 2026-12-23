@@ -5,7 +5,8 @@ const path=require('node:path');
 const os=require('node:os');
 const cp=require('node:child_process');
 const {execPath}=require('node:process');
-const {bindingPath,consume,runClaim,reconcileLatePlanClaims,summarizeReceiverStages,traceRootForWorkspace}=require('../../src/watchers/cursor-hook-wake-consumer.js');
+const {bindingPath,consume,runClaim,reconcileLatePlanClaims,summarizeReceiverStages,summarizeReceiverDiagnostics,
+  traceRootForWorkspace}=require('../../src/watchers/cursor-hook-wake-consumer.js');
 const consumerPath=require.resolve('../../src/watchers/cursor-hook-wake-consumer.js');
 const runtimeQuiescence=require('../../src/core/runtime-quiescence.js');
 const runClaimWithoutEscalation=(file,options={})=>runClaim(file,{escalateWakeFailure:false,...options});
@@ -112,6 +113,22 @@ function run(){
   check('workspace-scoped trace root follows the recorder project directory',()=>{
     assert.equal(traceRootForWorkspace('D:\\Axelit\\.工作\\Multiagent_Loop',path.join(root,'traces')),
       path.join(root,'traces','Multiagent_Loop'));
+  });
+  check('composer failure diagnostics retain only bounded structural metadata',()=>{
+    const diagnostic={composer_count:1,composer_unique:true,value_pattern_available:true,
+      composer_value_read_state:'READABLE',composer_value_state:'NONEMPTY',composer_value_length:37,
+      composer_visible:true,composer_enabled:true,composer_read_only:false,
+      composer_control_type:'ControlType.Edit',observed_at_utc:'2026-12-23T22:00:00.000Z',
+      user_text:'must never be persisted'};
+    const summary=summarizeReceiverDiagnostics(diagnostic);
+    assert.equal(summary.composer_count,1);
+    assert.equal(summary.composer_value_state,'NONEMPTY');
+    assert.equal(summary.composer_value_length,37);
+    assert.equal(summary.composer_visible,true);
+    assert.equal(summary.composer_read_only,false);
+    assert.equal(summary.observed_at_utc,'2026-12-23T22:00:00.000Z');
+    assert.equal(Object.hasOwn(summary,'user_text'),false);
+    assert.equal(JSON.stringify(summary).includes('must never be persisted'),false);
   });
   check('missing receiver records a permanent no-retry failure',()=>{
     const dataRoot=setup(),fake=fakeReceiver();

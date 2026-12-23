@@ -287,6 +287,30 @@ function Get-TargetReadbackDiagnostics([string]$ObservedTitle,[string]$ObservedM
     composer_unique = ($ComposerCount -eq 1)
   }
 }
+function Get-ComposerValueDiagnostics([object]$Snapshot,[System.Windows.Automation.AutomationElement]$Composer,
+    [System.Windows.Automation.ValuePattern]$ValuePattern,[string]$Value) {
+  $valueState = if ($Value.Length -eq 0) { 'EMPTY' }
+    elseif ([string]::IsNullOrWhiteSpace($Value)) { 'WHITESPACE_ONLY' }
+    else { 'NONEMPTY' }
+  $visible = $null; $enabled = $null; $readOnly = $null; $controlType = $null
+  try { $visible = -not [bool]$Composer.Current.IsOffscreen } catch { }
+  try { $enabled = [bool]$Composer.Current.IsEnabled } catch { }
+  try { $controlType = [string]$Composer.Current.ControlType.ProgrammaticName } catch { }
+  try { $readOnly = [bool]$ValuePattern.Current.IsReadOnly } catch { }
+  return [ordered]@{
+    composer_count = [int]$Snapshot.composers.Count
+    composer_unique = ($Snapshot.composers.Count -eq 1)
+    value_pattern_available = $true
+    composer_value_read_state = 'READABLE'
+    composer_value_state = $valueState
+    composer_value_length = $Value.Length
+    composer_visible = $visible
+    composer_enabled = $enabled
+    composer_read_only = $readOnly
+    composer_control_type = $controlType
+    observed_at_utc = [DateTime]::UtcNow.ToString('o')
+  }
+}
 Write-Diagnostic 'script_started'
 
 if (-not [string]::IsNullOrWhiteSpace($CodexThreadTitleBase64)) {
@@ -804,7 +828,12 @@ if ($InspectOnly) {
 
 $currentValue = $valuePattern.Current.Value
 if (-not [string]::IsNullOrWhiteSpace([string]$currentValue)) {
-  New-Result 'COMPOSER_NOT_EMPTY' $false @{generation_id=$event.generation_id} | ConvertTo-Json -Compress
+  $composerValue = [string]$currentValue
+  New-Result 'COMPOSER_NOT_EMPTY' $false @{
+    generation_id=$event.generation_id
+    send_attempted=$false
+    diagnostics=(Get-ComposerValueDiagnostics $postIdleSnapshot $composer $valuePattern $composerValue)
+  } | ConvertTo-Json -Compress
   exit 4
 }
 try { $valuePattern.SetValue($message) } catch {

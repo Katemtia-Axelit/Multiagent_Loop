@@ -4,9 +4,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const vm = require('node:vm');
 
 const { createController } = require('../../src/viz/gui/cu-policy-window.js');
+const { readRecentControlEvents } = require('../../src/viz/gui/control-events.js');
 
 function harness() {
   const handlers = new Map();
@@ -127,4 +129,37 @@ test('panel filters structured timeline metadata by phase without rendering priv
   assert.match(elements['event-list'].children[0].children[1].textContent, /CONNECTION_FAILED/);
   assert.match(elements['event-count'].textContent, /显示 1 \/ 2 条/);
   assert.doesNotMatch(JSON.stringify(elements), /original_body|final_body|question text|prompt text/);
+});
+
+test('control event projection exposes runner wake failure metadata without system body', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-control-events-'));
+  try {
+    const dir = path.join(root, 'dispatcher', 'messages');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'wake.json'), JSON.stringify({
+      kind: 'system_event', source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+      task_id: 'DOT-LEARN-117-AR03-CORRECTIVE-TAGS-20261224-0442',
+      message_id: 'wake-message-id', created_at: '2026-12-23T22:00:00.000Z',
+      original_body: JSON.stringify({ event_type: 'runner-wake-failure',
+        task_id: 'DOT-LEARN-117-AR03-CORRECTIVE-TAGS-20261224-0442', phase: 'PlanReady',
+        receiver_status: 'COMPOSER_NOT_EMPTY', conversation_id: '89b34083-1061-4460-8515-0a170c76d308',
+        generation_id: '72f55eb9-8d7c-4d59-b4d2-614062ad26e0', claim_id: 'claim-id',
+        receiver_stage: 'post_idle_composer_pattern_verified',
+        composer_diagnostics: { composer_count: 1, composer_value_state: 'NONEMPTY', composer_value_length: 37,
+          user_text: 'must never render' } }),
+      final_body: 'private and unnecessary rendered system content'
+    }));
+    const snapshot = readRecentControlEvents({ dataRoot: root });
+    const item = snapshot.items[0];
+    assert.equal(item.source, 'runner-wake-failure');
+    assert.equal(item.event_type, 'RUNNER_WAKE_FAILURE');
+    assert.equal(item.status, 'COMPOSER_NOT_EMPTY');
+    assert.equal(item.phase, 'PlanReady');
+    assert.equal(item.conversation_id, '89b34083-1061-4460-8515-0a170c76d308');
+    assert.equal(item.generation_id, '72f55eb9-8d7c-4d59-b4d2-614062ad26e0');
+    assert.equal(item.receiver_stage, 'post_idle_composer_pattern_verified');
+    assert.equal(item.composer_diagnostics.composer_value_length, 37);
+    assert.equal(Object.hasOwn(item.composer_diagnostics, 'user_text'), false);
+    assert.equal(JSON.stringify(snapshot).includes('private and unnecessary'), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

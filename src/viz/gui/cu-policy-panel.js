@@ -105,6 +105,13 @@
       const parts = [item.phase || 'UNKNOWN', item.source || 'UNKNOWN', item.event_type || null,
         item.error_code ? '错误码 ' + item.error_code : null,
         item.sample_interval_ms ? '采样间隔 ' + Math.round(item.sample_interval_ms / 1000) + ' 秒' : null,
+        item.receiver_stage ? '接收阶段 ' + item.receiver_stage : null,
+        item.composer_diagnostics?.composer_value_state
+          ? '输入框状态 ' + item.composer_diagnostics.composer_value_state : null,
+        Number.isInteger(item.composer_diagnostics?.composer_value_length)
+          ? '输入框字符数 ' + item.composer_diagnostics.composer_value_length : null,
+        item.conversation_id ? '会话 ' + item.conversation_id.slice(0, 8) : null,
+        item.generation_id ? '代次 ' + item.generation_id.slice(0, 8) : null,
         item.reference ? '记录 ' + item.reference : null].filter(Boolean);
       metadata.textContent = parts.join(' · ');
       entry.append(primary, metadata);

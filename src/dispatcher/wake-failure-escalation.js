@@ -35,6 +35,25 @@ function escalateWakeFailure(claim, claimFile, options = {}) {
     receiver_exit_code: Number.isInteger(claim.receiver_exit_code) ? claim.receiver_exit_code : null,
     send_state: sendState
   };
+  const lastStage = Array.isArray(claim.receiver_stages) ? claim.receiver_stages.at(-1) : null;
+  if (typeof lastStage === 'string' && /^[A-Za-z0-9_:-]{1,96}$/.test(lastStage))
+    details.receiver_stage = lastStage;
+  if (claim.receiver_status === 'COMPOSER_NOT_EMPTY' && claim.receiver_diagnostics &&
+      typeof claim.receiver_diagnostics === 'object' && !Array.isArray(claim.receiver_diagnostics)) {
+    const source = claim.receiver_diagnostics;
+    const composer = {};
+    for (const key of ['composer_count', 'composer_value_length'])
+      if (Number.isInteger(source[key]) && source[key] >= 0) composer[key] = source[key];
+    for (const key of ['composer_unique', 'value_pattern_available', 'composer_visible',
+      'composer_enabled', 'composer_read_only'])
+      if (typeof source[key] === 'boolean') composer[key] = source[key];
+    for (const key of ['composer_value_read_state', 'composer_value_state'])
+      if (['READABLE', 'READ_FAILED', 'EMPTY', 'WHITESPACE_ONLY', 'NONEMPTY'].includes(source[key]))
+        composer[key] = source[key];
+    if (typeof source.observed_at_utc === 'string' && Number.isFinite(Date.parse(source.observed_at_utc)))
+      composer.observed_at_utc = new Date(source.observed_at_utc).toISOString();
+    if (Object.keys(composer).length) details.composer_diagnostics = composer;
+  }
   if (!details.conversation_id || !details.generation_id || !details.receiver_status)
     return { ok: false, code: 'WAKE_FAILURE_IDENTITY_INCOMPLETE_NO_SEND', task_id: claim.task_id,
       claim_id: claimId, send_state: sendState };
