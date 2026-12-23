@@ -7,6 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { ingestEnvelope, readMessage } = require('../../src/dispatcher/message-store.js');
 const { queueMarker } = require('../../src/dispatcher/message-store.js');
+const { publishQueueOutcome } = require('../../src/dispatcher/system-event-outbox.js');
+const { verifyPullRequestTarget, postIssueComment } = require('../../src/transport/github-issue-comment.js');
 const { createStore } = require('../../src/transport/cu-screen-policy-store.js');
 
 function fixture(root, overrides = {}) {
@@ -118,6 +120,91 @@ test('queue failure persists a bounded redacted diagnostic and no retry', () => 
     assert.ok(!record.send_error_summary.includes('C:\\private\\secret.log'));
     assert.equal(record.delivery_state, 'SEND_OUTCOME_UNKNOWN_NO_RETRY');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a persisted marker outcome produces one minimal GitHub system event and leaves receipt unknown', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-system-event-'));
+  try {
+    const original = fixture(root, {
+      message_id: '8e4fbb9d-c472-4e17-8a68-97b988654210', kind: 'system_event',
+      target: { role: 'sub_controller', id: '01a2785c-8942-7a43-a28f-18fad7f03867' },
+      body: 'DISPATCHER_PROBE:REAL_MARKER_20261223'
+    });
+    const accepted = ingestEnvelope(original, { dataRoot: root });
+    assert.equal(queueMarker(accepted.message_id, { dataRoot: root,
+      runQueue: () => ({ status: 1, stdout: '', stderr: 'CODEX_QUEUE_REFUSED' }) }).code,
+    'SEND_OUTCOME_UNKNOWN_NO_RETRY');
+    let calls = 0, captured;
+    const result = publishQueueOutcome(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
+      { dataRoot: root, verifyTarget: () => ({ ok: true }), postComment: (repo, pr, body) => {
+        calls++; captured = { repo, pr, body };
+        return { ok: true, code: 'GITHUB_COMMENT_CREATED_UNREAD', comment_id: 987,
+          url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/92#issuecomment-987' };
+      } });
+    assert.equal(result.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(result.recipient_received, false);
+    assert.equal(result.recipient_processed, false);
+    assert.equal(captured.repo, 'Katemtia-Axelit/Multiagent_Loop');
+    assert.equal(captured.pr, 92);
+    assert.match(captured.body, /^\[DOT-WAKE\] #86 DOT-INFRA-86 SYSTEM_EVENT/);
+    assert.match(captured.body, /event_id: 8e4fbb9d-c472-4e17-8a68-97b988654210:queue-outcome/);
+    assert.match(captured.body, /outcome: SEND_OUTCOME_UNKNOWN_NO_RETRY/);
+    assert.ok(!captured.body.includes(original.body));
+    assert.equal(publishQueueOutcome(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
+      { dataRoot: root, postComment: () => { calls++; return { ok: true }; } }).code,
+    'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY');
+    assert.equal(calls, 1);
+    const readback = readMessage(accepted.message_id, { dataRoot: root }).record.system_event_delivery;
+    assert.equal(readback.state, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(readback.comment_id, 987);
+    assert.equal(readback.recipient_received, false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an unverified GitHub response is terminal unknown and cannot be posted again', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-system-event-unknown-'));
+  try {
+    const accepted = ingestEnvelope(fixture(root, {
+      message_id: '0bce6302-e3f4-45b1-b644-438015a2eac0', kind: 'system_event',
+      target: { role: 'sub_controller', id: '01a2785c-8942-7a43-a28f-18fad7f03867' },
+      body: 'DISPATCHER_PROBE:COMMENT_UNKNOWN'
+    }), { dataRoot: root });
+    queueMarker(accepted.message_id, { dataRoot: root,
+      runQueue: () => ({ status: 1, stdout: '', stderr: 'REFUSED' }) });
+    let calls = 0;
+    const send = () => { calls++; return { ok: true, code: 'GITHUB_COMMENT_CREATED_UNREAD' }; };
+    assert.equal(publishQueueOutcome(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
+      { dataRoot: root, verifyTarget: () => ({ ok: true }), postComment: send }).code,
+    'GITHUB_COMMENT_OUTCOME_UNKNOWN_NO_RETRY');
+    assert.equal(publishQueueOutcome(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
+      { dataRoot: root, verifyTarget: () => ({ ok: true }), postComment: send }).code,
+    'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY');
+    assert.equal(calls, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the GitHub adapter sends JSON on stdin and validates the returned PR comment link', () => {
+  let captured;
+  const result = postIssueComment('Katemtia-Axelit/Multiagent_Loop', 92, 'minimal marker', {
+    run: (file, args, options) => {
+      captured = { file, args, input: options.input };
+      return { status: 0, stdout: JSON.stringify({ id: 9,
+        html_url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/92#issuecomment-9' }) };
+    }
+  });
+  assert.equal(result.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+  assert.ok(!captured.args.includes('minimal marker'));
+  assert.equal(JSON.parse(captured.input).body, 'minimal marker');
+  assert.equal(postIssueComment('owner/repo', 92, 'x', {
+    run: () => ({ status: 0, stdout: JSON.stringify({ id: 9, html_url: 'https://github.com/owner/repo/issues/92#issuecomment-9' }) })
+  }).code, 'GITHUB_COMMENT_RESPONSE_UNVERIFIED');
+  const target = verifyPullRequestTarget('owner/repo', 92, { run: () => ({ status: 0,
+    stdout: JSON.stringify({ state: 'open', title: 'feat: DOT-INFRA-86 marker system events',
+      base: { ref: 'master' } }) }) });
+  assert.equal(target.code, 'GITHUB_TARGET_VERIFIED');
+  assert.equal(verifyPullRequestTarget('owner/repo', 92, { run: () => ({ status: 0,
+    stdout: JSON.stringify({ state: 'closed', title: 'DOT-INFRA-86', base: { ref: 'master' } }) }) }).code,
+  'GITHUB_TARGET_NOT_SUBSCRIBED_NO_SEND');
 });
 
 test('messages addressed to Dot do not receive irrelevant CU policy text', () => {
