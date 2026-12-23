@@ -640,6 +640,41 @@ check('reviewed committed Build collection permits exact-token continuation desp
  assert.equal(result.previous_task_disposition,'BUILD_COLLECTION_REVIEWED_WAKE_NO_SEND');
  assert.equal(fs.readFileSync(file,'utf8'),before);
 });
+check('controller-reviewed COMPOSER_NOT_EMPTY Build with committed NEEDS_FOLLOWUP collection permits exact-token correction',f=>{
+ const old=reviewedNoSendBuildFixture(f),claimFile=path.join(f.root,'state','cursor-wake-event-claims','prior-build.json');
+ const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+ Object.assign(claim,{status:'COMPOSER_NOT_EMPTY',receiver_status:'COMPOSER_NOT_EMPTY',receiver_exit_code:4,
+  receiver_ok:false,receiver_send_attempted:null,receiver_send_method:null,
+  receiver_stages:['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+   'response_journal_read','expected_generation_found','transcript_success_verified','plan_binding_verified',
+   'bound_generation_validated','before_chatgpt_window_lookup','chatgpt_window_found','initial_control_tree_read',
+   'target_thread_idle_readback_complete','target_thread_and_composer_verified','post_idle_composer_pattern_verified']});
+ fs.writeFileSync(claimFile,JSON.stringify(claim));
+ const reviewFile=path.join(f.root,'reviews',old.token+'.json'),review=JSON.parse(fs.readFileSync(reviewFile,'utf8'));
+ review.decision='NEEDS_FOLLOWUP';fs.writeFileSync(reviewFile,JSON.stringify(review));
+ const batchFile=path.join(f.root,'batch-ledgers',old.token+'.json'),batch=JSON.parse(fs.readFileSync(batchFile,'utf8'));
+ batch.status='OPEN';delete batch.closed_at;
+ batch.tasks[0].resolution=null;batch.tasks[0].resolution_note=null;delete batch.closure_snapshot;delete batch.closure_digest;
+ fs.writeFileSync(batchFile,JSON.stringify(batch));
+ batchSupervisor.resolve(f.root,old.token,old.token,'COMPLETED_WITH_FOLLOWUP','Reviewed collection requires follow-up correction');
+ batchSupervisor.close(f.root,old.token);
+ const before=fs.readFileSync(claimFile,'utf8'),next=request(f);next.m.resolves_prior_task_token=old.token;
+ const result=preparePlanWakeBinding(next.m,next.e,next.options);
+ assert.equal(result.previous_task_disposition,'BUILD_COLLECTION_REVIEWED_WAKE_NO_SEND');
+ assert.equal(fs.readFileSync(claimFile,'utf8'),before);
+});
+check('reviewed COMPOSER_NOT_EMPTY correction rejects missing no-send proof',f=>{
+ const old=reviewedNoSendBuildFixture(f),claimFile=path.join(f.root,'state','cursor-wake-event-claims','prior-build.json');
+ const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+ Object.assign(claim,{status:'COMPOSER_NOT_EMPTY',receiver_status:'COMPOSER_NOT_EMPTY',receiver_exit_code:4,
+  receiver_ok:false,receiver_send_attempted:true,receiver_send_method:'UIA_INVOKE_NO_FOCUS',
+  receiver_stages:['session_binding_verified','transcript_success_verified','plan_binding_verified',
+   'bound_generation_validated','target_thread_idle_readback_complete','target_thread_and_composer_verified',
+   'post_idle_composer_pattern_verified','uia_send_button_invoke_start']});
+ fs.writeFileSync(claimFile,JSON.stringify(claim));
+ const next=request(f);next.m.resolves_prior_task_token=old.token;
+ assert.throws(()=>preparePlanWakeBinding(next.m,next.e,next.options),/PRIOR_BUILD_NO_SEND_NOT_PROVEN/);
+});
 check('accepted collection plus exact Dispatcher L2 settles sender-uncertain Build without rewriting the claim',f=>{
  const old=reviewedNoSendBuildFixture(f),claimFile=markBuildSenderUncertain(f,old);
  const before=fs.readFileSync(claimFile,'utf8'),next=request(f);next.m.resolves_prior_task_token=old.token;

@@ -1180,7 +1180,7 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
  return {hooks_file:hooksFile,consumer,hook_adapter:hookAdapter,receiver};
 }
 function reviewedBuildNoSend(root,prior,build,resolvesPriorTaskToken){
- if(build.status!=='SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND')return false;
+ if(!['SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND','COMPOSER_NOT_EMPTY'].includes(build.status))return false;
  assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_REVIEWED_BUILD_EXACT_TOKEN_REQUIRED');
  const stages=build.receiver_stages;
  assert(build.receiver_status===build.status&&build.receiver_exit_code===4&&build.receiver_ok===false&&
@@ -1188,10 +1188,14 @@ function reviewedBuildNoSend(root,prior,build,resolvesPriorTaskToken){
   build.task_token===prior.task_token&&UUID.test(build.generation_id||'')&&
   build.event?.hook_event_name==='afterAgentResponse'&&build.event.conversation_id===prior.conversation_id&&
   build.event.generation_id===build.generation_id&&build.event.model===build.model&&
+  canonicalWorkspacePath(build.workspace||'')===canonicalWorkspacePath(prior.expected_workspace||'')&&
   Array.isArray(stages)&&['session_binding_verified','transcript_success_verified','plan_binding_verified',
-   'bound_generation_validated','target_thread_and_composer_verified','draft_readback_verified'].every(x=>stages.includes(x))&&
-  !stages.some(x=>['uia_send_button_invoke_start','uia_send_button_invoke_returned','enter_sent',
-   'message_marker_readback_verified'].includes(x)),'PRIOR_BUILD_NO_SEND_NOT_PROVEN');
+   'bound_generation_validated','target_thread_and_composer_verified'].every(x=>stages.includes(x))&&
+  (build.status==='COMPOSER_NOT_EMPTY'?
+   ['target_thread_idle_readback_complete','post_idle_composer_pattern_verified'].every(x=>stages.includes(x)):
+   stages.includes('draft_readback_verified'))&&
+  !stages.some(x=>/(?:uia_)?send_button_invoke_(?:start|returned)|enter_sent|message_marker_readback_verified|send_attempted/i.test(x)),
+  'PRIOR_BUILD_NO_SEND_NOT_PROVEN');
  return reviewedBuildCollection(root,prior,build);
 }
 function reviewedBuildCollection(root,prior,build){
