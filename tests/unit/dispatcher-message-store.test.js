@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { ingestEnvelope, readMessage } = require('../../src/dispatcher/message-store.js');
 const { queueMarker } = require('../../src/dispatcher/message-store.js');
-const { publishQueueOutcome } = require('../../src/dispatcher/system-event-outbox.js');
+const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox.js');
 const { verifyPullRequestTarget, postIssueComment } = require('../../src/transport/github-issue-comment.js');
 const { createStore } = require('../../src/transport/cu-screen-policy-store.js');
 
@@ -135,7 +135,7 @@ test('a persisted marker outcome produces one minimal GitHub system event and le
       runQueue: () => ({ status: 1, stdout: '', stderr: 'CODEX_QUEUE_REFUSED' }) }).code,
     'SEND_OUTCOME_UNKNOWN_NO_RETRY');
     let calls = 0, captured;
-    const result = publishQueueOutcome(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
+    const result = publishSystemEvent(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
       { dataRoot: root, verifyTarget: () => ({ ok: true }), postComment: (repo, pr, body) => {
         calls++; captured = { repo, pr, body };
         return { ok: true, code: 'GITHUB_COMMENT_CREATED_UNREAD', comment_id: 987,
@@ -151,7 +151,7 @@ test('a persisted marker outcome produces one minimal GitHub system event and le
     assert.match(captured.body, /event_id: 8e4fbb9d-c472-4e17-8a68-97b988654210:queue-outcome/);
     assert.match(captured.body, /outcome: SEND_OUTCOME_UNKNOWN_NO_RETRY/);
     assert.ok(!captured.body.includes(original.body));
-    assert.equal(publishQueueOutcome(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
+    assert.equal(publishSystemEvent(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
       { dataRoot: root, postComment: () => { calls++; return { ok: true }; } }).code,
     'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY');
     assert.equal(calls, 1);
@@ -181,13 +181,40 @@ test('an unverified GitHub response is terminal unknown and cannot be posted aga
       runQueue: () => ({ status: 1, stdout: '', stderr: 'REFUSED' }) });
     let calls = 0;
     const send = () => { calls++; return { ok: true, code: 'GITHUB_COMMENT_CREATED_UNREAD' }; };
-    assert.equal(publishQueueOutcome(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
+    assert.equal(publishSystemEvent(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
       { dataRoot: root, verifyTarget: () => ({ ok: true }), postComment: send }).code,
     'GITHUB_COMMENT_OUTCOME_UNKNOWN_NO_RETRY');
-    assert.equal(publishQueueOutcome(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
+    assert.equal(publishSystemEvent(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
       { dataRoot: root, verifyTarget: () => ({ ok: true }), postComment: send }).code,
     'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY');
     assert.equal(calls, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a persisted Dot ingress receipt can emit a distinct Dispatcher event without claiming recipient receipt', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-ingress-event-'));
+  try {
+    const accepted = ingestEnvelope(fixture(root, {
+      message_id: 'e75a8c30-75de-4cb5-92c3-58fa2cf6c517', kind: 'system_event',
+      source: { role: 'main_controller', id: 'dot-marker-probe' },
+      target: { role: 'sub_controller', id: 'local-dispatcher-probe' },
+      body: 'DISPATCHER_PROBE:INGRESS_RECEIPT'
+    }), { dataRoot: root });
+    let outbound;
+    const result = publishSystemEvent(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
+      { dataRoot: root, verifyTarget: () => ({ ok: true }), postComment: (_repo, _pr, body) => {
+        outbound = body;
+        return { ok: true, comment_id: 999,
+          url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/92#issuecomment-999' };
+      } });
+    assert.equal(result.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.match(outbound, /source: dispatcher\.ingress-accepted/);
+    assert.match(outbound, /outcome: ACCEPTED_LOCAL_NOT_SENT/);
+    assert.ok(!outbound.includes('DISPATCHER_PROBE:INGRESS_RECEIPT'));
+    const event = readMessage(result.system_event_message_id, { dataRoot: root });
+    assert.equal(event.record.source.role, 'dispatcher');
+    assert.equal(event.record.target.role, 'dot');
+    assert.equal(event.record.delivery_state, 'GITHUB_COMMENT_CREATED_UNREAD');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

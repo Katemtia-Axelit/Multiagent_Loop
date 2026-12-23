@@ -24,11 +24,11 @@ function writeRecord(filePath, record) {
   fs.renameSync(temp, filePath);
 }
 
-function eventBody(record, fingerprint, repo, issueNumber) {
+function eventBody(record, fingerprint, repo, issueNumber, eventType) {
   return [
     `[DOT-WAKE] #86 DOT-INFRA-86-DISPATCHER-20261222 SYSTEM_EVENT`,
-    `source: dispatcher.queue-marker`,
-    `event_id: ${record.message_id}:queue-outcome`,
+    `source: dispatcher.${eventType}`,
+    `event_id: ${record.message_id}:${eventType}`,
     `message_id: ${record.message_id}`,
     `record_sha256: ${fingerprint}`,
     `outcome: ${record.delivery_state}`,
@@ -73,7 +73,7 @@ function persistEventRecord(dataRoot, record) {
   }
 }
 
-function publishQueueOutcome(messageId, repo, issueNumber, options = {}) {
+function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
   if (repo !== 'Katemtia-Axelit/Multiagent_Loop' ||
       !Number.isSafeInteger(issueNumber) || issueNumber < 1)
     return { ok: false, code: 'SYSTEM_EVENT_TARGET_INVALID_NO_SEND' };
@@ -82,9 +82,15 @@ function publishQueueOutcome(messageId, repo, issueNumber, options = {}) {
   if (!loaded.ok) return loaded;
   const filePath = recordPath(dataRoot, messageId);
   const current = loaded.record;
-  if (current.kind !== 'system_event' || current.source?.role !== 'dot')
+  if (current.kind !== 'system_event')
     return { ok: false, code: 'SYSTEM_EVENT_SOURCE_NOT_ELIGIBLE' };
-  if (!['QUEUE_ACCEPTED_UNVERIFIED', 'SEND_OUTCOME_UNKNOWN_NO_RETRY'].includes(current.delivery_state))
+  let eventType;
+  if (current.source?.role === 'main_controller' && current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&
+      current.no_auto_send === true) eventType = 'ingress-accepted';
+  else if (current.source?.role === 'dot' &&
+      ['QUEUE_ACCEPTED_UNVERIFIED', 'SEND_OUTCOME_UNKNOWN_NO_RETRY'].includes(current.delivery_state))
+    eventType = 'queue-outcome';
+  else
     return { ok: false, code: 'SYSTEM_EVENT_OUTCOME_NOT_TERMINAL' };
   if (current.system_event_delivery)
     return { ok: false, code: 'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY',
@@ -103,20 +109,21 @@ function publishQueueOutcome(messageId, repo, issueNumber, options = {}) {
     const target = (options.verifyTarget || verifyPullRequestTarget)(repo, issueNumber,
       options.transportOptions || {});
     if (!target?.ok) return { ok: false, code: target?.code || 'GITHUB_TARGET_READ_FAILED_NO_SEND' };
-    const fingerprint = sha256(JSON.stringify({ message_id: current.message_id,
+    const fingerprint = sha256(JSON.stringify({ message_id: current.message_id, event_type: eventType,
       identity_sha256: current.identity_sha256, original_body_sha256: current.original_body_sha256,
       final_body_sha256: current.final_body_sha256, delivery_state: current.delivery_state,
       send_finished_at: current.send_finished_at || null, send_exit_code: current.send_exit_code ?? null,
       send_error_code: current.send_error_code || null }));
-    body = eventBody(current, fingerprint, repo, issueNumber);
-    const eventId = eventMessageId(current.message_id + ':queue-outcome');
+    body = eventBody(current, fingerprint, repo, issueNumber, eventType);
+    const eventId = eventMessageId(current.message_id + ':' + eventType);
     const eventRecord = createEventRecord(current, eventId, body, options.now || (() => new Date().toISOString()));
     const persistedEvent = persistEventRecord(dataRoot, eventRecord);
     if (!persistedEvent.ok || persistedEvent.record.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT')
       return { ok: false, code: persistedEvent.code || 'EVENT_MESSAGE_ALREADY_ATTEMPTED_NO_RETRY' };
     const eventDelivery = { state: 'SEND_INTENT', adapter: 'GITHUB_ISSUE_COMMENT',
       event_message_id: eventId, target_repo: repo,
-      target_issue: issueNumber, event_id: current.message_id + ':queue-outcome', record_sha256: fingerprint,
+      target_issue: issueNumber, event_id: current.message_id + ':' + eventType,
+      source_event_type: eventType, record_sha256: fingerprint,
       body_sha256: sha256(body), attempted_at: (options.now || (() => new Date().toISOString()))(),
       recipient_received: false, recipient_processed: false };
     const recordToWrite = { ...latest.record, system_event_delivery: eventDelivery };
@@ -164,4 +171,4 @@ function publishQueueOutcome(messageId, repo, issueNumber, options = {}) {
     recipient_received: false, recipient_processed: false };
 }
 
-module.exports = { publishQueueOutcome };
+module.exports = { publishSystemEvent };

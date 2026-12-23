@@ -3,7 +3,7 @@
 
 const fs = require('node:fs');
 const { ingestEnvelope, readMessage, queueMarker } = require('./message-store.js');
-const { publishQueueOutcome } = require('./system-event-outbox.js');
+const { publishSystemEvent } = require('./system-event-outbox.js');
 
 function main(argv) {
   const [action, value, extra] = argv;
@@ -17,16 +17,16 @@ function main(argv) {
   }
   if (action === 'read' && value && !extra) return readMessage(value);
   if (action === 'queue-marker' && value && !extra) return queueMarker(value);
-  if (action === 'publish-queue-outcome' && value && extra && argv[3] && !argv[4]) {
+  if (action === 'publish-system-event' && value && extra && argv[3] && !argv[4]) {
     const issue = Number(argv[3]);
     if (!Number.isSafeInteger(issue)) return { ok: false, code: 'GITHUB_ISSUE_INVALID' };
-    return publishQueueOutcome(value, extra, issue);
+    return publishSystemEvent(value, extra, issue);
   }
   return { ok: false, code: 'USAGE', usage: [
     'node src/dispatcher/dispatcher-cli.js ingest ENVELOPE_JSON_PATH',
     'node src/dispatcher/dispatcher-cli.js read MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js queue-marker MESSAGE_UUID',
-    'node src/dispatcher/dispatcher-cli.js publish-queue-outcome MESSAGE_UUID OWNER/REPO ISSUE_NUMBER'
+    'node src/dispatcher/dispatcher-cli.js publish-system-event MESSAGE_UUID Katemtia-Axelit/Multiagent_Loop PR_NUMBER'
   ] };
 }
 
