@@ -40,6 +40,14 @@ function validateEnvelope(value) {
     errors.push('RECEIPT_REPLY_ID_INVALID');
   if (value.project_id !== undefined && (typeof value.project_id !== 'string' || !value.project_id.trim()))
     errors.push('PROJECT_ID_INVALID');
+  // Dot task receipts use the canonical Dispatcher identity. A repository slug
+  // (owner/repo), PR number or private thread UUID must not masquerade as the
+  // project id / Dot target and then fail later at outbox routing.
+  if (value.kind === 'task_receipt' && value.target?.role === 'dot') {
+    if (value.target.id !== 'main-controller') errors.push('DOT_RECEIPT_TARGET_CANONICAL_REQUIRED');
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/.test(value.project_id || '') || UUID.test(value.project_id || ''))
+      errors.push('DOT_RECEIPT_PROJECT_ID_NOT_CANONICAL');
+  }
   for (const key of ['task_id', 'run_id']) {
     if (value[key] !== undefined && (typeof value[key] !== 'string' || !value[key].trim()))
       errors.push(key.toUpperCase() + '_INVALID');

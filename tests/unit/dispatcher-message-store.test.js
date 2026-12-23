@@ -724,6 +724,31 @@ test('invalid input and unreadable records fail closed', () => {
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('Dot task receipts reject repository paths and noncanonical target ids before persistence', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-receipt-identity-'));
+  try {
+    const base = { schema_version: 1, kind: 'task_receipt',
+      source: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' },
+      target: { role: 'dot', id: 'main-controller' }, project_id: 'Multiagent_Loop',
+      task_id: 'DOT-INFRA-86-32-NETWORK-KEEPER-20261223-2117',
+      reply_to_message_id: '979e2c3b-74fa-4064-8bb5-60973a6cf761', body: 'receipt' };
+    const badProject = { ...base, message_id: require('crypto').randomUUID(),
+      project_id: 'Katemtia-Axelit/Multiagent_Loop' };
+    assert.deepEqual(ingestEnvelope(badProject, { dataRoot: root }).errors,
+      ['DOT_RECEIPT_PROJECT_ID_NOT_CANONICAL']);
+    const threadAsProject = { ...base, message_id: require('crypto').randomUUID(),
+      project_id: '6b1c34be-72f8-83ec-bf17-96ca792aa0be' };
+    assert.deepEqual(ingestEnvelope(threadAsProject, { dataRoot: root }).errors,
+      ['DOT_RECEIPT_PROJECT_ID_NOT_CANONICAL']);
+    const badTarget = { ...base, message_id: require('crypto').randomUUID(),
+      target: { role: 'dot', id: '6b1c34be-72f8-83ec-bf17-96ca792aa0be' } };
+    assert.deepEqual(ingestEnvelope(badTarget, { dataRoot: root }).errors,
+      ['DOT_RECEIPT_TARGET_CANONICAL_REQUIRED']);
+    const good = { ...base, message_id: require('crypto').randomUUID() };
+    assert.equal(ingestEnvelope(good, { dataRoot: root }).code, 'ACCEPTED_LOCAL_NOT_SENT');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 
 test('all new forwarded bodies have a visible system-information section without changing original text', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-visible-suffix-'));
