@@ -115,6 +115,9 @@ try{
  put('state/cursor-focus-free',received,{task_token:received,state:'CONFIRMED'});
  put('state/cursor-wake-event-claims',received+'.PlanReady',{task_token:received,phase:'PlanReady',
   status:'SEND_UNCERTAIN_NO_RETRY',receiver_status:'SEND_UNCERTAIN',receiver_exit_code:5,
+  receiver_send_attempted:true,receiver_stages:['uia_send_button_invoke_start'],
+  receiver_failure_details:{error_code:'UIA_INVOKE_ERROR',captured_at:'2026-10-12T10:11:12.000Z',
+   stderr_excerpt:'fixture-only invoke stderr',text_truncated:false},
   receiver_send_method:'UIA_INVOKE_NO_FOCUS',receiver_focus_was_changed:false,no_retry:true,
   conversation_id:'11111111-1111-4111-8111-111111111111',
   generation_id:'22222222-2222-4222-8222-222222222222',
@@ -163,6 +166,14 @@ try{
  ok(dupRow.action==='STOP_AND_INDEPENDENTLY_RECONCILE','duplicate event: top-level action stops');
  ok(dupRow.handoff.stages.received==='UNKNOWN','duplicate event: received not promoted');
  ok(receivedRow.handoff.stages.received==='CONFIRMED','received: confirmed claim');
+ ok(receivedRow.handoff.wake_attempt.status==='SEND_UNCERTAIN_NO_RETRY'&&
+  receivedRow.handoff.wake_attempt.exit_code===5&&receivedRow.handoff.wake_attempt.send_attempted===true,
+  'uncertain UIA send remains distinct from confirmed delivery: '+JSON.stringify(receivedRow.handoff.wake_attempt));
+ ok(receivedRow.handoff.wake_attempt.last_stage==='uia_send_button_invoke_start'&&
+  receivedRow.handoff.wake_attempt.error_code==='UIA_INVOKE_ERROR'&&
+  receivedRow.handoff.wake_attempt.stderr_excerpt_available&&
+  receivedRow.handoff.wake_attempt.no_retry===true,
+  'local lifecycle exposes precise failure pointer and no-retry boundary');
  ok(receivedRow.handoff.first_missing_stage==='processed','received: first missing processed');
  ok(receivedRow.handoff.receiver.codex_thread_id==='33333333-3333-4333-8333-333333333333','received: thread id');
  ok(receivedRow.handoff.retry_disposition!=='NO_ACTION_REQUIRED'||

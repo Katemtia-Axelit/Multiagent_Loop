@@ -2,7 +2,7 @@
 'use strict';
 // Existing 60-second observer for Cursor-ChatGPT Controller.
 // It never sends Cursor prompts, mutates formal task state, or retries a dispatch.
-const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto');
+const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),cp=require('child_process');
 const { DATA_ROOT: ROOT, TRACE_ROOT } = require('../core/paths.js');
 const { reconcileLatePlanClaims } = require('./cursor-hook-wake-consumer.js');
 const { detectPendingAskQuestion } = require('../collect/controller-loop.js');
@@ -159,6 +159,43 @@ function sampleTranscriptErrors(file,identity,previous,now){
  const capped=requested<st.size-prior.offset_bytes;
  return {cursor:{status:capped?'DELTA_LIMITED':'GROWING',reason_code:capped?'TRANSCRIPT_DELTA_LIMIT_REACHED':null,
   sampled_at:at,file_identity:fileIdentity,offset_bytes:prior.offset_bytes+completeBytes},errors};
+}
+function nativeInteractionObservation(root,task,receipt,binding,identity,opts={}){
+ const at=stamp(opts.now??Date.now());
+ const unknown=(reason,source='PRIMARY_CURSOR_CDP_DOM_READ_ONLY')=>({status:'UNKNOWN',reason_code:reason,
+  source,observed_at:at,conversation_id:identity?.conversation_id||null,generation_id:identity?.generation_id||null,
+  generation_bound:!!identity?.generation_id});
+ if(identity?.status!=='BOUND'||!identity.conversation_id)return unknown('CONVERSATION_BINDING_UNAVAILABLE');
+ if(binding?.task_token!==receipt?.task_token||binding?.task_id!==task?.task_id||binding?.state!=='ARMED'||
+    binding?.no_retry!==true||!sameWindowsPath(binding.expected_workspace,task.workspace))
+  return unknown('ACTIVE_BINDING_SCOPE_UNVERIFIED');
+ if(typeof opts.nativeInteractionObserver==='function'){
+  try{return opts.nativeInteractionObserver({root,task,receipt,binding,identity,observed_at:at})}
+  catch(error){return unknown(String(error.code||error.message||'OBSERVER_FAILED').replace(/[^A-Z0-9_]/gi,'_').slice(0,48))}
+ }
+ if(opts.nativeInteractionObserver===false||path.resolve(root)!==path.resolve(ROOT))return unknown('NATIVE_OBSERVER_NOT_CONFIGURED');
+ const runner=path.join(__dirname,'..','driver','cursor-primary-task-runner.js');
+ let result;
+ try{result=cp.spawnSync(process.execPath,[runner,'observe-interaction',receipt.task_token],{
+   encoding:'utf8',timeout:12000,windowsHide:true,maxBuffer:64*1024})}
+ catch(error){return unknown(String(error.code||'NATIVE_OBSERVER_START_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,48))}
+ if(result.error)return unknown(String(result.error.code||'NATIVE_OBSERVER_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,48));
+ if(result.status!==0)return unknown('NATIVE_OBSERVER_NONZERO');
+ let value;try{value=JSON.parse(result.stdout)}catch{return unknown('NATIVE_OBSERVER_OUTPUT_INVALID')}
+ if(value?.stage!=='INTERACTION_OBSERVATION'||value.task_token!==receipt.task_token||
+    value.conversation_id!==identity.conversation_id||value.workspace_binding!=='EXACT_REGISTERED_TASK')
+  return unknown(value?.reason_code||'NATIVE_OBSERVER_IDENTITY_MISMATCH');
+ const allowed=new Set(['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING',
+  'GENERATING','NO_NATIVE_INTERACTION_OBSERVED','UNKNOWN']);
+ if(!allowed.has(value.status))return unknown('NATIVE_OBSERVER_STATUS_INVALID');
+ return {status:value.status,reason_code:value.reason_code||null,source:value.source||'PRIMARY_CURSOR_CDP_DOM_READ_ONLY',
+  observed_at:value.observed_at||at,conversation_id:value.conversation_id,generation_id:value.generation_id||null,
+  generation_bound:value.generation_bound===true,question_surface:value.question_surface||'NOT_OBSERVED',
+  question_option_count:Number.isSafeInteger(value.question_option_count)?value.question_option_count:null,
+  selected_question_option_count:Number.isSafeInteger(value.selected_question_option_count)?value.selected_question_option_count:null,
+  network_failure_visible:value.network_failure_visible===true,agent_stopped_retrying_visible:value.agent_stopped_retrying_visible===true,
+  resume_control_count:Number.isSafeInteger(value.resume_control_count)?value.resume_control_count:null,
+  assistant_busy:value.assistant_busy===true,no_auto_action:true,task_outcome:'UNKNOWN',no_retry:true};
 }
 function appendTranscriptErrorEvents(root,events,tracker){
  let written=0,duplicates=0,failed=0;const failedTokens=new Set();
@@ -323,7 +360,7 @@ function pendingFor(root,token){
   for(const f of files){
    const e=read(path.join(dirPath,f));
    if(e?.task_token===token&&
-      ['TASK_CONTROLLER_READY','TASK_CONTROLLER_STALL_WATCHDOG'].includes(e.event_type))return true;
+      ['TASK_CONTROLLER_READY','TASK_CONTROLLER_STALL_WATCHDOG','TASK_CONTROLLER_INTERACTION_OBSERVED'].includes(e.event_type))return true;
   }
  }
  return false;
@@ -335,7 +372,7 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
  const beat=read(heartbeatFile(root))||{};
  const active=beat.active===true&&age(beat.at,now)<LEASE_MS;
  const paused=settings.paused===true;
- const jobs=[],alerts=[],historical=[],traceSamples=[],transcriptErrors=[];
+ const jobs=[],alerts=[],interactionEvents=[],historical=[],traceSamples=[],transcriptErrors=[];
  let files=[];try{files=fs.readdirSync(path.join(root,'batch-ledgers')).filter(x=>x.endsWith('.json'))}catch{}
  const seen=new Set();
  for(const name of files){
@@ -367,10 +404,13 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
    const interactionStatus=question?.status||'UNKNOWN';
    const questionObservationSource=question?.evidence_source||
     (traceIdentity.conversation_id?'BOUND_TRANSCRIPT_UNAVAILABLE':'NO_BOUND_TRANSCRIPT');
-   const nativeQuestionSurface=question?.native_questions_surface||'NOT_OBSERVED';
-   const waitingForAnswer=interactionStatus==='WAITING_FOR_ANSWER';
+   const nativeInteraction=nativeInteractionObservation(root,task,receipt,wakeBinding,traceIdentity,{...opts,now});
+   const nativeQuestionSurface=nativeInteraction.question_surface||question?.native_questions_surface||'NOT_OBSERVED';
+   const waitingForAnswer=interactionStatus==='WAITING_FOR_ANSWER'||nativeInteraction.status==='WAITING_FOR_ANSWER';
    const signature=sha(JSON.stringify({state:state.state,outputs,transcript,toolsTrace,collection,
-    interactionStatus,questionObservationSource,nativeQuestionSurface}));
+    interactionStatus,questionObservationSource,nativeQuestionSurface,nativeInteraction:nativeInteraction.status,
+    nativeReason:nativeInteraction.reason_code,nativeQuestionOptions:nativeInteraction.question_option_count,
+    nativeResumeCount:nativeInteraction.resume_control_count}));
    const candidate=[start,Date.parse(state.updated_at||'')];
    for(const x of outputs)if(x.file)candidate.push(x.file.mtime);
    if(transcript)candidate.push(transcript.mtime);
@@ -380,6 +420,12 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
    // Do not wake over ancient unresolved ledgers. Long jobs with recent output still qualify.
    if(now-observedAt>48*60*60_000){historical.push({token,batch_id:batch.batch_id,last_evidence_at:stamp(observedAt)});continue}
    const old=previous[token];
+   const nativeEventStatus=['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(nativeInteraction.status)?
+    nativeInteraction.status:null;
+   const nativeEpisode=nativeEventStatus?(old?.native_interaction?.status===nativeEventStatus?
+    (old.native_interaction.episode||1):(old?.native_interaction?.episode||0)+1):old?.native_interaction?.episode||0;
+   const nativeEventId=nativeEventStatus?sha([token,traceIdentity.conversation_id,nativeEventStatus,
+    nativeInteraction.reason_code||'',nativeEpisode].join('|')):null;
    const sampled=traceProgressSample(root,task,receipt,state,old,now,{...opts,interactionStatus,
     questionObservationSource,nativeQuestionSurface});
    traceSamples.push(sampled.record);
@@ -398,12 +444,26 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
      progress_kind:waitingForAnswer?'cursor-question':collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch',
      interaction_status:interactionStatus,waiting_for_answer:waitingForAnswer,
      question_observation_source:questionObservationSource,native_question_surface:nativeQuestionSurface,
+     native_interaction:{...nativeInteraction,event_id:nativeEventId,episode:nativeEpisode},
      trace_sample:sampled.tracker,transcript_cursor:transcriptSample.cursor};
    jobs.push({token,batch_id:batch.batch_id,state:state.state,idle_seconds:Math.max(0,Math.floor(idle/1000)),
     controller_lease:active,paused,pending_event:outstanding,alarm_due:due,
     progress_kind:waitingForAnswer?'cursor-question':collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch',
     interaction_status:interactionStatus,waiting_for_answer:waitingForAnswer,
-    question_observation_source:questionObservationSource,native_question_surface:nativeQuestionSurface});
+    question_observation_source:questionObservationSource,native_question_surface:nativeQuestionSurface,
+    native_interaction_status:nativeInteraction.status,native_interaction_source:nativeInteraction.source,
+    native_interaction_reason_code:nativeInteraction.reason_code,native_interaction_event_id:nativeEventId,
+    native_resume_control_count:nativeInteraction.resume_control_count});
+   if(nativeEventId&&old?.native_interaction?.event_id!==nativeEventId){
+    interactionEvents.push({schema_version:1,event_type:'TASK_CONTROLLER_INTERACTION_OBSERVED',task_token:token,
+     batch_id:batch.batch_id,detail:{reason:nativeEventStatus,source:nativeInteraction.source,
+      observed_at:nativeInteraction.observed_at,conversation_id:traceIdentity.conversation_id,
+      observed_signature:signature,
+      generation_id:traceIdentity.generation_id||null,generation_bound:!!traceIdentity.generation_id,
+      resume_control_count:nativeInteraction.resume_control_count??null,
+      reason_code:nativeInteraction.reason_code||null,observation_id:nativeEventId,episode:nativeEpisode,
+      no_auto_action:true,no_retry:true,task_outcome:'UNKNOWN'}});
+   }
    if(due){
     const event={schema_version:1,event_type:EVENT_TYPE,task_token:token,batch_id:batch.batch_id,
       detail:{reason:'NO_PROVEN_PROGRESS_FOR_FIVE_MINUTES',source_state:state.state,
@@ -416,15 +476,23 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
  }
  return {status:{ok:true,checked_at:stamp(now),paused,reason:settings.reason||null,controller_lease:active,
    active_tasks:jobs.length,jobs,historical_unresolved:historical,alerts_due:alerts.length,
-   transcript_error_candidates:transcriptErrors.length},
-  tracker:{schema_version:1,checked_at:stamp(now),items:next},alerts,trace_samples:traceSamples,
+   interaction_events_due:interactionEvents.length,transcript_error_candidates:transcriptErrors.length},
+  tracker:{schema_version:1,checked_at:stamp(now),items:next},alerts,interaction_events:interactionEvents,trace_samples:traceSamples,
   transcript_errors:transcriptErrors};
 }
 function emit(root,event,now=Date.now()){
  const dir=path.join(root,'events');fs.mkdirSync(dir,{recursive:true});
- const short=sha(event.task_token+'|'+event.detail.observed_signature+'|'+Math.floor(now/REPEAT_MS));
+ if(event.event_type==='TASK_CONTROLLER_INTERACTION_OBSERVED'&&event.detail?.observation_id){
+  for(const sub of ['', 'inflight', 'sent']){const base=path.join(dir,sub);let names=[];
+   try{names=fs.readdirSync(base).filter(n=>n.endsWith('.json'))}catch{}
+   for(const name of names){const candidate=path.join(base,name),old=read(candidate);
+    if(old?.event_type===event.event_type&&old.task_token===event.task_token&&
+      old.detail?.observation_id===event.detail.observation_id)return candidate;}}
+ }
+ const short=sha(event.event_type+'|'+event.task_token+'|'+event.detail.observed_signature+'|'+Math.floor(now/REPEAT_MS));
  const id=stamp(now).replace(/[:.]/g,'-')+'_'+process.pid+'_'+short;
  const file=path.join(dir,id+'.json');
+ if(fs.existsSync(file))return file;
  atomic(file,{...event,event_id:id,emitted_at:stamp(now)});
  return file;
 }
@@ -434,13 +502,14 @@ function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
  if(dry)return {...result.status,dry_run:true,events_emitted:0,conversation_binding_reconciliation:conversationBindingReconciliation};
  const sampleWrites=appendTraceSamples(root,result.trace_samples||[],result.tracker);
  const transcriptErrorWrites=appendTranscriptErrorEvents(root,result.transcript_errors||[],result.tracker);
- atomic(trackerFile(root),result.tracker);
  const files=[];
  for(const e of result.alerts)files.push(emit(root,e,now));
+ for(const e of result.interaction_events||[])files.push(emit(root,e,now));
+ atomic(trackerFile(root),result.tracker);
  const latePlanReconciliation=reconcileLatePlanClaims(root,{traceRoot:opts.traceRoot});
  const outcome={...result.status,dry_run:false,events_emitted:files.length,event_files:files,
    trace_samples_written:sampleWrites.written,trace_sample_write_failures:sampleWrites.failed,
-   transcript_error_records_written:transcriptErrorWrites.written,
+  transcript_error_records_written:transcriptErrorWrites.written,
    transcript_error_duplicate_records:transcriptErrorWrites.duplicates,
    transcript_error_write_failures:transcriptErrorWrites.failed,
    conversation_binding_reconciliation:conversationBindingReconciliation,
@@ -480,4 +549,4 @@ if(require.main===module){
 }
 module.exports={EVENT_TYPE,STALE_MS,REPEAT_MS,LEASE_MS,safeOutput,traceProgressSample,resolveTraceIdentity,
  sampleTranscriptErrors,appendTranscriptErrorEvents,classifyTranscriptError,
- reconcilePendingConversationBindings,inspect,cycle,command};
+ nativeInteractionObservation,reconcilePendingConversationBindings,inspect,cycle,command};

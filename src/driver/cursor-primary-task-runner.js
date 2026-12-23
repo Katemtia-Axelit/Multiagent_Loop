@@ -8,9 +8,10 @@ const {PrimaryCursorCDPDriver}=require('./cursor-primary-cdp-driver.js');
 const {checkProfile,label}=require('../core/cursor-model-profile.js');
 const {acquireSharedCursorLock}=require('../core/cursor-shared-lock.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
-const { DATA_ROOT: ROOT } = require('../core/paths.js');
+const { DATA_ROOT: ROOT, TRACE_ROOT } = require('../core/paths.js');
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
+const {readTaskBinding}=require('../core/cursor-wake-binding-store.js');
 const registry=require('../core/workspace-registry.js');
 // Workspaces and external tools resolve through src/core/workspace-registry.json
 // (the single manifest allowed to name a machine path). Never hardcode them here.
@@ -211,6 +212,19 @@ function submissionUiAck(snapshot){
  return !!snapshot&&snapshot.editor_count===1&&snapshot.editor_empty===true&&
   snapshot.token_visible_outside_composer===true&&Number.isInteger(snapshot.token_nodes)&&snapshot.token_nodes>=1;
 }
+function validateNativeResumeCandidate(observed,{taskToken,taskId,conversationId,observationId,generationId=null,now=Date.now()}={}){
+ const observedAt=Date.parse(observed?.observed_at||'');
+ if(!/^[A-Z0-9_]{12,110}$/.test(taskToken||'')||typeof taskId!=='string'||
+    !/^[a-f0-9-]{36}$/i.test(conversationId||''))return {ok:false,code:'RESUME_TASK_IDENTITY_INVALID'};
+ if(!/^[a-f0-9]{16}$/.test(observationId||'')||observed?.event_id!==observationId||
+    observed?.status!=='NETWORK_FAILURE_VISIBLE'||observed?.no_retry!==true||
+    observed?.task_outcome!=='UNKNOWN'||observed?.conversation_id!==conversationId||
+    observed?.source!=='PRIMARY_CURSOR_CDP_DOM_READ_ONLY'||observed?.resume_control_count!==1||
+    (observed?.generation_bound===true&&observed.generation_id!==generationId)||
+    !Number.isFinite(observedAt)||observedAt>now||now-observedAt>120000)
+  return {ok:false,code:'CURRENT_NETWORK_OBSERVATION_NOT_VERIFIED'};
+ return {ok:true,code:'CURRENT_NETWORK_RESUME_CANDIDATE_VERIFIED'};
+}
 class PrimaryProvenDriver extends PrimaryCursorCDPDriver{
  async submit(e){
   this.pendingSubmissionAck=null;
@@ -294,11 +308,95 @@ function buildReceipt(e,j,digest,journalPath){
   phase_model_profiles:e.phase_model_profiles||{plan:e.model_profile||null,build:e.model_profile||null},
   updated_at:new Date().toISOString()};
 }
-async function runUnlocked(action,token){
- check(['validate','preflight','send','verify-recovery'].includes(action),
-  'USAGE: validate|preflight|send|verify-recovery TASK_TOKEN');
+async function runUnlocked(action,token,observationId=null){
+ check(['validate','preflight','send','verify-recovery','observe-interaction','resume-network-once'].includes(action),
+  'USAGE: validate|preflight|send|verify-recovery|observe-interaction|resume-network-once TASK_TOKEN [OBSERVATION_ID]');
  const {file,e,digest}=readInput(token);
  gateBatch(e);
+ if(action==='observe-interaction'){
+  const receiptFile=path.join(ROOT,'dispatches',token+'.json'),stateFile=path.join(ROOT,'state',token+'.json');
+  let receipt,state,binding;
+  try{receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));state=JSON.parse(fs.readFileSync(stateFile,'utf8'));
+   binding=readTaskBinding(ROOT,token)}catch{return {ok:true,stage:'INTERACTION_OBSERVATION',status:'UNKNOWN',
+    reason_code:'FORMAL_TASK_BINDING_UNAVAILABLE',task_token:token,observed_at:new Date().toISOString()}}
+  const validStates=new Set(['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY']);
+  const conversation=/^[a-f0-9-]{36}$/i;
+  if(receipt?.task_token!==token||receipt.task_id!==e.task_id||receipt.status!=='SUBMITTED'||receipt.no_retry!==true||
+     receipt.envelope_sha256!==digest||normWin(receipt.workspace)!==normWin(e.workspace)||
+     state?.task_token!==token||!validStates.has(state.state)||
+     binding?.task_token!==token||binding.task_id!==e.task_id||binding.state!=='ARMED'||binding.no_retry!==true||
+     normWin(binding.expected_workspace)!==normWin(e.workspace))
+   return {ok:true,stage:'INTERACTION_OBSERVATION',status:'UNKNOWN',reason_code:'FORMAL_TASK_SCOPE_UNVERIFIED',
+    task_token:token,observed_at:new Date().toISOString()};
+  const receiptConversation=typeof receipt.conversation_id==='string'&&conversation.test(receipt.conversation_id)?receipt.conversation_id:null;
+  const bindingConversation=typeof binding.conversation_id==='string'&&conversation.test(binding.conversation_id)?binding.conversation_id:null;
+  if(receiptConversation&&bindingConversation&&receiptConversation!==bindingConversation)
+   return {ok:true,stage:'INTERACTION_OBSERVATION',status:'UNKNOWN',reason_code:'CONVERSATION_BINDING_CONFLICT',
+    task_token:token,observed_at:new Date().toISOString()};
+  const conversationId=receiptConversation||bindingConversation;
+  if(!conversationId)return {ok:true,stage:'INTERACTION_OBSERVATION',status:'UNKNOWN',
+   reason_code:'CONVERSATION_BINDING_UNAVAILABLE',task_token:token,observed_at:new Date().toISOString(),
+   generation_bound:!!binding.generation_id};
+  const driver=new PrimaryCursorCDPDriver({root:ROOT,workspace:e.workspace,modelProfile:null});
+  try{
+   const result=await withTimeout(driver.observeInteraction({conversationId}),10000,'INTERACTION_OBSERVE_TIMEOUT');
+   return {ok:true,stage:'INTERACTION_OBSERVATION',task_token:token,task_id:e.task_id,
+    workspace_binding:'EXACT_REGISTERED_TASK',generation_id:binding.generation_id||null,
+    generation_bound:!!binding.generation_id,...result};
+  }finally{await driver.close()}
+ }
+ if(action==='resume-network-once'){
+  const receipt=(()=>{try{return JSON.parse(fs.readFileSync(path.join(ROOT,'dispatches',token+'.json'),'utf8'))}catch{return null}})();
+  const state=(()=>{try{return JSON.parse(fs.readFileSync(path.join(ROOT,'state',token+'.json'),'utf8'))}catch{return null}})();
+  let binding=null;try{binding=readTaskBinding(ROOT,token)}catch{}
+  const tracker=(()=>{try{return JSON.parse(fs.readFileSync(path.join(ROOT,'state','controller-watchdog','tracker.json'),'utf8'))}catch{return null}})();
+  const observed=tracker?.items?.[token]?.native_interaction;
+  const conversation=/^[a-f0-9-]{36}$/i;
+  if(receipt?.task_token!==token||receipt.task_id!==e.task_id||receipt.status!=='SUBMITTED'||receipt.no_retry!==true||
+     receipt.envelope_sha256!==digest||normWin(receipt.workspace)!==normWin(e.workspace)||
+     state?.task_token!==token||!['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY'].includes(state.state)||
+     binding?.task_token!==token||binding.task_id!==e.task_id||binding.state!=='ARMED'||binding.no_retry!==true||
+     normWin(binding.expected_workspace)!==normWin(e.workspace))
+   return {ok:false,stage:'NETWORK_RESUME',code:'FORMAL_TASK_SCOPE_UNVERIFIED',no_retry:true};
+  const conversationId=receipt.conversation_id||binding.conversation_id;
+  if(!conversation.test(conversationId||'')||
+     (receipt.conversation_id&&binding.conversation_id&&receipt.conversation_id!==binding.conversation_id))
+   return {ok:false,stage:'NETWORK_RESUME',code:'CONVERSATION_BINDING_UNVERIFIED',no_retry:true};
+  const candidate=validateNativeResumeCandidate(observed,{taskToken:token,taskId:e.task_id,
+   conversationId,observationId,generationId:binding.generation_id||null});
+  if(!candidate.ok)return {ok:false,stage:'NETWORK_RESUME',code:candidate.code,no_retry:true};
+  const intents=path.join(ROOT,'state','native-resume-intents',token+'.json');
+  const results=path.join(ROOT,'state','native-resume-results',token+'.json');
+  const intent={schema_version:1,event_type:'CURSOR_SAME_TASK_RESUME_INTENT',task_token:token,task_id:e.task_id,
+   workspace:e.workspace,conversation_id:conversationId,generation_id:binding.generation_id||null,
+   observation_id:observationId,observed_at:observed.observed_at,intended_at:new Date().toISOString(),
+   action:'ONE_CURRENT_RESUME_CONTROL',task_outcome:'UNKNOWN',no_retry:true};
+  try{writeOnce(intents,intent)}catch(error){return {ok:false,stage:'NETWORK_RESUME',code:
+   error.code==='EEXIST'?'RESUME_ALREADY_ATTEMPTED_NO_RETRY':'RESUME_INTENT_WRITE_FAILED',no_retry:true}}
+  const traceFile=path.join(TRACE_ROOT,path.basename(e.workspace),conversationId,'tools.jsonl');
+  let beforeBytes=null;try{beforeBytes=fs.statSync(traceFile).size}catch{}
+  const driver=new PrimaryCursorCDPDriver({root:ROOT,workspace:e.workspace,modelProfile:null});
+  let action;
+  try{
+   const current=await driver.observeInteraction({conversationId});
+   if(current.status!=='NETWORK_FAILURE_VISIBLE'||current.resume_control_count!==1||current.assistant_busy===true)
+    action={ok:false,code:'CURRENT_RESUME_PRECONDITION_CHANGED_NO_RETRY'};
+   else action=await driver.resumeNetworkOnce({conversationId});
+  }catch(error){action={ok:false,code:String(error.code||error.message||'RESUME_RESULT_UNKNOWN')
+    .replace(/[^A-Z0-9_]/gi,'_').slice(0,64),result_unknown:true}}
+  finally{await driver.close()}
+  let afterBytes=beforeBytes;const deadline=Date.now()+6000;
+  while(action?.ok&&Date.now()<deadline){await new Promise(resolve=>setTimeout(resolve,500));
+   try{afterBytes=fs.statSync(traceFile).size;if(afterBytes>beforeBytes)break}catch{afterBytes=null;break}}
+  const result={schema_version:1,event_type:'CURSOR_SAME_TASK_RESUME_RESULT',task_token:token,task_id:e.task_id,
+   conversation_id:conversationId,generation_id:binding.generation_id||null,observation_id:observationId,
+   action_status:action?.ok?'INVOKE_RETURNED':action?.result_unknown?'UNKNOWN':'NOT_INVOKED',
+   action_code:action?.code||null,resume_no_retry:true,task_outcome:'UNKNOWN',trace_followup:beforeBytes===null||afterBytes===null?
+    'UNAVAILABLE':afterBytes>beforeBytes?'GROWING':'UNCHANGED',trace_bytes_before:beforeBytes,trace_bytes_after:afterBytes,
+   completed_at:new Date().toISOString()};
+  let resultLog='WRITTEN';try{writeOnce(results,result)}catch(error){resultLog=error.code==='EEXIST'?'ALREADY_RECORDED':'WRITE_FAILED'}
+  return {ok:action?.ok===true,stage:'NETWORK_RESUME',...result,result_log_status:resultLog,intent_recorded:true};
+ }
  if(action!=='verify-recovery')noReuse(token,e,{allowMatchingDispatchIntent:action==='send',envelopeSha256:digest});
  if(action==='validate')return {ok:true,stage:'VALIDATED',task_token:token,sha256:digest};
  if(action==='verify-recovery'){
@@ -343,16 +441,17 @@ async function runUnlocked(action,token){
  }finally{await driver.close()}
 }
 if(require.main===module){
- run(process.argv[2],process.argv[3]).then(o=>{
+ run(process.argv[2],process.argv[3],process.argv[4]).then(o=>{
   process.stdout.write(JSON.stringify(o,null,2)+'\n');if(!o.ok)process.exitCode=2;
  }).catch(err=>{
   process.stdout.write(JSON.stringify({ok:false,error:String(err.message||err).slice(0,450),no_retry:true})+'\n');
   process.exitCode=1;
  });
 }
-async function run(action,token){
+async function run(action,token,observationId=null){
  if(action==='validate')return runUnlocked(action,token);
  const lease=runtimeQuiescence.acquireAdmission(ROOT,'cursor-primary-task-runner:'+action);
- try{return await runUnlocked(action,token)}finally{lease.release()}
+ try{return await runUnlocked(action,token,observationId)}finally{lease.release()}
 }
-module.exports={run,buildReceipt,validateTask,validateWorkspaceBinding,boundedFile,gateBatch,noReuse,userTranscript,userQueryMatches,submissionUiAck,WORKSPACE};
+module.exports={run,buildReceipt,validateTask,validateWorkspaceBinding,boundedFile,gateBatch,noReuse,userTranscript,
+ userQueryMatches,submissionUiAck,validateNativeResumeCandidate,WORKSPACE};
