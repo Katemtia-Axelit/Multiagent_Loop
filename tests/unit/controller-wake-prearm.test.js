@@ -583,7 +583,9 @@ function reviewedNoSendBuildFixture(f){
  const write=(dir,value)=>{fs.mkdirSync(path.join(f.root,dir),{recursive:true});
   fs.writeFileSync(path.join(f.root,dir,token+'.json'),JSON.stringify(value));};
  fs.writeFileSync(path.join(f.root,'state','cursor-wake-event-claims','prior-build.json'),JSON.stringify(build));
- const collection={task_token:token,envelope:{task_id:f.template.task_id},collection_commit_transaction_id:'test-transaction',
+ const collection={task_token:token,collected_at:'2026-12-23T17:26:08.512Z',
+  response_evidence:{timestamp:'2026-12-23T17:25:54.798Z'},
+  envelope:{task_id:f.template.task_id},collection_commit_transaction_id:'test-transaction',
   identity:{conversation_id:build.conversation_id,generation_id:build.generation_id,workspace:f.workspace}};
  write('collections',collection);
  const hash=crypto.createHash('sha256').update(fs.readFileSync(path.join(f.root,'collections',token+'.json'))).digest('hex').toUpperCase();
@@ -593,6 +595,7 @@ function reviewedNoSendBuildFixture(f){
    collection_sha256:hash,transaction_id:'test-transaction',collection_path:'collections/'+token+'.json',
    conversation_id:build.conversation_id,generation_id:build.generation_id}});
  write('reviews',{task_id:f.template.task_id,task_token:token,batch_id:batch,decision:'ACCEPTED',
+  reviewed_at:'2026-12-23T17:38:27.834Z',
   collection_path:path.join(f.root,'collections',token+'.json'),collection_sha256:hash});
  write('state/cursor-build-invocations',{status:'BUILD_CLICK_SUBMITTED',no_retry:true,task_id:f.template.task_id,
   task_token:token,conversation_id:build.conversation_id,expected_model:build.model,plan_sha256:f.template.build_plan_sha256});
@@ -602,12 +605,68 @@ function reviewedNoSendBuildFixture(f){
  batchSupervisor.close(f.root,batch);
  return {build,token};
 }
+function markBuildSenderUncertain(f,old,{includeAck=true}={}){
+ const claimFile=path.join(f.root,'state','cursor-wake-event-claims','prior-build.json');
+ const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
+ Object.assign(claim,{status:'SEND_UNCERTAIN_NO_RETRY',receiver_status:'SEND_UNCERTAIN_NO_RETRY',
+  receiver_exit_code:5,receiver_ok:false,receiver_send_attempted:true,receiver_send_method:'UIA_INVOKE_NO_FOCUS',
+  receiver_focus_was_changed:false,receiver_stages:['script_started','session_binding_verified',
+   'trace_root_verified','plans_root_verified','uia_send_button_invoke_start']});
+ claim.event.model=claim.model;
+ fs.writeFileSync(claimFile,JSON.stringify(claim));
+ const target=f.template.codex_thread_id,messageId='f9f24d9a-49d9-43f0-8832-96f94b8f57d3',turnId='e5f24d9a-49d9-43f0-8832-96f94b8f57d4';
+ const ackText=`DISPATCHER_ACK message_id=${messageId} task_id=${f.template.task_id} rule_version=dispatcher-handoff-v1`;
+ const ack={source:'CODEX_APP_READ_THREAD',source_event_id:'msg-reviewed-build-test',thread_id:target,
+  turn_id:turnId,message_id:messageId,task_id:f.template.task_id,rule_version:'dispatcher-handoff-v1',
+  ack_text:ackText,ack_sha256:crypto.createHash('sha256').update(ackText).digest('hex').toUpperCase(),
+  confirmation_basis:'exact_fixed_ack_observed_in_recipient_turn',recorded_at:'2026-12-23T17:34:02.819Z'};
+ const message={schema_version:2,message_id:messageId,kind:'task_handoff',identity_bound:true,
+  source:{role:'dot',id:'main-controller'},target:{role:'sub_controller',id:target},
+  project_id:'super-automation-learning-tool',task_id:f.template.task_id,run_id:old.token,
+  final_body:'Reviewed task handoff fixture',recipient_received:true,recipient_processed:false,
+  receipt_levels:{L1_NEW_TURN:true,L2_ANCHORED_ACK:true},handoff_ack:ack};
+ message.final_body_sha256=crypto.createHash('sha256').update(message.final_body).digest('hex').toUpperCase();
+ const identity={message_id:message.message_id,kind:message.kind,source:message.source,target:message.target,
+  project_id:message.project_id,task_id:message.task_id,run_id:message.run_id};
+ message.identity_sha256=crypto.createHash('sha256').update(JSON.stringify(identity)).digest('hex').toUpperCase();
+ const dir=path.join(f.root,'dispatcher','messages');fs.mkdirSync(dir,{recursive:true});
+ if(includeAck)fs.writeFileSync(path.join(dir,messageId+'.json'),JSON.stringify(message));
+ return claimFile;
+}
 check('reviewed committed Build collection permits exact-token continuation despite explicit no-send wake',f=>{
  const old=reviewedNoSendBuildFixture(f),file=path.join(f.root,'state','cursor-wake-event-claims','prior-build.json');
  const before=fs.readFileSync(file,'utf8'),next=request(f);next.m.resolves_prior_task_token=old.token;
  const result=preparePlanWakeBinding(next.m,next.e,next.options);
  assert.equal(result.previous_task_disposition,'BUILD_COLLECTION_REVIEWED_WAKE_NO_SEND');
  assert.equal(fs.readFileSync(file,'utf8'),before);
+});
+check('accepted collection plus exact Dispatcher L2 settles sender-uncertain Build without rewriting the claim',f=>{
+ const old=reviewedNoSendBuildFixture(f),claimFile=markBuildSenderUncertain(f,old);
+ const before=fs.readFileSync(claimFile,'utf8'),next=request(f);next.m.resolves_prior_task_token=old.token;
+ const result=preparePlanWakeBinding(next.m,next.e,next.options);
+ assert.equal(result.previous_task_disposition,'BUILD_COLLECTION_REVIEWED_SENDER_UNCERTAIN');
+ assert.equal(fs.readFileSync(claimFile,'utf8'),before);
+});
+check('reviewed sender-uncertain Build remains blocked without matching Dispatcher L2',f=>{
+ const old=reviewedNoSendBuildFixture(f);markBuildSenderUncertain(f,old,{includeAck:false});
+ const next=request(f);next.m.resolves_prior_task_token=old.token;
+ assert.throws(()=>preparePlanWakeBinding(next.m,next.e,next.options),/PRIOR_BUILD_REVIEW_HANDOFF_L2_NOT_UNIQUE/);
+});
+check('reviewed sender-uncertain Build remains blocked when matching Dispatcher L2 is duplicated',f=>{
+ const old=reviewedNoSendBuildFixture(f);markBuildSenderUncertain(f,old);
+ const dir=path.join(f.root,'dispatcher','messages'),first=JSON.parse(fs.readFileSync(
+  path.join(dir,'f9f24d9a-49d9-43f0-8832-96f94b8f57d3.json'),'utf8'));
+ first.message_id='a9f24d9a-49d9-43f0-8832-96f94b8f57d3';
+ first.handoff_ack.message_id=first.message_id;first.handoff_ack.turn_id='b9f24d9a-49d9-43f0-8832-96f94b8f57d3';
+ first.handoff_ack.source_event_id='msg-reviewed-build-duplicate';
+ first.handoff_ack.ack_text=`DISPATCHER_ACK message_id=${first.message_id} task_id=${f.template.task_id} rule_version=dispatcher-handoff-v1`;
+ first.handoff_ack.ack_sha256=crypto.createHash('sha256').update(first.handoff_ack.ack_text).digest('hex').toUpperCase();
+ const identity={message_id:first.message_id,kind:first.kind,source:first.source,target:first.target,
+  project_id:first.project_id,task_id:first.task_id,run_id:first.run_id};
+ first.identity_sha256=crypto.createHash('sha256').update(JSON.stringify(identity)).digest('hex').toUpperCase();
+ fs.writeFileSync(path.join(dir,first.message_id+'.json'),JSON.stringify(first));
+ const next=request(f);next.m.resolves_prior_task_token=old.token;
+ assert.throws(()=>preparePlanWakeBinding(next.m,next.e,next.options),/PRIOR_BUILD_REVIEW_HANDOFF_L2_NOT_UNIQUE/);
 });
 for(const [label,mutate] of [
  ['send started',f=>{const file=path.join(f.root,'state','cursor-wake-event-claims','prior-build.json');
