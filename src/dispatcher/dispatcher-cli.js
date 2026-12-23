@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const { ingestEnvelope, readMessage, queueMarker, beginNativeSend, recordNativeSendAccepted,
   recordNativeSendUnknown, recordNativeRecipientReadback, nativeTargetObservation,
-  recordNativeIngressReceipt, recordNativeIngressProcessed } = require('./message-store.js');
+  recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeHandoffAck } = require('./message-store.js');
 const { publishSystemEvent } = require('./system-event-outbox.js');
 const { recordDotReadback, recordDotTaskReceiptReadback } = require('./recipient-receipt.js');
 
@@ -28,6 +28,8 @@ function main(argv) {
       argv[8] === '-' ? 'none' : argv[8]);
   if (action === 'native-ingress-processed' && value && extra && argv[3] && !argv[4])
     return recordNativeIngressProcessed(value, extra, argv[3]);
+  if (action === 'native-handoff-ack' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6])
+    return recordNativeHandoffAck(value, extra, argv[3], argv[4], argv[5]);
   if (action === 'native-send-ready' && value && !extra) return beginNativeSend(value);
   if (action === 'native-send-accepted' && value && extra && argv[3] && !argv[4])
     return recordNativeSendAccepted(value, extra, argv[3]);
@@ -55,6 +57,7 @@ function main(argv) {
     'node src/dispatcher/dispatcher-cli.js native-target-observed MESSAGE_UUID TARGET_THREAD_UUID IDLE|ACTIVE|UNKNOWN EVIDENCE_ID LAST_TURN_UUID_OR_DASH',
     'node src/dispatcher/dispatcher-cli.js native-ingress-receipt MESSAGE_UUID SOURCE_THREAD_UUID TARGET_THREAD_UUID RECIPIENT_TURN_UUID SOURCE_EVENT_ID FINAL_BODY_SHA256 IDLE_NEW_TURN|ACTIVE_TURN PRIOR_TURN_UUID_OR_DASH',
     'node src/dispatcher/dispatcher-cli.js native-ingress-processed MESSAGE_UUID RECIPIENT_TURN_UUID PROCESSOR_TURN_UUID',
+    'node src/dispatcher/dispatcher-cli.js native-handoff-ack MESSAGE_UUID TARGET_THREAD_UUID TURN_UUID ACK_TEXT SOURCE_EVENT_ID',
     'node src/dispatcher/dispatcher-cli.js native-send-ready MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js native-send-accepted MESSAGE_UUID TARGET_THREAD_UUID SENDER_TURN_UUID',
     'node src/dispatcher/dispatcher-cli.js native-send-unknown MESSAGE_UUID ERROR_CODE',
