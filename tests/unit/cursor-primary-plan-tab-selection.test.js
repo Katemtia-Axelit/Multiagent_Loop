@@ -4,7 +4,7 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const crypto=require('node:crypto');
-const {PrimaryCursorCDPDriver,classifyPlanBuildTabs}=require('../../src/driver/cursor-primary-cdp-driver.js');
+const {PrimaryCursorCDPDriver,classifyPlanBuildTabs,classifyNativeInteractionEvidence}=require('../../src/driver/cursor-primary-cdp-driver.js');
 
 const conversationId='11111111-1111-4111-8111-111111111111';
 const planName='exact-plan.plan.md';
@@ -38,6 +38,18 @@ function pageFor(tabRows,actions){
 async function run(){
  let checks=0;
  const equal=(a,b)=>{assert.equal(a,b);checks++};
+ const nativeWaiting=classifyNativeInteractionEvidence({conversation_tab_count:1,selected_conversation_count:1,
+  question_label_visible:true,question_option_count:4,selected_question_option_count:1,
+  network_failure_visible:false,agent_stopped_retrying_visible:false,resume_control_count:0,assistant_busy:false});
+ equal(nativeWaiting.status,'WAITING_FOR_ANSWER');equal(nativeWaiting.question_surface,'CURSOR_QUESTIONNAIRE_DOM');
+ equal(JSON.stringify(nativeWaiting).includes('private-choice-text'),false);
+ const nativeNetwork=classifyNativeInteractionEvidence({conversation_tab_count:1,selected_conversation_count:1,
+  question_label_visible:false,question_option_count:0,network_failure_visible:true,
+  agent_stopped_retrying_visible:false,resume_control_count:1,assistant_busy:false});
+ equal(nativeNetwork.status,'NETWORK_FAILURE_VISIBLE');equal(nativeNetwork.resume_control_count,1);
+ const nativeMismatch=classifyNativeInteractionEvidence({conversation_tab_count:1,selected_conversation_count:0,
+  question_label_visible:true,question_option_count:4,network_failure_visible:true});
+ equal(nativeMismatch.status,'UNKNOWN');equal(nativeMismatch.reason_code,'CONVERSATION_NOT_SELECTED');
  assert.deepEqual(classifyPlanBuildTabs(tabs(false),{conversationId,planName}),
   {ok:true,plan_selected:false,conversation_selected:true,plan_match_count:1,conversation_match_count:1});checks++;
  equal(classifyPlanBuildTabs(tabs(false,true),{conversationId,planName}).code,'BUILD_PLAN_TAB_NOT_UNIQUE');

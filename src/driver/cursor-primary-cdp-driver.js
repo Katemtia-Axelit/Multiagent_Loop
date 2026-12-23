@@ -14,6 +14,31 @@ function classifyPlanBuildTabs(tabs,{conversationId,planName}){
  return {ok:true,plan_selected:plans[0].selected===true,conversation_selected:true,
   plan_match_count:1,conversation_match_count:1};
 }
+function classifyNativeInteractionEvidence(value){
+ if(!value||value.conversation_tab_count!==1||value.selected_conversation_count!==1)
+  return {status:'UNKNOWN',reason_code:value?.conversation_tab_count!==1?
+   'CONVERSATION_TAB_NOT_UNIQUE':'CONVERSATION_NOT_SELECTED',
+   conversation_tab_count:value?.conversation_tab_count??null,
+   selected_conversation_count:value?.selected_conversation_count??null};
+ const question=value.question_label_visible===true&&Number.isSafeInteger(value.question_option_count)&&
+  value.question_option_count>0;
+ const network=value.network_failure_visible===true,stopped=value.agent_stopped_retrying_visible===true;
+ const resumeCount=Number.isSafeInteger(value.resume_control_count)?value.resume_control_count:0;
+ const networkCandidate=network&&resumeCount===1&&value.assistant_busy!==true;
+ const incompleteQuestion=!question&&((value.question_label_visible===true)||
+  (Number.isSafeInteger(value.question_option_count)&&value.question_option_count>0));
+ return {status:question?'WAITING_FOR_ANSWER':networkCandidate?'NETWORK_FAILURE_VISIBLE':
+   stopped?'AGENT_STOPPED_RETRYING':incompleteQuestion?'UNKNOWN':value.assistant_busy===true?'GENERATING':'NO_NATIVE_INTERACTION_OBSERVED',
+  reason_code:incompleteQuestion?'QUESTION_SURFACE_INCOMPLETE':network&&!networkCandidate?
+   (value.assistant_busy===true?'NETWORK_SURFACE_BUSY':'NETWORK_RESUME_CONTROL_NOT_UNIQUE'):null,
+  conversation_tab_count:1,selected_conversation_count:1,
+  question_surface:question?'CURSOR_QUESTIONNAIRE_DOM':'NOT_OBSERVED',
+  question_option_count:Number.isSafeInteger(value.question_option_count)?value.question_option_count:0,
+  selected_question_option_count:Number.isSafeInteger(value.selected_question_option_count)?value.selected_question_option_count:0,
+  network_failure_visible:network,agent_stopped_retrying_visible:stopped,
+  resume_control_count:resumeCount,
+  assistant_busy:value.assistant_busy===true};
+}
 class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  constructor({workspace,root,modelProfile=null}){
   super({workspace,root,port:41383,profilePath:path.join(process.env.APPDATA||'', 'Cursor')});
@@ -145,6 +170,78 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   return {...view,no_focus_capability:true,workspace_matches:1,original_profile:true,
     high_end_model_verified:true,window_visibility_independent:true,
     main_minimized:windowState.main_minimized,main_is_foreground:windowState.main_is_foreground};
+ }
+ // Read only the interaction surface for one exact, already-bound chat. This
+ // intentionally returns categories/counts only; it never returns UI text or
+ // selects an answer, presses Resume, or changes focus.
+ async observeInteraction({conversationId}){
+  if(typeof conversationId!=='string'||!/^[a-f0-9-]{36}$/i.test(conversationId))
+   throw Error('INTERACTION_CONVERSATION_ID_INVALID');
+  const before=this.osGuard(),page=await this.getPage();
+  const view=await page.evaluate(expected=>{
+   const tabs=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
+   const chat=tabs.filter(x=>x.getAttribute('data-resource-name')===expected);
+   const selected=chat.filter(x=>x.getAttribute('aria-selected')==='true');
+   const visible=el=>{
+    if(!el||!el.getClientRects().length)return false;
+    const style=getComputedStyle(el);return style.visibility!=='hidden'&&style.display!=='none';
+   };
+   if(chat.length!==1||selected.length!==1)return {status:'UNKNOWN',reason_code:
+    chat.length!==1?'CONVERSATION_TAB_NOT_UNIQUE':'CONVERSATION_NOT_SELECTED',
+    conversation_tab_count:chat.length,selected_conversation_count:selected.length};
+   const options=[...document.querySelectorAll('[class*="composer-questionnaire-toolbar-option"]')].filter(visible);
+   const selectedOptions=options.filter(x=>x.classList.contains('composer-questionnaire-toolbar-option-letter-selected'));
+   const questionCards=[...new Set(options.map(el=>el.closest('.composer-rendered-message')).filter(Boolean))];
+   const questionLabel=questionCards.some(el=>/\bQuestions\b/i.test(String(el.innerText||el.textContent||'')));
+   const question=questionLabel&&options.length>0;
+   const rendered=[...document.querySelectorAll('.composer-rendered-message')].filter(visible)
+    .map(el=>String(el.innerText||el.textContent||''));
+   const network=rendered.some(text=>/connection failed repeatedly|the connection failed\s+\d+\s+times|\b(?:network|connection) (?:error|failed|lost|closed|reset|timed out)\b/i.test(text));
+   const stopped=rendered.some(text=>/agent stopped retrying|stopped retrying/i.test(text));
+   const resume=[...document.querySelectorAll('button,[role="button"]')].filter(el=>visible(el)&&
+    /^(?:Resume|Resume Agent)$/i.test(String(el.innerText||el.getAttribute('aria-label')||el.getAttribute('title')||'').trim()));
+   const busy=!!document.querySelector('[aria-label="Stop generating"],[title="Stop generating"],[aria-label="Stop"]');
+   return {conversation_tab_count:chat.length,selected_conversation_count:selected.length,
+    question_label_visible:questionLabel,question_option_count:options.length,
+    selected_question_option_count:selectedOptions.length,network_failure_visible:network,
+    agent_stopped_retrying_visible:stopped,resume_control_count:resume.length,assistant_busy:busy};
+  },conversationId);
+  const classified=classifyNativeInteractionEvidence(view);
+  const after=this.osGuard();
+  if(before.process_id!==after.process_id||before.process_started_at!==after.process_started_at)
+   throw Error('PRIMARY_CURSOR_CHANGED_DURING_INTERACTION_OBSERVE');
+  if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
+   throw Error('INTERACTION_OBSERVE_FOCUS_STATE_CHANGED');
+  return {...classified,conversation_id:conversationId,source:'PRIMARY_CURSOR_CDP_DOM_READ_ONLY',
+   observed_at:new Date().toISOString(),no_focus:true,focus_state_unchanged:true};
+ }
+ async resumeNetworkOnce({conversationId}){
+  const before=this.osGuard(),page=await this.getPage();
+  const result=await page.evaluate(expected=>{
+   const tabs=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
+   const chat=tabs.filter(x=>x.getAttribute('data-resource-name')===expected);
+   if(chat.length!==1||chat.filter(x=>x.getAttribute('aria-selected')==='true').length!==1)
+    return {ok:false,code:chat.length!==1?'CONVERSATION_TAB_NOT_UNIQUE':'CONVERSATION_NOT_SELECTED'};
+   const visible=el=>el?.getClientRects().length>0&&getComputedStyle(el).visibility!=='hidden'&&getComputedStyle(el).display!=='none';
+   const errors=[...document.querySelectorAll('.composer-rendered-message')].filter(visible)
+    .some(el=>/connection failed repeatedly|the connection failed\s+\d+\s+times|\b(?:network|connection) (?:error|failed|lost|closed|reset|timed out)\b/i
+     .test(String(el.innerText||el.textContent||'')));
+   if(!errors)return {ok:false,code:'CURRENT_NETWORK_FAILURE_NOT_VISIBLE'};
+   if(document.querySelector('[aria-label="Stop generating"],[title="Stop generating"],[aria-label="Stop"]'))
+    return {ok:false,code:'CURRENT_TURN_BUSY'};
+   const buttons=[...document.querySelectorAll('button,[role="button"]')].filter(el=>visible(el)&&
+    /^(?:Resume|Resume Agent)$/i.test(String(el.innerText||el.getAttribute('aria-label')||el.getAttribute('title')||'').trim()));
+   if(buttons.length!==1)return {ok:false,code:buttons.length?'RESUME_CONTROL_NOT_UNIQUE':'RESUME_CONTROL_NOT_VISIBLE'};
+   buttons[0].click();
+   return {ok:true,code:'RESUME_INVOKE_RETURNED'};
+  },conversationId);
+  const after=this.osGuard();
+  if(before.process_id!==after.process_id||before.process_started_at!==after.process_started_at)
+   throw Error('PRIMARY_CURSOR_CHANGED_DURING_RESUME_NO_RETRY');
+  if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
+   throw Error('RESUME_FOCUS_STATE_CHANGED_NO_RETRY');
+  return {...result,conversation_id:conversationId,source:'PRIMARY_CURSOR_CDP_DOM_SINGLE_RESUME',
+   observed_at:new Date().toISOString(),no_focus:true,focus_state_unchanged:true};
  }
  async newChat(){
   this.assertStealthWindow();await this.guardModel();
@@ -311,4 +408,4 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   return super.submit(e);
  }
 }
-module.exports={PrimaryCursorCDPDriver,EXPECTED_MODEL,classifyPlanBuildTabs};
+module.exports={PrimaryCursorCDPDriver,EXPECTED_MODEL,classifyPlanBuildTabs,classifyNativeInteractionEvidence};

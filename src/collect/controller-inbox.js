@@ -174,7 +174,7 @@ if(batchIdx>=0&&args[batchIdx+1]){
   allowedTokens=new Set((b.tasks||[]).map(t=>t.token||t.task_token).filter(Boolean));
 }
 const rows=[];
-for(const sp of listJson(STATES)){const s=json(sp);if(!s?.task_token)continue;const token=s.task_token;if(allowedTokens&&!allowedTokens.has(token))continue;const review=json(path.join(REVIEWS,path.basename(sp)));let action=null,liveQuestion=null;
+for(const sp of listJson(STATES)){const s=json(sp);if(!s?.task_token)continue;const token=s.task_token;if(allowedTokens&&!allowedTokens.has(token))continue;const review=json(path.join(REVIEWS,path.basename(sp)));let action=null,liveQuestion=null,nativeInteraction=null;
  if(s.state==='NEEDS_CONTROLLER_DECISION'){action='ANSWER_CURSOR_QUESTION'}
  else if(s.state==='CONTROLLER_READY'&&!review){action='REVIEW_RESULT'}
  else if(['DISPATCH_FAILED','NO_HANDOFF','DUPLICATE_HANDOFF','TOKEN_MISMATCH','TIMEOUT','DISPATCH_EVIDENCE_MISMATCH','POLICY_VIOLATION_INTERNAL_SUBAGENT'].includes(s.state)){action='RESOLVE_FAILURE'}
@@ -183,7 +183,31 @@ for(const sp of listJson(STATES)){const s=json(sp);if(!s?.task_token)continue;co
    const recovery=networkRecoveryHandoff(token);
    if(recovery.ok&&recovery.candidate)action='VERIFY_NETWORK_RESUME';
   }
-  if(action)rows.push({task_token:token,state:s.state,action,review:review?.decision||null,question:liveQuestion?.input||s.detail?.question||null,updated_at:s.updated_at||null})
+  if(!action&&['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY'].includes(s.state)){
+   const tracker=json(path.join(ROOT,'state','controller-watchdog','tracker.json'));
+   const observed=tracker?.items?.[token]?.native_interaction;
+   const task=json(path.join(TASKS,token+'.json')),receipt=json(path.join(ROOT,'dispatches',token+'.json'));
+   let binding=null;try{binding=readTaskBinding(ROOT,token)}catch{}
+   const boundConversation=receipt?.conversation_id||binding?.conversation_id;
+   if(task?.task_token===token&&receipt?.task_token===token&&receipt.status==='SUBMITTED'&&receipt.no_retry===true&&
+      receipt.task_id===task.task_id&&normalizeWorkspace(receipt.workspace)===normalizeWorkspace(task.workspace)&&
+      binding?.task_id===task.task_id&&binding.task_token===token&&binding.state==='ARMED'&&binding.no_retry===true&&
+      normalizeWorkspace(binding.expected_workspace)===normalizeWorkspace(task.workspace)&&
+      (!receipt.conversation_id||!binding.conversation_id||receipt.conversation_id===binding.conversation_id)&&
+      boundConversation===observed?.conversation_id&&observed&&observed.task_outcome==='UNKNOWN'&&observed.no_retry===true&&
+      ['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(observed.status)&&
+      observed.conversation_id&&observed.event_id){
+    nativeInteraction={status:observed.status,source:observed.source,observed_at:observed.observed_at,
+     conversation_id:observed.conversation_id,generation_id:observed.generation_id||null,
+     resume_control_count:observed.resume_control_count??null,event_id:observed.event_id};
+    if(observed.status==='NETWORK_FAILURE_VISIBLE'&&observed.resume_control_count===1)
+     nativeInteraction.supported_one_shot_resume_command='node src/driver/cursor-primary-task-runner.js resume-network-once '+token+' '+observed.event_id;
+    action=observed.status==='WAITING_FOR_ANSWER'?'INSPECT_NATIVE_QUESTION':'VERIFY_NATIVE_RECOVERY_STATE';
+   }
+  }
+  if(action)rows.push({task_token:token,state:s.state,action,review:review?.decision||null,
+   question:liveQuestion?.input||s.detail?.question||null,native_interaction:nativeInteraction,
+   updated_at:s.updated_at||null})
 }
 rows.sort((a,b)=>String(a.updated_at).localeCompare(String(b.updated_at)));
 console.log(JSON.stringify({ok:true,code:'CONTROLLER_INBOX',count:rows.length,items:rows},null,2));

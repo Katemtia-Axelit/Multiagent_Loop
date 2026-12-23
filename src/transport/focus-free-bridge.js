@@ -6,6 +6,7 @@
  */
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const runtimePathScope=require('../core/runtime-path-scope.js');
+const {readTaskBinding}=require('../core/cursor-wake-binding-store.js');
 const sha256File=f=>crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').toUpperCase();
 const t=require('./focus-free-transport.js');
 const ROOT=t.ROOT;
@@ -86,6 +87,41 @@ function actionability(e,root=ROOT){
       return {code:'STALE_PROGRESS_CHANGED'};
     if(Date.parse(item.last_progress_at||'')>Date.parse(e.emitted_at||''))
       return {code:'STALE_PROGRESS_CHANGED'};
+    return {code:'ACTIONABLE'};
+  }
+  if(e.event_type==='TASK_CONTROLLER_INTERACTION_OBSERVED'){
+    const token=e.task_token;
+    if(typeof token!=='string'||!/^[A-Za-z0-9_.-]{8,160}$/.test(token))return {code:'UNSUPPORTED_EVENT'};
+    const work=read(path.join(statesRoot,token+'.json'));
+    if(!['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY'].includes(work?.state))return {code:'STALE'};
+    const task=read(path.join(root,'tasks',token+'.json'));
+    const receipt=read(path.join(root,'dispatches',token+'.json'));
+    let binding=null;try{binding=readTaskBinding(root,token)}catch{return {code:'TASK_BINDING_UNVERIFIED'}}
+    const conversation=receipt?.conversation_id||binding?.conversation_id;
+    if(!task||!receipt||!binding||task.task_token!==token||receipt.task_token!==token||
+       receipt.status!=='SUBMITTED'||receipt.no_retry!==true||binding.state!=='ARMED'||binding.no_retry!==true||
+       receipt.task_id!==task.task_id||binding.task_id!==task.task_id||binding.task_token!==token||
+       path.resolve(task.workspace||'').toLowerCase()!==path.resolve(receipt.workspace||'').toLowerCase()||
+       path.resolve(task.workspace||'').toLowerCase()!==path.resolve(binding.expected_workspace||'').toLowerCase()||
+       conversation!==e.detail?.conversation_id||
+       (receipt.conversation_id&&binding.conversation_id&&receipt.conversation_id!==binding.conversation_id)||
+       (receipt.conversation_id&&binding.conversation_id&&receipt.conversation_id!==binding.conversation_id)||
+       (e.detail?.generation_bound===true&&binding.generation_id!==e.detail?.generation_id))return {code:'STALE_TASK_BINDING'};
+    if(!['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(e.detail?.reason)||
+       e.detail?.no_retry!==true||e.detail?.no_auto_action!==true||e.detail?.task_outcome!=='UNKNOWN')return {code:'INVALID_INTERACTION_EVENT'};
+    const ledgerRoot=path.join(root,'batch-ledgers'),matches=[];
+    if(fs.existsSync(ledgerRoot))for(const name of fs.readdirSync(ledgerRoot).filter(x=>x.endsWith('.json'))){
+      const batch=read(path.join(ledgerRoot,name));
+      if(batch?.status==='OPEN')for(const row of batch.tasks||[])if(row?.task_token===token&&!row.resolution)matches.push(batch);
+    }
+    if(matches.length!==1||matches[0].batch_id!==e.batch_id)return {code:'STALE'};
+    const tracker=read(path.join(statesRoot,'controller-watchdog','tracker.json'));
+    const interaction=tracker?.items?.[token]?.native_interaction;
+    if(!interaction||interaction.event_id===null||interaction.event_id!==e.detail?.observation_id||
+       interaction.status!==e.detail?.reason||
+       interaction.source!==e.detail?.source||interaction.conversation_id!==e.detail?.conversation_id||
+       (interaction.reason_code||null)!==(e.detail?.reason_code||null))
+      return {code:'STALE_INTERACTION_CHANGED'};
     return {code:'ACTIONABLE'};
   }
   if(!e.task_token||!/^[\w.-]+$/.test(e.task_token))return {code:'UNSUPPORTED_EVENT'};

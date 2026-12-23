@@ -491,3 +491,60 @@ test('transcript absence does not claim that Cursor native Questions are clear',
   assert.equal(JSON.stringify(result).includes('working'),false);
  }finally{f.cleanup()}
 });
+
+test('native interaction observation is task-scoped before generation binding and emits once',()=>{
+ const f=fixture(8);
+ try{
+  const conversation='00000000-0000-4000-8000-000000000083',taskId='TEST_NATIVE_WAITING';
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json');
+  const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.task_id=taskId;receipt.workspace=f.workspace;receipt.conversation_id=conversation;receipt.no_retry=true;
+  write(receiptFile,receipt);
+  write(path.join(f.root,'tasks',TOKEN+'.json'),{task_token:TOKEN,task_id:taskId,
+   workspace:f.workspace,deliverables:[]});
+  bindingStore.writeActiveBinding(f.root,{state:'ARMED',no_retry:true,task_id:taskId,task_token:TOKEN,
+   expected_workspace:f.workspace,phase:'PlanReady',conversation_id:conversation,generation_id:null});
+  const observer=scope=>({status:'WAITING_FOR_ANSWER',source:'PRIMARY_CURSOR_CDP_DOM_READ_ONLY',
+   observed_at:scope.observed_at,conversation_id:scope.identity.conversation_id,generation_id:null,
+   generation_bound:false,question_surface:'CURSOR_QUESTIONNAIRE_DOM',question_option_count:4,
+   selected_question_option_count:1,task_outcome:'UNKNOWN',no_retry:true,no_auto_action:true});
+  const options={nativeInteractionObserver:observer,traceRoot:path.join(f.root,'traces'),
+   projectsRoot:path.join(f.root,'projects')};
+  const first=w.cycle(f.root,now,false,options);
+  assert.equal(first.jobs[0].waiting_for_answer,true);
+  assert.equal(first.jobs[0].native_interaction_status,'WAITING_FOR_ANSWER');
+  assert.equal(first.jobs[0].native_resume_control_count,undefined);
+  assert.equal(first.jobs[0].native_interaction_event_id.length,16);
+  assert.equal(first.interaction_events_due,1);
+  assert.equal(first.events_emitted,1);
+  const savedTracker=JSON.parse(fs.readFileSync(path.join(f.root,'state','controller-watchdog','tracker.json'),'utf8'));
+  assert.equal(savedTracker.items[TOKEN].native_interaction.generation_bound,false);
+  assert.equal(JSON.stringify(first).includes('private-choice-text'),false);
+  const event=JSON.parse(fs.readFileSync(first.event_files[0],'utf8'));
+  assert.equal(event.event_type,'TASK_CONTROLLER_INTERACTION_OBSERVED');
+  assert.equal(event.detail.reason,'WAITING_FOR_ANSWER');
+  assert.equal(event.detail.generation_bound,false);
+  assert.equal(event.detail.no_auto_action,true);
+  assert.equal(bridge.actionability(event,f.root).code,'ACTIONABLE');
+  assert.equal(w.cycle(f.root,now+60000,false,options).events_emitted,0,'same interaction is deduplicated');
+ }finally{f.cleanup()}
+});
+
+test('native interaction observer is not called for a conversation or binding mismatch',()=>{
+ const f=fixture(1);let calls=0;
+ try{
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json'),receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.task_id='TEST_NATIVE_MISMATCH';receipt.workspace=f.workspace;
+  write(receiptFile,receipt);
+  write(path.join(f.root,'tasks',TOKEN+'.json'),{task_token:TOKEN,task_id:receipt.task_id,
+   workspace:f.workspace,deliverables:[]});
+  bindingStore.writeActiveBinding(f.root,{state:'ARMED',no_retry:true,task_id:'OTHER_TASK',task_token:TOKEN,
+   expected_workspace:f.workspace,phase:'PlanReady',conversation_id:receipt.conversation_id,generation_id:null});
+  const result=w.cycle(f.root,now,false,{nativeInteractionObserver:()=>{calls++;return {status:'WAITING_FOR_ANSWER'}},
+   traceRoot:path.join(f.root,'traces'),projectsRoot:path.join(f.root,'projects')});
+  assert.equal(calls,0,JSON.stringify(result.jobs[0]));
+  assert.equal(result.jobs[0].native_interaction_status,'UNKNOWN');
+  assert.equal(result.jobs[0].native_interaction_reason_code,'ACTIVE_BINDING_SCOPE_UNVERIFIED');
+  assert.equal(result.events_emitted,0);
+ }finally{f.cleanup()}
+});

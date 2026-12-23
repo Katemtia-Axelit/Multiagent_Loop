@@ -50,6 +50,17 @@ function claimIndex(root){
   const entry={path:relPath(root,path.join(dir,name)),phase:claim.phase||null,
    status:claim.status||null,receiver_status:claim.receiver_status||null,
    receiver_exit_code:typeof claim.receiver_exit_code==='number'?claim.receiver_exit_code:null,
+   receiver_send_attempted:typeof claim.receiver_send_attempted==='boolean'?claim.receiver_send_attempted:null,
+   receiver_stages:Array.isArray(claim.receiver_stages)?claim.receiver_stages.filter(x=>typeof x==='string').slice(-80):[],
+   failure_details:claim.receiver_failure_details&&typeof claim.receiver_failure_details==='object'&&
+    !Array.isArray(claim.receiver_failure_details)?{
+     error_code:claim.receiver_failure_details.error_code||null,
+     exception_name:claim.receiver_failure_details.exception_name||null,
+     captured_at:claim.receiver_failure_details.captured_at||null,
+     stderr_excerpt_available:typeof claim.receiver_failure_details.stderr_excerpt==='string'&&
+      claim.receiver_failure_details.stderr_excerpt.length>0,
+     text_truncated:claim.receiver_failure_details.text_truncated===true
+    }:null,
    receiver_ok:claim.receiver_ok===true,
    receiver_send_method:claim.receiver_send_method||null,
    receiver_focus_was_changed:claim.receiver_focus_was_changed===true,
@@ -288,6 +299,20 @@ function handoffDiagnosis({token,receipt=null,journal=null,state=null,collection
   model:buildInvocation?.model||null,conversation_id:buildInvocation?.conversation_id||null};
  const receiverSource=confirmedClaim||uncertainClaim||observedConfirmedClaim||observedUncertainClaim||null,
   recipient=confirmedRecipient||observedRecipient||null;
+ const failureDetails=receiverSource?.failure_details||null;
+ const receiverStages=Array.isArray(receiverSource?.receiver_stages)?receiverSource.receiver_stages:[];
+ const wakeAttempt={known:!!receiverSource,status:receiverSource?.status||null,
+  receiver_status:receiverSource?.receiver_status||null,
+  exit_code:Number.isInteger(receiverSource?.receiver_exit_code)?receiverSource.receiver_exit_code:null,
+  send_attempted:typeof receiverSource?.receiver_send_attempted==='boolean'?receiverSource.receiver_send_attempted:null,
+  last_stage:receiverStages.at(-1)||null,
+  no_retry:receiverSource?.no_retry===true,
+  failure_details_available:!!failureDetails,
+  error_code:failureDetails?.error_code||null,
+  captured_at:failureDetails?.captured_at||null,
+  stderr_excerpt_available:failureDetails?.stderr_excerpt_available===true,
+  stderr_truncated:failureDetails?.text_truncated===true,
+  claim_path:receiverSource?.path||null};
  const receiver={
   known:!!(receiverSource||recipient),
   codex_thread_id:receiverSource?.codex_thread_id||recipient?.codex_thread_id||null,
@@ -319,7 +344,7 @@ function handoffDiagnosis({token,receipt=null,journal=null,state=null,collection
   nextSafeAction='INSPECT_TERMINAL_EVIDENCE_NO_REPLAY';
  else nextSafeAction='VERIFY_TARGET_THREAD_READONLY_NO_REPLAY';
  return {stages,last_certain_stage:lastCertainStage,first_missing_stage:firstMissingStage,
-  sender,task_dispatch:taskDispatch,build_invocation:build,receiver,
+  sender,task_dispatch:taskDispatch,build_invocation:build,receiver,wake_attempt:wakeAttempt,
   retry_disposition:retryDisposition,next_safe_action:nextSafeAction,
   expected_phase:expectedPhase,received_phase:confirmedClaim?.phase||confirmedRecipient?.phase||null,
   duplicate_evidence:duplicateEvents||duplicateClaims.length>0,conflict_codes:conflictCodes,

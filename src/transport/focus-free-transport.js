@@ -91,12 +91,22 @@ function messageFor(e,file){
     BATCH_CONTROLLER_REVIEW_REQUIRED:'Cursor 工作批次已完成当前执行阶段，等待 Controller 验收。',
     TASK_DISPATCHED:'Cursor 任务派发已确认，正式派发回执已生成。请读取回执并继续跟踪；这不是完成验收。',
     TASK_CONTROLLER_READY:'Cursor 任务已完成，待 Controller 审查结果。',
+    TASK_CONTROLLER_INTERACTION_OBSERVED:'精确绑定的 Cursor 会话出现了只读观察到的交互状态。',
     BATCH_CONTROLLER_DECISION_REQUIRED:'Cursor 批次需要 Controller 作出决定；先读取阻塞问题。',
     TASK_NEEDS_CONTROLLER_DECISION:'Cursor 任务遇到需要 Controller 决策的问题；先读取问题并回复。',
     BATCH_REVIEW_NOT_ACCEPTED:'上一轮验收未通过；检查 review 后继续修正流程。',
     BATCH_TERMINAL:'本地调度批次进入终态；核实 ACCEPTED 或 FAILED，不要自行假定成功。'
   };
   lines.push(desc[e.event_type]||'本地自动化发生状态变化，需 Controller 继续处理。');
+  if(e.event_type==='TASK_CONTROLLER_INTERACTION_OBSERVED'){
+    lines.push('INTERACTION_STATUS: '+String(e.detail?.reason||'UNKNOWN'));
+    lines.push('OBSERVATION_SOURCE: '+String(e.detail?.source||'UNKNOWN'));
+    lines.push('CONVERSATION_ID: '+String(e.detail?.conversation_id||'UNKNOWN'));
+    lines.push('GENERATION_ID: '+String(e.detail?.generation_id||'UNKNOWN'));
+    lines.push('NO_AUTO_ACTION: true; TASK_OUTCOME: UNKNOWN; NO_RETRY: true.');
+    if(e.detail?.reason==='WAITING_FOR_ANSWER')lines.push('只报告等待回答；问题正文须通过本机受支持问题入口读取，不自动选择。');
+    if(e.detail?.reason==='NETWORK_FAILURE_VISIBLE')lines.push('核对同一会话的网络状态与唯一 Resume 控件；本通知没有点击 Resume，也不重发任务。');
+  }
   if(e.event_type==='TASK_DISPATCHED'){
     lines.push('DISPATCH_RECEIPT: '+String(e.detail?.dispatch_receipt||''));
     lines.push('DISPATCH_RECEIPT_SHA256: '+String(e.detail?.dispatch_receipt_sha256||''));
