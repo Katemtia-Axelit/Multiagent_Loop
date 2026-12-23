@@ -1038,12 +1038,17 @@ node C:\Users\wn\.cursor\controller-loop\controller-inbox.js --batch <BATCH_ID>
 node C:\Users\wn\.cursor\controller-loop\controller-inbox.js --token <TASK_TOKEN>
 node C:\Users\wn\.cursor\controller-loop\controller-inbox.js question --token <TASK_TOKEN>
 node C:\Users\wn\.cursor\controller-loop\controller-inbox.js question --token <TASK_TOKEN> --include-question
+node C:\Users\wn\.cursor\controller-loop\controller-inbox.js network-recovery --token <TASK_TOKEN>
 ```
 
 优先用 batch-filtered inbox。  
 全局 inbox 有大量历史 smoke，不是产品 backlog。
 
 `question` 只读入口要求任务当前处于 `NEEDS_CONTROLLER_DECISION`，且 dispatch receipt、任务级会话绑定、transcript 路径与唯一有效事件一致。默认只返回问题引用和原 Codex 目标；加 `--include-question` 才在本机终端输出问题及选项。它不发送唤醒、不回答问题，也不表示原 Codex 已收件；事件状态为 `PENDING`、`IN_FLIGHT` 或 `SENT` 仅说明 outbox 位置。
+
+`network-recovery` 是只读的同任务 Resume 候选检查。它要求任务仍处于 `DISPATCHED` 或 `RUNNING`，dispatch receipt、任务和精确会话绑定一致，监控器已从该会话 transcript 记录网络类 `turn_ended/error`，且原错误行仍能在绑定 transcript 中核对。若看到其后的 `turn_started` 或后续非网络/成功终态，则压掉旧候选。结果始终保留任务结果 `UNKNOWN` 和 `no_retry=true`，只提示原 Codex检查当前同一会话的 Resume 控件；它不点 Resume、不发新任务，也不把上一代错误或日志静默当作失败。监控器按既有 60 秒周期采样，因此它不是实时推送。
+
+Codex 原生线程终止观察仍通过受支持的有限 `read_thread` / `wait_threads` 调用和 `observe-turn` 入口完成；仓内没有 Codex 线程结束订阅接口。没有精确任务交接、`WORK_REMAINS` 检查点或权威线程快照时，关闭分类保持 `UNKNOWN`，不会由 ACK 或超时自动触发唤醒。
 
 ## scheduler
 
