@@ -27,7 +27,20 @@ An envelope is UTF-8 JSON with this shape:
 }
 ```
 
-The same `message_id` and complete identity (kind, source, target, project, task, run) are idempotent. A conflicting body/identity or unreadable existing record is rejected without sending. System info for `sub_controller`, `runner`, and `worker` recipients includes the latest #84 CU preference text; Dot-facing records omit it. `ACCEPTED_LOCAL_NOT_SENT` means exactly that; it does not prove Dot invoked the CLI, a Codex thread was queued, or any recipient read or processed the message.
+The same `message_id` and complete identity (kind, source, target, project, task, run) are idempotent. A conflicting body/identity or unreadable existing record is rejected without sending. System info for `sub_controller`, `runner`, and `worker` recipients includes the latest #84 CU preference text; Dot-facing records omit it. Task handoffs and task receipts require a non-empty `task_id`. Their appended Dispatcher handoff tail includes the immutable message ID, task ID, `dispatcher-handoff-v1` rule version, and a fixed ACK line. `ACCEPTED_LOCAL_NOT_SENT` means exactly that; it does not prove Dot invoked the CLI, a Codex thread was queued, or any recipient read or processed the message.
+
+## Receipt evidence levels
+
+Each new message stores `receipt_levels` independently from business/task state:
+
+| Level | Stored evidence | What it proves |
+|---|---|---|
+| L0 `L0_TOOL_ACCEPTED` | A supported transport returned a matching acceptance receipt (native target turn ID, or GitHub comment ID and URL) | Tool/transport acceptance only; it is not recipient receipt. |
+| L1 `L1_NEW_TURN` | A fresh idle observation preceded the send and the returned target turn is unique and differs from the previous turn | A real new target turn exists. It does not prove exact body readback. |
+| L2 `L2_ANCHORED_ACK` | That same recipient turn emitted the exact `DISPATCHER_ACK message_id=… task_id=… rule_version=…` line | Functional handoff for this exact message and task. It does not mark task completion or `recipient_processed`. |
+| L3 `L3_EXACT_READBACK` | The exact final body and stored SHA-256 were independently read back from the recipient thread | Stronger body-integrity audit evidence. This is not a prerequisite for L2. |
+
+Use `native-handoff-ack <message-uuid> <target-thread-uuid> <turn-uuid> <exact-ack-line> <source-event-id>` only after observing the ACK in the exact target turn. It validates the message/task/rule IDs and turn against the persisted record. A mismatch or conflicting second ACK fails closed; a duplicate identical ACK is idempotent. L2 leaves `recipient_processed=false`; the ACK is a functional-handoff receipt, not a business result. The CLI argument is only the small fixed ACK, never the private message body. Existing records without the new tail are not upgraded or retroactively acknowledged.
 
 `queue-marker <message-uuid>` is restricted to a non-sensitive `DISPATCHER_PROBE:<TOKEN>` addressed to one UUID thread. It writes a durable send intent before invoking `codex queue --resume`; success is `QUEUE_ACCEPTED_UNVERIFIED`, not a receipt. Nonzero or uncertain outcomes become no-retry. This marker-only adapter passes the final body as a process argument, so it must not be generalized to private or production messages. A real queue trial on 2026-12-23 exited 1; no recipient readback was observed and no retry was made. The local file/CLI path has been exercised by Dot, but its queue/recipient leg remains unverified. A production adapter still needs a supported transport that avoids exposing full message text in process arguments and independently verifiable recipient receipts.
 

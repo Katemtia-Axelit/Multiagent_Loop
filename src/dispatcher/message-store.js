@@ -10,6 +10,7 @@ const { createStore } = require('../transport/cu-screen-policy-store.js');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ROLES = new Set(['main_controller', 'dispatcher', 'sub_controller', 'runner', 'worker', 'dot']);
 const KINDS = new Set(['user_message', 'task_handoff', 'task_receipt', 'system_event']);
+const DISPATCHER_RULE_VERSION = 'dispatcher-handoff-v1';
 const hash = value => crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
 const isoNow = () => new Date().toISOString();
 function safeDiagnostic(value) {
@@ -33,6 +34,8 @@ function validateEnvelope(value) {
   if (typeof value.target?.id !== 'string' || !value.target.id.trim()) errors.push('TARGET_ID_REQUIRED');
   if (typeof value.body !== 'string' || value.body.length === 0) errors.push('BODY_REQUIRED');
   if (value.body?.includes('\u0000')) errors.push('BODY_CONTAINS_NUL');
+  if (['task_handoff', 'task_receipt'].includes(value.kind) &&
+      (typeof value.task_id !== 'string' || !value.task_id.trim())) errors.push('TASK_ID_REQUIRED_FOR_TASK_MESSAGE');
   if (value.project_id !== undefined && (typeof value.project_id !== 'string' || !value.project_id.trim()))
     errors.push('PROJECT_ID_INVALID');
   for (const key of ['task_id', 'run_id']) {
@@ -56,6 +59,24 @@ function policySuffix(targetRole, dataRoot) {
     revision: preference.revision,
     text: formatAgentInstruction(preference)
   };
+}
+
+function handoffTail(envelope, rolePolicy) {
+  if (!envelope.task_id) return null;
+  const metadata = { message_id: envelope.message_id, task_id: envelope.task_id,
+    rule_version: DISPATCHER_RULE_VERSION };
+  const policyRevision = rolePolicy ? `${rolePolicy.kind}:${rolePolicy.revision ?? rolePolicy.schema_version}` : 'none';
+  return { ...metadata, role_policy_revision: policyRevision,
+    text: [
+      `Dispatcher handoff identity: message_id=${metadata.message_id} task_id=${metadata.task_id} rule_version=${metadata.rule_version}.`,
+      `If this handoff is received, emit exactly: DISPATCHER_ACK message_id=${metadata.message_id} task_id=${metadata.task_id} rule_version=${metadata.rule_version}.`,
+      'This ACK confirms functional handoff only; it does not claim the task is complete or its business result is delivered.'
+    ].join('\n') };
+}
+
+function receiptLevels() {
+  return { L0_TOOL_ACCEPTED: false, L1_NEW_TURN: false,
+    L2_ANCHORED_ACK: false, L3_EXACT_READBACK: false };
 }
 
 function nativeTargetObservation(messageId, threadId, status, evidenceId, lastTurnId, options = {}) {
@@ -148,7 +169,11 @@ function ingestEnvelope(envelope, options = {}) {
   catch (error) {
     return { ok: false, code: 'SYSTEM_INFO_READ_FAILED', error_code: error?.code || 'READ_FAILED', no_send: true };
   }
-  const finalBody = suffix ? envelope.body + '\n\n--- System information ---\n' + suffix.text : envelope.body;
+  const handoff = handoffTail(envelope, suffix);
+  const systemInformation = suffix ? { ...suffix, ...(handoff ? { handoff } : {}) } :
+    (handoff ? { kind: 'DISPATCHER_HANDOFF', schema_version: 1, handoff } : null);
+  const tailText = [suffix?.text, handoff?.text].filter(Boolean).join('\n');
+  const finalBody = tailText ? envelope.body + '\n\n--- System information ---\n' + tailText : envelope.body;
   const record = {
     schema_version: 2,
     message_id: envelope.message_id,
@@ -163,7 +188,8 @@ function ingestEnvelope(envelope, options = {}) {
     original_body: envelope.body,
     original_body_sha256: originalBodySha256,
     identity_sha256: identityDigest(envelope),
-    system_information: suffix,
+    system_information: systemInformation,
+    receipt_levels: receiptLevels(),
     final_body: finalBody,
     final_body_sha256: hash(finalBody),
     delivery_state: 'ACCEPTED_LOCAL_NOT_SENT',
@@ -271,11 +297,13 @@ function recordNativeIngressReceipt(messageId, sourceThreadId, targetThreadId, r
         latest.record.identity_sha256 !== current.identity_sha256 ||
         latest.record.final_body_sha256 !== finalBodySha256 || latest.record.recipient_receipts?.length)
       return { ok: false, code: 'NATIVE_INGRESS_RECEIPT_STATE_CHANGED_NO_WRITE' };
-    writeRecord(filePath, { ...latest.record, delivery_state: 'NATIVE_INGRESS_RECEIVED',
+    const levels = { ...(latest.record.receipt_levels || receiptLevels()),
+      ...(mode === 'IDLE_NEW_TURN' ? { L1_NEW_TURN: true } : {}), L3_EXACT_READBACK: true };
+    writeRecord(filePath, { ...latest.record, delivery_state: 'NATIVE_INGRESS_RECEIVED', receipt_levels: levels,
       recipient_received: true, recipient_processed: false, recipient_receipts: [receipt] });
     return { ok: true, code: 'NATIVE_INGRESS_RECEIVED', message_id: messageId,
       source_event_id: sourceEventId, recipient_turn_id: recipientTurnId,
-      mode, recipient_received: true, recipient_processed: false };
+      mode, receipt_levels: levels, recipient_received: true, recipient_processed: false };
   } catch (error) {
     return { ok: false, code: 'NATIVE_INGRESS_RECEIPT_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
@@ -391,7 +419,8 @@ function recordNativeSendAccepted(messageId, threadId, turnId, options = {}) {
   if (current.delivery_state === 'NATIVE_SEND_ACCEPTED_UNVERIFIED' &&
       current.native_transport?.target_thread_id === threadId && current.native_transport?.sender_turn_id === turnId)
     return { ok: true, code: 'NATIVE_SEND_ACCEPTANCE_ALREADY_RECORDED', message_id: messageId,
-      recipient_received: false, recipient_processed: false };
+      recipient_received: current.receipt_levels?.L1_NEW_TURN === true, recipient_processed: false,
+      receipt_levels: current.receipt_levels || receiptLevels() };
   if (!nativeThreadTarget(current) || current.delivery_state !== 'NATIVE_SEND_INTENT' || current.no_retry !== true ||
       current.send_adapter !== 'CODEX_APP_TOOL' || current.target?.id !== threadId ||
       current.native_transport?.target_thread_id !== threadId ||
@@ -417,12 +446,74 @@ function recordNativeSendAccepted(messageId, threadId, turnId, options = {}) {
       return { ok: false, code: 'NATIVE_SEND_STATE_CHANGED_NO_WRITE' };
     const sent = { ...latest.record, delivery_state: 'NATIVE_SEND_ACCEPTED_UNVERIFIED',
       native_transport: { ...latest.record.native_transport, sender_turn_id: turnId,
-        sender_accepted_at: (options.now || isoNow)() }, recipient_received: false, recipient_processed: false };
+        sender_accepted_at: (options.now || isoNow)(), new_turn_confirmed: true,
+        prior_turn_id: latest.record.native_transport.idle_observation.prior_turn_id },
+      receipt_levels: { ...(latest.record.receipt_levels || receiptLevels()),
+        L0_TOOL_ACCEPTED: true, L1_NEW_TURN: true },
+      recipient_received: true, recipient_processed: false };
     writeRecord(filePath, sent);
     return { ok: true, code: 'NATIVE_SEND_ACCEPTED_UNVERIFIED', message_id: messageId,
-      sender_turn_id: turnId, recipient_received: false, recipient_processed: false };
+      sender_turn_id: turnId, recipient_received: true, recipient_processed: false,
+      receipt_levels: { L0_TOOL_ACCEPTED: true, L1_NEW_TURN: true,
+        L2_ANCHORED_ACK: false, L3_EXACT_READBACK: false } };
   } catch (error) {
     return { ok: false, code: 'NATIVE_SEND_ACCEPTANCE_WRITE_FAILED_NO_RETRY', error_code: error?.code || 'WRITE_FAILED' };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+function recordNativeHandoffAck(messageId, threadId, turnId, ackText, sourceEventId, options = {}) {
+  if (!UUID.test(messageId || '') || !UUID.test(threadId || '') || !UUID.test(turnId || '') ||
+      typeof ackText !== 'string' || typeof sourceEventId !== 'string' ||
+      !/^[A-Za-z0-9._:-]{1,160}$/.test(sourceEventId))
+    return { ok: false, code: 'NATIVE_HANDOFF_ACK_ARGUMENT_INVALID_NO_WRITE' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const current = loaded.record;
+  const handoff = current.system_information?.handoff;
+  const expected = handoff && `DISPATCHER_ACK message_id=${messageId} task_id=${current.task_id} rule_version=${handoff.rule_version}`;
+  if (!nativeThreadTarget(current) || current.target?.role !== 'sub_controller' || current.target.id !== threadId ||
+      !['task_handoff', 'task_receipt'].includes(current.kind) || !current.task_id ||
+      handoff?.message_id !== messageId ||
+      handoff?.task_id !== current.task_id || handoff.rule_version !== DISPATCHER_RULE_VERSION ||
+      !current.final_body.includes(expected) ||
+      current.native_transport?.sender_turn_id !== turnId || current.native_transport?.new_turn_confirmed !== true ||
+      !current.receipt_levels?.L1_NEW_TURN)
+    return { ok: false, code: 'NATIVE_HANDOFF_ACK_BINDING_MISMATCH_NO_WRITE' };
+  if (ackText !== expected) return { ok: false, code: 'NATIVE_HANDOFF_ACK_CONTENT_MISMATCH_NO_WRITE' };
+  const existing = current.handoff_ack;
+  if (existing) {
+    const same = existing.source_event_id === sourceEventId && existing.turn_id === turnId && existing.ack_text === ackText;
+    return same ? { ok: true, code: 'NATIVE_HANDOFF_ACK_ALREADY_RECORDED', message_id: messageId,
+      recipient_received: true, recipient_processed: false, receipt_level: 'L2_ANCHORED_ACK' } :
+      { ok: false, code: 'NATIVE_HANDOFF_ACK_CONFLICT_NO_WRITE' };
+  }
+  const lock = filePath + '.native-receipt.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) { return { ok: false, code: error?.code === 'EEXIST' ? 'NATIVE_HANDOFF_ACK_LOCKED_NO_WRITE' :
+    'NATIVE_HANDOFF_ACK_LOCK_FAILED_NO_WRITE' }; }
+  try {
+    const latest = readMessage(messageId, { dataRoot });
+    if (!latest.ok || latest.record.identity_sha256 !== current.identity_sha256 || latest.record.handoff_ack ||
+        latest.record.target?.id !== threadId || latest.record.native_transport?.sender_turn_id !== turnId ||
+        latest.record.system_information?.handoff?.rule_version !== handoff.rule_version ||
+        latest.record.receipt_levels?.L1_NEW_TURN !== true)
+      return { ok: false, code: 'NATIVE_HANDOFF_ACK_STATE_CHANGED_NO_WRITE' };
+    const ack = { source: 'CODEX_APP_READ_THREAD', source_event_id: sourceEventId,
+      thread_id: threadId, turn_id: turnId, message_id: messageId, task_id: current.task_id,
+      rule_version: handoff.rule_version, ack_text: ackText,
+      ack_sha256: hash(ackText), confirmation_basis: 'exact_fixed_ack_observed_in_recipient_turn',
+      recorded_at: (options.now || isoNow)() };
+    writeRecord(filePath, { ...latest.record, handoff_ack: ack,
+      receipt_levels: { ...(latest.record.receipt_levels || receiptLevels()), L2_ANCHORED_ACK: true },
+      recipient_received: true, recipient_processed: false });
+    return { ok: true, code: 'NATIVE_HANDOFF_ACK_RECORDED', message_id: messageId,
+      task_id: current.task_id, turn_id: turnId, rule_version: handoff.rule_version,
+      receipt_level: 'L2_ANCHORED_ACK', recipient_received: true, recipient_processed: false };
+  } catch (error) {
+    return { ok: false, code: 'NATIVE_HANDOFF_ACK_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
@@ -509,9 +600,11 @@ function recordNativeRecipientReadback(messageId, threadId, turnId, recipientMes
       turn_id: turnId, recipient_message_id: recipientMessageId, final_body_sha256: finalBodySha256,
       confirmed_at: (options.now || isoNow)(), confirmation_basis: 'exact_message_text_readback' };
     writeRecord(filePath, { ...latest.record, delivery_state: 'NATIVE_RECIPIENT_READBACK_CONFIRMED',
+      receipt_levels: { ...(latest.record.receipt_levels || receiptLevels()), L3_EXACT_READBACK: true },
       recipient_received: true, recipient_processed: false, recipient_receipts: [receipt] });
     return { ok: true, code: 'NATIVE_RECIPIENT_READBACK_CONFIRMED', message_id: messageId,
-      receipt_id: receiptId, recipient_received: true, recipient_processed: false };
+      receipt_id: receiptId, recipient_received: true, recipient_processed: false,
+      receipt_level: 'L3_EXACT_READBACK' };
   } catch (error) {
     return { ok: false, code: 'NATIVE_RECIPIENT_RECEIPT_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
@@ -586,4 +679,4 @@ function queueMarker(messageId, options = {}) {
 
 module.exports = { validateEnvelope, ingestEnvelope, readMessage, nativeTargetObservation, beginNativeSend,
   recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeSendAccepted, recordNativeSendUnknown,
-  recordNativeRecipientReadback, queueMarker, recordPath };
+  recordNativeRecipientReadback, recordNativeHandoffAck, queueMarker, recordPath };

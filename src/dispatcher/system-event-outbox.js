@@ -48,6 +48,8 @@ function createEventRecord(source, messageId, body, now) {
     original_body: body, original_body_sha256: sha256(body),
     identity_sha256: sha256(JSON.stringify(identity)), final_body: body,
     final_body_sha256: sha256(body), system_information: null,
+    receipt_levels: { L0_TOOL_ACCEPTED: false, L1_NEW_TURN: false,
+      L2_ANCHORED_ACK: false, L3_EXACT_READBACK: false },
     delivery_state: 'ACCEPTED_LOCAL_NOT_SENT', recipient_received: false,
     recipient_processed: false, no_auto_send: true,
     event_source_message_id: source.message_id };
@@ -159,11 +161,14 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
     const eventRead = readMessage(eventId, { dataRoot });
     if (!eventRead.ok) throw Object.assign(new Error('EVENT_RECORD_READ_FAILED'), { code: eventRead.code });
     const eventToWrite = { ...eventRead.record, delivery_state: delivery.state,
+      receipt_levels: { ...(eventRead.record.receipt_levels || {}), L0_TOOL_ACCEPTED: responseMatchesTarget },
       recipient_received: false, recipient_processed: false,
       system_event_delivery: { ...delivery } };
     delete eventToWrite.identity_bound;
     writeRecord(recordPath(dataRoot, eventId), eventToWrite);
-    const recordToWrite = { ...updated.record, system_event_delivery: delivery };
+    const recordToWrite = { ...updated.record, system_event_delivery: delivery,
+      receipt_levels: { ...(updated.record.receipt_levels || {}),
+        L0_TOOL_ACCEPTED: responseMatchesTarget || updated.record.receipt_levels?.L0_TOOL_ACCEPTED === true } };
     delete recordToWrite.identity_bound;
     writeRecord(filePath, recordToWrite);
   }

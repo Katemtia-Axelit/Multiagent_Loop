@@ -49,6 +49,10 @@ Dispatcher 完整保留双向正文，不用摘要替换或删改。发送到某
 
 每一跳分别记录消息已创建、发送尝试、传输已接受、目标已收件、目标实际处理或唤醒及结果。发送成功不能代替收件；收件不能代替处理；自报 ACK 不是独立传输证明。只在可证明同一消息确实未送出时允许受界重试。任何模糊或未知结果都保持 UNKNOWN，禁止重复发送。普通心跳只留日志；真正需要主控处理且有来源证据的系统事件才唤醒 Dot。
 
+**Dispatcher 回执等级（2026-12-23）**：L0 是官方工具接受调用并返回目标 turn；L1 是目标在新鲜 idle 观察后出现唯一新 turn；L2 是该 turn 返回带唯一 `message_id`、`task_id` 与 `dispatcher-handoff-v1` 的固定 ACK；L3 是独立读回完整最终正文和 SHA-256。层级证明范围递增，但 L2 不得称为业务处理/任务完成，L3 是更强审计证据而非 L2 的生产前置。每种事实单独记账：L0 不等于收件，L1 不等于正文一致，L2 不等于业务结果，L3 不等于任务验收。所有级别保持 `recipient_processed` 的独立语义。新 task handoff/task receipt 尾部注入身份及规则版本，ACK 只锚定当前消息/任务/目标 turn；历史未带该尾部的记录不补造 ACK，也不重发。
+
+这次实现过程本身来自一条真实新 Codex turn，但入站消息没有 Dispatcher `message_id` / `task_id` / `rule_version` 尾注，因此只能作为线程活动证据；不能追溯登记为该契约的 L2。L2 真实验收须等下一次经 Dispatcher 创建并实际发送的 task handoff/task receipt，不使用合成 ACK 或历史重放。
+
 原生适配器在交接前记录目标线程状态 `IDLE` / `ACTIVE` / `UNKNOWN` 及稳定证据引用。仅新鲜、匹配目标的 IDLE 观察能开放一次 send intent；ACTIVE 或 UNKNOWN 保持待交接，不发消息。若已确认目标空闲，收件回执须指向一个不同于上次 turn 的新回合；同一 turn 只算适配器调用被接受，不能算新回合收件。目标 busy 时，持久化待交接由后续一次新观察推进，不自动并发或重发。
 
 Dispatcher 同样接受 `sub_controller → dot` 的完整 `task_receipt`。本机保存正文及 Dot 角色附加信息；外部系统事件只发布稳定消息引用、哈希和状态。Dot 的精确读回可把 `recipient_received` 置真，`recipient_processed` 仍需独立事实。真实 native ingress 也记录目标 turn、前一 turn、精确最终正文哈希和来源事件，并区分收到与开始处理。已观察到一次真实 idle→new-turn 交接：前回合被读为 idle，新的目标 turn 与精确消息事件随后可读回；这只是该次链路证据，不等于所有原生交接或完整生产闭环已验收。

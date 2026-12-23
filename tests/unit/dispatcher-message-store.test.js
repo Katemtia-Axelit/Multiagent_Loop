@@ -8,7 +8,8 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const { ingestEnvelope, readMessage, beginNativeSend, recordNativeSendAccepted,
   recordNativeSendUnknown, recordNativeRecipientReadback, nativeTargetObservation,
-  recordNativeIngressReceipt, recordNativeIngressProcessed } = require('../../src/dispatcher/message-store.js');
+  recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeHandoffAck } =
+  require('../../src/dispatcher/message-store.js');
 const { queueMarker } = require('../../src/dispatcher/message-store.js');
 const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox.js');
 const { recordDotReadback, recordDotTaskReceiptReadback } = require('../../src/dispatcher/recipient-receipt.js');
@@ -52,6 +53,8 @@ test('native thread delivery persists intent, exact body, sender acceptance, and
     assert.equal(stored.delivery_state, 'NATIVE_SEND_INTENT');
     assert.equal(stored.no_retry, true);
     assert.equal(stored.recipient_received, false);
+    assert.deepEqual(stored.receipt_levels, { L0_TOOL_ACCEPTED: false, L1_NEW_TURN: false,
+      L2_ANCHORED_ACK: false, L3_EXACT_READBACK: false });
     assert.equal(beginNativeSend(accepted.message_id, { dataRoot: root }).code,
       'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY');
 
@@ -63,7 +66,9 @@ test('native thread delivery persists intent, exact body, sender acceptance, and
     assert.equal(sent.code, 'NATIVE_SEND_ACCEPTED_UNVERIFIED');
     stored = readMessage(accepted.message_id, { dataRoot: root }).record;
     assert.equal(stored.delivery_state, 'NATIVE_SEND_ACCEPTED_UNVERIFIED');
-    assert.equal(stored.recipient_received, false);
+    assert.equal(stored.recipient_received, true);
+    assert.equal(stored.receipt_levels.L0_TOOL_ACCEPTED, true);
+    assert.equal(stored.receipt_levels.L1_NEW_TURN, true);
 
     assert.equal(recordNativeRecipientReadback(accepted.message_id, envelope.target.id,
       '02a2a25e-3161-7a01-8e1e-49986b27bed8', 'msg_03a2a25e',
@@ -82,6 +87,7 @@ test('native thread delivery persists intent, exact body, sender acceptance, and
     stored = readMessage(accepted.message_id, { dataRoot: root }).record;
     assert.equal(stored.recipient_received, true);
     assert.equal(stored.recipient_processed, false);
+    assert.equal(stored.receipt_levels.L3_EXACT_READBACK, true);
     assert.equal(stored.recipient_receipts[0].source, 'CODEX_APP_READ_THREAD');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -212,12 +218,17 @@ test('dispatcher CLI exposes the native intent and readback protocol without put
     const senderTurn = '02a2a25e-3161-7a01-8e1e-49986b27bed8';
     const accepted = run('native-send-accepted', envelope.message_id, envelope.target.id, senderTurn);
     assert.equal(accepted.value.code, 'NATIVE_SEND_ACCEPTED_UNVERIFIED');
+    const ack = `DISPATCHER_ACK message_id=${envelope.message_id} task_id=${envelope.task_id} rule_version=dispatcher-handoff-v1`;
+    assert.equal(run('native-handoff-ack', envelope.message_id, envelope.target.id, senderTurn,
+      ack, 'native-cli-ack-1').value.code, 'NATIVE_HANDOFF_ACK_RECORDED');
     const bodyHash = readMessage(envelope.message_id, { dataRoot: root }).record.final_body_sha256;
     const receipt = run('native-readback', envelope.message_id, envelope.target.id, senderTurn,
       'msg_native_cli_1', bodyHash);
     assert.equal(receipt.value.code, 'NATIVE_RECIPIENT_READBACK_CONFIRMED');
     assert.equal(receipt.value.recipient_received, true);
     assert.equal(receipt.value.recipient_processed, false);
+    assert.equal(readMessage(envelope.message_id, { dataRoot: root }).record.receipt_levels.L2_ANCHORED_ACK, true);
+    assert.equal(readMessage(envelope.message_id, { dataRoot: root }).record.receipt_levels.L3_EXACT_READBACK, true);
 
     const ingressEnvelope = fixture(root, {
       message_id: 'c9331945-b0e9-4da3-aaf9-9ea811e784ea', kind: 'task_handoff',
@@ -230,9 +241,13 @@ test('dispatcher CLI exposes the native intent and readback protocol without put
     const ingressStored = readMessage(ingressAccepted.message_id, { dataRoot: root }).record;
     const recipientTurn = '03a2a25e-3161-7a01-8e1e-49986b27bed8';
     const priorTurn = '02a2a25e-3161-7a01-8e1e-49986b27bed8';
-    assert.equal(run('native-ingress-receipt', ingressAccepted.message_id, ingressEnvelope.source.id,
+    const ingressReceipt = run('native-ingress-receipt', ingressAccepted.message_id, ingressEnvelope.source.id,
       ingressEnvelope.target.id, recipientTurn, 'source-event-cli-1', ingressStored.final_body_sha256,
-      'IDLE_NEW_TURN', priorTurn).value.code, 'NATIVE_INGRESS_RECEIVED');
+      'IDLE_NEW_TURN', priorTurn).value;
+    assert.equal(ingressReceipt.code, 'NATIVE_INGRESS_RECEIVED');
+    assert.equal(ingressReceipt.receipt_levels.L1_NEW_TURN, true);
+    assert.equal(ingressReceipt.receipt_levels.L3_EXACT_READBACK, true);
+    assert.equal(ingressReceipt.receipt_levels.L2_ANCHORED_ACK, false);
     assert.equal(run('native-ingress-processed', ingressAccepted.message_id, recipientTurn, recipientTurn)
       .value.code, 'NATIVE_INGRESS_PROCESSED');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -251,10 +266,56 @@ test('ingest stores exact body and deterministic role policy without sending', (
     assert.ok(loaded.record.final_body.startsWith(fixture(root).body));
     assert.match(loaded.record.final_body, /Screen-use preference v1:/);
     assert.match(loaded.record.final_body, /actual error or exception/);
+    assert.match(loaded.record.final_body,
+      /Dispatcher handoff identity: message_id=76e6811e-e8b0-4d33-91a9-cae1b3fd382d task_id=DOT-LEARN-TEST-20261223-01 rule_version=dispatcher-handoff-v1/);
+    assert.match(loaded.record.final_body,
+      /DISPATCHER_ACK message_id=76e6811e-e8b0-4d33-91a9-cae1b3fd382d task_id=DOT-LEARN-TEST-20261223-01 rule_version=dispatcher-handoff-v1/);
+    assert.equal(loaded.record.system_information.handoff.rule_version, 'dispatcher-handoff-v1');
+    assert.deepEqual(loaded.record.receipt_levels, { L0_TOOL_ACCEPTED: false, L1_NEW_TURN: false,
+      L2_ANCHORED_ACK: false, L3_EXACT_READBACK: false });
     assert.equal(loaded.record.delivery_state, 'ACCEPTED_LOCAL_NOT_SENT');
     assert.equal(loaded.record.recipient_received, false);
     assert.equal(loaded.record.recipient_processed, false);
     assert.equal(loaded.record.no_auto_send, true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('fixed handoff ACK records L2 only for the exact message, task, rule and recipient turn', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-handoff-ack-'));
+  try {
+    const target = '01a2a25e-3161-7a01-8e1e-49986b27bed8';
+    const previousTurn = '02a2a25e-3161-7a01-8e1e-49986b27bed8';
+    const turn = '03a2a25e-3161-7a01-8e1e-49986b27bed8';
+    const envelope = fixture(root, { message_id: 'f9331945-b0e9-4da3-aaf9-9ea811e784ea',
+      target: { role: 'sub_controller', id: target } });
+    const accepted = ingestEnvelope(envelope, { dataRoot: root });
+    assert.equal(nativeTargetObservation(accepted.message_id, target, 'IDLE', 'ack-idle-1', previousTurn,
+      { dataRoot: root }).code, 'NATIVE_TARGET_IDLE_OBSERVED_NO_SEND');
+    assert.equal(beginNativeSend(accepted.message_id, { dataRoot: root }).code, 'NATIVE_SEND_INTENT_PREPARED');
+    assert.equal(recordNativeSendAccepted(accepted.message_id, target, turn, { dataRoot: root }).code,
+      'NATIVE_SEND_ACCEPTED_UNVERIFIED');
+    const expected = `DISPATCHER_ACK message_id=${accepted.message_id} task_id=${envelope.task_id} rule_version=dispatcher-handoff-v1`;
+    assert.equal(recordNativeHandoffAck(accepted.message_id, target, turn,
+      expected.replace(envelope.task_id, 'DOT-OTHER-TASK'), 'ack-event-wrong-task', { dataRoot: root }).code,
+    'NATIVE_HANDOFF_ACK_CONTENT_MISMATCH_NO_WRITE');
+    assert.equal(recordNativeHandoffAck(accepted.message_id, target, previousTurn,
+      expected, 'ack-event-wrong-turn', { dataRoot: root }).code,
+    'NATIVE_HANDOFF_ACK_BINDING_MISMATCH_NO_WRITE');
+    const receipt = recordNativeHandoffAck(accepted.message_id, target, turn,
+      expected, 'ack-event-1', { dataRoot: root });
+    assert.equal(receipt.code, 'NATIVE_HANDOFF_ACK_RECORDED');
+    assert.equal(receipt.receipt_level, 'L2_ANCHORED_ACK');
+    assert.equal(recordNativeHandoffAck(accepted.message_id, target, turn,
+      expected, 'ack-event-1', { dataRoot: root }).code, 'NATIVE_HANDOFF_ACK_ALREADY_RECORDED');
+    assert.equal(recordNativeHandoffAck(accepted.message_id, target, turn,
+      expected, 'ack-event-2', { dataRoot: root }).code, 'NATIVE_HANDOFF_ACK_CONFLICT_NO_WRITE');
+    const stored = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(stored.receipt_levels.L0_TOOL_ACCEPTED, true);
+    assert.equal(stored.receipt_levels.L1_NEW_TURN, true);
+    assert.equal(stored.receipt_levels.L2_ANCHORED_ACK, true);
+    assert.equal(stored.receipt_levels.L3_EXACT_READBACK, false);
+    assert.equal(stored.recipient_received, true);
+    assert.equal(stored.recipient_processed, false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -268,6 +329,17 @@ test('same message id and body is idempotent; conflicting body is rejected', () 
       'MESSAGE_ID_CONFLICT_NO_RETRY');
     assert.equal(ingestEnvelope({ ...envelope, target: { role: 'dot', id: 'another-target' } }, { dataRoot: root }).code,
       'MESSAGE_ID_CONFLICT_NO_RETRY');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('task handoffs without a task id are rejected before a record or send intent exists', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-no-task-anchor-'));
+  try {
+    const envelope = fixture(root, { message_id: 'a6331945-b0e9-4da3-aaf9-9ea811e784ea', task_id: undefined });
+    const result = ingestEnvelope(envelope, { dataRoot: root });
+    assert.equal(result.code, 'ENVELOPE_REJECTED');
+    assert.ok(result.errors.includes('TASK_ID_REQUIRED_FOR_TASK_MESSAGE'));
+    assert.equal(readMessage(envelope.message_id, { dataRoot: root }).code, 'MESSAGE_NOT_FOUND');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -424,6 +496,7 @@ test('a persisted Dot ingress receipt can emit a distinct Dispatcher event witho
     assert.match(outbound, /outcome: ACCEPTED_LOCAL_NOT_SENT/);
     assert.ok(!outbound.includes('DISPATCHER_PROBE:INGRESS_RECEIPT'));
     const event = readMessage(result.system_event_message_id, { dataRoot: root });
+    assert.equal(event.record.receipt_levels.L0_TOOL_ACCEPTED, true);
     assert.equal(event.record.source.role, 'dispatcher');
     assert.equal(event.record.target.role, 'dot');
     assert.equal(event.record.delivery_state, 'GITHUB_COMMENT_CREATED_UNREAD');
@@ -447,6 +520,8 @@ test('a task receipt to Dot gets Dot-only system information and publishes only 
     assert.equal(stored.system_information.kind, 'DISPATCHER_ROLE_POLICY');
     assert.equal(stored.system_information.role, 'dot');
     assert.match(stored.final_body, /Recipient role: Dot\/main controller/);
+    assert.match(stored.final_body,
+      /Dispatcher handoff identity: message_id=5e4fbb9d-c472-4e17-8a68-97b988654210 task_id=DOT-INFRA-86-DISPATCHER-20261222 rule_version=dispatcher-handoff-v1/);
     assert.doesNotMatch(stored.final_body, /Screen-use preference/);
 
     let captured;
@@ -462,6 +537,8 @@ test('a task receipt to Dot gets Dot-only system information and publishes only 
     assert.equal(published.recipient_received, false);
     assert.equal(published.recipient_processed, false);
     const event = readMessage(published.system_event_message_id, { dataRoot: root });
+    assert.equal(event.record.receipt_levels.L0_TOOL_ACCEPTED, true);
+    assert.equal(readMessage(accepted.message_id, { dataRoot: root }).record.receipt_levels.L0_TOOL_ACCEPTED, true);
     assert.match(captured, new RegExp(event.record.system_event_delivery.record_sha256));
     assert.equal(event.record.event_source_message_id, accepted.message_id);
     assert.equal(event.record.delivery_state, 'GITHUB_COMMENT_CREATED_UNREAD');
@@ -493,6 +570,7 @@ test('Dot task-receipt readback verifies the exact stored body and keeps process
     const stored = readMessage(receipt.message_id, { dataRoot: root }).record;
     assert.equal(stored.recipient_received, true);
     assert.equal(stored.recipient_processed, false);
+    assert.equal(stored.receipt_levels.L3_EXACT_READBACK, true);
     assert.equal(stored.recipient_receipts[0].final_body_sha256, stored.final_body_sha256);
     assert.equal(stored.recipient_receipts[0].confirmation_basis,
       'explicit_reported_exact_message_text_and_system_information_readback');

@@ -133,9 +133,13 @@ function recordDotTaskReceiptReadback(sourceMessageId, eventMessageId, commentId
       confirmation_basis: 'explicit_reported_exact_message_text_and_system_information_readback',
       recorded_at: (options.now || (() => new Date().toISOString()))() };
     writeRecord(filePath, { ...latest.record, delivery_state: 'DOT_TASK_RECEIPT_READBACK_CONFIRMED',
+      receipt_levels: { ...(latest.record.receipt_levels || {
+        L0_TOOL_ACCEPTED: false, L1_NEW_TURN: false, L2_ANCHORED_ACK: false, L3_EXACT_READBACK: false
+      }), L3_EXACT_READBACK: true },
       recipient_received: true, recipient_processed: false, recipient_receipts: [receipt] });
     return { ok: true, code: 'TASK_RECEIPT_READBACK_CONFIRMED', message_id: sourceMessageId,
-      receipt_id: receiptId, recipient_received: true, recipient_processed: false };
+      receipt_id: receiptId, recipient_received: true, recipient_processed: false,
+      receipt_level: 'L3_EXACT_READBACK' };
   } catch (error) {
     return { ok: false, code: 'TASK_RECEIPT_READBACK_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
   } finally { try { fs.closeSync(lockFd); } catch {} try { fs.unlinkSync(lockPath); } catch {} }
