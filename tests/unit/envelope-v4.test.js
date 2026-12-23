@@ -203,3 +203,11 @@ test('a module scope maps to an empty V3 file scope unless files are resolved',(
  const resolved=v4.toV3(e,{resolvedFiles:['src/core/a.js','src/core/b.js']});
  assert.deepEqual(resolved.write_scope,['src/core/a.js','src/core/b.js']);
 });
+
+test('V4 to V3 preserves an in-bound concrete scope and rejects overflow without truncating it',()=>{
+ const files=Array.from({length:32},(_,i)=>'src/core/file-'+i+'.js');
+ const within=draft({scope:{kind:'files',files,modules:[],protected_prefixes:['data']}});
+ assert.deepEqual(v4.toV3(within).write_scope,files);
+ const over=draft({scope:{kind:'files',files:[...files,'src/core/file-32.js'],modules:[],protected_prefixes:['data']}});
+ assert.throws(()=>v4.toV3(over),/WRITE_SCOPE_TOO_MANY_FILES/);
+});

@@ -32,15 +32,20 @@ test('hostile file paths are rejected',()=>{
  }
 });
 
-test('a file scope of at most eight files is valid',()=>{
- const files=['a.js','b.js','c.js','d.js','e.js','f.js','g.js','h.js'];
+test('a file scope accepts up to the bounded 32-file limit',()=>{
+ const files=Array.from({length:scope.MAX_WRITE_SCOPE_FILES},(_,i)=>'file'+i+'.js');
  assert.deepEqual(scope.validateScope({kind:'files',files},{mode:'ALLOW'}),[]);
 });
 
-test('a file scope of more than eight files is rejected',()=>{
- const files=Array.from({length:9},(_,i)=>'file'+i+'.js');
+test('a file scope above the bounded 32-file limit is rejected',()=>{
+ const files=Array.from({length:scope.MAX_WRITE_SCOPE_FILES+1},(_,i)=>'file'+i+'.js');
  const issues=scope.validateScope({kind:'files',files},{mode:'ALLOW'});
  assert.ok(issues.includes('WRITE_SCOPE_TOO_MANY_FILES'));
+});
+
+test('deliverables remain independently capped at eight',()=>{
+ const files=Array.from({length:scope.MAX_DELIVERABLES+1},(_,i)=>'file'+i+'.js');
+ assert.ok(scope.checkDeliverables({kind:'files',files},files).includes('DELIVERABLES_TOO_MANY'));
 });
 
 test('a mutating task may not have an empty scope',()=>{
