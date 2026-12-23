@@ -581,7 +581,13 @@ $messageLines = @(
 if ($ReceiptOnly) {
   $messageLines += 'This is a receipt-only delivery check. Do not run commands, edit files, dispatch work, enter Build, or continue the task.'
 } else {
-  $messageLines += '请按原任务继续审查并推进闭环；区分问题、失败和完成，核对真实产物和测试，不要仅确认收到。'
+  if ($Phase -eq 'PlanReady') {
+    $messageLines += 'PlanReady：请审查这份计划；符合原任务范围和验收条件后，按原授权继续 Build。若有问题，报告具体差异。不要重新派发任务。'
+  } elseif ($Phase -eq 'BuildComplete') {
+    $messageLines += 'BuildComplete：请审查同一任务的实际产物、测试和终态回执并完成结算。唤醒本身不代表成功；不要重跑或重新派发。'
+  } else {
+    $messageLines += 'BuildAnomaly：请检查同一任务的异常证据并报告具体原因；不要重跑或重新派发。'
+  }
 }
 $message = $messageLines -join [Environment]::NewLine
 

@@ -11,6 +11,7 @@ const { readActiveBinding, writeActiveBinding, bindingDigest } = require('../cor
 const COMPONENT_VERSION=require('../../package.json').version;
 const EVENT_TYPE='TASK_CONTROLLER_STALL_WATCHDOG';
 const STALE_MS=5*60_000,REPEAT_MS=5*60_000,POLL_MS=60_000,LEASE_MS=120_000;
+const MAX_TRANSCRIPT_DELTA_BYTES=1024*1024;
 const ALLOWED=new Set(['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY']);
 const read=f=>{try{return JSON.parse(fs.readFileSync(f,'utf8'))}catch{return null}};
 const safe=t=>typeof t==='string'&&/^[A-Za-z0-9_.-]{8,160}$/.test(t);
@@ -57,23 +58,155 @@ function cursorToolTracePath(receipt,traceRoot=TRACE_ROOT){
     project.includes('\\')||project.includes(':'))return null;
  return path.join(traceRoot,project,conversation,'tools.jsonl');
 }
+function sameWindowsPath(a,b){
+ if(typeof a!=='string'||typeof b!=='string'||!path.win32.isAbsolute(a)||!path.win32.isAbsolute(b))return false;
+ return path.win32.resolve(a).toLowerCase()===path.win32.resolve(b).toLowerCase();
+}
+// A SUBMITTED receipt may intentionally have no conversation ID because Cursor
+// confirmed the prompt in the UI before a transcript became available. The
+// exact active wake binding can supply that missing trace identity, but only
+// when task, token and both workspace paths still agree. This observes one
+// pinned session; it does not infer a task outcome or enable a retry.
+function resolveTraceIdentity(task,receipt,binding){
+ const token=receipt?.task_token,taskId=task?.task_id||receipt?.task_id;
+ if(!safe(token)||token!==task?.task_token||
+    (task?.task_id&&receipt?.task_id&&receipt.task_id!==task.task_id)||
+    !sameWindowsPath(receipt?.workspace,task?.workspace))
+  return {status:'UNAVAILABLE',reason_code:'TRACE_TASK_IDENTITY_UNVERIFIED',conversation_id:null,
+   workspace:null,source:null,phase:'UNKNOWN',generation_id:null};
+ const bindingMatches=binding?.state==='ARMED'&&binding?.no_retry===true&&
+  binding.task_token===token&&binding.task_id===taskId&&
+  ['PlanReady','BuildComplete','BuildAnomaly'].includes(binding.phase)&&
+  sameWindowsPath(binding.expected_workspace,receipt.workspace)&&
+  sameWindowsPath(receipt.workspace,task.workspace);
+ const phaseBindingMatches=binding?.task_token===token&&
+  binding?.conversation_id===receipt?.conversation_id;
+ const receiptConversation=typeof receipt.conversation_id==='string'&&
+  /^[a-f0-9-]{36}$/i.test(receipt.conversation_id)?receipt.conversation_id:null;
+ const bindingConversation=bindingMatches&&typeof binding.conversation_id==='string'&&
+  /^[a-f0-9-]{36}$/i.test(binding.conversation_id)?binding.conversation_id:null;
+ if(receiptConversation&&bindingConversation&&receiptConversation!==bindingConversation)
+  return {status:'UNAVAILABLE',reason_code:'TRACE_CONVERSATION_BINDING_CONFLICT',conversation_id:null,
+   workspace:null,source:null,phase:'UNKNOWN',generation_id:null};
+ if(receiptConversation)return {status:'BOUND',conversation_id:receiptConversation,workspace:receipt.workspace,
+  source:'DISPATCH_RECEIPT',phase:phaseBindingMatches?binding.phase:'UNKNOWN',generation_id:phaseBindingMatches
+   ?binding.generation_id||null:null};
+ if(bindingConversation)return {status:'BOUND',conversation_id:bindingConversation,workspace:task.workspace,
+  source:'EXACT_ACTIVE_WAKE_BINDING',phase:binding.phase,generation_id:binding.generation_id||null};
+ return {status:'UNAVAILABLE',reason_code:'TRACE_BINDING_UNAVAILABLE',conversation_id:null,
+  workspace:receipt.workspace,source:null,phase:'UNKNOWN',generation_id:null};
+}
+function redactDiagnosticText(value){
+ return String(value||'').replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,'Bearer [REDACTED]')
+  .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b/g,'[REDACTED_TOKEN]')
+  .replace(/\b[A-Z]:\\[^\r\n]*/gi,'[PATH]').replace(/\s+/g,' ').slice(0,320);
+}
+function classifyTranscriptError(error){
+ const message=String(error||'').trim();
+ if(/connection failed repeatedly/i.test(message))return {category:'NETWORK_TRANSPORT',code:'CURSOR_CONNECTION_FAILED_REPEATEDLY'};
+ if(/\b(?:network|connection) (?:error|failed|lost|closed|reset|timed out)\b|\bERR_(?:NETWORK|CONNECTION_[A-Z_]+)\b/i.test(message))
+  return {category:'NETWORK_TRANSPORT',code:'CURSOR_NETWORK_OR_CONNECTION_ERROR'};
+ return {category:'EXECUTION',code:'CURSOR_TURN_ENDED_ERROR'};
+}
+// Incrementally parse only newly appended transcript JSONL rows. Never persist
+// user/assistant text; preserve a bounded structured error field and its byte
+// location. Transcript rows do not reliably carry a generation or event time,
+// so those remain null and any recovery still requires a current exact UI check.
+function sampleTranscriptErrors(file,identity,previous,now){
+ const at=stamp(now),prior=previous?.transcript_cursor;
+ if(typeof file!=='string'||identity?.status!=='BOUND')return {cursor:{status:'UNAVAILABLE',
+  reason_code:'TRANSCRIPT_BINDING_UNAVAILABLE',sampled_at:at,file_identity:null,offset_bytes:null},errors:[]};
+ let st;
+ try{st=fs.statSync(file);if(!st.isFile())throw Object.assign(Error('not file'),{code:'TRANSCRIPT_NOT_FILE'})}
+ catch(error){const code=String(error.code||'TRANSCRIPT_STAT_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,48)||'TRANSCRIPT_STAT_FAILED';
+  return {cursor:{status:error.code==='ENOENT'?'UNAVAILABLE':'SAMPLE_FAILED',reason_code:code,
+   sampled_at:at,file_identity:null,offset_bytes:null},errors:[]}}
+ const fileIdentity=sha([st.dev,st.ino,st.birthtimeMs].join('|'));
+ if(!prior||prior.file_identity!==fileIdentity||!Number.isSafeInteger(prior.offset_bytes)||prior.offset_bytes>st.size)
+  return {cursor:{status:prior?'ROTATED':'BASELINE',reason_code:prior?'TRANSCRIPT_FILE_ROTATED':'BASELINE_CAPTURED',
+   sampled_at:at,file_identity:fileIdentity,offset_bytes:st.size},errors:[]};
+ if(st.size===prior.offset_bytes)return {cursor:{status:'UNCHANGED',reason_code:null,sampled_at:at,
+  file_identity:fileIdentity,offset_bytes:prior.offset_bytes},errors:[]};
+ const requested=Math.min(st.size-prior.offset_bytes,MAX_TRANSCRIPT_DELTA_BYTES),buf=Buffer.alloc(requested);
+ let fd,bytesRead;
+ try{fd=fs.openSync(file,'r');bytesRead=fs.readSync(fd,buf,0,requested,prior.offset_bytes)}
+ catch(error){return {cursor:{status:'SAMPLE_FAILED',reason_code:String(error.code||'TRANSCRIPT_READ_FAILED')
+   .replace(/[^A-Z0-9_]/g,'').slice(0,48),sampled_at:at,file_identity:fileIdentity,offset_bytes:prior.offset_bytes},errors:[]}}
+ finally{if(fd!==undefined)try{fs.closeSync(fd)}catch{}}
+ const lastNewline=buf.subarray(0,bytesRead).lastIndexOf(0x0a);
+ if(lastNewline<0)return {cursor:{status:'PARTIAL_LINE',reason_code:'TRANSCRIPT_JSONL_LINE_INCOMPLETE',
+  sampled_at:at,file_identity:fileIdentity,offset_bytes:prior.offset_bytes},errors:[]};
+ const completeBytes=lastNewline+1,text=buf.subarray(0,completeBytes).toString('utf8');
+ const errors=[];let lineOffset=prior.offset_bytes;
+ const lines=text.split('\n');lines.pop(); // final empty entry is the delimiter, not another JSONL row
+ for(const line of lines){
+  const start=lineOffset;lineOffset+=Buffer.byteLength(line,'utf8')+1;
+  if(!line)continue;
+  let row;try{row=JSON.parse(line)}catch{continue}
+  if(row?.type!=='turn_ended'||row?.status!=='error')continue;
+  const classified=classifyTranscriptError(row.error);
+  const errorText=redactDiagnosticText(row.error);
+  const eventId=sha([identity.conversation_id,fileIdentity,start,row.status,classified.code].join('|'));
+  errors.push({schema_version:1,event_id:eventId,event_type:'CURSOR_TURN_ERROR_OBSERVED',
+   task_id:identity.task_id||null,task_token:identity.task_token||null,
+   conversation_id:identity.conversation_id,phase:identity.phase||'UNKNOWN',generation_id:null,
+   source:'PINNED_CURSOR_AGENT_TRANSCRIPT_JSONL',source_file_role:'BOUND_CONVERSATION_TRANSCRIPT',
+   line_offset_bytes:start,transcript_event_type:'turn_ended',transcript_status:'error',
+   transcript_event_timestamp:null,observed_at:at,error_category:classified.category,
+   error_code:classified.code,error_message:errorText,requires_current_ui_verification:true,
+   task_outcome:'UNKNOWN',no_retry:true});
+ }
+ const capped=requested<st.size-prior.offset_bytes;
+ return {cursor:{status:capped?'DELTA_LIMITED':'GROWING',reason_code:capped?'TRANSCRIPT_DELTA_LIMIT_REACHED':null,
+  sampled_at:at,file_identity:fileIdentity,offset_bytes:prior.offset_bytes+completeBytes},errors};
+}
+function appendTranscriptErrorEvents(root,events,tracker){
+ let written=0,duplicates=0,failed=0;const failedTokens=new Set();
+ for(const event of events){
+  const file=path.join(stateDir(root),'transcript-errors',`${event.task_token}.jsonl`);
+  try{
+   fs.mkdirSync(path.dirname(file),{recursive:true});
+   let seen=false;
+   if(fs.existsSync(file))for(const line of fs.readFileSync(file,'utf8').split(/\r?\n/).filter(Boolean)){
+    try{if(JSON.parse(line).event_id===event.event_id){seen=true;break}}catch{}
+   }
+   if(seen){duplicates++;continue}
+   fs.appendFileSync(file,JSON.stringify(event)+'\n',{encoding:'utf8',flag:'a'});written++;
+  }catch(error){failed++;failedTokens.add(event.task_token);const item=tracker.items?.[event.task_token];if(item){
+   item.transcript_error_log_status='WRITE_FAILED';
+   item.transcript_error_log_error_code=String(error.code||'TRANSCRIPT_ERROR_LOG_WRITE_FAILED')
+    .replace(/[^A-Z0-9_]/g,'').slice(0,48)||'TRANSCRIPT_ERROR_LOG_WRITE_FAILED';}}
+ }
+ // Do not advance past an observed error if its durable event could not be
+ // written. The event ID is stable, so a retry after a successful append is
+ // deduplicated even if the tracker write itself later fails.
+ if(failedTokens.size){
+  const previous=read(trackerFile(root))||{items:{}};
+  for(const token of failedTokens){
+   const item=tracker.items?.[token],old=previous.items?.[token];
+   if(item&&old?.transcript_cursor)item.transcript_cursor=old.transcript_cursor;
+  }
+ }
+ return {written,duplicates,failed,failed_tokens:[...failedTokens]};
+}
 function traceProgressSample(root,task,receipt,state,previous,now,opts={}){
  const binding=read(path.join(root,'state','cursor-wake-binding.json'));
- const bound=binding?.task_token===receipt?.task_token&&
-  binding?.conversation_id===receipt?.conversation_id;
- const file=cursorToolTracePath(receipt,opts.traceRoot);
+ const identity=resolveTraceIdentity(task,receipt,binding);
+ const bound=identity.status==='BOUND'&&identity.phase!=='UNKNOWN';
+ const file=cursorToolTracePath(identity,opts.traceRoot);
  const at=stamp(now),base={schema_version:1,event_id:crypto.randomUUID(),
   task_token:receipt?.task_token||state?.task_token||null,task_id:task?.task_id||receipt?.task_id||null,
-  run_id:receipt?.run_id||null,phase:bound?binding.phase||'UNKNOWN':'UNKNOWN',
-  task_state:state?.state||'UNKNOWN',conversation_id:receipt?.conversation_id||null,
-  generation_id:bound?(binding.generation_id||receipt?.generation_id||null):receipt?.generation_id||null,
+  run_id:receipt?.run_id||null,phase:bound?identity.phase:'UNKNOWN',
+  task_state:state?.state||'UNKNOWN',conversation_id:identity.conversation_id||null,
+  generation_id:identity.generation_id||receipt?.generation_id||null,
+  trace_identity_source:identity.source,
   sampled_at:at,sample_interval_ms:POLL_MS,component_version:COMPONENT_VERSION,
   interaction_status:opts.interactionStatus||'UNKNOWN',
   source:'PINNED_CURSOR_TOOLS_TRACE_STAT',trace_content_read:false};
  let current;
- if(!file)return {record:{...base,status:'UNAVAILABLE',reason_code:'TRACE_BINDING_UNAVAILABLE',
+ if(!file)return {record:{...base,status:'UNAVAILABLE',reason_code:identity.reason_code||'TRACE_BINDING_UNAVAILABLE',
    baseline:!previous?.trace_sample,bytes_total:null,delta_bytes:null,file_cursor:null},
-  tracker:{status:'UNAVAILABLE',sampled_at:at,reason_code:'TRACE_BINDING_UNAVAILABLE',
+  tracker:{status:'UNAVAILABLE',sampled_at:at,reason_code:identity.reason_code||'TRACE_BINDING_UNAVAILABLE',
    bytes_total:null,mtime_ms:null,file_identity:null}};
  try{
   const stat=fs.statSync(file);
@@ -200,7 +333,7 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
  const beat=read(heartbeatFile(root))||{};
  const active=beat.active===true&&age(beat.at,now)<LEASE_MS;
  const paused=settings.paused===true;
- const jobs=[],alerts=[],historical=[],traceSamples=[];
+ const jobs=[],alerts=[],historical=[],traceSamples=[],transcriptErrors=[];
  let files=[];try{files=fs.readdirSync(path.join(root,'batch-ledgers')).filter(x=>x.endsWith('.json'))}catch{}
  const seen=new Set();
  for(const name of files){
@@ -221,12 +354,14 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
     return p?{name:x,file:stat(p)}:{name:'invalid-path',file:null};
    });
    // The transcript is read-only; mtime+size tells whether tool execution is still evolving.
-   const source=transcriptPath(root,receipt.conversation_id,opts.projectsRoot);
+   const wakeBinding=read(path.join(root,'state','cursor-wake-binding.json'));
+   const traceIdentity=resolveTraceIdentity(task,receipt,wakeBinding);
+   const source=traceIdentity.conversation_id?transcriptPath(root,traceIdentity.conversation_id,opts.projectsRoot):null;
    const transcript=source?stat(source):null;
-   const toolsSource=cursorToolTracePath(receipt,opts.traceRoot);
+   const toolsSource=cursorToolTracePath(traceIdentity,opts.traceRoot);
    const toolsTrace=toolsSource?stat(toolsSource):null;
    const collection=stat(path.join(root,'collections',token+'.json'));
-   const question=receipt.conversation_id&&source?detectPendingAskQuestion(source):null;
+   const question=traceIdentity.conversation_id&&source?detectPendingAskQuestion(source):null;
    const interactionStatus=question?.status||'UNKNOWN';
    const waitingForAnswer=interactionStatus==='WAITING_FOR_ANSWER';
    const signature=sha(JSON.stringify({state:state.state,outputs,transcript,toolsTrace,collection,interactionStatus}));
@@ -241,6 +376,9 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
    const old=previous[token];
    const sampled=traceProgressSample(root,task,receipt,state,old,now,{...opts,interactionStatus});
    traceSamples.push(sampled.record);
+   const transcriptSample=sampleTranscriptErrors(source,{
+    ...traceIdentity,task_id:task?.task_id||receipt?.task_id||null,task_token:token},old,now);
+   transcriptErrors.push(...transcriptSample.errors);
    const changed=!old||old.signature!==signature;
    const lastProgress=changed?Math.max(start,observedAt):Math.min(now,Math.max(start,Date.parse(old.last_progress_at||'')||start));
    const lastAlert=old&&old.signature===signature?Date.parse(old.last_alert_at||''):NaN;
@@ -249,10 +387,10 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
    const due=!waitingForAnswer&&idle>=STALE_MS&&!paused&&!active&&!outstanding&&
        (!Number.isFinite(lastAlert)||now-lastAlert>=REPEAT_MS);
    next[token]={signature,last_progress_at:stamp(lastProgress),last_alert_at:old?.signature===signature?old.last_alert_at||null:null,
-     batch_id:batch.batch_id,state:state.state,conversation_id:receipt.conversation_id,
+     batch_id:batch.batch_id,state:state.state,conversation_id:traceIdentity.conversation_id,
      progress_kind:waitingForAnswer?'cursor-question':collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch',
      interaction_status:interactionStatus,waiting_for_answer:waitingForAnswer,
-     trace_sample:sampled.tracker};
+     trace_sample:sampled.tracker,transcript_cursor:transcriptSample.cursor};
    jobs.push({token,batch_id:batch.batch_id,state:state.state,idle_seconds:Math.max(0,Math.floor(idle/1000)),
     controller_lease:active,paused,pending_event:outstanding,alarm_due:due,
     progress_kind:waitingForAnswer?'cursor-question':collection?'collection':toolsTrace?'cursor-tools':transcript?'cursor-transcript':outputs.some(x=>x.file)?'deliverables':'dispatch',
@@ -268,8 +406,10 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
   }
  }
  return {status:{ok:true,checked_at:stamp(now),paused,reason:settings.reason||null,controller_lease:active,
-   active_tasks:jobs.length,jobs,historical_unresolved:historical,alerts_due:alerts.length},
-  tracker:{schema_version:1,checked_at:stamp(now),items:next},alerts,trace_samples:traceSamples};
+   active_tasks:jobs.length,jobs,historical_unresolved:historical,alerts_due:alerts.length,
+   transcript_error_candidates:transcriptErrors.length},
+  tracker:{schema_version:1,checked_at:stamp(now),items:next},alerts,trace_samples:traceSamples,
+  transcript_errors:transcriptErrors};
 }
 function emit(root,event,now=Date.now()){
  const dir=path.join(root,'events');fs.mkdirSync(dir,{recursive:true});
@@ -284,12 +424,16 @@ function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
  const result=inspect(root,now,opts);
  if(dry)return {...result.status,dry_run:true,events_emitted:0,conversation_binding_reconciliation:conversationBindingReconciliation};
  const sampleWrites=appendTraceSamples(root,result.trace_samples||[],result.tracker);
+ const transcriptErrorWrites=appendTranscriptErrorEvents(root,result.transcript_errors||[],result.tracker);
  atomic(trackerFile(root),result.tracker);
  const files=[];
  for(const e of result.alerts)files.push(emit(root,e,now));
  const latePlanReconciliation=reconcileLatePlanClaims(root,{traceRoot:opts.traceRoot});
  const outcome={...result.status,dry_run:false,events_emitted:files.length,event_files:files,
    trace_samples_written:sampleWrites.written,trace_sample_write_failures:sampleWrites.failed,
+   transcript_error_records_written:transcriptErrorWrites.written,
+   transcript_error_duplicate_records:transcriptErrorWrites.duplicates,
+   transcript_error_write_failures:transcriptErrorWrites.failed,
    conversation_binding_reconciliation:conversationBindingReconciliation,
    late_plan_reconciliation:latePlanReconciliation};
  atomic(lastFile(root),outcome);
@@ -325,5 +469,6 @@ if(require.main===module){
   else console.log(JSON.stringify(command(cmd,args),null,2));
  }catch(e){console.error(JSON.stringify({ok:false,error:String(e.message||e)}));process.exitCode=1}
 }
-module.exports={EVENT_TYPE,STALE_MS,REPEAT_MS,LEASE_MS,safeOutput,traceProgressSample,
+module.exports={EVENT_TYPE,STALE_MS,REPEAT_MS,LEASE_MS,safeOutput,traceProgressSample,resolveTraceIdentity,
+ sampleTranscriptErrors,appendTranscriptErrorEvents,classifyTranscriptError,
  reconcilePendingConversationBindings,inspect,cycle,command};

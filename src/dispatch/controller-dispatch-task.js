@@ -63,9 +63,25 @@ const MANIFEST_FIELDS=new Set(['schema_version','task_token','task_id','batch_id
   'allowed_write_files','deliverables',
   'mutation','max_tool_calls','max_debug_cycles','mode','workspace','plan_token',
   'build_mutation','build_allowed_write_files',
-  'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only']);
+ 'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only',
+ 'codex_wake_disposition']);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const shaFile=f=>sha(fs.readFileSync(f));
+function codexWakeDisposition(m,hasExplicitTarget){
+ assert(m.codex_wake_receipt_only===undefined||typeof m.codex_wake_receipt_only==='boolean',
+  'INVALID_CODEX_WAKE_RECEIPT_ONLY');
+ assert(m.codex_wake_receipt_only!==true||hasExplicitTarget,'RECEIPT_ONLY_REQUIRES_EXPLICIT_CODEX_TARGET');
+ const value=m.codex_wake_disposition;
+ assert(value===undefined||['CONTINUE_EXISTING_TASK','RECEIPT_ONLY_PROBE'].includes(value),
+  'INVALID_CODEX_WAKE_DISPOSITION');
+ if(value==='RECEIPT_ONLY_PROBE'){
+  assert(m.codex_wake_receipt_only===true,'RECEIPT_ONLY_PROBE_MUST_BE_EXPLICIT');
+  assert(hasExplicitTarget,'RECEIPT_ONLY_REQUIRES_EXPLICIT_CODEX_TARGET');
+  return {value,source:'MANIFEST'};
+ }
+ assert(m.codex_wake_receipt_only!==true,'RECEIPT_ONLY_DISPOSITION_REQUIRED');
+ return {value:'CONTINUE_EXISTING_TASK',source:value===undefined?'DEFAULT':'MANIFEST'};
+}
 function fail(code){throw Error(code)}
 function assert(b,code){if(!b)fail(code)}
 // Legacy manifests keep using model_profile for both phases. Plan tasks may
@@ -113,9 +129,7 @@ function parseManifest(raw,token){
   (UUID.test(m.codex_thread_id)&&typeof m.codex_thread_title==='string'&&
    m.codex_thread_title.trim().length>0&&m.codex_thread_title.length<=180)),
   'INVALID_CODEX_WAKE_TARGET_OVERRIDE');
- assert(m.codex_wake_receipt_only===undefined||typeof m.codex_wake_receipt_only==='boolean',
-  'INVALID_CODEX_WAKE_RECEIPT_ONLY');
- assert(m.codex_wake_receipt_only!==true||hasCodexThreadId,'RECEIPT_ONLY_REQUIRES_EXPLICIT_CODEX_TARGET');
+ codexWakeDisposition(m,hasCodexThreadId);
  if(m.create_batch_if_missing){
   assert(typeof m.batch_title==='string'&&m.batch_title.length>=12&&m.batch_title.length<=200,
     'BATCH_TITLE_REQUIRED');
@@ -1148,12 +1162,33 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
     'PRIOR_WAKE_PHASE_MODEL_OR_SESSION_MISMATCH');
    const manualPlan=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',prior.task_token+'.json'));
    const planFile=manualPlan?.plan_file;
-   const manualPlanValid=plan.status==='SEND_UNCERTAIN_NO_RETRY'&&manualPlan?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&
+   const controllerReviewedRecovery=manualPlan?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
+    manualPlan.codex_thread_id===prior.codex_thread_id&&
+    controllerReviewedPlanReadyFailure(plan,manualPlan.codex_thread_id,manualPlan.codex_review_turn_id)&&
+    manualPlan.auto_receiver_status===plan.status&&manualPlan.auto_receiver_exit_code===plan.receiver_exit_code;
+   const reviewedPlanIdentityMatches=plan.phase==='PlanReady'&&plan.task_id===prior.task_id&&
+    plan.task_token===prior.task_token&&plan.no_retry===true&&UUID.test(plan.conversation_id||'')&&
+    UUID.test(plan.generation_id||'')&&path.resolve(plan.workspace||'').toLowerCase()===
+     path.resolve(prior.expected_workspace||'').toLowerCase()&&
+    plan.model===(prior.plan_expected_model||prior.expected_model)&&
+    plan.event?.hook_event_name==='afterAgentResponse'&&plan.event.conversation_id===plan.conversation_id&&
+    plan.event.generation_id===plan.generation_id&&plan.event.model===plan.model;
+   const manualPlanStatusValid=(plan.status==='SEND_UNCERTAIN_NO_RETRY'&&plan.receiver_exit_code===5)||
+    controllerReviewedRecovery;
+   const manualPlanValid=manualPlanStatusValid&&manualPlan?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&
     manualPlan.no_retry===true&&manualPlan.source==='CURRENT_CODEX_USER_MESSAGE'&&
-    manualPlan.task_id===prior.task_id&&manualPlan.task_token===prior.task_token&&
+    !controllerReviewedRecovery&&manualPlan.task_id===prior.task_id&&manualPlan.task_token===prior.task_token&&
     manualPlan.conversation_id===plan.conversation_id&&manualPlan.generation_id===plan.generation_id&&
     manualPlan.workspace===prior.expected_workspace&&manualPlan.model===(prior.plan_expected_model||prior.expected_model)&&
     typeof planFile==='string'&&fs.existsSync(planFile)&&shaFile(planFile)===manualPlan.plan_sha256;
+   const controllerReviewedPlanValid=controllerReviewedRecovery&&reviewedPlanIdentityMatches&&
+    manualPlan?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&
+    manualPlan.no_retry===true&&manualPlan.task_id===prior.task_id&&manualPlan.task_token===prior.task_token&&
+    manualPlan.plan_token===prior.plan_token&&manualPlan.conversation_id===plan.conversation_id&&
+    manualPlan.generation_id===plan.generation_id&&manualPlan.workspace===prior.expected_workspace&&
+    manualPlan.model===(prior.plan_expected_model||prior.expected_model)&&
+    typeof planFile==='string'&&planFile===prior.build_plan_file&&manualPlan.plan_sha256===prior.build_plan_sha256&&
+    fs.existsSync(planFile)&&shaFile(planFile)===manualPlan.plan_sha256;
    const planRecipientReceipt=recipientReceiptMatches(root,prior.task_token,'PlanReady',plan,prior,
     prior.expected_workspace,prior.plan_expected_model||prior.expected_model);
    let recipientPlanValid=false;
@@ -1168,7 +1203,8 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
     }
     recipientPlanValid=matchingPlans.length===1;
    }
-   const planResolved=(plan.status==='WAKE_CONFIRMED'&&plan.receiver_exit_code===0)||manualPlanValid||recipientPlanValid;
+   const planResolved=(plan.status==='WAKE_CONFIRMED'&&plan.receiver_exit_code===0)||manualPlanValid||
+    controllerReviewedPlanValid||recipientPlanValid;
    const receipt=readMaybe(path.join(root,'state','cursor-wake-recipient-receipts',prior.task_token+'.BuildComplete.json'));
    const buildResolved=(build.status==='WAKE_CONFIRMED'&&build.receiver_exit_code===0)||
     (build.status==='SEND_UNCERTAIN_NO_RETRY'&&receipt?.status==='RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN'&&
@@ -1179,8 +1215,9 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
      receipt.model===(prior.build_expected_model||prior.expected_model)&&receipt.receiver_exit_code===build.receiver_exit_code&&
      receipt.receiver_focus_was_changed===false);
    assert(planResolved&&buildResolved,'PRIOR_BUILD_WAKE_NOT_CONFIRMED');
-   if(manualPlanValid||recipientPlanValid||build.status!=='WAKE_CONFIRMED')
+   if(manualPlanValid||controllerReviewedPlanValid||recipientPlanValid||build.status!=='WAKE_CONFIRMED')
     assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_RECIPIENT_RECEIPT_REVIEW_REQUIRED');
+   if(controllerReviewedPlanValid)return 'CONTROLLER_REVIEWED_PLAN_READY_BUILD_WAKE_CONFIRMED';
    return manualPlanValid||recipientPlanValid||build.status!=='WAKE_CONFIRMED'?
     'RECIPIENT_TURN_RECONCILED_SENDER_UNCERTAIN':'BUILD_WAKE_CONFIRMED';
   }
@@ -1281,9 +1318,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   (UUID.test(m.codex_thread_id)&&typeof m.codex_thread_title==='string'&&
    m.codex_thread_title.trim().length>0&&m.codex_thread_title.length<=180)),
   'INVALID_CODEX_WAKE_TARGET_OVERRIDE');
- assert(m.codex_wake_receipt_only===undefined||typeof m.codex_wake_receipt_only==='boolean',
-  'INVALID_CODEX_WAKE_RECEIPT_ONLY');
- assert(m.codex_wake_receipt_only!==true||hasCodexThreadId,'RECEIPT_ONLY_REQUIRES_EXPLICIT_CODEX_TARGET');
+ const wakeDisposition=codexWakeDisposition(m,hasCodexThreadId);
  const normalizedWorkspace=path.resolve(workspace);
  const hook=verifyWakeHook(normalizedWorkspace,codeRoot);
  const bindingFile=activeBindingPath(root);
@@ -1319,7 +1354,9 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   expected_workspace:normalizedWorkspace,expected_model:expectedModel,
   plan_expected_model:expectedModel,build_expected_model:hookModelId(buildProfile(m)),
   codex_thread_id:codexThreadId,codex_thread_title:codexThreadTitle,
-  codex_wake_receipt_only:m.codex_wake_receipt_only===true,
+  codex_wake_disposition:wakeDisposition.value,
+  codex_wake_disposition_source:wakeDisposition.source,
+  codex_wake_receipt_only:wakeDisposition.value==='RECEIPT_ONLY_PROBE',
   plans_directory:plansDirectory,conversation_id:null,
   task_started_utc:now().toISOString(),preflight:{
    hook_config:hook.hooks_file,consumer:hook.consumer,receiver:hook.receiver,

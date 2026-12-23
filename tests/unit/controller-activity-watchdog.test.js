@@ -19,7 +19,7 @@ function fixture(startMinutes=8){
  write(path.join(root,'batch-ledgers',BATCH+'.json'),{batch_id:BATCH,status:'OPEN',
    tasks:[{task_token:TOKEN,resolution:null}]});
  write(path.join(root,'dispatches',TOKEN+'.json'),{task_token:TOKEN,status:'SUBMITTED',
-   updated_at:start,conversation_id:'00000000-0000-0000-0000-000000000051'});
+   updated_at:start,conversation_id:'00000000-0000-0000-0000-000000000051',workspace});
  write(path.join(root,'state',TOKEN+'.json'),{task_token:TOKEN,state:'DISPATCHED',updated_at:start});
  write(path.join(root,'tasks',TOKEN+'.json'),{task_token:TOKEN,workspace,deliverables:['output.txt']});
  return {root,workspace,start,cleanup:()=>fs.rmSync(root,{recursive:true,force:true})};
@@ -118,6 +118,8 @@ test('pinned Cursor tools.jsonl resets five-minute watchdog and invalidates an o
   const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
   receipt.workspace='C:\\safe-workspace\\study-project';
   write(receiptFile,receipt);
+  const taskFile=path.join(f.root,'tasks',TOKEN+'.json'),task=JSON.parse(fs.readFileSync(taskFile,'utf8'));
+  task.workspace=receipt.workspace;write(taskFile,task);
   const first=w.cycle(f.root,now,false,{traceRoot});
   assert.equal(first.events_emitted,1);
   const firstEvent=JSON.parse(fs.readFileSync(first.event_files[0],'utf8'));
@@ -160,10 +162,13 @@ test('bound trace progress is append-recorded without reading or storing trace t
   receipt.task_id='TEST_WATCHDOG_TASK_ID';
   receipt.workspace='C:\\safe-workspace\\study-project';
   write(receiptFile,receipt);
+  const taskFile=path.join(f.root,'tasks',TOKEN+'.json'),task=JSON.parse(fs.readFileSync(taskFile,'utf8'));
+  task.task_id=receipt.task_id;task.workspace=receipt.workspace;write(taskFile,task);
   const traceFile=path.join(traceRoot,'study-project',receipt.conversation_id,'tools.jsonl');
   write(traceFile,'private trace line\n');
-  write(path.join(f.root,'state','cursor-wake-binding.json'),{task_token:TOKEN,
-   conversation_id:receipt.conversation_id,phase:'PlanReady',generation_id:'00000000-0000-0000-0000-000000000052'});
+  write(path.join(f.root,'state','cursor-wake-binding.json'),{state:'ARMED',no_retry:true,task_token:TOKEN,
+   task_id:receipt.task_id,expected_workspace:receipt.workspace,conversation_id:receipt.conversation_id,
+   phase:'PlanReady',generation_id:'00000000-0000-0000-0000-000000000052'});
   const first=w.cycle(f.root,now,false,{traceRoot});
   const sampleFile=path.join(f.root,'state','controller-watchdog','trace-samples',TOKEN+'.2026-10-23.jsonl');
   const firstRow=JSON.parse(fs.readFileSync(sampleFile,'utf8').trim());
@@ -184,6 +189,133 @@ test('bound trace progress is append-recorded without reading or storing trace t
  }finally{f.cleanup()}
 });
 
+test('watchdog can trace one exact active binding when the submitted receipt lacks conversation binding',()=>{
+ const f=fixture(),traceRoot=path.join(f.root,'isolated-agent-traces');
+ try{
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json');
+  const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.task_id='TEST_WATCHDOG_LATE_BIND_TASK';receipt.workspace='C:\\safe-workspace\\study-project';
+  receipt.conversation_id=null;write(receiptFile,receipt);
+  write(path.join(f.root,'tasks',TOKEN+'.json'),{task_token:TOKEN,task_id:receipt.task_id,
+   workspace:receipt.workspace,deliverables:[]});
+  const conversation='00000000-0000-4000-8000-000000000053';
+  write(path.join(f.root,'state','cursor-wake-binding.json'),{schema_version:1,state:'ARMED',no_retry:true,
+   task_token:TOKEN,task_id:receipt.task_id,phase:'BuildComplete',expected_workspace:receipt.workspace,
+   conversation_id:conversation,generation_id:null});
+  const traceFile=path.join(traceRoot,'study-project',conversation,'tools.jsonl');
+  write(traceFile,'private trace line\n');
+  const result=w.cycle(f.root,now,false,{traceRoot});
+  assert.equal(result.jobs[0].progress_kind,'cursor-tools');
+  const sampleFile=path.join(f.root,'state','controller-watchdog','trace-samples',TOKEN+'.2026-10-23.jsonl');
+  const sample=JSON.parse(fs.readFileSync(sampleFile,'utf8').trim());
+  assert.equal(sample.status,'UNCHANGED');
+  assert.equal(sample.phase,'BuildComplete');
+  assert.equal(sample.conversation_id,conversation);
+  assert.equal(sample.trace_identity_source,'EXACT_ACTIVE_WAKE_BINDING');
+  assert.equal(sample.generation_id,null,'the armed Plan generation is not mislabeled as a Build generation');
+  assert.equal(JSON.stringify(sample).includes('private trace line'),false);
+ }finally{f.cleanup()}
+});
+
+test('watchdog refuses a receipt-to-binding conversation or workspace conflict',()=>{
+ const f=fixture(),traceRoot=path.join(f.root,'isolated-agent-traces');
+ try{
+  const receipt=JSON.parse(fs.readFileSync(path.join(f.root,'dispatches',TOKEN+'.json'),'utf8'));
+  receipt.task_id='TEST_WATCHDOG_BINDING_CONFLICT';receipt.workspace='C:\\safe-workspace\\study-project';
+  receipt.conversation_id=null;
+  write(path.join(f.root,'dispatches',TOKEN+'.json'),receipt);
+  write(path.join(f.root,'tasks',TOKEN+'.json'),{task_token:TOKEN,task_id:receipt.task_id,
+   workspace:receipt.workspace,deliverables:[]});
+  write(path.join(f.root,'state','cursor-wake-binding.json'),{schema_version:1,state:'ARMED',no_retry:true,
+   task_token:TOKEN,task_id:receipt.task_id,phase:'BuildComplete',expected_workspace:'C:\\other-workspace\\study-project',
+   conversation_id:'00000000-0000-4000-8000-000000000055'});
+  const unrelated=path.join(traceRoot,'study-project','00000000-0000-4000-8000-000000000056','tools.jsonl');
+  write(unrelated,'not the pinned trace');
+  const result=w.cycle(f.root,now,false,{traceRoot});
+  assert.equal(result.jobs[0].progress_kind,'dispatch');
+  const sampleFile=path.join(f.root,'state','controller-watchdog','trace-samples',TOKEN+'.2026-10-23.jsonl');
+  const sample=JSON.parse(fs.readFileSync(sampleFile,'utf8').trim());
+  assert.equal(sample.status,'UNAVAILABLE');
+  assert.equal(sample.reason_code,'TRACE_BINDING_UNAVAILABLE');
+  assert.equal(sample.conversation_id,null);
+  assert.equal(sample.trace_identity_source,null);
+ }finally{f.cleanup()}
+});
+
+test('watchdog incrementally records structured transcript turn errors without transcript text',()=>{
+ const f=fixture(),projectsRoot=path.join(f.root,'projects'),conversation='00000000-0000-4000-8000-000000000057';
+ try{
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json'),receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.task_id='TEST_WATCHDOG_TRANSCRIPT_ERROR';receipt.workspace=f.workspace;receipt.conversation_id=conversation;
+  write(receiptFile,receipt);
+  write(path.join(f.root,'tasks',TOKEN+'.json'),{task_token:TOKEN,task_id:receipt.task_id,workspace:f.workspace,deliverables:[]});
+  const transcript=path.join(projectsRoot,'project','agent-transcripts',conversation,conversation+'.jsonl');
+  write(transcript,JSON.stringify({type:'turn_ended',status:'success'})+'\n');
+  const baseline=w.cycle(f.root,now,false,{projectsRoot});
+  assert.equal(baseline.transcript_error_candidates,0);
+  const previous=JSON.parse(fs.readFileSync(path.join(f.root,'state','controller-watchdog','tracker.json'),'utf8'));
+  const offset=previous.items[TOKEN].transcript_cursor.offset_bytes;
+  const secretBody='PRIVATE_USER_TEXT_THAT_MUST_NOT_BE_STORED';
+  const firstText='\n'+JSON.stringify({type:'turn_ended',status:'error',error:'Connection failed repeatedly',message:secretBody})+'\n';
+  fs.appendFileSync(transcript,firstText);
+  const observed=w.cycle(f.root,now+60000,false,{projectsRoot});
+  assert.equal(observed.transcript_error_candidates,1);
+  assert.equal(observed.transcript_error_records_written,1);
+  const errorFile=path.join(f.root,'state','controller-watchdog','transcript-errors',TOKEN+'.jsonl');
+  const event=JSON.parse(fs.readFileSync(errorFile,'utf8').trim());
+  assert.equal(event.error_category,'NETWORK_TRANSPORT');
+  assert.equal(event.error_code,'CURSOR_CONNECTION_FAILED_REPEATEDLY');
+  assert.equal(event.line_offset_bytes,offset+1,'blank JSONL lines still advance the byte location');
+  assert.equal(event.transcript_event_timestamp,null);
+  assert.equal(event.generation_id,null);
+  assert.equal(event.task_outcome,'UNKNOWN');
+  assert.equal(event.no_retry,true);
+  assert.equal(event.requires_current_ui_verification,true);
+  assert.equal(JSON.stringify(event).includes(secretBody),false);
+  const duplicate=w.cycle(f.root,now+120000,false,{projectsRoot});
+  assert.equal(duplicate.transcript_error_candidates,0);
+  assert.equal(duplicate.transcript_error_records_written,0);
+  assert.equal(fs.readFileSync(errorFile,'utf8').trim().split(/\r?\n/).length,1);
+  const secondRow=JSON.stringify({type:'turn_ended',status:'error',error:'ERR_CONNECTION_RESET'});
+  fs.appendFileSync(transcript,secondRow+'\n');
+  const second=w.cycle(f.root,now+180000,false,{projectsRoot});
+  assert.equal(second.transcript_error_records_written,1);
+  const events=fs.readFileSync(errorFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  assert.equal(events.length,2);
+  assert.equal(events[1].line_offset_bytes,offset+Buffer.byteLength(firstText));
+  assert.equal(events[1].error_category,'NETWORK_TRANSPORT');
+ }finally{f.cleanup()}
+});
+
+test('watchdog distinguishes non-network turn errors and retains the cursor after event-log write failure',()=>{
+ const f=fixture(),projectsRoot=path.join(f.root,'projects'),conversation='00000000-0000-4000-8000-000000000058';
+ try{
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json'),receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  receipt.task_id='TEST_WATCHDOG_TRANSCRIPT_WRITE_FAILURE';receipt.workspace=f.workspace;receipt.conversation_id=conversation;
+  write(receiptFile,receipt);
+  write(path.join(f.root,'tasks',TOKEN+'.json'),{task_token:TOKEN,task_id:receipt.task_id,workspace:f.workspace,deliverables:[]});
+  const transcript=path.join(projectsRoot,'project','agent-transcripts',conversation,conversation+'.jsonl');
+  write(transcript,JSON.stringify({type:'turn_ended',status:'success'})+'\n');
+  w.cycle(f.root,now,false,{projectsRoot});
+  const prior=JSON.parse(fs.readFileSync(path.join(f.root,'state','controller-watchdog','tracker.json'),'utf8'))
+   .items[TOKEN].transcript_cursor;
+  fs.appendFileSync(transcript,JSON.stringify({type:'turn_ended',status:'error',error:'Build assertion failed'})+'\n');
+  write(path.join(f.root,'state','controller-watchdog','transcript-errors'),'not a directory');
+  const failed=w.cycle(f.root,now+60000,false,{projectsRoot});
+  assert.equal(failed.transcript_error_write_failures,1);
+  let tracker=JSON.parse(fs.readFileSync(path.join(f.root,'state','controller-watchdog','tracker.json'),'utf8'));
+  assert.equal(tracker.items[TOKEN].transcript_cursor.offset_bytes,prior.offset_bytes);
+  fs.rmSync(path.join(f.root,'state','controller-watchdog','transcript-errors'));
+  const retried=w.cycle(f.root,now+120000,false,{projectsRoot});
+  assert.equal(retried.transcript_error_records_written,1);
+  const event=JSON.parse(fs.readFileSync(path.join(f.root,'state','controller-watchdog','transcript-errors',TOKEN+'.jsonl'),'utf8').trim());
+  assert.equal(event.error_category,'EXECUTION');
+  assert.equal(event.task_outcome,'UNKNOWN');
+  tracker=JSON.parse(fs.readFileSync(path.join(f.root,'state','controller-watchdog','tracker.json'),'utf8'));
+  assert.ok(tracker.items[TOKEN].transcript_cursor.offset_bytes>prior.offset_bytes);
+ }finally{f.cleanup()}
+});
+
 test('trace rotation, unavailable binding and sample-log failure do not alter task state',()=>{
  const f=fixture();
  try{
@@ -192,6 +324,8 @@ test('trace rotation, unavailable binding and sample-log failure do not alter ta
   const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
   receipt.workspace='C:\\safe-workspace\\study-project';
   write(receiptFile,receipt);
+  const taskFile=path.join(f.root,'tasks',TOKEN+'.json'),task=JSON.parse(fs.readFileSync(taskFile,'utf8'));
+  task.workspace=receipt.workspace;write(taskFile,task);
   const traceFile=path.join(traceRoot,'study-project',receipt.conversation_id,'tools.jsonl');
   write(traceFile,'12345678901234567890');
   w.cycle(f.root,now,false,{traceRoot});
@@ -225,8 +359,11 @@ test('watchdog once CLI honors the configured trace root and appends a bound sam
   receipt.task_id='TEST_WATCHDOG_CLI_TASK';
   receipt.workspace='C:\\safe-workspace\\study-project';
   write(receiptFile,receipt);
-  write(path.join(f.root,'state','cursor-wake-binding.json'),{task_token:TOKEN,
-   conversation_id:receipt.conversation_id,generation_id:'00000000-0000-0000-0000-000000000053',
+  const taskFile=path.join(f.root,'tasks',TOKEN+'.json'),task=JSON.parse(fs.readFileSync(taskFile,'utf8'));
+  task.task_id=receipt.task_id;task.workspace=receipt.workspace;write(taskFile,task);
+  write(path.join(f.root,'state','cursor-wake-binding.json'),{state:'ARMED',no_retry:true,task_token:TOKEN,
+   task_id:receipt.task_id,expected_workspace:receipt.workspace,conversation_id:receipt.conversation_id,
+   generation_id:'00000000-0000-0000-0000-000000000053',
    phase:'BuildComplete'});
   const traceFile=path.join(traceRoot,'study-project',receipt.conversation_id,'tools.jsonl');
   write(traceFile,'must not be copied into the sample');

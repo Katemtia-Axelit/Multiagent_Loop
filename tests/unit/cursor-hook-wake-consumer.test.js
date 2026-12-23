@@ -85,6 +85,13 @@ function run(){
     assert.equal(result.status,'VALIDATED_NO_SEND');
     assert.ok(fake.calls[0].args.includes('-ReceiptOnly'));
   });
+  check('normal phase wakes describe review/settlement responsibilities and forbid redispatch',()=>{
+    const source=fs.readFileSync(path.resolve(__dirname,'../../tools/probes/codex-uia-event-waker-once.ps1'),'utf8');
+    assert.match(source,/PlanReady：请审查这份计划；符合原任务范围和验收条件后，按原授权继续 Build/);
+    assert.match(source,/BuildComplete：请审查同一任务的实际产物、测试和终态回执并完成结算/);
+    assert.match(source,/不要重跑或重新派发/);
+    assert.match(source,/This is a receipt-only delivery check/);
+  });
   check('duplicate generation is never launched twice',()=>{
     const dataRoot=setup(),fake=fakeReceiver();
     assert.equal(consume(event,{dataRoot,wakerPath:waker,runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}}).status,'VALIDATED_NO_SEND');

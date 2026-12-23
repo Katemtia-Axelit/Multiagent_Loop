@@ -70,10 +70,10 @@ const SERVICES = [
         id: 'WATCHDOG_PINNED_TRACE_SAMPLING_AND_LATE_PLAN_RECONCILIATION',
         covers: 'ALL',
         legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
-        current_sha256: 'C18E59D18B81F2D2E6C686C1B12A03A62CE930D71CABFB5F0ABAC925259E6304',
+        current_sha256: '25FD6C5BFA8874D82A555E7CB7DD21F979AC0ECF44D72D4BE5F119622395B9AB',
         reason:
-          'The repository watchdog preserves legacy task/ledger behavior and adds receipt-pinned trace stat sampling, bounded late-Plan reconciliation, exact late transcript-to-receipt binding, and explicit waiting-for-answer status. Transcript matching is exact to the registered workspace/task; question content is not copied into watchdog samples and a proven pending question suppresses only the corresponding stall alert. The whole-file review is pinned to these exact legacy/source SHA-256 values so further drift returns to unexplained.',
-        evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/unit/cursor-hook-late-plan-evidence.test.js; tests/unit/cursor-primary-task-runner.test.js; PR #61'
+          'The repository watchdog preserves legacy task/ledger behavior and adds receipt-pinned trace stat sampling, bounded late-Plan reconciliation, exact late transcript-to-receipt binding, explicit waiting-for-answer status, strict same-task active-binding trace identity fallback, and incremental structured turn-error observations. Transcript matching is exact to the registered workspace/task; transcript body text is not copied into watchdog samples, error events retain only a bounded redacted error field, and observations never change task outcome or authorize retries. The whole-file review is pinned to these exact legacy/source SHA-256 values so further drift returns to unexplained.',
+        evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/unit/cursor-hook-late-plan-evidence.test.js; tests/unit/cursor-primary-task-runner.test.js; #32 ML32-E2E-1219-2116'
       }
     ]
   },

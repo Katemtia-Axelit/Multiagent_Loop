@@ -294,6 +294,35 @@ function uncertainPriorForReceipt(f){
  return {m,e,conversation,planGeneration,buildGeneration,turnId:'d1b2c3d4-1234-4234-8234-123456789abc',
   messageId:'e1b2c3d4-1234-4234-8234-123456789abc'};
 }
+function controllerReviewedPriorWithConfirmedBuild(f){
+ const x=uncertainPriorForReceipt(f),planFile=path.join(f.template.plans_directory,'prior.plan.md');
+ const planSha=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
+ f.template.build_plan_file=planFile;f.template.build_plan_sha256=planSha;
+ f.template.build_armed_from_generation=x.planGeneration;fs.writeFileSync(f.bindingFile,JSON.stringify(f.template));
+ const dir=path.join(f.root,'state','cursor-wake-event-claims');
+ const plan={task_id:f.template.task_id,task_token:f.template.task_token,phase:'PlanReady',
+  status:'SESSION_MODEL_MISMATCH',receiver_status:'SESSION_MODEL_MISMATCH',receiver_exit_code:2,
+  receiver_send_attempted:false,receiver_stages:['script_started','trace_root_verified','plans_root_verified'],
+  no_retry:true,receiver_ok:false,workspace:f.workspace,model:f.template.expected_model,
+  conversation_id:x.conversation,generation_id:x.planGeneration,
+  event:{hook_event_name:'afterAgentResponse',conversation_id:x.conversation,generation_id:x.planGeneration,
+   model:f.template.expected_model}};
+ const build={task_id:f.template.task_id,task_token:f.template.task_token,phase:'BuildComplete',
+  status:'WAKE_CONFIRMED',receiver_status:'UIA_WAKE_CONFIRMED',receiver_exit_code:0,no_retry:true,
+  workspace:f.workspace,model:f.template.expected_model,conversation_id:x.conversation,generation_id:x.buildGeneration,
+  event:{hook_event_name:'afterAgentResponse',conversation_id:x.conversation,generation_id:x.buildGeneration,
+   model:f.template.expected_model}};
+ const manual={schema_version:1,status:'MANUAL_PLAN_READY_ACKNOWLEDGED',no_retry:true,
+  source:'CONTROLLER_VERIFIED_CODEX_REVIEW',task_id:f.template.task_id,task_token:f.template.task_token,
+  plan_token:f.template.plan_token,codex_thread_id:f.template.codex_thread_id,
+  codex_review_turn_id:'f1b2c3d4-1234-4234-8234-123456789abc',conversation_id:x.conversation,
+  generation_id:x.planGeneration,workspace:f.workspace,model:f.template.expected_model,
+  plan_file:planFile,plan_sha256:planSha,auto_receiver_status:plan.status,auto_receiver_exit_code:plan.receiver_exit_code};
+ fs.writeFileSync(path.join(dir,'prior-plan.json'),JSON.stringify(plan));
+ fs.writeFileSync(path.join(dir,'prior-build.json'),JSON.stringify(build));
+ fs.writeFileSync(path.join(f.root,'state','cursor-wake-manual-receipts',f.template.task_token+'.json'),JSON.stringify(manual));
+ return {x,planFile,plan,build,manual};
+}
 
 let passed=0;
 function check(name,fn){
@@ -374,13 +403,37 @@ check('a prior running claim cannot be replaced',f=>{
 check('a task may route its wake receipt to one explicitly bound Codex test thread',f=>{
  const x=request(f);x.m.codex_thread_id='e9f00000-0000-4000-8000-000000000003';
  x.m.codex_thread_title='保持测试会话静默';x.m.codex_wake_receipt_only=true;
+ x.m.codex_wake_disposition='RECEIPT_ONLY_PROBE';
  const result=preparePlanWakeBinding(x.m,x.e,x.options);
  const binding=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
  assert.equal(result.listener_verified,true);
  assert.equal(binding.codex_thread_id,x.m.codex_thread_id);
  assert.equal(binding.codex_thread_title,x.m.codex_thread_title);
  assert.equal(binding.codex_wake_receipt_only,true);
+ assert.equal(binding.codex_wake_disposition,'RECEIPT_ONLY_PROBE');
+ assert.equal(binding.codex_wake_disposition_source,'MANIFEST');
  assert.equal(binding.preflight.codex_wake_target_source,'MANIFEST_OVERRIDE');
+});
+
+check('ordinary task wakes default to phase-specific continuation, not receipt-only',f=>{
+ const x=request(f);
+ const result=preparePlanWakeBinding(x.m,x.e,x.options);
+ const binding=JSON.parse(fs.readFileSync(f.bindingFile,'utf8'));
+ assert.equal(result.listener_verified,true);
+ assert.equal(binding.codex_wake_disposition,'CONTINUE_EXISTING_TASK');
+ assert.equal(binding.codex_wake_disposition_source,'DEFAULT');
+ assert.equal(binding.codex_wake_receipt_only,false);
+});
+
+check('receipt-only requires explicit probe disposition and cannot be inferred from a target override',f=>{
+ const x=request(f),before=fs.readFileSync(f.bindingFile,'utf8');
+ x.m.codex_thread_id='e9f00000-0000-4000-8000-000000000003';
+ x.m.codex_thread_title='保持测试会话静默';x.m.codex_wake_receipt_only=true;
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/RECEIPT_ONLY_DISPOSITION_REQUIRED/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
+ x.m.codex_wake_disposition='RECEIPT_ONLY_PROBE';x.m.codex_wake_receipt_only=false;
+ assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/RECEIPT_ONLY_PROBE_MUST_BE_EXPLICIT/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
 });
 
 check('a partial or malformed Codex wake target override fails before changing the binding',f=>{
@@ -498,6 +551,39 @@ check('next Plan preflight settles a recipient-confirmed PlanReady plus confirme
  assert.equal(result.previous_task_disposition,'RECIPIENT_TURN_RECONCILED_SENDER_UNCERTAIN');
  assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).preflight.prior_task_resolution_token,
   f.template.task_token);
+});
+
+check('controller-reviewed pre-send PlanReady failure plus confirmed BuildComplete has a truthful exact-token continuation path',f=>{
+ const prior=controllerReviewedPriorWithConfirmedBuild(f),claimDir=path.join(f.root,'state','cursor-wake-event-claims');
+ const beforePlan=fs.readFileSync(path.join(claimDir,'prior-plan.json'),'utf8');
+ const beforeBuild=fs.readFileSync(path.join(claimDir,'prior-build.json'),'utf8');
+ const beforeManual=fs.readFileSync(path.join(f.root,'state','cursor-wake-manual-receipts',
+  f.template.task_token+'.json'),'utf8');
+ const next=request(f);
+ assert.throws(()=>preparePlanWakeBinding(next.m,next.e,next.options),/PRIOR_RECIPIENT_RECEIPT_REVIEW_REQUIRED/);
+ next.m.resolves_prior_task_token=f.template.task_token;
+ const result=preparePlanWakeBinding(next.m,next.e,next.options);
+ assert.equal(result.previous_task_disposition,'CONTROLLER_REVIEWED_PLAN_READY_BUILD_WAKE_CONFIRMED');
+ assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).preflight.prior_task_resolution_token,
+  f.template.task_token);
+ assert.equal(fs.readFileSync(path.join(claimDir,'prior-plan.json'),'utf8'),beforePlan);
+ assert.equal(fs.readFileSync(path.join(claimDir,'prior-build.json'),'utf8'),beforeBuild);
+ assert.equal(fs.readFileSync(path.join(f.root,'state','cursor-wake-manual-receipts',
+  f.template.task_token+'.json'),'utf8'),beforeManual);
+ assert.equal(prior.manual.source,'CONTROLLER_VERIFIED_CODEX_REVIEW');
+});
+
+for(const [name,mutate] of [
+ ['wrong reviewing thread',x=>{x.manual.codex_thread_id='00000000-0000-4000-8000-000000000099'}],
+ ['changed Plan hash',x=>{x.manual.plan_sha256='0'.repeat(64)}]
+])check('controller-reviewed continuation rejects '+name,f=>{
+ const prior=controllerReviewedPriorWithConfirmedBuild(f),manualFile=path.join(f.root,'state','cursor-wake-manual-receipts',
+  f.template.task_token+'.json'),manual=JSON.parse(fs.readFileSync(manualFile,'utf8'));
+ mutate({manual,prior});fs.writeFileSync(manualFile,JSON.stringify(manual));
+ const before=fs.readFileSync(f.bindingFile,'utf8'),next=request(f);
+ next.m.resolves_prior_task_token=f.template.task_token;
+ assert.throws(()=>preparePlanWakeBinding(next.m,next.e,next.options),/PRIOR_BUILD_WAKE_NOT_CONFIRMED/);
+ assert.equal(fs.readFileSync(f.bindingFile,'utf8'),before);
 });
 
 check('PlanReady recipient-thread evidence arms Build while preserving uncertain sender attribution',f=>{
