@@ -489,8 +489,9 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
         const key = digest(relative);
         if (!deltaSet.has(key)) continue;
         const match = name.match(/^([A-Za-z0-9_.-]{8,160})\.\d{4}-\d{2}-\d{2}\.jsonl$/);
-        if (!match || (!taskIsQuarantined(match[1]) && !terminalTaskTokens.has(match[1])))
-          throw Error('MAINTENANCE_TRACE_SAMPLE_SCOPE_MISMATCH');
+        if (!match) throw Error('MAINTENANCE_TRACE_SAMPLE_SCOPE_MISMATCH');
+        const taskScopeStatus = taskIsQuarantined(match[1]) ? 'EXACT_LEGACY_ISOLATION' :
+          terminalTaskTokens.has(match[1]) ? 'MATCHED_TERMINAL_GENERATION' : 'UNMATCHED_AUDIT_ONLY';
         const file = path.join(sampleRoot, name);
         const stat = fs.lstatSync(file);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) {
@@ -512,7 +513,8 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
           statuses.add(sample.status);
         }
         candidates.push({ sample_path_sha256: key, sample_sha256: digest(bytes), task_token_sha256: digest(match[1]),
-          row_count: lines.length, statuses: [...statuses].sort(), trace_content_read: false });
+          row_count: lines.length, statuses: [...statuses].sort(), trace_content_read: false,
+          task_scope_status: taskScopeStatus, actionability: 'AUDIT_ONLY_NO_TASK_MUTATION' });
         deltaSet.delete(key);
       }
     } catch (error) {
