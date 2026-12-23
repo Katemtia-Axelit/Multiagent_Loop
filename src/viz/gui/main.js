@@ -150,8 +150,9 @@ const controlWindow = cuPolicyWindow.createController({ BrowserWindow, ipcMain }
 
 app.whenReady().then(() => {
   registerHandlers(ipcMain);
-  createWindow();
-  controlWindow.open();
+  const controlPanelOnly = process.argv.includes('--mal-control-panel-only');
+  if (!controlPanelOnly) createWindow();
+  controlWindow.open({ focus: !controlPanelOnly });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

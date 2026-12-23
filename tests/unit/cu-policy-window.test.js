@@ -30,6 +30,7 @@ function harness() {
     isMinimized() { return false; }
     show() { this.visible = true; }
     focus() { this.focused = true; }
+    showInactive() { this.visible = true; this.focused = false; this.shownInactive = true; }
   }
   const preference = { status: 'UNSET', mode: null, effectiveMode: 'never', revision: 0 };
   const store = {
@@ -69,6 +70,18 @@ test('control window uses a separate sandbox preload and only its owner may call
     /UNTRUSTED_SENDER/
   );
   await assert.rejects(h.handlers.get('cu-policy:status')({ sender: {} }), /UNTRUSTED_SENDER/);
+});
+
+test('control panel can open independently without taking screen focus', async () => {
+  const h = harness();
+  const controller = createController({ BrowserWindow: h.FakeWindow, ipcMain: h.ipcMain, store: h.store });
+  const window = controller.open({ focus: false });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(window.options.show, false);
+  assert.equal(window.visible, true);
+  assert.equal(window.shownInactive, true);
+  assert.equal(window.focused, false);
 });
 
 test('panel presents the three-position slider and source-backed status rows', () => {

@@ -47,11 +47,12 @@ function createController({ BrowserWindow, ipcMain, store = createStore(), statu
     return statusReader({ dataRoot, codeRoot });
   });
 
-  function open() {
+  function open(options = {}) {
+    const focus = options.focus !== false;
     if (window && !window.isDestroyed()) {
       if (window.isMinimized()) window.restore();
-      window.show();
-      window.focus();
+      if (focus) { window.show(); window.focus(); }
+      else window.showInactive();
       return window;
     }
     window = new BrowserWindow({
@@ -64,6 +65,7 @@ function createController({ BrowserWindow, ipcMain, store = createStore(), statu
       resizable: true,
       title: TITLE,
       backgroundColor: '#101418',
+      show: focus,
       webPreferences: {
         preload: path.join(__dirname, 'cu-policy-preload.js'),
         contextIsolation: true,
@@ -72,7 +74,10 @@ function createController({ BrowserWindow, ipcMain, store = createStore(), statu
         spellcheck: false
       }
     });
-    window.loadFile(path.join(__dirname, 'cu-policy-panel.html'));
+    const loaded = window.loadFile(path.join(__dirname, 'cu-policy-panel.html'));
+    if (!focus) Promise.resolve(loaded).then(() => {
+      if (window && !window.isDestroyed()) window.showInactive();
+    }).catch(() => {});
     window.on('closed', () => { window = null; });
     return window;
   }

@@ -7,16 +7,33 @@ const { ingestEnvelope, readMessage, queueMarker, beginNativeSend, recordNativeS
   recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeHandoffAck } = require('./message-store.js');
 const { publishSystemEvent } = require('./system-event-outbox.js');
 const { recordDotReadback, recordDotTaskReceiptReadback } = require('./recipient-receipt.js');
+const { preflightTaskHandoffRoute } = require('../core/dispatcher-notification-route.js');
+const { verifyPullRequestTarget } = require('../transport/github-issue-comment.js');
 
-function main(argv) {
+function main(argv, options = {}) {
   const [action, value, extra] = argv;
+  if (action === 'preflight-task-route' && value && (!extra || /^\d+$/.test(extra))) {
+    let envelope;
+    try { envelope = JSON.parse(fs.readFileSync(value, 'utf8')); }
+    catch (error) {
+      return { ok: false, code: error?.code === 'ENOENT' ? 'ENVELOPE_FILE_NOT_FOUND' : 'ENVELOPE_FILE_INVALID' };
+    }
+    return preflightTaskHandoffRoute(envelope, { verifyTarget: verifyPullRequestTarget,
+      ...(options.taskRouteOptions || {}),
+      ...(extra ? { issue_number: Number(extra), allow_title_marked_pr: true } : {}) });
+  }
   if (action === 'ingest' && value && !extra) {
     let envelope;
     try { envelope = JSON.parse(fs.readFileSync(value, 'utf8')); }
     catch (error) {
       return { ok: false, code: error?.code === 'ENOENT' ? 'ENVELOPE_FILE_NOT_FOUND' : 'ENVELOPE_FILE_INVALID' };
     }
-    return ingestEnvelope(envelope);
+    if (envelope?.kind === 'task_handoff') {
+      const route = preflightTaskHandoffRoute(envelope, { verifyTarget: verifyPullRequestTarget,
+        ...(options.taskRouteOptions || {}) });
+      if (!route.ok) return route;
+    }
+    return ingestEnvelope(envelope, { ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}) });
   }
   if (action === 'read' && value && !extra) return readMessage(value);
   if (action === 'observe-turn' && value && !extra) {
@@ -68,6 +85,8 @@ function main(argv) {
   }
   return { ok: false, code: 'USAGE', usage: [
     'node src/dispatcher/dispatcher-cli.js ingest ENVELOPE_JSON_PATH',
+    '  task_handoff ingest first verifies the registered project/task PR receipt route; failure means no message is stored',
+    'node src/dispatcher/dispatcher-cli.js preflight-task-route ENVELOPE_JSON_PATH [AUTHORIZED_PR_NUMBER]',
     'node src/dispatcher/dispatcher-cli.js read MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js observe-turn NATIVE_OBSERVATION_JSON',
     'node src/dispatcher/dispatcher-cli.js turn-checkpoint MESSAGE_UUID CHECKPOINT_WITH_NATIVE_SNAPSHOT_JSON',
