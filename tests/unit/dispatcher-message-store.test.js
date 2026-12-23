@@ -5,7 +5,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { ingestEnvelope, readMessage } = require('../../src/dispatcher/message-store.js');
+const cp = require('node:child_process');
+const { ingestEnvelope, readMessage, beginNativeSend, recordNativeSendAccepted,
+  recordNativeSendUnknown, recordNativeRecipientReadback } = require('../../src/dispatcher/message-store.js');
 const { queueMarker } = require('../../src/dispatcher/message-store.js');
 const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox.js');
 const { recordDotReadback } = require('../../src/dispatcher/recipient-receipt.js');
@@ -26,6 +28,137 @@ function fixture(root, overrides = {}) {
     ...overrides
   };
 }
+
+test('native thread delivery persists intent, exact body, sender acceptance, and recipient readback separately', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-native-thread-'));
+  try {
+    const envelope = fixture(root, {
+      message_id: '89331945-b0e9-4da3-aaf9-9ea811e784ea',
+      target: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' },
+      body: 'Continue the already registered corrective task; report its exact Runner preflight result.'
+    });
+    const accepted = ingestEnvelope(envelope, { dataRoot: root });
+    const ready = beginNativeSend(accepted.message_id, { dataRoot: root });
+    assert.equal(ready.code, 'NATIVE_SEND_INTENT_PREPARED');
+    assert.equal(ready.target_thread_id, envelope.target.id);
+    assert.equal(ready.final_body, readMessage(accepted.message_id, { dataRoot: root }).record.final_body);
+    assert.ok(!JSON.stringify(ready).includes('PROCESS_ARGUMENTS'));
+    let stored = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(stored.delivery_state, 'NATIVE_SEND_INTENT');
+    assert.equal(stored.no_retry, true);
+    assert.equal(stored.recipient_received, false);
+    assert.equal(beginNativeSend(accepted.message_id, { dataRoot: root }).code,
+      'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY');
+
+    assert.equal(recordNativeSendAccepted(accepted.message_id, '00000000-0000-4000-8000-000000000000',
+      '02a2a25e-3161-7a01-8e1e-49986b27bed8', { dataRoot: root }).code,
+    'NATIVE_SEND_BINDING_MISMATCH_NO_WRITE');
+    const sent = recordNativeSendAccepted(accepted.message_id, envelope.target.id,
+      '02a2a25e-3161-7a01-8e1e-49986b27bed8', { dataRoot: root });
+    assert.equal(sent.code, 'NATIVE_SEND_ACCEPTED_UNVERIFIED');
+    stored = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(stored.delivery_state, 'NATIVE_SEND_ACCEPTED_UNVERIFIED');
+    assert.equal(stored.recipient_received, false);
+
+    assert.equal(recordNativeRecipientReadback(accepted.message_id, envelope.target.id,
+      '02a2a25e-3161-7a01-8e1e-49986b27bed8', 'msg_03a2a25e',
+      '0'.repeat(64), { dataRoot: root }).code,
+    'NATIVE_RECIPIENT_BODY_MISMATCH_NO_WRITE');
+    const readback = recordNativeRecipientReadback(accepted.message_id, envelope.target.id,
+      '02a2a25e-3161-7a01-8e1e-49986b27bed8', 'msg_03a2a25e',
+      stored.final_body_sha256, { dataRoot: root, now: () => '2026-12-23T10:00:00.000Z' });
+    assert.equal(readback.code, 'NATIVE_RECIPIENT_READBACK_CONFIRMED');
+    assert.equal(readback.recipient_received, true);
+    assert.equal(readback.recipient_processed, false);
+    assert.equal(recordNativeRecipientReadback(accepted.message_id, envelope.target.id,
+      '02a2a25e-3161-7a01-8e1e-49986b27bed8', 'msg_03a2a25e',
+      stored.final_body_sha256, { dataRoot: root }).code,
+    'NATIVE_RECIPIENT_READBACK_ALREADY_CONFIRMED');
+    stored = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(stored.recipient_received, true);
+    assert.equal(stored.recipient_processed, false);
+    assert.equal(stored.recipient_receipts[0].source, 'CODEX_APP_READ_THREAD');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an uncertain native tool call remains no-retry and cannot be marked accepted later', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-native-unknown-'));
+  try {
+    const envelope = fixture(root, {
+      message_id: 'a9331945-b0e9-4da3-aaf9-9ea811e784ea',
+      target: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' }
+    });
+    const accepted = ingestEnvelope(envelope, { dataRoot: root });
+    assert.equal(beginNativeSend(accepted.message_id, { dataRoot: root }).code,
+      'NATIVE_SEND_INTENT_PREPARED');
+    assert.equal(recordNativeSendUnknown(accepted.message_id, 'APP_TOOL_OUTCOME_UNKNOWN',
+      { dataRoot: root }).code, 'SEND_OUTCOME_UNKNOWN_NO_RETRY');
+    assert.equal(beginNativeSend(accepted.message_id, { dataRoot: root }).code,
+      'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY');
+    assert.equal(recordNativeSendAccepted(accepted.message_id, envelope.target.id,
+      '02a2a25e-3161-7a01-8e1e-49986b27bed8', { dataRoot: root }).code,
+    'NATIVE_SEND_OUTCOME_ALREADY_FINAL_NO_WRITE');
+    const stored = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(stored.delivery_state, 'SEND_OUTCOME_UNKNOWN_NO_RETRY');
+    assert.equal(stored.native_transport.error_code, 'APP_TOOL_OUTCOME_UNKNOWN');
+    assert.equal(stored.recipient_received, false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('native handoff refuses a route changed after the immutable ingress identity was recorded', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-native-route-mismatch-'));
+  try {
+    const envelope = fixture(root, {
+      message_id: 'c9331945-b0e9-4da3-aaf9-9ea811e784ea',
+      target: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' }
+    });
+    const accepted = ingestEnvelope(envelope, { dataRoot: root });
+    const filePath = path.join(root, 'dispatcher', 'messages', accepted.message_id + '.json');
+    const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    record.target.id = '04a2a25e-3161-7a01-8e1e-49986b27bed8';
+    fs.writeFileSync(filePath, JSON.stringify(record), 'utf8');
+    assert.equal(beginNativeSend(accepted.message_id, { dataRoot: root }).code,
+      'NATIVE_SEND_TARGET_INVALID_NO_WRITE');
+    assert.equal(readMessage(accepted.message_id, { dataRoot: root }).record.delivery_state,
+      'ACCEPTED_LOCAL_NOT_SENT');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('dispatcher CLI exposes the native intent and readback protocol without putting the message body in argv', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-native-cli-'));
+  try {
+    const envelope = fixture(root, {
+      message_id: 'b9331945-b0e9-4da3-aaf9-9ea811e784ea',
+      target: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' },
+      body: 'A private full body stays in the persistent record and the official tool payload.'
+    });
+    const envelopePath = path.join(root, 'envelope.json');
+    fs.writeFileSync(envelopePath, JSON.stringify(envelope), 'utf8');
+    const cliPath = path.resolve(__dirname, '../../src/dispatcher/dispatcher-cli.js');
+    const run = (...args) => {
+      const argv = [cliPath, ...args];
+      const result = cp.spawnSync(process.execPath, argv, {
+        encoding: 'utf8', env: { ...process.env, CONTROLLER_LOOP_ROOT: root }
+      });
+      return { ...result, argv, value: JSON.parse(result.stdout) };
+    };
+    assert.equal(run('ingest', envelopePath).value.code, 'ACCEPTED_LOCAL_NOT_SENT');
+    const ready = run('native-send-ready', envelope.message_id);
+    assert.equal(ready.status, 0);
+    assert.equal(ready.value.code, 'NATIVE_SEND_INTENT_PREPARED');
+    assert.equal(ready.value.final_body, readMessage(envelope.message_id, { dataRoot: root }).record.final_body);
+    assert.deepEqual(ready.argv, [cliPath, 'native-send-ready', envelope.message_id]);
+    const senderTurn = '02a2a25e-3161-7a01-8e1e-49986b27bed8';
+    const accepted = run('native-send-accepted', envelope.message_id, envelope.target.id, senderTurn);
+    assert.equal(accepted.value.code, 'NATIVE_SEND_ACCEPTED_UNVERIFIED');
+    const bodyHash = readMessage(envelope.message_id, { dataRoot: root }).record.final_body_sha256;
+    const receipt = run('native-readback', envelope.message_id, envelope.target.id, senderTurn,
+      'msg_native_cli_1', bodyHash);
+    assert.equal(receipt.value.code, 'NATIVE_RECIPIENT_READBACK_CONFIRMED');
+    assert.equal(receipt.value.recipient_received, true);
+    assert.equal(receipt.value.recipient_processed, false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
 
 test('ingest stores exact body and deterministic role policy without sending', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-message-'));
