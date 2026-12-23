@@ -815,14 +815,15 @@ check('controller-reviewed pre-send recovery uses the shared evidence contract f
 });
 
 check('shared pre-send evidence contract rejects unknown send or no verified checkpoint',f=>{
- for(const change of ['send-start','no-checkpoint']){
+ for(const change of ['send-start','no-checkpoint','nonterminal-checkpoint']){
   const x=planReadyFixture(f),turn='f3b2c3d4-1234-4234-8234-123456789abc';
   x.claim.status='FUTURE_PRE_SEND_FAILURE';x.claim.receiver_status=x.claim.status;
   x.claim.receiver_exit_code=7;x.claim.receiver_ok=false;x.claim.receiver_send_attempted=null;x.claim.receiver_send_method=null;
   x.claim.receiver_stages=['script_started','trace_root_verified','plans_root_verified'];
   if(change==='send-start'){
    x.claim.receiver_stages.push('uia_send_button_invoke_start');
-  }else x.claim.receiver_stages=['script_started'];
+  }else if(change==='no-checkpoint')x.claim.receiver_stages=['script_started'];
+  else x.claim.receiver_stages.push('diagnostic_only_stage');
   fs.writeFileSync(x.claimFile,JSON.stringify(x.claim));const before=fs.readFileSync(x.claimFile,'utf8');
   assert.throws(()=>recordManualPlanReadyAck(x.m,x.e,{...x.options,conversationId:x.claim.conversation_id,
    generationId:x.claim.generation_id,codexReviewTurnId:turn,controllerConfirmed:true}),/MANUAL_PLAN_ACK_EVENT_MISMATCH/);

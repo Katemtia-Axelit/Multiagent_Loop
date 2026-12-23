@@ -1007,7 +1007,10 @@ function controllerReviewedPlanReadyFailure(claim,codexThreadId,reviewTurnId){
   ['target_thread_and_composer_verified','post_idle_composer_pattern_verified'],
   ['draft_readback_verified']
  ];
- if(!checkpointBranches.some(branch=>branch.every(stage=>stages.includes(stage))))return false;
+ const terminalPreSendStages=new Set(['plans_root_verified','bound_generation_validated',
+  'target_thread_busy_waiting','post_idle_composer_pattern_verified','draft_readback_verified']);
+ if(!terminalPreSendStages.has(stages.at(-1))||
+  !checkpointBranches.some(branch=>branch.every(stage=>stages.includes(stage))))return false;
  if(claim.status==='COMPOSER_NOT_EMPTY'){
   return ['target_thread_idle_readback_complete','target_thread_and_composer_verified',
    'post_idle_composer_pattern_verified'].every(stage=>stages.includes(stage));
