@@ -74,6 +74,48 @@ async function run(){
   assert.equal(intent.status,'BUILD_CLICK_SUBMITTED');assert.equal(intent.plan_generation_id,generation);
   assert.equal(intent.build_mutation,'READ_ONLY');assert.deepEqual(intent.build_write_scope,[]);
  });
+ await test('same-session proven no-send claim is preserved while one successful PlanReady arms and invokes once',async f=>{
+  const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');
+  const binding=JSON.parse(fs.readFileSync(bindingFile));binding.phase='PlanReady';
+  fs.writeFileSync(bindingFile,JSON.stringify(binding));
+  const claimFile=path.join(f.root,'state','cursor-wake-event-claims','plan.json');
+  const good=JSON.parse(fs.readFileSync(claimFile));
+  good.receiver_ok=true;good.receiver_send_attempted=true;good.receiver_send_method='UIA_INVOKE_NO_FOCUS';
+  good.receiver_stages=['uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified'];
+  good.binding={...binding};good.claimed_at='2026-12-23T12:14:55.976Z';
+  fs.writeFileSync(claimFile,JSON.stringify(good));
+  const old={...good,generation_id:'c1b2c3d4-1234-4234-8234-123456789abc',
+   event:{...good.event,generation_id:'c1b2c3d4-1234-4234-8234-123456789abc'},
+   status:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',receiver_status:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',
+   receiver_exit_code:4,receiver_ok:false,receiver_send_attempted:null,receiver_send_method:null,
+   receiver_stages:['session_binding_verified','expected_generation_found','transcript_success_verified',
+    'plan_binding_verified','bound_generation_validated','target_thread_and_composer_verified',
+    'draft_written','draft_readback_verified'],completed_at:'2026-12-23T12:14:43.535Z'};
+  const oldFile=path.join(path.dirname(claimFile),'old.json');fs.writeFileSync(oldFile,JSON.stringify(old));
+  const before=fs.readFileSync(oldFile,'utf8');
+  for(const patch of [
+   {receiver_send_attempted:true}, {receiver_status:'SEND_UNCERTAIN_NO_RETRY'},
+   {conversation_id:'d1b2c3d4-1234-4234-8234-123456789abc'}, {model:'wrong-model'},
+   {receiver_stages:[...old.receiver_stages,'uia_send_button_invoke_start']},
+   {completed_at:'2026-12-23T12:15:59.000Z'},
+   {binding:{...old.binding,plan_token:'WRONG_PLAN_TOKEN'}}]){
+   fs.writeFileSync(oldFile,JSON.stringify({...old,...patch}));
+   assert.throws(()=>armBuildWakeBinding(f.m,f.e,{root:f.root}),/PLAN_READY_CLAIM_SELECTION/);
+   assert.equal(JSON.parse(fs.readFileSync(bindingFile)).phase,'PlanReady');
+  }
+  fs.writeFileSync(oldFile,JSON.stringify({...good,generation_id:old.generation_id,
+   event:{...good.event,generation_id:old.generation_id}}));
+  assert.throws(()=>armBuildWakeBinding(f.m,f.e,{root:f.root}),/PLAN_READY_CLAIM_SELECTION/);
+  fs.writeFileSync(oldFile,before);
+  const armed=armBuildWakeBinding(f.m,f.e,{root:f.root});assert.equal(armed.stage,'BUILD_WAKE_ARMED');
+  const proof=JSON.parse(fs.readFileSync(bindingFile)).plan_ready_claim_selection;
+  assert.equal(proof.excluded_claim_sha256.length,1);
+  assert.equal(armBuildWakeBinding(f.m,f.e,{root:f.root}).stage,'BUILD_WAKE_ALREADY_ARMED');
+  const behavior={};await invokeBuildOnce(f.m,f.e,{root:f.root,driverFactory:makeDriver(f,behavior)});
+  assert.equal(behavior.calls.length,1);assert.equal(fs.readFileSync(oldFile,'utf8'),before);
+  old.receiver_send_attempted=true;fs.writeFileSync(oldFile,JSON.stringify(old));
+  await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,driverFactory:makeDriver(f,{})}),/PLAN_READY_CLAIM_SELECTION/);
+ });
  await test('Build may use only the original task-bound phase write profile',async f=>{
   f.e.phase_write_profiles={plan:{mutation:'READ_ONLY',write_scope:[]},
    build:{mutation:'ALLOW',write_scope:['src/collect/controller-lifecycle-inspect.js']}};

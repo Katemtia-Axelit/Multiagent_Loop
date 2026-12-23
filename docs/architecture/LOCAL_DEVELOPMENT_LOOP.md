@@ -603,3 +603,8 @@ control is absent, ambiguous, or does not show the exact requested profile,
 the Build path fails closed before writing a click intent. This selector is a
 Cursor UI adapter detail and must be revalidated against the live Plan toolbar
 after relevant Cursor UI changes.
+
+
+### Same-run PlanReady pre-send failure reconciliation (2026-12-23)
+
+The formal `arm-build TOKEN` may select one fully verified successful PlanReady when older claims in the same task/conversation are exclusively `SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND` failures. It verifies event and binding identities, model/workspace/Plan token, the receiver pre-invocation stage boundary, and that each failure completed before the successful claim began. A null send-attempt field remains null: the receiver branch and stage evidence establish this narrow no-send case. Unknown outcomes, invocation-stage evidence, mismatched identities or multiple successful claims remain blocked. Original claim files remain unchanged. The armed binding pins selected/excluded claim SHA-256 values with the existing unique Plan file/hash; repeated arm, invoke and later prior-task settlement revalidate that selection. No extra send, fake receipt, or manual claim editing is needed. The project Codex reviews the Plan and uses the ordinary arm/invoke commands; only invoke performs the one-shot Build action.

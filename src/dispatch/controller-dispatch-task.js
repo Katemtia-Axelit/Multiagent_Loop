@@ -450,6 +450,58 @@ function claimRows(root,taskToken){
   }catch{return []}
  });
 }
+// Only this receiver branch proves the send InvokePattern was unavailable before invocation.
+// Keep raw claims immutable; the armed binding pins the exact selection and reviewed Plan.
+function selectPlanReadyClaims(claims,binding){
+ const plans=claims.filter(x=>x.phase==='PlanReady');
+ if(plans.length<=1&&!binding.plan_ready_claim_selection)return {claims,proof:null};
+ const model=binding.plan_expected_model||binding.expected_model;
+ const identity=c=>c.task_id===binding.task_id&&c.task_token===binding.task_token&&c.no_retry===true&&
+  c.conversation_id===binding.conversation_id&&UUID.test(c.generation_id||'')&&c.model===model&&
+  canonicalWorkspacePath(c.workspace)===canonicalWorkspacePath(binding.expected_workspace)&&
+  c.event?.hook_event_name==='afterAgentResponse'&&c.event.conversation_id===c.conversation_id&&
+  c.event.generation_id===c.generation_id&&c.event.model===model&&
+  Array.isArray(c.event.workspace_roots)&&c.event.workspace_roots.length===1&&
+  canonicalWorkspacePath(c.event.workspace_roots[0])===canonicalWorkspacePath(binding.expected_workspace)&&
+  c.binding?.task_id===binding.task_id&&c.binding.task_token===binding.task_token&&
+  c.binding.plan_token===binding.plan_token&&c.binding.codex_thread_id===binding.codex_thread_id&&
+  c.binding.conversation_id===binding.conversation_id&&
+  canonicalWorkspacePath(c.binding.expected_workspace)===canonicalWorkspacePath(binding.expected_workspace)&&
+  c.binding.expected_model===model;
+ const successes=plans.filter(c=>identity(c)&&c.status==='WAKE_CONFIRMED'&&c.receiver_status==='UIA_WAKE_CONFIRMED'&&
+  c.receiver_exit_code===0&&c.receiver_ok===true&&c.receiver_send_attempted===true&&
+  c.receiver_send_method==='UIA_INVOKE_NO_FOCUS'&&
+  ['uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified']
+   .every(stage=>c.receiver_stages?.includes(stage)));
+ assert(successes.length===1,'PLAN_READY_CLAIM_SELECTION_NOT_UNIQUE');
+ const success=successes[0],excluded=plans.filter(c=>c!==success);
+ for(const c of excluded){
+  const stages=c.receiver_stages;
+  assert(identity(c)&&c.generation_id!==success.generation_id&&
+   c.status==='SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND'&&c.receiver_status===c.status&&
+   c.receiver_exit_code===4&&c.receiver_ok===false&&c.receiver_send_attempted!==true&&
+   c.receiver_send_method==null&&Array.isArray(stages)&&
+   ['session_binding_verified','expected_generation_found','transcript_success_verified','plan_binding_verified',
+    'bound_generation_validated','target_thread_and_composer_verified','draft_written','draft_readback_verified']
+    .every(stage=>stages.includes(stage))&&
+   !stages.some(stage=>/invoke_start|invoke_returned|enter_sent|message_marker_readback_verified/.test(stage)&&
+    !stage.startsWith('target_sidebar_'))&&
+   Number.isFinite(Date.parse(c.completed_at))&&Number.isFinite(Date.parse(success.claimed_at))&&
+   Date.parse(c.completed_at)<Date.parse(success.claimed_at),'PLAN_READY_CLAIM_SELECTION_NO_SEND_NOT_PROVEN');
+ }
+ const proof={schema_version:1,selected_claim_sha256:sha(JSON.stringify(success)),
+  excluded_claim_sha256:excluded.map(c=>sha(JSON.stringify(c))).sort()};
+ if(binding.plan_ready_claim_selection){
+  assert(JSON.stringify(proof)===JSON.stringify(binding.plan_ready_claim_selection)&&
+   typeof binding.build_plan_file==='string'&&fs.existsSync(binding.build_plan_file)&&
+   shaFile(binding.build_plan_file)===binding.build_plan_sha256,'PLAN_READY_CLAIM_SELECTION_CHANGED');
+ }
+ return {claims:claims.filter(c=>!excluded.includes(c)),proof};
+}
+function bindingClaimRows(root,binding){
+ const claims=claimRows(root,binding.task_token);
+ return binding.plan_ready_claim_selection?selectPlanReadyClaims(claims,binding).claims:claims;
+}
 function terminalBuildModelMismatchEvidence(root,prior){
  assert(prior?.phase==='BuildComplete'&&prior.state==='ARMED'&&prior.no_retry===true&&
   safePlanToken(prior.task_token)&&typeof prior.task_id==='string'&&
@@ -503,7 +555,7 @@ function terminalBuildModelMismatchEvidence(root,prior){
  assert(planText.includes(prior.task_id)&&planText.includes(prior.task_token)&&
   planText.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+prior.plan_token,
   'BUILD_FAILURE_PLAN_ARTIFACT_IDENTITY_MISMATCH');
- const claims=claimRows(root,prior.task_token),planClaims=claims.filter(x=>x.phase==='PlanReady'),
+ const claims=bindingClaimRows(root,prior),planClaims=claims.filter(x=>x.phase==='PlanReady'),
   buildClaims=claims.filter(x=>x.phase==='BuildComplete');
  assert(claims.length===1&&planClaims.length===1&&buildClaims.length===0,
   'BUILD_FAILURE_EVENT_CLAIMS_CONFLICT');
@@ -1105,7 +1157,7 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
 function previousBindingSettled(root,prior,resolvesPriorTaskToken){
  const operatorArchive=verifyOperatorArchive(root,prior,resolvesPriorTaskToken);
  if(operatorArchive)return operatorArchive;
- const claims=claimRows(root,prior.task_token);
+ const claims=bindingClaimRows(root,prior);
  const preSubmitSettlement=path.join(root,'state','dispatch-failure-settlements',prior.task_token+'.PreSubmit.json');
  if(fs.existsSync(preSubmitSettlement)){
   assert(claims.length===0,'PRIOR_PRE_SUBMIT_FAILURE_EVENT_CLAIM_CONFLICT');
@@ -1388,7 +1440,8 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   (binding.plan_expected_model||binding.expected_model)===planExpectedModel&&
   (binding.build_expected_model||binding.expected_model)===buildExpectedModel&&UUID.test(binding.codex_thread_id||''),
   'PLAN_READY_BINDING_MISMATCH_NO_RETRY');
- const claims=claimRows(root,m.task_token);
+ const selection=selectPlanReadyClaims(claimRows(root,m.task_token),binding);
+ const claims=selection.claims;
  const planClaims=claims.filter(x=>x.phase==='PlanReady');
  assert(planClaims.length===1,'PLAN_READY_CLAIM_NOT_UNIQUE_NO_RETRY');
  const claim=planClaims[0];
@@ -1448,6 +1501,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
  assert(claims.length===1,'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
  const armedAt=now().toISOString();
  const next={...binding,phase:'BuildComplete',conversation_id:claim.conversation_id,
+  ...(selection.proof?{plan_ready_claim_selection:selection.proof}:{}),
   expected_model:buildExpectedModel,plan_expected_model:planExpectedModel,
   build_expected_model:buildExpectedModel,
   task_started_utc:armedAt,build_armed_from_generation:claim.generation_id,build_armed_at:armedAt,
@@ -1497,7 +1551,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   path.resolve(binding.expected_workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&
   armedGeneration&&UUID.test(binding.conversation_id||'')&&
   UUID.test(binding.codex_thread_id||''),'BUILD_BINDING_MISMATCH_NO_RETRY');
- const claims=claimRows(root,m.task_token),planClaims=claims.filter(x=>x.phase==='PlanReady');
+ const claims=bindingClaimRows(root,binding),planClaims=claims.filter(x=>x.phase==='PlanReady');
  assert(planClaims.length===1&&claims.length===1,'BUILD_EVENT_ALREADY_EXISTS_NO_RETRY');
  const claim=planClaims[0];
  const manualReceipt=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
