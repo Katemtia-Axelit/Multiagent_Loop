@@ -5,13 +5,16 @@ const { TOOLS, handle, execute } = require('../../tools/mcp/controller-dispatch-
 
 test('Codex MCP tools expose fixed task-token operations and explicit event receipt identities', () => {
   assert.deepEqual(TOOLS.map(tool => tool.name), [
+    'controller_dispatcher_observe_turn',
     'controller_dispatch_plan', 'controller_dispatch_preflight', 'controller_dispatch_run',
     'controller_dispatch_arm_build', 'controller_dispatch_invoke_build',
     'controller_dispatch_ack_manual_plan_ready', 'controller_dispatch_record_recipient_wake'
   ]);
   for (const tool of TOOLS) {
     assert.equal(tool.inputSchema.additionalProperties, false);
-    if (tool.name === 'controller_dispatch_ack_manual_plan_ready') {
+    if (tool.name === 'controller_dispatcher_observe_turn') {
+      assert.deepEqual(tool.inputSchema.required, ['message_id','observer_thread_id','source_event_id','native_snapshot']);
+    } else if (tool.name === 'controller_dispatch_ack_manual_plan_ready') {
       assert.deepEqual(tool.inputSchema.required, ['task_token', 'conversation_id', 'generation_id']);
       assert.deepEqual(Object.keys(tool.inputSchema.properties), ['task_token', 'conversation_id', 'generation_id']);
     } else if (tool.name === 'controller_dispatch_record_recipient_wake') {
@@ -36,7 +39,7 @@ test('MCP initialize and tool listing use JSON-RPC stdio responses', () => {
   const initialize = JSON.parse(output[0]);
   const listing = JSON.parse(output[1]);
   assert.equal(initialize.result.serverInfo.name, 'multiagent-loop-fixed-dispatch');
-  assert.equal(listing.result.tools.length, 7);
+  assert.equal(listing.result.tools.length, 8);
 });
 
 test('manual PlanReady receipt requires valid conversation and generation UUIDs', () => {

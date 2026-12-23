@@ -573,6 +573,53 @@ check('controller-reviewed pre-send PlanReady failure plus confirmed BuildComple
  assert.equal(prior.manual.source,'CONTROLLER_VERIFIED_CODEX_REVIEW');
 });
 
+function reviewedNoSendBuildFixture(f){
+ const prior=controllerReviewedPriorWithConfirmedBuild(f),token=f.template.task_token,batch=token;
+ const build={...prior.build,status:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',
+  receiver_status:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',receiver_exit_code:4,receiver_ok:false,
+  receiver_send_attempted:null,receiver_send_method:null,
+  receiver_stages:['session_binding_verified','transcript_success_verified','plan_binding_verified',
+   'bound_generation_validated','target_thread_and_composer_verified','draft_readback_verified']};
+ const write=(dir,value)=>{fs.mkdirSync(path.join(f.root,dir),{recursive:true});
+  fs.writeFileSync(path.join(f.root,dir,token+'.json'),JSON.stringify(value));};
+ fs.writeFileSync(path.join(f.root,'state','cursor-wake-event-claims','prior-build.json'),JSON.stringify(build));
+ const collection={task_token:token,envelope:{task_id:f.template.task_id},collection_commit_transaction_id:'test-transaction',
+  identity:{conversation_id:build.conversation_id,generation_id:build.generation_id,workspace:f.workspace}};
+ write('collections',collection);
+ const hash=crypto.createHash('sha256').update(fs.readFileSync(path.join(f.root,'collections',token+'.json'))).digest('hex').toUpperCase();
+ write('tasks',{task_id:f.template.task_id,task_token:token,batch_id:batch});
+ write('state',{task_token:token,state:'CONTROLLER_READY',collection_sha256:hash,
+  collection_commit:{status:'COMMITTED',task_id:f.template.task_id,task_token:token,batch_id:batch,
+   collection_sha256:hash,transaction_id:'test-transaction',collection_path:'collections/'+token+'.json',
+   conversation_id:build.conversation_id,generation_id:build.generation_id}});
+ write('reviews',{task_id:f.template.task_id,task_token:token,batch_id:batch,decision:'ACCEPTED',
+  collection_path:path.join(f.root,'collections',token+'.json'),collection_sha256:hash});
+ write('state/cursor-build-invocations',{status:'BUILD_CLICK_SUBMITTED',no_retry:true,task_id:f.template.task_id,
+  task_token:token,conversation_id:build.conversation_id,expected_model:build.model,plan_sha256:f.template.build_plan_sha256});
+ batchSupervisor.open(f.root,batch,'independent reviewed Build');
+ batchSupervisor.add(f.root,batch,token,f.template.task_id,'reviewed product work');
+ batchSupervisor.resolve(f.root,batch,token,'ACCEPTED','actual independent review');
+ batchSupervisor.close(f.root,batch);
+ return {build,token};
+}
+check('reviewed committed Build collection permits exact-token continuation despite explicit no-send wake',f=>{
+ const old=reviewedNoSendBuildFixture(f),file=path.join(f.root,'state','cursor-wake-event-claims','prior-build.json');
+ const before=fs.readFileSync(file,'utf8'),next=request(f);next.m.resolves_prior_task_token=old.token;
+ const result=preparePlanWakeBinding(next.m,next.e,next.options);
+ assert.equal(result.previous_task_disposition,'BUILD_COLLECTION_REVIEWED_WAKE_NO_SEND');
+ assert.equal(fs.readFileSync(file,'utf8'),before);
+});
+for(const [label,mutate] of [
+ ['send started',f=>{const file=path.join(f.root,'state','cursor-wake-event-claims','prior-build.json');
+  const c=JSON.parse(fs.readFileSync(file));c.receiver_stages.push('uia_send_button_invoke_start');fs.writeFileSync(file,JSON.stringify(c));}],
+ ['collection changed',f=>fs.appendFileSync(path.join(f.root,'collections',f.template.task_token+'.json'),' ')],
+ ['review changed',f=>{const file=path.join(f.root,'reviews',f.template.task_token+'.json');
+  const r=JSON.parse(fs.readFileSync(file));r.decision='REJECTED';fs.writeFileSync(file,JSON.stringify(r));}]
+])check('reviewed no-send continuation rejects '+label,f=>{
+ const old=reviewedNoSendBuildFixture(f);mutate(f);const next=request(f);next.m.resolves_prior_task_token=old.token;
+ assert.throws(()=>preparePlanWakeBinding(next.m,next.e,next.options),/PRIOR_BUILD_/);
+});
+
 for(const [name,mutate] of [
  ['wrong reviewing thread',x=>{x.manual.codex_thread_id='00000000-0000-4000-8000-000000000099'}],
  ['changed Plan hash',x=>{x.manual.plan_sha256='0'.repeat(64)}]

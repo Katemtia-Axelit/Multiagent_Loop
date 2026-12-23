@@ -19,6 +19,12 @@ function main(argv) {
     return ingestEnvelope(envelope);
   }
   if (action === 'read' && value && !extra) return readMessage(value);
+  if (action === 'observe-turn' && value && !extra) {
+    let input;
+    try { input = JSON.parse(fs.readFileSync(value, 'utf8')); }
+    catch { return { ok: false, code: 'TURN_OBSERVATION_INPUT_FILE_INVALID' }; }
+    return require('./turn-observer.js').observe(input);
+  }
   if (['turn-checkpoint', 'inspect-turn-closeout'].includes(action) && value && extra) {
     let input;
     try { input = JSON.parse(fs.readFileSync(extra, 'utf8')); }
@@ -63,6 +69,7 @@ function main(argv) {
   return { ok: false, code: 'USAGE', usage: [
     'node src/dispatcher/dispatcher-cli.js ingest ENVELOPE_JSON_PATH',
     'node src/dispatcher/dispatcher-cli.js read MESSAGE_UUID',
+    'node src/dispatcher/dispatcher-cli.js observe-turn NATIVE_OBSERVATION_JSON',
     'node src/dispatcher/dispatcher-cli.js turn-checkpoint MESSAGE_UUID CHECKPOINT_WITH_NATIVE_SNAPSHOT_JSON',
     'node src/dispatcher/dispatcher-cli.js inspect-turn-closeout MESSAGE_UUID NATIVE_READ_THREAD_SNAPSHOT_JSON SOURCE_EVENT_ID',
     'node src/dispatcher/dispatcher-cli.js queue-marker MESSAGE_UUID',

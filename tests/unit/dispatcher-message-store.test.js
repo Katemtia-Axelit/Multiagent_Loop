@@ -23,7 +23,7 @@ function fixture(root, overrides = {}) {
     kind: 'task_handoff',
     source: { role: 'dot', id: 'main-controller' },
     target: { role: 'sub_controller', id: 'learning-codex-thread' },
-    project_id: 'learning-tool',
+    project_id: 'Multiagent_Loop',
     task_id: 'DOT-LEARN-TEST-20261223-01',
     run_id: 'RUN-TEST-20261223-01',
     body: 'Preserve exact body: \nsecond line; do not dispatch a Worker.',
@@ -711,5 +711,57 @@ test('invalid input and unreadable records fail closed', () => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, '{invalid');
     assert.equal(ingestEnvelope(fixture(root), { dataRoot: root }).code, 'MESSAGE_ID_RECORD_UNREADABLE_NO_RETRY');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test('all new forwarded bodies have a visible system-information section without changing original text', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-visible-suffix-'));
+  try {
+    for (const target of [{ role: 'main_controller', id: 'control' },
+      { role: 'sub_controller', id: 'sub' }, { role: 'dot', id: 'main-controller' }]) {
+      const envelope = { schema_version: 1, message_id: require('crypto').randomUUID(), kind: 'user_message',
+        source: { role: 'dot', id: 'control' }, target, body: '完整原文 unchanged.' };
+      ingestEnvelope(envelope, { dataRoot: root });
+      const r = readMessage(envelope.message_id, { dataRoot: root }).record;
+      assert.equal(r.original_body, envelope.body);
+      assert.ok(r.final_body.startsWith(envelope.body + '\n\n【系统信息】'));
+      if (target.role === 'main_controller') assert.ok(r.final_body.endsWith('【系统信息】 无'));
+      else assert.ok(!r.final_body.endsWith('【系统信息】 无'));
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('learning #97 receipt uses only the authorized learning PR route and supports exact Dot readback', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-learning-route-'));
+  const repo = 'Katemtia-Axelit/super-automation-learning-tool';
+  try {
+    const envelope = { schema_version: 1, message_id: require('crypto').randomUUID(), kind: 'task_receipt',
+      source: { role: 'sub_controller', id: 'learning-controller' }, target: { role: 'dot', id: 'main-controller' },
+      project_id: 'super-automation-learning-tool', task_id: 'DOT-LEARN-97-LEGACY-20261223-1805',
+      body: 'Actual review and delivery facts belong to the learning project.' };
+    ingestEnvelope(envelope, { dataRoot: root });
+    assert.equal(publishSystemEvent(envelope.message_id, 'Katemtia-Axelit/Multiagent_Loop', 101,
+      { dataRoot: root }).code, 'SYSTEM_EVENT_PROJECT_ROUTE_NOT_AUTHORIZED');
+    let comment;
+    const sent = publishSystemEvent(envelope.message_id, repo, 136, { dataRoot: root,
+      verifyTarget: () => ({ ok: true }), postComment: (_repo, _pr, body) => {
+        comment = body; return { ok: true, comment_id: 991, url: `https://github.com/${repo}/pull/136#issuecomment-991` };
+      } });
+    assert.equal(sent.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.match(comment, /^\[DOT-WAKE\] #97 DOT-LEARN-97-TIMER-20261222-2130 SYSTEM_EVENT/);
+    assert.match(comment, /project_id: super-automation-learning-tool/);
+    assert.ok(comment.endsWith('【系统信息】 无'));
+    assert.doesNotMatch(comment, /#86|DOT-INFRA-86/);
+    assert.equal(recordDotReadback(sent.system_event_message_id, 991,
+      '74d8110a-feae-11f1-981c-6edd82859319', { dataRoot: root }).ok, true);
+    const source = readMessage(envelope.message_id, { dataRoot: root }).record;
+    assert.equal(recordDotTaskReceiptReadback(envelope.message_id, sent.system_event_message_id, 991,
+      '74d8110a-feae-11f1-981c-6edd82859319', source.final_body_sha256, { dataRoot: root }).ok, true);
+    for (const pull of [{ state: 'closed', merged: true, title: 'existing subscribed product PR', base: { ref: 'main' } },
+      { state: 'open', title: 'DOT-LEARN-97 actual work', base: { ref: 'main' } }])
+      assert.equal(verifyPullRequestTarget(repo, 136, { run: () => ({ status: 0, stdout: JSON.stringify(pull) }) }).ok, true);
+    assert.equal(verifyPullRequestTarget(repo, 137, { run: () => ({ status: 0,
+      stdout: JSON.stringify({ state: 'open', title: 'unrelated', base: { ref: 'main' } }) }) }).ok, false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

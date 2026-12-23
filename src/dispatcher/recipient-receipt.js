@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const { INFRA, LEARNING, messageRoute } = require('../core/dispatcher-notification-route.js');
 const { DATA_ROOT } = require('../core/paths.js');
 const { readMessage, recordPath } = require('./message-store.js');
 
@@ -23,10 +24,10 @@ function recordDotReadback(messageId, commentId, sourceEventId, options = {}) {
   const loaded = readMessage(messageId, { dataRoot });
   if (!loaded.ok) return loaded;
   const commentMatches = record => record.system_event_delivery?.comment_id === commentId &&
-    record.system_event_delivery?.target_repo === 'Katemtia-Axelit/Multiagent_Loop' &&
+    [INFRA, LEARNING].includes(record.system_event_delivery?.target_repo) &&
     Number.isSafeInteger(record.system_event_delivery?.target_issue) &&
     record.system_event_delivery?.comment_url ===
-      `https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/${record.system_event_delivery.target_issue}#issuecomment-${commentId}`;
+      `https://github.com/${record.system_event_delivery.target_repo}/pull/${record.system_event_delivery.target_issue}#issuecomment-${commentId}`;
   const matches = record => record.kind === 'system_event' && record.source?.role === 'dispatcher' &&
     record.target?.role === 'dot' && record.delivery_state === 'GITHUB_COMMENT_CREATED_UNREAD' &&
     commentMatches(record);
@@ -86,11 +87,12 @@ function recordDotTaskReceiptReadback(sourceMessageId, eventMessageId, commentId
   if (!eventLoaded.ok) return eventLoaded;
   const event = eventLoaded.record;
   const commentMatches = record => Number.isSafeInteger(record.system_event_delivery?.target_issue) &&
-    record.system_event_delivery?.target_repo === 'Katemtia-Axelit/Multiagent_Loop' &&
+    [INFRA, LEARNING].includes(record.system_event_delivery?.target_repo) &&
     record.system_event_delivery?.comment_id === commentId &&
     record.system_event_delivery?.comment_url ===
-      `https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/${record.system_event_delivery.target_issue}#issuecomment-${commentId}`;
-  const sourceMatches = source.kind === 'task_receipt' && source.source?.role === 'sub_controller' &&
+      `https://github.com/${record.system_event_delivery.target_repo}/pull/${record.system_event_delivery.target_issue}#issuecomment-${commentId}`;
+  const routeValid = messageRoute(source, source.system_event_delivery?.target_repo, source.system_event_delivery?.target_issue);
+  const sourceMatches = !!routeValid && source.kind === 'task_receipt' && source.source?.role === 'sub_controller' &&
     source.target?.role === 'dot' && source.final_body_sha256 === finalBodySha256 &&
     source.system_event_delivery?.event_message_id === eventMessageId &&
     source.system_event_delivery?.state === 'GITHUB_COMMENT_CREATED_UNREAD' && commentMatches(source);
