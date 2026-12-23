@@ -85,3 +85,55 @@ test('maintenance provider accepts only a task-scoped sessionEnd proof for the c
   ] });
   assert.equal(incomplete.all_active_sessions_ended, false);
 });
+
+function buildCompleteClaim(overrides = {}) {
+  const event = { hook_event_name: 'afterAgentResponse', conversation_id: conversation,
+    generation_id: generation, timestamp: null, model: binding.expected_model,
+    workspace_roots: ['/D:/workspace/repo'] };
+  const claimBinding = { ...binding, phase: 'BuildComplete', build_armed_at: start };
+  return { schema_version: 1, task_id: binding.task_id, task_token: binding.task_token,
+    phase: 'BuildComplete', conversation_id: conversation, generation_id: generation,
+    workspace: binding.expected_workspace, model: binding.expected_model,
+    status: 'SEND_UNCERTAIN_NO_RETRY', no_retry: true,
+    claimed_at: '2026-12-22T12:01:00.000Z', completed_at: '2026-12-22T12:01:05.000Z',
+    event, binding: claimBinding,
+    receiver_stages: ['session_binding_verified', 'expected_generation_found', 'transcript_success_verified',
+      'plan_binding_verified', 'bound_generation_validated'],
+    ...overrides };
+}
+
+function writeBuildCompleteClaim(root, claim) {
+  const dir = path.join(root, 'state', 'cursor-wake-event-claims');
+  fs.mkdirSync(dir, { recursive: true });
+  const name = require('node:crypto').randomUUID() + '.json';
+  fs.writeFileSync(path.join(dir, name), JSON.stringify(claim));
+}
+
+test('verified BuildComplete afterAgentResponse fences only its exact completed task generation', t => {
+  const root = fixture(t);
+  const claim = buildCompleteClaim();
+  writeBuildCompleteClaim(root, claim);
+  const proof = evidence.inspectActiveTaskProofs(root, { count: 0, errors: [], tasks: [] });
+  assert.equal(proof.all_active_sessions_ended, false);
+  assert.equal(proof.all_active_generations_quiescent, true);
+  assert.equal(proof.tasks[0].status, 'GENERATION_RESPONSE_END_PROVEN');
+  assert.equal(proof.tasks[0].generation_id, generation);
+  assert.equal(evidence.isFenced(root, claim.event), true);
+  assert.equal(evidence.isFenced(root, { ...claim.event, generation_id: 'e5555555-5555-4555-8555-555555555555' }), false);
+});
+
+test('BuildComplete generation stop proof fails closed on scope mismatch or duplicate claims', t => {
+  const root = fixture(t);
+  writeBuildCompleteClaim(root, buildCompleteClaim({ model: 'other-model' }));
+  const mismatch = evidence.inspectActiveTaskProofs(root, { count: 0, errors: [], tasks: [] });
+  assert.equal(mismatch.all_active_generations_quiescent, false);
+  assert.equal(mismatch.tasks[0].status, 'NO_STOP_PROOF');
+
+  writeBuildCompleteClaim(root, buildCompleteClaim({ generation_id: 'e5555555-5555-4555-8555-555555555555',
+    event: { ...buildCompleteClaim().event, generation_id: 'e5555555-5555-4555-8555-555555555555' } }));
+  writeBuildCompleteClaim(root, buildCompleteClaim({ generation_id: 'f6666666-6666-4666-8666-666666666666',
+    event: { ...buildCompleteClaim().event, generation_id: 'f6666666-6666-4666-8666-666666666666' } }));
+  const duplicate = evidence.inspectActiveTaskProofs(root, { count: 0, errors: [], tasks: [] });
+  assert.equal(duplicate.all_active_generations_quiescent, false);
+  assert.equal(duplicate.tasks[0].status, 'MULTIPLE_BUILD_COMPLETE_STOP_PROOFS');
+});

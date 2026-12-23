@@ -259,14 +259,19 @@ function maintenanceGate(root, maintenanceId, { processProbe = require('./cutove
         row.probe_status === 'MULTIPLE_MATCHES')) throw Error('MAINTENANCE_SERVICE_IDENTITY_UNVERIFIED');
   let cursor;
   try { cursor = cursorProcessProbe(); } catch { throw Error('MAINTENANCE_CURSOR_PROCESS_INVENTORY_INCOMPLETE'); }
-  if (!cursorProcessInventory.isQuiescent(cursor)) {
+  const activeTasks = runtimePathScope.inspectActiveTasks(root);
+  if (activeTasks.errors?.length) throw Error('MAINTENANCE_ACTIVE_TASK_SCAN_NOT_CLEAR');
+  const activeTaskSessionEnds = terminalEvidence.inspectActiveTaskProofs(root, activeTasks);
+  const taskScopedStopProven = activeTasks.count === 0 && activeTaskSessionEnds.all_active_generations_quiescent;
+  if (!cursorProcessInventory.isQuiescent(cursor) && !taskScopedStopProven) {
     throw Error('MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT');
   }
   const manifest = recordManifest(root);
   if (manifest.unreadable || manifest.digest !== transaction.record_manifest_digest) {
     throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
   }
-  return { transaction, latch, processes, cursor, manifest };
+  return { transaction, latch, processes, cursor, manifest, activeTasks, activeTaskSessionEnds,
+    taskScopedStopProven };
 }
 
 function preStop(root, options = {}) {
@@ -276,6 +281,9 @@ function preStop(root, options = {}) {
       pid: Number.isInteger(row.pid) ? row.pid : null })),
     cursor_process_tree: { status: evidence.cursor.status, process_count: evidence.cursor.process_count,
       root_count: evidence.cursor.root_count },
+    cursor_task_generation_proof: evidence.taskScopedStopProven
+      ? evidence.activeTaskSessionEnds.tasks.map((task) => ({ task_token: task.task_token,
+        status: task.status, generation_id: task.generation_id, proof_sha256: task.proof_sha256 })) : [],
     send_records: 0, receiver_claims: 0, shared_ui_lease: 'ABSENT',
     record_manifest_matches: true, side_effects: [] };
 }
@@ -579,7 +587,7 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   try { cursorProcessTree = cursorProcessProbe(); }
   catch { cursorProcessTree = { status: 'INCOMPLETE', process_count: null, root_count: null }; }
   const cursorProcessTreeAbsent = cursorProcessInventory.isQuiescent(cursorProcessTree);
-  const taskStopProven = activeTaskSessionEnds.all_active_sessions_ended ||
+  const taskStopProven = (activeTasks.count === 0 && activeTaskSessionEnds.all_active_generations_quiescent) ||
     (cursorProcessTreeAbsent && authorizationVerified && activeTasks.count === 0 &&
       activeTaskSessionEnds.tasks.length === 0);
   const blockers = [];
@@ -598,7 +606,7 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   if (maintenance.active_send_records || maintenance.unreadable_send_records ||
       maintenance.running_receiver_claims || maintenance.unreadable_receiver_claims ||
       maintenance.admission_lock !== 'ABSENT') blockers.push('SEND_OR_RECEIVER_DRAIN_NOT_PROVEN');
-  if (activeTasks.count > 0 && !activeTaskSessionEnds.all_active_sessions_ended) blockers.push('ACTIVE_TASKS_PRESENT');
+  if (activeTasks.count > 0) blockers.push('ACTIVE_TASKS_PRESENT');
   if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
   if (currentManifest.unreadable > 0) blockers.push('CURRENT_RECORD_SNAPSHOT_UNREADABLE');
   if (maintenance.unreadable_send_intents > 0) blockers.push('LEGACY_INTENT_SCAN_NOT_CLEAR');
@@ -631,19 +639,24 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
     late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :
       activeTaskSessionEnds.all_active_sessions_ended
         ? 'ACTIVE_TASK_GENERATIONS_FENCED_BY_VERIFIED_SESSION_END_EVIDENCE'
+        : activeTasks.count === 0 && activeTaskSessionEnds.all_active_generations_quiescent
+          ? 'ACTIVE_TASK_GENERATIONS_FENCED_BY_VERIFIED_BUILD_COMPLETE_RESPONSE'
         : taskStopProven ? 'GLOBAL_CURSOR_PROCESS_ABSENCE_AND_EXACT_LEGACY_TASK_ISOLATION'
           : 'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED',
     service_control: servicesAbsent ? 'NO_SERVICE_STOP_REQUIRED; ALL_REGISTERED_SERVICES_PROVEN_ABSENT' :
       'CURRENT_STOP_HELPER_USES_FORCE; NO_COOPERATIVE_SHUTDOWN_PROTOCOL',
     cursor_control: activeTaskSessionEnds.all_active_sessions_ended
       ? 'TASK_SCOPED_SESSION_END_HOOK_EVIDENCE_VERIFIED'
-      : taskStopProven ? 'NO_CURSOR_PROCESS_TREE_OBSERVED_WITH_EXACT_LEGACY_TASK_ISOLATION'
+      : activeTasks.count === 0 && activeTaskSessionEnds.all_active_generations_quiescent
+        ? 'TASK_SCOPED_BUILD_COMPLETE_RESPONSE_PROOF_VERIFIED'
+        : taskStopProven ? 'NO_CURSOR_PROCESS_TREE_OBSERVED_WITH_EXACT_LEGACY_TASK_ISOLATION'
         : 'WAIT_FOR_MATCHING_TASK_SCOPED_SESSION_END_HOOK_EVIDENCE',
     authorization_gate: 'REFERENCE_ONLY; MAINTENANCE_WINDOW_APPROVAL_NOT_VERIFIED_BY_CLI',
     manual_actions_required: [
       'Obtain the authorized maintenance window outside this CLI; the reference string is audit metadata, not approval.',
       ...(!servicesAbsent ? ['Do not use the current force-stop helper as a graceful drain; a cooperative service shutdown or separately authorized exact-process stop is required.'] : []),
-      ...(!activeTaskSessionEnds.all_active_sessions_ended
+      ...(!(activeTasks.count === 0 && activeTaskSessionEnds.all_active_generations_quiescent) &&
+          !activeTaskSessionEnds.all_active_sessions_ended
         ? ['For each active task, save normally and end only its exact bound Cursor session; this CLI does not close Cursor or infer stop from silence.'] : [])
     ],
     records: {

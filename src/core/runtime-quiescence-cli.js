@@ -59,7 +59,7 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
     legacyIsolation.record.maintenance_id === status.maintenance_id &&
     transaction.authorization_reference_status === 'OPERATOR_CONFIRMED_EXACT_SCOPE' &&
     transaction.legacy_task_isolation_sha256 === legacyIsolation.record.record_sha256;
-  const taskStopProven = activeTaskSessionEnds.all_active_sessions_ended ||
+  const taskStopProven = (activeTasks.count === 0 && activeTaskSessionEnds.all_active_generations_quiescent) ||
     (cursorProcessTreeAbsent && isolationBound && activeTasks.count === 0 &&
       activeTaskSessionEnds.tasks.length === 0);
   const blockers = [];
@@ -70,11 +70,11 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
   if (legacyIsolation.status === 'INVALID') blockers.push('LEGACY_TASK_ISOLATION_RECORD_INVALID');
   if (!isolationBound) blockers.push('EXACT_LEGACY_TASK_ISOLATION_NOT_PROVEN');
   if (!cursorProcessInventoryComplete) blockers.push('CURSOR_PROCESS_INVENTORY_NOT_COMPLETE');
-  else if (!cursorProcessTreeAbsent) blockers.push('CURSOR_PROCESS_TREE_PRESENT');
-  if (!cursorProcessTreeAbsent) blockers.push('CURSOR_PROCESS_TREE_WRITE_STOP_NOT_PROVEN');
+  else if (!cursorProcessTreeAbsent && !taskStopProven) blockers.push('CURSOR_PROCESS_TREE_PRESENT');
+  if (!cursorProcessTreeAbsent && !taskStopProven) blockers.push('CURSOR_PROCESS_TREE_WRITE_STOP_NOT_PROVEN');
   if (serviceProcessPresent) blockers.push('LEGACY_GRACEFUL_STOP_PATH_UNAVAILABLE');
   if (!receiverDrainProven) blockers.push('SEND_OR_RECEIVER_DRAIN_NOT_PROVEN');
-  if (activeTasks.count > 0 && !activeTaskSessionEnds.all_active_sessions_ended) blockers.push('ACTIVE_TASKS_PRESENT');
+  if (activeTasks.count > 0) blockers.push('ACTIVE_TASKS_PRESENT');
   if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
   if (status.unreadable_send_intents > 0) blockers.push('LEGACY_INTENT_SCAN_NOT_CLEAR');
   if (status.shared_ui_lease !== 'ABSENT') blockers.push('SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
@@ -123,24 +123,29 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
       late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :
         activeTaskSessionEnds.all_active_sessions_ended
           ? 'ACTIVE_TASK_GENERATIONS_FENCED_BY_VERIFIED_SESSION_END_EVIDENCE'
+          : activeTaskSessionEnds.all_active_generations_quiescent
+            ? 'ACTIVE_TASK_GENERATIONS_FENCED_BY_VERIFIED_BUILD_COMPLETE_RESPONSE'
           : taskStopProven ? 'GLOBAL_CURSOR_PROCESS_ABSENCE_AND_EXACT_LEGACY_TASK_ISOLATION'
             : 'HOOK_ADAPTER_CONFIGURED_BUT_ACTIVE_TASK_GENERATION_FENCE_UNVERIFIED',
       cursor_write_stop_proven: taskStopProven,
       shared_ui_lease: status.shared_ui_lease,
-      cursor_writes: status.cursor_writes
+      cursor_writes: taskStopProven ? 'REGISTERED_TASK_GENERATIONS_QUIESCENT' : status.cursor_writes
     },
     controls: {
       registered_service_stop: serviceProcessPresent
         ? 'EXISTING_STOP_HELPER_USES_FORCE; NO_COOPERATIVE_SHUTDOWN_PROTOCOL'
         : serviceStopProven ? 'NO_STOP_REQUIRED; ALL_REGISTERED_SERVICES_PROVEN_ABSENT' :
           'NO_COOPERATIVE_SHUTDOWN_PROTOCOL; PROCESS_STOP_STATUS_UNKNOWN',
-      cursor_save_and_stop: 'NO_SUPPORTED_IDENTITY_BOUND_PROVIDER',
+      cursor_save_and_stop: activeTasks.count === 0 && activeTaskSessionEnds.all_active_generations_quiescent
+        ? 'NO_CLOSE_ACTION_REQUIRED; ALL_REGISTERED_TASK_GENERATIONS_HAVE_MATCHED_TERMINAL_EVIDENCE'
+        : 'NO_SUPPORTED_IDENTITY_BOUND_PROVIDER',
       authorization: 'NOT_ACCEPTED_OR_INFERRED_BY_DRY_PLAN'
     },
     manual_actions_required: [
       'Obtain an approved maintenance window outside this CLI; no latch or service action is performed here.',
       ...(!serviceStopProven ? ['Do not use the current force-stop helper as graceful shutdown; add a cooperative service stop or obtain separately authorized exact-process stop.'] : []),
-      'For Cursor, identify the exact bound workspace/session, save normally, close only that target through the normal UI, and verify generation stop independently.'
+      ...(activeTasks.count === 0 && activeTaskSessionEnds.all_active_generations_quiescent ? [] :
+        ['For Cursor, identify the exact bound workspace/session, save normally, close only that target through the normal UI, and verify generation stop independently.'])
     ],
     legacy_intents: {
       total: status.send_intent_records,
