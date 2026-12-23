@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { ingestEnvelope, readMessage } = require('../../src/dispatcher/message-store.js');
+const { queueMarker } = require('../../src/dispatcher/message-store.js');
 const { createStore } = require('../../src/transport/cu-screen-policy-store.js');
 
 function fixture(root, overrides = {}) {
@@ -51,6 +52,71 @@ test('same message id and body is idempotent; conflicting body is rejected', () 
     assert.equal(ingestEnvelope(envelope, { dataRoot: root }).code, 'MESSAGE_ALREADY_ACCEPTED_NOT_SENT');
     assert.equal(ingestEnvelope({ ...envelope, body: 'different body' }, { dataRoot: root }).code,
       'MESSAGE_ID_CONFLICT_NO_RETRY');
+    assert.equal(ingestEnvelope({ ...envelope, target: { role: 'dot', id: 'another-target' } }, { dataRoot: root }).code,
+      'MESSAGE_ID_CONFLICT_NO_RETRY');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('marker-only queue records send intent and never repeats an uncertain send', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-queue-marker-'));
+  try {
+    const envelope = fixture(root, {
+      message_id: 'd5720d93-7ef4-467e-9170-187f8010a799',
+      kind: 'system_event',
+      target: { role: 'sub_controller', id: '01a2785c-8942-7a43-a28f-18fad7f03867' },
+      body: 'DISPATCHER_PROBE:REAL_MARKER_20261223'
+    });
+    const accepted = ingestEnvelope(envelope, { dataRoot: root });
+    let calls = 0, args;
+    const queued = queueMarker(accepted.message_id, { dataRoot: root, runQueue: (file, argv) => {
+      calls++; args = argv; return { status: 0, stdout: 'queued', stderr: '' };
+    } });
+    assert.equal(queued.code, 'QUEUE_ACCEPTED_UNVERIFIED');
+    assert.equal(queued.recipient_received, false);
+    assert.equal(queued.recipient_processed, false);
+    assert.equal(args[0], 'queue');
+    assert.equal(args[2], envelope.target.id);
+    assert.ok(args[4].includes(envelope.body));
+    assert.equal(queueMarker(accepted.message_id, { dataRoot: root, runQueue: () => {
+      calls++; return { status: 0, stdout: 'queued', stderr: '' };
+    } }).code, 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY');
+    assert.equal(calls, 1);
+    assert.equal(readMessage(accepted.message_id, { dataRoot: root }).record.delivery_state,
+      'QUEUE_ACCEPTED_UNVERIFIED');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('uncertain marker queue outcome remains no-retry', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-queue-unknown-'));
+  try {
+    const accepted = ingestEnvelope(fixture(root, {
+      message_id: '9c63755f-5ee6-40a9-a793-59a4afe7d1e9',
+      kind: 'system_event', target: { role: 'sub_controller', id: '01a2785c-8942-7a43-a28f-18fad7f03867' },
+      body: 'DISPATCHER_PROBE:UNKNOWN_RESULT'
+    }), { dataRoot: root });
+    const sent = queueMarker(accepted.message_id, { dataRoot: root,
+      runQueue: () => ({ status: null, error: { code: 'ETIMEDOUT' }, stdout: '', stderr: '' }) });
+    assert.equal(sent.code, 'SEND_OUTCOME_UNKNOWN_NO_RETRY');
+    assert.equal(queueMarker(accepted.message_id, { dataRoot: root,
+      runQueue: () => { throw new Error('must not run twice'); } }).code, 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('queue failure persists a bounded redacted diagnostic and no retry', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-queue-failure-'));
+  try {
+    const accepted = ingestEnvelope(fixture(root, {
+      message_id: '7e178e73-7b9e-411c-91d2-44aa6933193f', kind: 'system_event',
+      target: { role: 'sub_controller', id: '01a2785c-8942-7a43-a28f-18fad7f03867' },
+      body: 'DISPATCHER_PROBE:FAILURE_CASE'
+    }), { dataRoot: root });
+    const result = queueMarker(accepted.message_id, { dataRoot: root,
+      runQueue: () => ({ status: 1, stdout: '', stderr: 'CODEX_QUEUE_REFUSED C:\\private\\secret.log' }) });
+    assert.equal(result.code, 'SEND_OUTCOME_UNKNOWN_NO_RETRY');
+    const record = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(record.send_error_code, 'CODEX_QUEUE_REFUSED');
+    assert.ok(!record.send_error_summary.includes('C:\\private\\secret.log'));
+    assert.equal(record.delivery_state, 'SEND_OUTCOME_UNKNOWN_NO_RETRY');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

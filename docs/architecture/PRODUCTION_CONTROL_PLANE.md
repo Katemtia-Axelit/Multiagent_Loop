@@ -67,7 +67,7 @@ Dispatcher 未启用、维护或确认故障时，降级通道记录原因、实
 - 当前应用工具能由本回合直接向指定本机 Codex 线程发送消息；该工具没有在本次核验中暴露给仓库内 Dispatcher 调用。直接使用它是原生降级/人工补位证据，不是 Dispatcher 入口。
 - 因而目前正向 Dot→本机 Dispatcher 的受支持入站接口仍未验证。不得臆造 API、调用私有端点、开放公网端口或用外部 GitHub 评论冒充正向接入。实现前须通过应用/CLI 官方公开界面证明认证、消息提交、精确目标绑定、真实收件/处理读回；如该接口不存在，向主控报告最小技术缺口并基于获准底层适配器收窄方案。
 
-**首个本地收件切片**：`tools/dispatcher/README.md` 描述 `src/dispatcher/dispatcher-cli.js ingest/read` 的版本化文件入口。它把原正文和最新 #84 角色策略确定性保存到受限本机记录，并以 `ACCEPTED_LOCAL_NOT_SENT` 回执 message ID/哈希；没有常驻服务或发送动作。它尚未被 Dot 的执行上下文调用，不能解决 Dot→本机文件的外层写入权限，也不证明 Codex 收件或处理。`codex queue` 当前不接入，因为它把正文放在进程参数中，且成功仅表示 queued。下一步先由主控使用授权本机执行入口对临时非操作事件运行 `ingest` 与 `read`，核验完整正文/尾部策略及 hash；若主控无法调用此本机命令，正向入口仍是阻塞，不能伪称 dispatcher 实单通过。
+**首个本地收件切片**：`tools/dispatcher/README.md` 描述 `src/dispatcher/dispatcher-cli.js ingest/read` 的版本化文件入口。它把原正文和最新 #84 角色策略确定性保存到受限本机记录，并以 `ACCEPTED_LOCAL_NOT_SENT` 回执 message ID/哈希；没有常驻服务。Dot 已从其授权本机执行入口对临时非操作事件实测 `ingest/read`，并核对原文、尾部策略与 hash，收件端记录仍为 `recipient_received=false` / `recipient_processed=false`。另有仅限非敏感 marker 的 `queue-marker` 候选；它在真实一次尝试中返回 exit 1，记录为 `SEND_OUTCOME_UNKNOWN_NO_RETRY`，没有目标读回，也没有重试。该候选传正文于进程参数，不适用于真实私密消息。因而 Dot→本机 Dispatcher 收件首边已证实，但 Dispatcher→目标 Codex 收件/处理与反向 Codex→Dot、系统事件→Dot 三项仍未通。
 
 ### 已排除的范围
 
