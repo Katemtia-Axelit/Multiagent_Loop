@@ -36,6 +36,12 @@ test('real-shaped completed turn and unfinished checkpoint create one outbox eve
   assert.equal(inspect(f.message, f.active, 'active-read', f.options).event_created, false);
   const result = inspect(f.message, f.done, 'terminal-read', f.options);
   assert.equal(result.code, 'CLOSEOUT_MISSING_RECEIPT_EVENT_RECORDED');
+  const event = readMessage(result.event_message_id, f.options).record;
+  const proof = JSON.parse(event.original_body);
+  assert.equal(proof.classification, 'ACKED_TURN_COMPLETED_WITHOUT_TASK_RECEIPT');
+  assert.equal(proof.controller_disposition, 'WORK_REMAINS');
+  assert.equal(proof.handoff_ack_turn_id, f.turn);
+  assert.equal(proof.task_receipt_present, false);
   assert.equal(inspect(f.message, f.done, 'another-read', f.options).code, 'CLOSEOUT_ALREADY_RECORDED');
   let sends = 0;
   const sent = publishSystemEvent(result.event_message_id, 'Katemtia-Axelit/Multiagent_Loop', 100,

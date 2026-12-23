@@ -95,6 +95,9 @@ function inspect(messageId, snapshot, evidenceId, options = {}) {
     const eventId = seed.slice(0, 8) + '-' + seed.slice(8, 12) + '-5' + seed.slice(13, 16) +
       '-8' + seed.slice(17, 20) + '-' + seed.slice(20, 32);
     const proof = { source_message_id: messageId, task_id: r.task_id, turn_id: cp.turn_id,
+      classification: 'ACKED_TURN_COMPLETED_WITHOUT_TASK_RECEIPT',
+      controller_disposition: cp.disposition, handoff_ack_turn_id: r.handoff_ack.turn_id,
+      task_receipt_present: false,
       source: 'CODEX_APP_READ_THREAD', source_event_id: evidenceId, checkpoint_sha256: hash(JSON.stringify(cp)),
       completed_at: turn.completedAt, observed_at: new Date().toISOString() };
     const result = ingestEnvelope({ schema_version: 1, message_id: eventId, kind: 'system_event',
