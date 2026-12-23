@@ -170,6 +170,17 @@ node src/core/cutover-cli.js processes
 | `processes` → 某服务 `running: false` | 服务没起来 | 看该服务的 stderr；`start` 是幂等的，重跑即可 |
 | 端口 `37951` 被占 | 旧 relay 还在 | `start` 会先停旧副本再启新的；若仍占用，说明有第三方进程占端口 —— **不要强杀**，先查明 |
 
+维护事务重跑必须沿用同一个 `MAINTENANCE_ID`。如果四项服务只启动了一部分，
+`start-multiagent-runtime.ps1 -MaintenanceId <ID>` 会先运行
+`transaction-start-preflight`：它只接受每项服务为“已确认不存在”或“唯一仓库进程”，
+并重新检查任务、收件、UI 租约与快照。对已运行但版本凭证缺失或不匹配的仓库进程，
+启动脚本只按已登记入口精确停止并重启该服务；身份多义或旧版进程仍会拒绝。
+四项服务的新进程都会写入 PID、启动时间和入口文件 SHA-256 凭证；`status` 与
+`transaction-inspect <ID>` 可读回版本状态。此凭证证明入口文件哈希与当前文件相同，
+不声称对所有传递依赖做了完整二进制度量。旧事务不会被覆盖：新 `begin` 保存其
+`supersedes_maintenance_id`，旧 ID 的 `transaction-inspect` 会显示其是否已被替代及
+快照新增、变更、移除的精确数量。
+
 ---
 
 ## 7. 路径与身份规则（贯穿全流程）

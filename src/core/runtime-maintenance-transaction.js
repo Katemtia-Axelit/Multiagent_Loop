@@ -75,6 +75,7 @@ function recordManifest(root) {
         const stat = fs.lstatSync(item.absolute);
         if (stat.isSymbolicLink()) throw Error('INVALID');
         if (EXCLUDED.has(relative) || relative.startsWith('state/runtime-maintenance-transactions/') ||
+            relative.startsWith('state/runtime-service-attestations/') ||
             relative.startsWith('state/cursor-terminal-evidence/')) continue;
         if (stat.isDirectory()) {
           for (const name of fs.readdirSync(item.absolute).sort()) stack.push({
@@ -126,7 +127,11 @@ function observeProcesses(processProbe) {
       services: Array.isArray(value.services) ? value.services.map((entry) => ({
         id: String(entry.id || '').slice(0, 80),
         status: ['IDENTIFIED_RUNNING','PROVEN_ABSENT','UNKNOWN','MULTIPLE_MATCHES'].includes(entry.probe_status)
-          ? entry.probe_status : 'UNKNOWN'
+          ? entry.probe_status : 'UNKNOWN',
+        pid: Number.isInteger(entry.pid) ? entry.pid : null,
+        started_at: typeof entry.started_at === 'string' ? entry.started_at : null,
+        from_repo: entry.from_repo === true,
+        runtime_version: entry.runtime_version || { status: 'UNKNOWN' }
       })) : []
     };
   } catch (error) {
@@ -165,6 +170,7 @@ function prepare(root, { maintenanceId, authorizationReference, operator = 'oper
       schema_version: 1,
       transaction_id: crypto.randomUUID(),
       maintenance_id: maintenanceId,
+      supersedes_maintenance_id: state.supersedes_maintenance_id || null,
       scope: SCOPE,
       service_ids: runtimeServices.SERVICES.map((service) => service.id),
       service_registry_sha256: serviceRegistryDigest(),
@@ -278,7 +284,8 @@ function preStop(root, options = {}) {
   const evidence = maintenanceGate(root, options.maintenanceId, options);
   return { ok: true, stage: 'PRE_STOP_PROVEN', maintenance_id: evidence.transaction.maintenance_id,
     registered_services: evidence.processes.services.map((row) => ({ id: row.id, status: row.probe_status,
-      pid: Number.isInteger(row.pid) ? row.pid : null })),
+      pid: Number.isInteger(row.pid) ? row.pid : null,
+      started_at: typeof row.started_at === 'string' ? row.started_at : null })),
     cursor_process_tree: { status: evidence.cursor.status, process_count: evidence.cursor.process_count,
       root_count: evidence.cursor.root_count },
     cursor_task_generation_proof: evidence.taskScopedStopProven
@@ -292,7 +299,8 @@ function verifyStarted(root, options = {}) {
   const evidence = maintenanceGate(root, options.maintenanceId, options);
   const rows = evidence.processes.services;
   if (rows.some((row) => row.probe_status !== 'IDENTIFIED_RUNNING' || row.from_repo !== true ||
-      row.matching_processes !== 1 || !Number.isInteger(row.pid))) {
+      row.matching_processes !== 1 || !Number.isInteger(row.pid) ||
+      row.runtime_version?.status !== 'VERIFIED_LOADED_SOURCE_MATCH')) {
     throw Error('NEW_RUNTIME_REPOSITORY_SERVICES_NOT_VERIFIED');
   }
   const active = runtimePathScope.inspectActiveTasks(root);
@@ -305,13 +313,43 @@ function verifyStarted(root, options = {}) {
   const transactionFile = transactionPath(root, options.maintenanceId);
   const updated = { ...evidence.transaction, phase: 'NEW_RUNTIME_VERIFIED_ADMISSION_STILL_CLOSED',
     cutover_verified_at: at, cutover_services: rows.map((row) => ({ id: row.id, pid: row.pid,
-      source: runtimeServices.byId(row.id).source })), cursor_process_count: 0,
+      started_at: row.started_at || null, source: runtimeServices.byId(row.id).source,
+      loaded_source_sha256: row.runtime_version.source_sha256,
+      runtime_instance_id: row.runtime_version.instance_id })), cursor_process_count: 0,
     legacy_task_isolation_sha256: isolation.record.record_sha256 };
   quiescence.writeAtomic(transactionFile, updated);
   return { ok: true, stage: updated.phase, maintenance_id: options.maintenanceId,
     verified_at: at, services: updated.cutover_services, admission: 'CLOSED',
     rollback_boundary: 'RESUME WILL OPEN NEW RUNTIME ADMISSION; AFTER THAT PRESERVE AND RECONCILE NEW RUN EVIDENCE BEFORE ROLLBACK',
     side_effects: ['MAINTENANCE_TRANSACTION_VERIFICATION_RECORDED'] };
+}
+
+function startPreflight(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes,
+  cursorProcessProbe = cursorProcessInventory.inspect } = {}) {
+  if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
+  const evidence = maintenanceGate(root, maintenanceId, { processProbe, cursorProcessProbe });
+  if (evidence.activeTasks.errors?.length || evidence.activeTasks.count !== 0) {
+    throw Error('MAINTENANCE_ACTIVE_TASK_SCAN_NOT_CLEAR');
+  }
+  const isolation = legacyTaskIsolation.read(root);
+  if (isolation.status !== 'VALID' || isolation.record.maintenance_id !== maintenanceId ||
+      isolation.record.authorization_reference !== evidence.transaction.authorization_reference ||
+      evidence.transaction.authorization_reference_status !== 'OPERATOR_CONFIRMED_EXACT_SCOPE' ||
+      isolation.record.record_sha256 !== evidence.transaction.legacy_task_isolation_sha256) {
+    throw Error('MAINTENANCE_EXACT_LEGACY_ISOLATION_NOT_PROVEN');
+  }
+  const expected = runtimeServices.SERVICES.map((service) => service.id).sort();
+  const rows = evidence.processes.services;
+  if (rows.length !== expected.length ||
+      JSON.stringify(rows.map((row) => row.id).sort()) !== JSON.stringify(expected) ||
+      rows.some((row) => !['PROVEN_ABSENT','IDENTIFIED_RUNNING'].includes(row.probe_status) ||
+        (row.probe_status === 'IDENTIFIED_RUNNING' && (row.from_repo !== true ||
+          row.matching_processes !== 1 || !Number.isInteger(row.pid))))) {
+    throw Error('MAINTENANCE_START_RECOVERY_PROCESS_STATE_UNSAFE');
+  }
+  return { ok: true, maintenance_id: maintenanceId, stage: 'START_OR_RESUME_REPOSITORY_SERVICES',
+    services: rows.map((row) => ({ id: row.id, status: row.probe_status, pid: row.pid,
+      loaded_version: row.runtime_version?.status || 'UNKNOWN' })), side_effects: [] };
 }
 
 function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
@@ -556,6 +594,13 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   const transaction = readTransaction(root, maintenanceId);
   if (!transaction) return { ok: false, code: 'MAINTENANCE_TRANSACTION_NOT_PREPARED' };
   const maintenance = quiescence.inspect(root);
+  const transactionIsCurrent = maintenance.maintenance_id === maintenanceId;
+  const transactionDisposition = maintenance.state === 'DRAINING' && transactionIsCurrent ? 'CURRENT_DRAINING' :
+    !transactionIsCurrent ? 'SUPERSEDED_PRESERVED_NOT_REUSABLE' :
+      transaction.new_runtime_admission_opened_at && transaction.cutover_verified_at
+        ? 'CUTOVER_COMPLETED_ADMISSION_OPEN' :
+        transaction.new_runtime_admission_opened_at ? 'ADMISSION_REOPENED_CUTOVER_UNVERIFIED' :
+          'OPEN_LATCH_WITHOUT_CUTOVER_TRANSACTION';
   const currentManifest = recordManifest(root);
   const oldByKey = new Map(transaction.record_manifest.map((entry) => [entry.key_sha256, entry.content_sha256]));
   const currentByKey = new Map(currentManifest.records.map((entry) => [entry.key_sha256, entry.content_sha256]));
@@ -572,6 +617,8 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
     processObservation.services.every((entry) => entry.status === 'PROVEN_ABSENT');
   const newWrite = added > 0 || !!transaction.new_runtime_admission_opened_at;
   const preservationDrift = changed > 0 || removed > 0;
+  const snapshotDisposition = currentManifest.unreadable > 0 ? 'UNREADABLE' :
+    changed + removed + added > 0 ? 'STALE_RECORD_SNAPSHOT' : 'MATCHES_CURRENT_RECORDS';
   let activeTasks;
   try { activeTasks = runtimePathScope.inspectActiveTasks(root); }
   catch { activeTasks = { count: 0, by_state: {}, errors: ['ACTIVE_TASK_SCAN_FAILED'] }; }
@@ -623,6 +670,10 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
     ok: true,
     transaction_id: transaction.transaction_id,
     maintenance_id: transaction.maintenance_id,
+    transaction_disposition: transactionDisposition,
+    superseded_by_maintenance_id: transactionIsCurrent ? null : maintenance.maintenance_id,
+    snapshot_disposition: snapshotDisposition,
+    snapshot_delta: { added, changed, removed, current_unreadable: currentManifest.unreadable },
     scope: transaction.scope,
     authorization_reference_status: transaction.authorization_reference_status,
     authorization_scope_verified: authorizationVerified,
@@ -684,4 +735,5 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
 }
 
 module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare, refreshTelemetrySnapshot,
-  maintenanceGate, preStop, verifyStarted, reconcileObservedReviewEvents, ensureRuntimePreflight, inspect, hookFenceConfigured };
+  maintenanceGate, preStop, verifyStarted, startPreflight, reconcileObservedReviewEvents,
+  ensureRuntimePreflight, inspect, hookFenceConfigured };

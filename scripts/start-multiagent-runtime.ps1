@@ -36,6 +36,8 @@ $ErrorActionPreference = 'Stop'
 $codeRoot = Get-MultiagentCodeRoot
 $dataRoot = Get-MultiagentDataRoot
 $registry = Get-MultiagentServiceRegistry
+$partialRecovery = $false
+$recoveryServices = @()
 
 # A non-dry-run cutover must prove its configured path scope and current task
 # identity before the first legacy process can be stopped. DryRun remains a
@@ -51,8 +53,20 @@ if (!$DryRun) {
         try { $plan = ($planOutput -join "`n") | ConvertFrom-Json }
         catch { throw 'RUNTIME_MAINTENANCE_PREFLIGHT_INVALID' }
         if ($plan.ready_to_migrate -ne $true -or $plan.maintenance_id -ne $MaintenanceId) {
-            $planOutput | ForEach-Object { Write-Output $_ }
-            throw 'RUNTIME_MAINTENANCE_PREFLIGHT_BLOCKED'
+            $resumeOutput = & node $maintenanceCli transaction-start-preflight $MaintenanceId 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                $planOutput | ForEach-Object { Write-Output $_ }
+                $resumeOutput | ForEach-Object { Write-Output $_ }
+                throw 'RUNTIME_MAINTENANCE_PREFLIGHT_BLOCKED'
+            }
+            try { $recovery = ($resumeOutput -join "`n") | ConvertFrom-Json }
+            catch { throw 'RUNTIME_MAINTENANCE_RECOVERY_PREFLIGHT_INVALID' }
+            if ($recovery.ok -ne $true -or $recovery.maintenance_id -ne $MaintenanceId) {
+                throw 'RUNTIME_MAINTENANCE_RECOVERY_PREFLIGHT_INVALID'
+            }
+            $partialRecovery = $true
+            $recoveryServices = @($recovery.services)
+            $resumeOutput | ForEach-Object { Write-Output $_ }
         }
     } else {
         $scopeCli = Join-Path $codeRoot 'src\core\cutover-cli.js'
@@ -77,11 +91,20 @@ foreach ($svc in $registry) {
 
     # Already running from the repository? Leave it alone.
     $proc = Get-MultiagentServiceProcess -Service $svc -DataRoot $dataRoot
+    $needsStop = $false
+    $stopCode = 'LEGACY_STOPPED'
     if ($proc) {
         $fromRepo = $proc.CommandLine -like ('*' + (Join-Path $codeRoot $svc.source) + '*')
         if ($fromRepo) {
-            $results += [pscustomobject]@{ ok = $true; code = 'ALREADY_RUNNING_FROM_REPO'; service = $svc.id; pid = $proc.ProcessId }
-            continue
+            $recoveryService = @($recoveryServices | Where-Object { $_.id -eq $svc.id }) | Select-Object -First 1
+            if (!$partialRecovery -or $recoveryService.loaded_version -eq 'VERIFIED_LOADED_SOURCE_MATCH') {
+                $results += [pscustomobject]@{ ok = $true; code = 'ALREADY_RUNNING_FROM_REPO'; service = $svc.id; pid = $proc.ProcessId }
+                continue
+            }
+            $needsStop = $true
+            $stopCode = 'UNVERIFIED_RUNTIME_REPLACED'
+        } else {
+            $needsStop = $true
         }
     }
 
@@ -93,14 +116,13 @@ foreach ($svc in $registry) {
         continue
     }
 
-    if ($proc) {
-        # Running from the legacy copy: replace it with the repository copy.
+    if ($needsStop) {
         $stopped = Stop-MultiagentService -Service $svc -DataRoot $dataRoot
         if (!$stopped.ok) {
             $results += [pscustomobject]@{ ok = $false; code = 'STOP_FAILED'; service = $svc.id; pid = $proc.ProcessId }
             continue
         }
-        $results += [pscustomobject]@{ ok = $true; code = 'LEGACY_STOPPED'; service = $svc.id; pid = $proc.ProcessId }
+        $results += [pscustomobject]@{ ok = $true; code = $stopCode; service = $svc.id; pid = $proc.ProcessId }
     }
 
     $results += Start-MultiagentService -Service $svc -EntryPoint $entryPoint -DataRoot $dataRoot -Arguments @($svc.args)

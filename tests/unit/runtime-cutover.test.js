@@ -18,6 +18,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 
 const { CODE_ROOT, DATA_ROOT } = require('../../src/core/paths.js');
@@ -26,6 +27,7 @@ const runtimeEquivalence = require('../../src/core/runtime-equivalence.js');
 const runtimeRecords = require('../../src/core/runtime-records.js');
 const runtimePathScope = require('../../src/core/runtime-path-scope.js');
 const cutoverCli = require('../../src/core/cutover-cli.js');
+const serviceAttestation = require('../../src/core/runtime-service-attestation.js');
 
 test('service process classification requires complete inventory before proving absence', () => {
   const service = { id: 'fixture', source: 'src/fixture.js', legacy: 'fixture.js' };
@@ -66,6 +68,24 @@ test('service process classification preserves a non-ASCII repository root', () 
   assert.equal(row.probe_status, 'IDENTIFIED_RUNNING');
   assert.equal(row.from_repo, true);
   assert.equal(row.pid, 987);
+});
+
+test('runtime version attestation binds a live process identity to the source hash it loaded', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-version-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'service.js');
+  fs.writeFileSync(source, 'module.exports = 1;\n');
+  const record = serviceAttestation.recordReady(root, 'test-service', source);
+  const verified = serviceAttestation.observe(root, { id: 'test-service', absolute_source: source }, {
+    pid: process.pid, started_at: record.ready_at
+  });
+  assert.equal(verified.status, 'VERIFIED_LOADED_SOURCE_MATCH');
+  fs.writeFileSync(source, 'module.exports = 2;\n');
+  const changed = serviceAttestation.observe(root, { id: 'test-service', absolute_source: source }, {
+    pid: process.pid, started_at: record.ready_at
+  });
+  assert.equal(changed.status, 'UNVERIFIED');
+  assert.equal(changed.source_hash_match, false);
 });
 
 test('runtime path scope allows only configured project and runtime roots', (t) => {
