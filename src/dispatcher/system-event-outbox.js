@@ -1,0 +1,174 @@
+'use strict';
+
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const { DATA_ROOT } = require('../core/paths.js');
+const { readMessage, recordPath } = require('./message-store.js');
+const { verifyPullRequestTarget, postIssueComment } = require('../transport/github-issue-comment.js');
+
+function sha256(text) { return crypto.createHash('sha256').update(text).digest('hex').toUpperCase(); }
+
+function eventMessageId(seed) {
+  const bytes = Buffer.from(sha256(seed).slice(0, 32), 'hex');
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function writeRecord(filePath, record) {
+  const temp = filePath + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try { fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n', 'utf8'); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+  fs.renameSync(temp, filePath);
+}
+
+function eventBody(record, fingerprint, repo, issueNumber, eventType) {
+  return [
+    `[DOT-WAKE] #86 DOT-INFRA-86-DISPATCHER-20261222 SYSTEM_EVENT`,
+    `source: dispatcher.${eventType}`,
+    `event_id: ${record.message_id}:${eventType}`,
+    `message_id: ${record.message_id}`,
+    `record_sha256: ${fingerprint}`,
+    `outcome: ${record.delivery_state}`,
+    `notification_target: ${repo}#${issueNumber}`,
+    'recipient_received: UNVERIFIED',
+    'recipient_processed: UNVERIFIED'
+  ].join('\n');
+}
+
+function createEventRecord(source, messageId, body, now) {
+  const sourceRef = { role: 'dispatcher', id: 'local-system-event-outbox' };
+  const target = { role: 'dot', id: 'main-controller' };
+  const identity = { message_id: messageId, kind: 'system_event', source: sourceRef, target,
+    project_id: 'Multiagent_Loop', task_id: source.task_id || null, run_id: source.run_id || null };
+  const stamp = now();
+  return { schema_version: 2, ...identity, created_at: stamp, received_at: stamp,
+    original_body: body, original_body_sha256: sha256(body),
+    identity_sha256: sha256(JSON.stringify(identity)), final_body: body,
+    final_body_sha256: sha256(body), system_information: null,
+    delivery_state: 'ACCEPTED_LOCAL_NOT_SENT', recipient_received: false,
+    recipient_processed: false, no_auto_send: true,
+    event_source_message_id: source.message_id };
+}
+
+function persistEventRecord(dataRoot, record) {
+  const filePath = recordPath(dataRoot, record.message_id);
+  try {
+    fs.mkdirSync(require('node:path').dirname(filePath), { recursive: true });
+    const fd = fs.openSync(filePath, 'wx', 0o600);
+    try { fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n', 'utf8'); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    return { ok: true, record };
+  } catch (error) {
+    if (error?.code !== 'EEXIST') return { ok: false, code: error?.code || 'EVENT_RECORD_WRITE_FAILED' };
+    const existing = readMessage(record.message_id, { dataRoot });
+    if (!existing.ok || existing.record.kind !== 'system_event' ||
+        existing.record.source?.id !== 'local-system-event-outbox' ||
+        existing.record.original_body_sha256 !== record.original_body_sha256 ||
+        existing.record.identity_sha256 !== record.identity_sha256)
+      return { ok: false, code: 'EVENT_MESSAGE_ID_CONFLICT_NO_SEND' };
+    return { ok: true, record: existing.record };
+  }
+}
+
+function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
+  if (repo !== 'Katemtia-Axelit/Multiagent_Loop' ||
+      !Number.isSafeInteger(issueNumber) || issueNumber < 1)
+    return { ok: false, code: 'SYSTEM_EVENT_TARGET_INVALID_NO_SEND' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const filePath = recordPath(dataRoot, messageId);
+  const current = loaded.record;
+  if (current.kind !== 'system_event')
+    return { ok: false, code: 'SYSTEM_EVENT_SOURCE_NOT_ELIGIBLE' };
+  let eventType;
+  if (current.source?.role === 'main_controller' && current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&
+      current.no_auto_send === true) eventType = 'ingress-accepted';
+  else if (current.source?.role === 'dot' &&
+      ['QUEUE_ACCEPTED_UNVERIFIED', 'SEND_OUTCOME_UNKNOWN_NO_RETRY'].includes(current.delivery_state))
+    eventType = 'queue-outcome';
+  else
+    return { ok: false, code: 'SYSTEM_EVENT_OUTCOME_NOT_TERMINAL' };
+  if (current.system_event_delivery)
+    return { ok: false, code: 'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY',
+      delivery_state: current.system_event_delivery.state };
+
+  const lockPath = filePath + '.system-event.lock';
+  let lockFd;
+  try { lockFd = fs.openSync(lockPath, 'wx', 0o600); }
+  catch (error) { return { ok: false, code: error?.code === 'EEXIST' ? 'SYSTEM_EVENT_LOCKED_NO_SEND' : 'SYSTEM_EVENT_LOCK_FAILED_NO_SEND' }; }
+  let body;
+  try {
+    const latest = readMessage(messageId, { dataRoot });
+    if (!latest.ok || latest.record.system_event_delivery || latest.record.identity_sha256 !== current.identity_sha256 ||
+        latest.record.delivery_state !== current.delivery_state)
+      return { ok: false, code: 'SYSTEM_EVENT_STATE_CHANGED_NO_SEND' };
+    const target = (options.verifyTarget || verifyPullRequestTarget)(repo, issueNumber,
+      options.transportOptions || {});
+    if (!target?.ok) return { ok: false, code: target?.code || 'GITHUB_TARGET_READ_FAILED_NO_SEND' };
+    const fingerprint = sha256(JSON.stringify({ message_id: current.message_id, event_type: eventType,
+      identity_sha256: current.identity_sha256, original_body_sha256: current.original_body_sha256,
+      final_body_sha256: current.final_body_sha256, delivery_state: current.delivery_state,
+      send_finished_at: current.send_finished_at || null, send_exit_code: current.send_exit_code ?? null,
+      send_error_code: current.send_error_code || null }));
+    body = eventBody(current, fingerprint, repo, issueNumber, eventType);
+    const eventId = eventMessageId(current.message_id + ':' + eventType);
+    const eventRecord = createEventRecord(current, eventId, body, options.now || (() => new Date().toISOString()));
+    const persistedEvent = persistEventRecord(dataRoot, eventRecord);
+    if (!persistedEvent.ok || persistedEvent.record.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT')
+      return { ok: false, code: persistedEvent.code || 'EVENT_MESSAGE_ALREADY_ATTEMPTED_NO_RETRY' };
+    const eventDelivery = { state: 'SEND_INTENT', adapter: 'GITHUB_ISSUE_COMMENT',
+      event_message_id: eventId, target_repo: repo,
+      target_issue: issueNumber, event_id: current.message_id + ':' + eventType,
+      source_event_type: eventType, record_sha256: fingerprint,
+      body_sha256: sha256(body), attempted_at: (options.now || (() => new Date().toISOString()))(),
+      recipient_received: false, recipient_processed: false };
+    const recordToWrite = { ...latest.record, system_event_delivery: eventDelivery };
+    delete recordToWrite.identity_bound;
+    writeRecord(filePath, recordToWrite);
+  } catch (error) {
+    return { ok: false, code: 'SYSTEM_EVENT_INTENT_WRITE_FAILED_NO_SEND', error_code: error?.code || 'WRITE_FAILED' };
+  } finally { try { fs.closeSync(lockFd); } catch {} try { fs.unlinkSync(lockPath); } catch {} }
+
+  let sent;
+  try { sent = (options.postComment || postIssueComment)(repo, issueNumber, body, options.transportOptions || {}); }
+  catch (error) { sent = { ok: false, code: 'GITHUB_COMMENT_OUTCOME_UNKNOWN', error_code: error?.code || 'POST_FAILED' }; }
+  const updated = readMessage(messageId, { dataRoot });
+  if (!updated.ok || updated.record.identity_sha256 !== current.identity_sha256 ||
+      updated.record.system_event_delivery?.state !== 'SEND_INTENT')
+    return { ok: false, code: 'SYSTEM_EVENT_OUTCOME_UNKNOWN_NO_RETRY', message_id: messageId };
+  const responseMatchesTarget = sent?.ok === true && Number.isSafeInteger(sent.comment_id) &&
+    typeof sent.url === 'string' && sent.url.startsWith(
+      `https://github.com/${repo}/pull/${issueNumber}#issuecomment-`);
+  const delivery = { ...updated.record.system_event_delivery,
+    state: responseMatchesTarget ? 'GITHUB_COMMENT_CREATED_UNREAD' : 'GITHUB_COMMENT_OUTCOME_UNKNOWN_NO_RETRY',
+    finished_at: (options.now || (() => new Date().toISOString()))(),
+    comment_id: Number.isSafeInteger(sent?.comment_id) ? sent.comment_id : null,
+    comment_url: typeof sent?.url === 'string' ? sent.url : null,
+    error_code: responseMatchesTarget ? null : String(sent?.code || 'GITHUB_COMMENT_RESPONSE_UNVERIFIED').slice(0, 80),
+    recipient_received: false, recipient_processed: false };
+  try {
+    const eventId = delivery.event_message_id;
+    const eventRead = readMessage(eventId, { dataRoot });
+    if (!eventRead.ok) throw Object.assign(new Error('EVENT_RECORD_READ_FAILED'), { code: eventRead.code });
+    const eventToWrite = { ...eventRead.record, delivery_state: delivery.state,
+      recipient_received: false, recipient_processed: false,
+      system_event_delivery: { ...delivery } };
+    delete eventToWrite.identity_bound;
+    writeRecord(recordPath(dataRoot, eventId), eventToWrite);
+    const recordToWrite = { ...updated.record, system_event_delivery: delivery };
+    delete recordToWrite.identity_bound;
+    writeRecord(filePath, recordToWrite);
+  }
+  catch (error) { return { ok: false, code: 'SYSTEM_EVENT_OUTCOME_UNKNOWN_NO_RETRY',
+    error_code: error?.code || 'RECORD_UPDATE_FAILED', message_id: messageId }; }
+  return { ok: responseMatchesTarget, code: delivery.state, message_id: messageId,
+    system_event_message_id: delivery.event_message_id,
+    comment_id: delivery.comment_id, comment_url: delivery.comment_url,
+    recipient_received: false, recipient_processed: false };
+}
+
+module.exports = { publishSystemEvent };
