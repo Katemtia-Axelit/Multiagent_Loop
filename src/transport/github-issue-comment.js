@@ -22,7 +22,7 @@ function verifyPullRequestTarget(repo, issueNumber, options = {}) {
     return { ok: false, code: 'GITHUB_TARGET_READ_FAILED', error_code: result?.error?.code || 'API_NONZERO' };
   let pull;
   try { pull = JSON.parse(result.stdout || ''); } catch {}
-  if (!targetAllowed(repo, issueNumber, pull))
+  if (!targetAllowed(repo, issueNumber, pull, options.requiredTitleMarker || null))
     return { ok: false, code: 'GITHUB_TARGET_NOT_SUBSCRIBED_NO_SEND' };
   return { ok: true, code: 'GITHUB_TARGET_VERIFIED' };
 }

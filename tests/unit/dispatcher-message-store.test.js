@@ -747,7 +747,7 @@ test('learning #97 receipt uses only the authorized learning PR route and suppor
   const repo = 'Katemtia-Axelit/super-automation-learning-tool';
   try {
     const envelope = { schema_version: 1, message_id: require('crypto').randomUUID(), kind: 'task_receipt',
-      source: { role: 'sub_controller', id: 'learning-controller' }, target: { role: 'dot', id: 'main-controller' },
+      source: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' }, target: { role: 'dot', id: 'main-controller' },
       project_id: 'super-automation-learning-tool', task_id: 'DOT-LEARN-97-LEGACY-20261223-1805',
       body: 'Actual review and delivery facts belong to the learning project.' };
     ingestEnvelope(envelope, { dataRoot: root });
@@ -759,7 +759,7 @@ test('learning #97 receipt uses only the authorized learning PR route and suppor
         comment = body; return { ok: true, comment_id: 991, url: `https://github.com/${repo}/pull/136#issuecomment-991` };
       } });
     assert.equal(sent.code, 'GITHUB_COMMENT_CREATED_UNREAD');
-    assert.match(comment, /^\[DOT-WAKE\] #97 DOT-LEARN-97-TIMER-20261222-2130 SYSTEM_EVENT/);
+    assert.match(comment, /^\[DOT-WAKE\] #97 DOT-LEARN-97-LEGACY-20261223-1805 SYSTEM_EVENT/);
     assert.match(comment, /project_id: super-automation-learning-tool/);
     assert.ok(comment.endsWith('【系统信息】 无'));
     assert.doesNotMatch(comment, /#86|DOT-INFRA-86/);
@@ -782,7 +782,7 @@ test('learning #114 receipt routes to the authorized learning PR with its exact 
   const taskId = 'DOT-LEARN-114-AR03-BACKEND-20261223-2112';
   try {
     const envelope = { schema_version: 1, message_id: require('crypto').randomUUID(), kind: 'task_receipt',
-      source: { role: 'sub_controller', id: '01a2785c-625d-79a1-b728-68899efd09e7' },
+      source: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' },
       target: { role: 'dot', id: 'main-controller' }, project_id: 'super-automation-learning-tool',
       task_id: taskId, body: 'Actual #114 status; PlanReady is still pending.' };
     ingestEnvelope(envelope, { dataRoot: root });
@@ -799,15 +799,40 @@ test('learning #114 receipt routes to the authorized learning PR with its exact 
     assert.match(comment, /project_id: super-automation-learning-tool/);
     assert.match(comment, new RegExp(`task_id: ${taskId}`));
     assert.equal(readMessage(envelope.message_id, { dataRoot: root }).record.source.id,
-      '01a2785c-625d-79a1-b728-68899efd09e7');
+      '01a2a25e-3161-7a01-8e1e-49986b27bed8');
     for (const pull of [
       { state: 'open', title: '[DOT-LEARN-114] actual task', base: { ref: 'main' } },
       { state: 'closed', merged: true, title: '[DOT-LEARN-114] actual task', base: { ref: 'main' } }
-    ]) assert.equal(verifyPullRequestTarget(repo, 137, {
+    ]) assert.equal(verifyPullRequestTarget(repo, 137, { requiredTitleMarker: 'DOT-LEARN-114',
       run: () => ({ status: 0, stdout: JSON.stringify(pull) }) }).ok, true);
-    assert.equal(verifyPullRequestTarget(repo, 137, { run: () => ({ status: 0,
+    assert.equal(verifyPullRequestTarget(repo, 137, { requiredTitleMarker: 'DOT-LEARN-114', run: () => ({ status: 0,
       stdout: JSON.stringify({ state: 'open', title: 'unrelated', base: { ref: 'main' } }) }) }).ok, false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('registered learning receipt routes #117 and later task ids only from the registered controller', () => {
+  const { messageRoute } = require('../../src/core/dispatcher-notification-route.js');
+  const repo = 'Katemtia-Axelit/super-automation-learning-tool';
+  const sourceId = '01a2a25e-3161-7a01-8e1e-49986b27bed8';
+  const record = { project_id: 'super-automation-learning-tool', kind: 'task_receipt',
+    source: { role: 'sub_controller', id: sourceId }, target: { role: 'dot', id: 'main-controller' },
+    task_id: 'DOT_LEARN_117_AR03_BACKEND_20261224_0140' };
+  const route = messageRoute(record, repo, 136);
+  assert.equal(route.issue, 117);
+  assert.equal(route.title_marker, 'DOT-LEARN-117');
+  assert.equal(route.marker, 'DOT-LEARN-117-AR03-BACKEND-20261224-0140');
+  assert.deepEqual(route.fallback_prs, [136]);
+  assert.equal(messageRoute({ ...record, task_id: 'DOT-LEARN-118-AR03-BACKEND-20261224-2300' }, repo, 118)?.issue, 118);
+  assert.equal(messageRoute({ ...record, source: { role: 'sub_controller',
+    id: '01a2785c-625d-79a1-b728-68899efd09e7' } }, repo, 136), null);
+  assert.equal(messageRoute({ ...record, task_id: 'DOT-LEARN-117' }, repo, 136), null);
+  assert.equal(messageRoute({ ...record, project_id: 'Multiagent_Loop' }, repo, 136), null);
+  assert.equal(verifyPullRequestTarget(repo, 118, { requiredTitleMarker: 'DOT-LEARN-118',
+    run: () => ({ status: 0, stdout: JSON.stringify({ state: 'open',
+      title: 'feat: DOT-LEARN-118 timer owner', base: { ref: 'main' } }) }) }).ok, true);
+  assert.equal(verifyPullRequestTarget(repo, 118, { requiredTitleMarker: 'DOT-LEARN-118',
+    run: () => ({ status: 0, stdout: JSON.stringify({ state: 'open',
+      title: 'unrelated learning work', base: { ref: 'main' } }) }) }).ok, false);
 });
 
 test('MAL #84 task receipts use the subscribed infrastructure PR marker, not the generic #86 route', () => {
