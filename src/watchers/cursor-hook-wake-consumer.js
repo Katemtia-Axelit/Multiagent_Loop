@@ -485,7 +485,10 @@ function runClaim(claimFile,options={}){
   const explicitBusyNoSend=status==='TARGET_BUSY_IDLE_TIMEOUT'&&result.status===5&&
     receiver?.code==='TARGET_BUSY_IDLE_TIMEOUT'&&receiver?.ok===false&&receiver?.send_attempted===false&&
     stageSet.has('target_thread_busy_waiting')&&!sendStarted;
-  completed.receiver_send_attempted=explicitBusyNoSend?false:
+  const explicitComposerNoSend=status==='COMPOSER_NOT_EMPTY'&&result.status===4&&
+    receiver?.code==='COMPOSER_NOT_EMPTY'&&receiver?.ok===false&&
+    stageSet.has('post_idle_composer_pattern_verified')&&!sendStarted&&receiver?.send_attempted!==true;
+  completed.receiver_send_attempted=explicitBusyNoSend||explicitComposerNoSend?false:
     (receiver?.send_attempted===true||sendStarted)?true:status==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&
     result.status===3&&receiver?.code==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&receiver?.ok===false&&
     stageSet.has('expected_generation_found')&&stageSet.has('transcript_success_verified')&&
@@ -496,6 +499,23 @@ function runClaim(claimFile,options={}){
     catch{completed.receiver_failure_detail_state='CAPTURE_FAILED'}
   }
   updateJson(claimFile,completed);
+  if(!['WAKE_CONFIRMED','VALIDATED_NO_SEND','WAKE_RECEIVER_RUNNING_NO_RETRY'].includes(status)&&
+      options.escalateWakeFailure!==false){
+    try{
+      const escalation=(options.escalateWakeFailure||require('../dispatcher/wake-failure-escalation.js').escalateWakeFailure)(
+        completed,claimFile,{dataRoot:options.dataRoot, ...(options.escalationOptions||{})});
+      completed.dispatcher_escalation={attempted:true,code:String(escalation?.code||'ESCALATION_RESULT_UNKNOWN').slice(0,100),
+        event_message_id:typeof escalation?.event_message_id==='string'?escalation.event_message_id:null,
+        system_event_message_id:typeof escalation?.system_event_message_id==='string'?escalation.system_event_message_id:null,
+        comment_id:Number.isSafeInteger(escalation?.comment_id)?escalation.comment_id:null,
+        recipient_received:false,recipient_processed:false};
+    }catch(error){
+      completed.dispatcher_escalation={attempted:true,code:'ESCALATION_THROWN_NO_RETRY',
+        error_code:String(error?.code||'ESCALATION_FAILED').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,80),
+        recipient_received:false,recipient_processed:false};
+    }
+    updateJson(claimFile,completed);
+  }
   return completed;
 }
 function consumeUnlocked(raw,options={}){
@@ -556,6 +576,7 @@ function consumeUnlocked(raw,options={}){
     if(!fs.existsSync(waker))throw Error('WAKE_RECEIVER_MISSING');
     const result=(options.runClaimFn||runClaim)(claims,{
       wakerPath:waker,
+      dataRoot:root,
       ...(options.runClaimOptions||{})
     });
     return {status:result.status,task_token:binding.task_token,

@@ -8,6 +8,7 @@ const {execPath}=require('node:process');
 const {bindingPath,consume,runClaim,reconcileLatePlanClaims,summarizeReceiverStages,traceRootForWorkspace}=require('../../src/watchers/cursor-hook-wake-consumer.js');
 const consumerPath=require.resolve('../../src/watchers/cursor-hook-wake-consumer.js');
 const runtimeQuiescence=require('../../src/core/runtime-quiescence.js');
+const runClaimWithoutEscalation=(file,options={})=>runClaim(file,{escalateWakeFailure:false,...options});
 
 const uuidA='e9f00000-0000-4000-8000-000000000004';
 const uuidB='e9f00000-0000-4000-8000-000000000005';
@@ -126,7 +127,7 @@ function run(){
       event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
         model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}};
     fs.writeFileSync(claimFile,JSON.stringify(claim));
-    const completed=runClaim(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:0,stdout:'{"code":"UIA_WAKE_CONFIRMED","ok":true,"send_method":"UIA_INVOKE_NO_FOCUS","focus_was_changed":false}\nprivate output',stderr:'UIA_WAKE_STAGE:uia_send_button_invoke_start\nUIA_WAKE_STAGE:uia_send_button_invoke_returned\nUIA_WAKE_STAGE:message_marker_readback_verified\n'})});
+    const completed=runClaimWithoutEscalation(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:0,stdout:'{"code":"UIA_WAKE_CONFIRMED","ok":true,"send_method":"UIA_INVOKE_NO_FOCUS","focus_was_changed":false}\nprivate output',stderr:'UIA_WAKE_STAGE:uia_send_button_invoke_start\nUIA_WAKE_STAGE:uia_send_button_invoke_returned\nUIA_WAKE_STAGE:message_marker_readback_verified\n'})});
     assert.equal(completed.status,'WAKE_CONFIRMED');
     assert.equal(completed.receiver_status,'UIA_WAKE_CONFIRMED');
     assert.equal(completed.receiver_send_method,'UIA_INVOKE_NO_FOCUS');
@@ -142,7 +143,7 @@ function run(){
       binding:baseBinding,event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,
         generation_id:uuidC,model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
     const stderr='x'.repeat(9000)+'\nreceiver failed; Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789\napi_key=sk-0123456789abcdefghijklmnop';
-    const completed=runClaim(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:5,signal:null,
+    const completed=runClaimWithoutEscalation(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:5,signal:null,
       stdout:JSON.stringify({code:'SEND_UNCERTAIN_NO_RETRY',ok:false,
         error:{name:'ReceiverError',code:'TARGET_BUSY',message:'busy; api_key=private123',stack:'ReceiverError: busy\n at receiver.js:1'}})+'\nprivate_prompt_marker',stderr})});
     assert.equal(completed.status,'SEND_UNCERTAIN_NO_RETRY');
@@ -170,7 +171,7 @@ function run(){
     const stderr=Array.from({length:100},()=> 'UIA_WAKE_STAGE:target_thread_busy_waiting').concat([
       'UIA_WAKE_STAGE:uia_send_button_invoke_start','UIA_WAKE_STAGE:uia_send_button_invoke_returned'
     ]).join('\n');
-    const completed=runClaim(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:5,
+    const completed=runClaimWithoutEscalation(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:5,
       stdout:'{"code":"SEND_UNCERTAIN_NO_RETRY","ok":false,"send_method":"UIA_INVOKE_NO_FOCUS","focus_was_changed":false,"composer_empty_after_send":true}\n',stderr})});
     assert.equal(completed.status,'SEND_UNCERTAIN_NO_RETRY');
     assert.equal(completed.receiver_composer_empty_after_send,true);
@@ -187,8 +188,28 @@ function run(){
       no_retry:true,task_token:baseBinding.task_token,phase:'PlanReady',binding:baseBinding,
       event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
         model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
-    const completed=runClaim(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:5,stdout:'{"code":"UIA_WAKE_CONFIRMED","ok":true}',stderr:''})});
+    const completed=runClaimWithoutEscalation(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:5,stdout:'{"code":"UIA_WAKE_CONFIRMED","ok":true}',stderr:''})});
     assert.notEqual(completed.status,'WAKE_CONFIRMED');
+  });
+  check('terminal wake failure escalates once with exact identity and tri-state send evidence',()=>{
+    const claimFile=path.join(root,'a'.repeat(64)+'.json');
+    fs.writeFileSync(claimFile,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',no_retry:true,
+      task_id:'DOT-LEARN-117-AR03-BACKEND-20261224-0140',task_token:'DOT_LEARN_117_AR03_BACKEND_20261224_0140',
+      phase:'PlanReady',binding:baseBinding,event:{conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
+    let captured;
+    const completed=runClaim(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:4,
+      stdout:'{"code":"COMPOSER_NOT_EMPTY","ok":false}\n',
+      stderr:'UIA_WAKE_STAGE:post_idle_composer_pattern_verified\n'}),
+      escalateWakeFailure:(claim,file)=>{captured={claim,file};return {ok:true,code:'GITHUB_COMMENT_CREATED_UNREAD',
+        event_message_id:uuidB,system_event_message_id:uuidC,comment_id:77};}});
+    assert.equal(completed.status,'COMPOSER_NOT_EMPTY');
+    assert.equal(captured.claim.task_id,'DOT-LEARN-117-AR03-BACKEND-20261224-0140');
+    assert.equal(captured.claim.receiver_send_attempted,false);
+    assert.equal(captured.file,claimFile);
+    assert.equal(completed.dispatcher_escalation.code,'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(completed.dispatcher_escalation.recipient_received,false);
+    assert.equal(completed.receiver_send_attempted,false);
   });
   check('production CLI validates a matching hook event without launching UIA',()=>{
     const dataRoot=setup();

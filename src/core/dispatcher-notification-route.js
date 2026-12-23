@@ -28,6 +28,10 @@ function messageRoute(record, repo, number) {
   if (repo === INFRA) {
     if ((record.project_id && record.project_id !== 'Multiagent_Loop') ||
         (record.kind === 'task_receipt' && record.project_id !== 'Multiagent_Loop')) return null;
+    if (record.kind === 'system_event' && record.source?.role === 'runner' &&
+        record.source?.id === 'cursor-hook-wake-consumer' &&
+        /^DOT[-_]LEARN[-_]\d{1,4}[-_][A-Z0-9][A-Z0-9_-]{3,100}$/i.test(record.task_id || ''))
+      return { repo, issue: 86, marker: 'DOT-INFRA-86-DISPATCHER-20261222' };
     if (/^DOT[-_]INFRA[-_]84[-_]/.test(record.task_id || ''))
       return { repo, issue: 84, marker: 'DOT-INFRA-84-CU-POLICY-20261222' };
     if (/^DOT[-_]INFRA[-_]86[-_]/.test(record.task_id || '') ||
