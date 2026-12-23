@@ -1,0 +1,30 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const { ingestEnvelope, readMessage } = require('./message-store.js');
+
+function main(argv) {
+  const [action, value, extra] = argv;
+  if (action === 'ingest' && value && !extra) {
+    let envelope;
+    try { envelope = JSON.parse(fs.readFileSync(value, 'utf8')); }
+    catch (error) {
+      return { ok: false, code: error?.code === 'ENOENT' ? 'ENVELOPE_FILE_NOT_FOUND' : 'ENVELOPE_FILE_INVALID' };
+    }
+    return ingestEnvelope(envelope);
+  }
+  if (action === 'read' && value && !extra) return readMessage(value);
+  return { ok: false, code: 'USAGE', usage: [
+    'node src/dispatcher/dispatcher-cli.js ingest ENVELOPE_JSON_PATH',
+    'node src/dispatcher/dispatcher-cli.js read MESSAGE_UUID'
+  ] };
+}
+
+if (require.main === module) {
+  const result = main(process.argv.slice(2));
+  process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+  if (!result.ok) process.exitCode = 1;
+}
+
+module.exports = { main };
