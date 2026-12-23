@@ -22,10 +22,19 @@ function recordDotReadback(messageId, commentId, sourceEventId, options = {}) {
   const filePath = recordPath(dataRoot, messageId);
   const loaded = readMessage(messageId, { dataRoot });
   if (!loaded.ok) return loaded;
+  const commentMatches = record => record.system_event_delivery?.comment_id === commentId &&
+    record.system_event_delivery?.target_repo === 'Katemtia-Axelit/Multiagent_Loop' &&
+    Number.isSafeInteger(record.system_event_delivery?.target_issue) &&
+    record.system_event_delivery?.comment_url ===
+      `https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/${record.system_event_delivery.target_issue}#issuecomment-${commentId}`;
   const matches = record => record.kind === 'system_event' && record.source?.role === 'dispatcher' &&
     record.target?.role === 'dot' && record.delivery_state === 'GITHUB_COMMENT_CREATED_UNREAD' &&
-    record.system_event_delivery?.comment_id === commentId &&
-    record.system_event_delivery?.comment_url?.includes(`#issuecomment-${commentId}`);
+    commentMatches(record);
+  const existingReceipt = loaded.record.recipient_receipts?.find(receipt =>
+    receipt.comment_id === commentId && receipt.source_event_id === sourceEventId && receipt.confirmed_by === 'dot');
+  if (loaded.record.delivery_state === 'DOT_READBACK_CONFIRMED' && commentMatches(loaded.record) && existingReceipt)
+    return { ok: true, code: 'RECIPIENT_RECEIPT_ALREADY_RECORDED', message_id: messageId,
+      receipt_id: existingReceipt.receipt_id };
   if (!matches(loaded.record)) return { ok: false, code: 'RECIPIENT_RECEIPT_BINDING_MISMATCH_NO_WRITE' };
 
   const lock = filePath + '.recipient-receipt.lock';
@@ -39,7 +48,7 @@ function recordDotReadback(messageId, commentId, sourceEventId, options = {}) {
     const prior = current.record.recipient_receipts || [];
     const same = prior.find(receipt => receipt.comment_id === commentId &&
       receipt.source_event_id === sourceEventId && receipt.confirmed_by === 'dot');
-    if (same) return { ok: true, code: 'RECIPIENT_RECEIPT_ALREADY_RECORDED',
+    if (same && prior.length === 1) return { ok: true, code: 'RECIPIENT_RECEIPT_ALREADY_RECORDED',
       message_id: messageId, receipt_id: same.receipt_id };
     if (prior.length) return { ok: false, code: 'RECIPIENT_RECEIPT_CONFLICT_NO_WRITE' };
     const receiptId = crypto.createHash('sha256')
@@ -49,8 +58,9 @@ function recordDotReadback(messageId, commentId, sourceEventId, options = {}) {
       confirmation_basis: 'explicit_reported_local_readback',
       recorded_at: (options.now || (() => new Date().toISOString()))() };
     const delivery = { ...current.record.system_event_delivery,
+      state: 'DOT_READBACK_CONFIRMED', transport_state: 'GITHUB_COMMENT_CREATED_UNREAD',
       recipient_received: true, recipient_processed: true, recipient_receipt_id: receiptId };
-    const record = { ...current.record, identity_bound: undefined,
+    const record = { ...current.record, delivery_state: 'DOT_READBACK_CONFIRMED', identity_bound: undefined,
       recipient_received: true, recipient_processed: true, recipient_receipts: [receipt],
       system_event_delivery: delivery };
     delete record.identity_bound;
