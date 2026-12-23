@@ -509,8 +509,10 @@ function TaskSnapshot {
  $task=Get-ScheduledTask -TaskName 'AxelitControllerLoopSafeServices' -ErrorAction SilentlyContinue
  if(!$task){return @{exists=$false;valid=$false}}
  $a=@($task.Actions)
- $valid=($a.Count -eq 1 -and $a[0].Execute -like '*wscript.exe' -and
-   $a[0].Arguments -like '*controller-runtime-headless.vbs*')
+ $headless=Join-Path $PSScriptRoot 'controller-runtime-headless.vbs'
+ $valid=($a.Count -eq 1 -and [string]::Equals([string]$a[0].Execute,
+   (Join-Path $env:WINDIR 'System32\wscript.exe'),[StringComparison]::OrdinalIgnoreCase) -and
+   $a[0].Arguments -match ('(?i)^//B //Nologo "'+[regex]::Escape($headless)+'" [0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'))
  return @{exists=$true;valid=$valid;state=$task.State.ToString()}
 }
 if($Status){
@@ -570,17 +572,12 @@ try {
   Start-Process -FilePath $edge -ArgumentList @('https://chatgpt.com/')|Out-Null
   $result.edge='STARTED_WITH_CHATGPT'
  }else{$result.edge='ALREADY_RUNNING_NO_DUPLICATE_TAB'}
- $schedule=TaskSnapshot
- if(!$schedule.exists){
-  $identity=[Security.Principal.WindowsIdentity]::GetCurrent().Name
-  $principal=New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
-  $action=New-ScheduledTaskAction -Execute (Join-Path $env:WINDIR 'System32\wscript.exe') -Argument ('//B //Nologo "'+(Join-Path $root 'controller-runtime-headless.vbs')+'"')
-  $logon=New-ScheduledTaskTrigger -AtLogOn -User $identity
-  $repeat=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(3) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
-  $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -MultipleInstances IgnoreNew -StartWhenAvailable
-  Register-ScheduledTask -TaskName 'AxelitControllerLoopSafeServices' -Action $action -Trigger @($logon,$repeat) -Principal $principal -Settings $settings -Description 'Headless Controller Relay and Watcher recovery, no Cursor GUI launch.' -ErrorAction Stop|Out-Null
+  $installer=Join-Path $PSScriptRoot 'controller-runtime-headless-install.ps1'
+  if(!(Test-Path -LiteralPath $installer -PathType Leaf)){throw 'KEEPER_INSTALLER_MISSING'}
+  $installOutput=& $installer -Apply
+  try{$installResult=($installOutput|Out-String)|ConvertFrom-Json}catch{throw 'KEEPER_INSTALL_RESULT_INVALID'}
+  if($installResult.ok -ne $true){throw 'KEEPER_INSTALL_NOT_CONFIRMED'}
   $schedule=TaskSnapshot
- }elseif(!$schedule.valid){throw 'EXISTING_TASK_ACTION_MISMATCH__REFUSE_OVERWRITE'}
  if(!$schedule.valid){throw 'SCHEDULE_NOT_HEADLESS'}
  $result.scheduler='INSTALLED_GUI_SUBSYSTEM_HEADLESS'
  Start-ScheduledTask -TaskName 'AxelitControllerLoopSafeServices' -ErrorAction Stop
