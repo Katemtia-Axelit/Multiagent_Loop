@@ -15,6 +15,46 @@ const ACTIVE_TASK_STATES = new Set(['DISPATCHED', 'RUNNING', 'NEEDS_CONTROLLER_D
 const TERMINAL_TASK_STATES = new Set(['CONTROLLER_READY', 'DISPATCH_FAILED', 'NO_HANDOFF',
   'DUPLICATE_HANDOFF', 'TOKEN_MISMATCH', 'POLICY_VIOLATION_INTERNAL_SUBAGENT', 'TIMEOUT',
   'DISPATCH_EVIDENCE_MISMATCH', 'DISPATCH_RECEIPT_CONFIRMED', 'RECIPIENT_RECEIPT_CONFIRMED']);
+const REGISTERED_TASK_STATES = new Set(['REGISTERED_NOT_DISPATCHED', 'BATCH_REGISTERED_NOT_DISPATCHED']);
+
+function hasDurableDispatchEvidence(dataRoot, row) {
+  const token = rowToken(row);
+  if (!token) return false;
+  if (fs.existsSync(path.join(dataRoot, 'dispatches', `${token}.json`)) ||
+      fs.existsSync(path.join(dataRoot, 'state', 'cursor-build-invocations', `${token}.json`))) return true;
+  const runtimeFile = path.join(dataRoot, 'state', 'dispatch-auto-runtime', `${token}.json`);
+  let runtime = null;
+  try { runtime = JSON.parse(fs.readFileSync(runtimeFile, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (runtime && (runtime.task_token !== token || (row.task_id && runtime.task_id !== row.task_id)))
+    throw new Error('TASK_DISPATCH_RUNTIME_IDENTITY_MISMATCH');
+  // A recorded spawn failure is explicit evidence that the detached Worker
+  // did not start. Preserve the no-retry task disposition without calling it
+  // an active writer.
+  const workerSpawnFailed = runtime?.status === 'SPAWN_FAILED_NO_RETRY' && runtime.no_retry === true &&
+    runtime.supervisor_pid == null && typeof runtime.failed_at === 'string' && runtime.failed_at.length > 0;
+  if (runtime && !workerSpawnFailed) return true;
+  const intentFile = path.join(dataRoot, 'state', 'dispatch-auto', `${token}.json`);
+  if (!workerSpawnFailed && fs.existsSync(intentFile)) return true;
+  const journalFile = path.join(dataRoot, 'state', 'cursor-focus-free', `${token}.json`);
+  try {
+    const journal = JSON.parse(fs.readFileSync(journalFile, 'utf8'));
+    if (journal?.task_token === token && (!row.task_id || journal.task_id === row.task_id) &&
+      (journal.state === 'CONFIRMED' || Boolean(journal.submit_intent_at))) return true;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const claimsDir = path.join(dataRoot, 'state', 'cursor-wake-event-claims');
+  try {
+    for (const name of fs.readdirSync(claimsDir).filter(entry => entry.endsWith('.json'))) {
+      const claim = JSON.parse(fs.readFileSync(path.join(claimsDir, name), 'utf8'));
+      if (claim?.task_token === token && (!row.task_id || claim.task_id === row.task_id)) return true;
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  return false;
+}
 
 function hasVerifiedUnknownArchive(dataRoot, taskId, token) {
   if (!token) return false;
@@ -134,7 +174,19 @@ function inspectActiveTasks(dataRoot) {
       archivedTokens.add(token);
       return;
     }
-    const state = stateByToken.get(token) || String(row.state || 'RUNNING').toUpperCase();
+    let state = stateByToken.get(token) || String(row.state || '').toUpperCase();
+    if (!state) {
+      // An open batch row is only registration. Do not synthesize RUNNING from
+      // batch membership: prepare/preflight can legitimately stop before any
+      // durable send intent or Worker receipt exists.
+      try {
+        state = hasDurableDispatchEvidence(dataRoot, row)
+          ? 'DISPATCHED' : 'BATCH_REGISTERED_NOT_DISPATCHED';
+      } catch {
+        errors.push('TASK_DISPATCH_EVIDENCE_SCAN_FAILED');
+        state = 'DISPATCH_EVIDENCE_UNKNOWN';
+      }
+    }
     if (seen.has(token)) {
       return;
     }
@@ -144,7 +196,8 @@ function inspectActiveTasks(dataRoot) {
       tasks.push({ task_id: typeof row.task_id === 'string' ? row.task_id : null,
         task_token: token, state });
     }
-    else if (!TERMINAL_TASK_STATES.has(state) && state !== 'READY') errors.push('OPEN_TASK_STATE_UNKNOWN');
+    else if (!TERMINAL_TASK_STATES.has(state) && state !== 'READY' &&
+      !REGISTERED_TASK_STATES.has(state)) errors.push('OPEN_TASK_STATE_UNKNOWN');
   };
 
   try {

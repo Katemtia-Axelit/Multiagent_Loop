@@ -209,6 +209,52 @@ test('active task scan blocks a running task and fails closed on unreadable ledg
   assert.ok(unreadable.errors.includes('CANONICAL_TASK_LEDGER_SCAN_FAILED'));
 });
 
+test('batch registration without dispatch evidence is not a running Worker', (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-registered-not-dispatched-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'batch-ledgers'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'batches'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+  const ledger = path.join(root, 'batch-ledgers', 'TASK_BATCH_REGISTERED.json');
+  fs.writeFileSync(ledger, JSON.stringify({ batch_id: 'TASK_BATCH_REGISTERED', status: 'OPEN', tasks: [
+    { task_id: 'TASK_REGISTERED', task_token: 'TASK_TOKEN_REGISTERED' }
+  ] }));
+  fs.mkdirSync(path.join(root, 'state', 'cursor-focus-free'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'state', 'cursor-focus-free', 'TASK_TOKEN_REGISTERED.json'), JSON.stringify({
+    task_id: 'TASK_REGISTERED', task_token: 'TASK_TOKEN_REGISTERED', state: 'PREPARED'
+  }));
+  const registered = runtimePathScope.inspectActiveTasks(root);
+  assert.equal(registered.count, 0);
+  assert.deepEqual(registered.errors, []);
+
+  fs.mkdirSync(path.join(root, 'state', 'dispatch-auto-runtime'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state', 'dispatch-auto'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'state', 'dispatch-auto', 'TASK_TOKEN_REGISTERED.json'), JSON.stringify({
+    task_id: 'TASK_REGISTERED', task_token: 'TASK_TOKEN_REGISTERED', status: 'SEND_INTENT_NO_AUTO_RETRY'
+  }));
+  const runtimeFile = path.join(root, 'state', 'dispatch-auto-runtime', 'TASK_TOKEN_REGISTERED.json');
+  fs.writeFileSync(runtimeFile, JSON.stringify({ task_id: 'TASK_REGISTERED', task_token: 'TASK_TOKEN_REGISTERED',
+    status: 'SPAWN_FAILED_NO_RETRY', no_retry: true, supervisor_pid: null,
+    failed_at: '2026-12-24T00:00:00.000Z' }));
+  assert.equal(runtimePathScope.inspectActiveTasks(root).count, 0);
+  fs.writeFileSync(runtimeFile, JSON.stringify({ task_id: 'TASK_REGISTERED', task_token: 'TASK_TOKEN_REGISTERED',
+    status: 'STARTING' }));
+  assert.equal(runtimePathScope.inspectActiveTasks(root).count, 1);
+  fs.writeFileSync(runtimeFile, JSON.stringify({ task_id: 'TASK_REGISTERED', task_token: 'TASK_TOKEN_REGISTERED',
+    status: 'SPAWN_FAILED_NO_RETRY', no_retry: true }));
+  assert.equal(runtimePathScope.inspectActiveTasks(root).count, 1);
+
+  fs.rmSync(path.join(root, 'state', 'dispatch-auto-runtime', 'TASK_TOKEN_REGISTERED.json'));
+  fs.rmSync(path.join(root, 'state', 'dispatch-auto', 'TASK_TOKEN_REGISTERED.json'));
+  fs.mkdirSync(path.join(root, 'dispatches'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'dispatches', 'TASK_TOKEN_REGISTERED.json'), JSON.stringify({
+    task_id: 'TASK_REGISTERED', task_token: 'TASK_TOKEN_REGISTERED', status: 'SUBMITTED'
+  }));
+  const submitted = runtimePathScope.inspectActiveTasks(root);
+  assert.equal(submitted.count, 1);
+  assert.deepEqual(submitted.by_state, { DISPATCHED: 1 });
+});
+
 test('active task scan uses per-task lifecycle state over a stale ledger snapshot', (t) => {
   const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'cutover-authoritative-task-state-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
