@@ -95,6 +95,10 @@ Two real Plan → Build → Codex event loops are now recorded. Task 07 used a m
 
 GitHub delivery is a separate hop. A PR event, a subscribed issue-comment event, and a comment sent by Codex are distinct events. None proves the preceding local wakeup. Use only the task’s explicitly authorized, subscribed GitHub destination. The live destination is local task configuration, not a repository constant.
 
+Learning-project task receipts are routed only when `project_id` is exactly `super-automation-learning-tool`, the source role is `sub_controller`, the target is Dot, and the task token is an explicitly supported learning token. The already subscribed learning PR #136 is an authorized carrier; future learning receipts may use an open or merged PR based on `main` whose title contains the task-family marker, including `DOT-LEARN-114`. The generated system event keeps the actual task ID in its top-line marker and body; it must not be relabeled as an infrastructure receipt. The receipt envelope's `source.id` is the sending Codex thread identity and is part of the immutable message identity. Never substitute the receiving Dot thread ID for the sender.
+
+The generated handoff ACK is an intermediate receipt within the first response. A recipient must emit the exact standalone ACK line and immediately continue the assigned work in that same turn. An ACK-only ended turn is not task completion; when a fresh native turn snapshot and explicit `WORK_REMAINS` checkpoint prove that the acknowledged turn ended with work remaining and no task receipt, the bounded closeout observer may create one deduplicated system event. Unknown state, waiting for a Runner, a user pause, a successor turn, or an existing receipt suppresses that alert.
+
 | Existing entry | Verified capability | Not established |
 |---|---|---|
 | Cursor `afterAgentResponse` → project hook consumer → one-shot UIA receiver | A real PlanReady and BuildComplete event each matched workspace/model/conversation/generation and produced a confirmed Codex message; duplicate claims are no-retry | Full unattended recovery, lock-screen operation, automatic Build action, and completion receipt to Dot |

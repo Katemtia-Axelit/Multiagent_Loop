@@ -776,6 +776,40 @@ test('learning #97 receipt uses only the authorized learning PR route and suppor
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('learning #114 receipt routes to the authorized learning PR with its exact task identity', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-learning-114-route-'));
+  const repo = 'Katemtia-Axelit/super-automation-learning-tool';
+  const taskId = 'DOT-LEARN-114-AR03-BACKEND-20261223-2112';
+  try {
+    const envelope = { schema_version: 1, message_id: require('crypto').randomUUID(), kind: 'task_receipt',
+      source: { role: 'sub_controller', id: '01a2785c-625d-79a1-b728-68899efd09e7' },
+      target: { role: 'dot', id: 'main-controller' }, project_id: 'super-automation-learning-tool',
+      task_id: taskId, body: 'Actual #114 status; PlanReady is still pending.' };
+    ingestEnvelope(envelope, { dataRoot: root });
+    assert.equal(publishSystemEvent(envelope.message_id, 'Katemtia-Axelit/Multiagent_Loop', 105,
+      { dataRoot: root }).code, 'SYSTEM_EVENT_PROJECT_ROUTE_NOT_AUTHORIZED');
+    let comment;
+    const sent = publishSystemEvent(envelope.message_id, repo, 136, { dataRoot: root,
+      verifyTarget: () => ({ ok: true }), postComment: (_repo, _pr, body) => {
+        comment = body; return { ok: true, comment_id: 1141,
+          url: `https://github.com/${repo}/pull/136#issuecomment-1141` };
+      } });
+    assert.equal(sent.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.match(comment, new RegExp(`^\\[DOT-WAKE\\] #114 ${taskId} SYSTEM_EVENT`));
+    assert.match(comment, /project_id: super-automation-learning-tool/);
+    assert.match(comment, new RegExp(`task_id: ${taskId}`));
+    assert.equal(readMessage(envelope.message_id, { dataRoot: root }).record.source.id,
+      '01a2785c-625d-79a1-b728-68899efd09e7');
+    for (const pull of [
+      { state: 'open', title: '[DOT-LEARN-114] actual task', base: { ref: 'main' } },
+      { state: 'closed', merged: true, title: '[DOT-LEARN-114] actual task', base: { ref: 'main' } }
+    ]) assert.equal(verifyPullRequestTarget(repo, 137, {
+      run: () => ({ status: 0, stdout: JSON.stringify(pull) }) }).ok, true);
+    assert.equal(verifyPullRequestTarget(repo, 137, { run: () => ({ status: 0,
+      stdout: JSON.stringify({ state: 'open', title: 'unrelated', base: { ref: 'main' } }) }) }).ok, false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('MAL #84 task receipts use the subscribed infrastructure PR marker, not the generic #86 route', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-mal-84-route-'));
   try {

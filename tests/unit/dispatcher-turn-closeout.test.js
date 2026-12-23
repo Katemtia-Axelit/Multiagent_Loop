@@ -99,12 +99,13 @@ test('a receipt appearing after detection suppresses publication before send int
   assert.equal(calls, 0);
 });
 
-test('new handoff template contains a standalone unpunctuated ACK', t => {
+test('new handoff template makes ACK an intermediate receipt and requires work to continue in the same turn', t => {
   const f = fixture(t);
   const record = readMessage(f.message, f.options).record;
   const line = record.final_body.split('\n').find(line => line.startsWith('DISPATCHER_ACK '));
   assert.equal(line, `DISPATCHER_ACK message_id=${f.message} task_id=TASK-CLOSEOUT rule_version=dispatcher-handoff-v1`);
-  assert.match(record.final_body, /standalone line exactly, without punctuation/);
+  assert.match(record.final_body, /In the first response, include the following exact standalone line without punctuation, then immediately continue the assigned work in this same turn/);
+  assert.match(record.final_body, /never end the turn after emitting it/);
 });
 
 
