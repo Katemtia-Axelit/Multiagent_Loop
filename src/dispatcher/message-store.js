@@ -36,6 +36,8 @@ function validateEnvelope(value) {
   if (value.body?.includes('\u0000')) errors.push('BODY_CONTAINS_NUL');
   if (['task_handoff', 'task_receipt'].includes(value.kind) &&
       (typeof value.task_id !== 'string' || !value.task_id.trim())) errors.push('TASK_ID_REQUIRED_FOR_TASK_MESSAGE');
+  if (value.reply_to_message_id !== undefined && (value.kind !== 'task_receipt' || !UUID.test(value.reply_to_message_id)))
+    errors.push('RECEIPT_REPLY_ID_INVALID');
   if (value.project_id !== undefined && (typeof value.project_id !== 'string' || !value.project_id.trim()))
     errors.push('PROJECT_ID_INVALID');
   for (const key of ['task_id', 'run_id']) {
@@ -69,7 +71,8 @@ function handoffTail(envelope, rolePolicy) {
   return { ...metadata, role_policy_revision: policyRevision,
     text: [
       `Dispatcher handoff identity: message_id=${metadata.message_id} task_id=${metadata.task_id} rule_version=${metadata.rule_version}.`,
-      `If this handoff is received, emit exactly: DISPATCHER_ACK message_id=${metadata.message_id} task_id=${metadata.task_id} rule_version=${metadata.rule_version}.`,
+      'If this handoff is received, emit the following standalone line exactly, without punctuation:',
+      `DISPATCHER_ACK message_id=${metadata.message_id} task_id=${metadata.task_id} rule_version=${metadata.rule_version}`,
       'This ACK confirms functional handoff only; it does not claim the task is complete or its business result is delivered.'
     ].join('\n') };
 }
@@ -143,7 +146,8 @@ function identityDigest(envelope) {
     target: { role: envelope.target.role, id: envelope.target.id },
     project_id: envelope.project_id || null,
     task_id: envelope.task_id || null,
-    run_id: envelope.run_id || null
+    run_id: envelope.run_id || null,
+    ...(envelope.reply_to_message_id ? { reply_to_message_id: envelope.reply_to_message_id } : {})
   };
   return hash(JSON.stringify(identity));
 }
@@ -183,6 +187,7 @@ function ingestEnvelope(envelope, options = {}) {
     project_id: envelope.project_id || null,
     task_id: envelope.task_id || null,
     run_id: envelope.run_id || null,
+    ...(envelope.reply_to_message_id ? { reply_to_message_id: envelope.reply_to_message_id } : {}),
     created_at: envelope.created_at || now(),
     received_at: now(),
     original_body: envelope.body,

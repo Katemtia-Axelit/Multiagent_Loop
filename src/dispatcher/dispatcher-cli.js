@@ -19,6 +19,16 @@ function main(argv) {
     return ingestEnvelope(envelope);
   }
   if (action === 'read' && value && !extra) return readMessage(value);
+  if (['turn-checkpoint', 'inspect-turn-closeout'].includes(action) && value && extra) {
+    let input;
+    try { input = JSON.parse(fs.readFileSync(extra, 'utf8')); }
+    catch { return { ok: false, code: 'CLOSEOUT_INPUT_FILE_INVALID' }; }
+    const closeout = require('./turn-closeout.js');
+    if (action === 'turn-checkpoint' && !argv[3]) return closeout.checkpoint(value, input);
+    if (action === 'inspect-turn-closeout' && argv[3] && !argv[4])
+      return closeout.inspect(value, input, argv[3]);
+    return { ok: false, code: 'CLOSEOUT_USAGE' };
+  }
   if (action === 'queue-marker' && value && !extra) return queueMarker(value);
   if (action === 'native-target-observed' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6])
     return nativeTargetObservation(value, extra, argv[3], argv[4], argv[5] === '-' ? undefined : argv[5]);
@@ -53,6 +63,8 @@ function main(argv) {
   return { ok: false, code: 'USAGE', usage: [
     'node src/dispatcher/dispatcher-cli.js ingest ENVELOPE_JSON_PATH',
     'node src/dispatcher/dispatcher-cli.js read MESSAGE_UUID',
+    'node src/dispatcher/dispatcher-cli.js turn-checkpoint MESSAGE_UUID CHECKPOINT_WITH_NATIVE_SNAPSHOT_JSON',
+    'node src/dispatcher/dispatcher-cli.js inspect-turn-closeout MESSAGE_UUID NATIVE_READ_THREAD_SNAPSHOT_JSON SOURCE_EVENT_ID',
     'node src/dispatcher/dispatcher-cli.js queue-marker MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js native-target-observed MESSAGE_UUID TARGET_THREAD_UUID IDLE|ACTIVE|UNKNOWN EVIDENCE_ID LAST_TURN_UUID_OR_DASH',
     'node src/dispatcher/dispatcher-cli.js native-ingress-receipt MESSAGE_UUID SOURCE_THREAD_UUID TARGET_THREAD_UUID RECIPIENT_TURN_UUID SOURCE_EVENT_ID FINAL_BODY_SHA256 IDLE_NEW_TURN|ACTIVE_TURN PRIOR_TURN_UUID_OR_DASH',
