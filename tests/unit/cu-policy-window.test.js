@@ -38,7 +38,8 @@ function harness() {
 
 test('control window uses a separate sandbox preload and only its owner may call the narrow API', async () => {
   const h = harness();
-  const controller = createController({ BrowserWindow: h.FakeWindow, ipcMain: h.ipcMain, store: h.store });
+  const controller = createController({ BrowserWindow: h.FakeWindow, ipcMain: h.ipcMain, store: h.store,
+    statusReader: async () => ({ observed_at: '2026-12-23T10:00:00.000Z', dispatcher: { state: 'ENTRY_AVAILABLE' } }) });
   const window = controller.open();
 
   assert.equal(window.options.webPreferences.contextIsolation, true);
@@ -54,13 +55,16 @@ test('control window uses a separate sandbox preload and only its owner may call
     { sender: window.webContents }, { mode: 'free', expectedRevision: 0 }
   );
   assert.equal(saved.preference.options[2].value, 'free');
+  const status = await h.handlers.get('cu-policy:status')({ sender: window.webContents });
+  assert.equal(status.dispatcher.state, 'ENTRY_AVAILABLE');
   assert.throws(
     () => h.handlers.get('cu-policy:set')({ sender: {} }, { mode: 'free', expectedRevision: 0 }),
     /UNTRUSTED_SENDER/
   );
+  await assert.rejects(h.handlers.get('cu-policy:status')({ sender: {} }), /UNTRUSTED_SENDER/);
 });
 
-test('panel presents exactly the three-position slider and a local status line', () => {
+test('panel presents the three-position slider and source-backed status rows', () => {
   const file = path.join(__dirname, '..', '..', 'src', 'viz', 'gui', 'cu-policy-panel.html');
   const html = fs.readFileSync(file, 'utf8');
   assert.match(html, /type="range"/);
@@ -70,6 +74,8 @@ test('panel presents exactly the three-position slider and a local status line',
   assert.match(html, /必要时/);
   assert.match(html, /任意/);
   assert.match(html, /id="status"/);
+  for (const id of ['refresh', 'proxy-status', 'dispatcher-status', 'runner-status', 'consumption-status'])
+    assert.match(html, new RegExp('id="' + id + '"'));
   assert.match(html, /default-src 'none'/);
   assert.doesNotMatch(html, /https?:\/\//);
 });

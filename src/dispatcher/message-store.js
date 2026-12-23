@@ -58,6 +58,8 @@ function policySuffix(targetRole, dataRoot) {
     kind: 'CU_SCREEN_PREFERENCE',
     schema_version: preference.schemaVersion,
     status: preference.status,
+    mode: preference.mode,
+    effective_mode: preference.effectiveMode,
     revision: preference.revision,
     text: formatAgentInstruction(preference)
   };
@@ -158,6 +160,41 @@ function writeRecord(filePath, record) {
   try { fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n', 'utf8'); fs.fsyncSync(fd); }
   finally { fs.closeSync(fd); }
   fs.renameSync(temp, filePath);
+}
+
+// A tiny index for the control panel. It is written only after exact L3
+// recipient readback of a message that carried the CU policy. The record
+// deliberately contains no message body or task text.
+function recordPolicyConsumption(dataRoot, message) {
+  const policy = message.system_information;
+  if (policy?.kind !== 'CU_SCREEN_PREFERENCE') return { status: 'NOT_APPLICABLE' };
+  const directory = path.join(dataRoot, 'dispatcher', 'policy-consumption');
+  const filePath = path.join(directory, message.message_id + '.json');
+  const record = {
+    schema_version: 1,
+    message_id: message.message_id,
+    target_role: message.target.role,
+    policy_revision: policy.revision,
+    preference_status: policy.status,
+    mode: policy.mode,
+    effective_mode: policy.effective_mode,
+    final_body_sha256: message.final_body_sha256,
+    confirmed_at: message.recipient_receipts?.[0]?.confirmed_at,
+    confirmation_basis: 'exact_message_text_readback'
+  };
+  if (typeof record.confirmed_at !== 'string') return { status: 'UNKNOWN', reason: 'READBACK_TIME_MISSING' };
+  try {
+    fs.mkdirSync(directory, { recursive: true });
+    if (fs.existsSync(filePath)) {
+      const existing = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const same = Object.keys(record).every((key) => existing[key] === record[key]);
+      return same ? { status: 'RECORDED' } : { status: 'CONFLICT' };
+    }
+    writeRecord(filePath, record);
+    return { status: 'RECORDED' };
+  } catch (error) {
+    return { status: 'UNKNOWN', reason: typeof error?.code === 'string' ? error.code : 'INDEX_WRITE_FAILED' };
+  }
 }
 
 function ingestEnvelope(envelope, options = {}) {
@@ -571,7 +608,8 @@ function recordNativeRecipientReadback(messageId, threadId, turnId, recipientMes
       existing.thread_id === threadId && existing.turn_id === turnId &&
       existing.recipient_message_id === recipientMessageId && existing.final_body_sha256 === finalBodySha256)
     return { ok: true, code: 'NATIVE_RECIPIENT_READBACK_ALREADY_CONFIRMED', message_id: messageId,
-      recipient_received: true, recipient_processed: false };
+      recipient_received: true, recipient_processed: false,
+      policy_consumption: recordPolicyConsumption(dataRoot, current) };
   if (!nativeThreadTarget(current) || current.delivery_state !== 'NATIVE_SEND_ACCEPTED_UNVERIFIED' ||
       current.target?.id !== threadId ||
       current.native_transport?.sender_turn_id !== turnId ||
@@ -607,9 +645,12 @@ function recordNativeRecipientReadback(messageId, threadId, turnId, recipientMes
     writeRecord(filePath, { ...latest.record, delivery_state: 'NATIVE_RECIPIENT_READBACK_CONFIRMED',
       receipt_levels: { ...(latest.record.receipt_levels || receiptLevels()), L3_EXACT_READBACK: true },
       recipient_received: true, recipient_processed: false, recipient_receipts: [receipt] });
+    const policyConsumption = recordPolicyConsumption(dataRoot, {
+      ...latest.record, recipient_receipts: [receipt]
+    });
     return { ok: true, code: 'NATIVE_RECIPIENT_READBACK_CONFIRMED', message_id: messageId,
       receipt_id: receiptId, recipient_received: true, recipient_processed: false,
-      receipt_level: 'L3_EXACT_READBACK' };
+      receipt_level: 'L3_EXACT_READBACK', policy_consumption: policyConsumption };
   } catch (error) {
     return { ok: false, code: 'NATIVE_RECIPIENT_RECEIPT_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }

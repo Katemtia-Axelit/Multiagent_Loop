@@ -45,7 +45,7 @@ npm run viz:gui       # 启动 M3 可视化前端（Electron）
 Node 要求 `>= 22`（本机验证于 v24.16.0）。
 
 > `npm run viz:gui` 需要先 `npm install`（Electron 是 `devDependencies`）。
-> Electron 启动时包含两个隔离窗口：V3 诊断视图仍只读；CU 小窗只保存用户的屏幕焦点偏好到 `DATA_ROOT/preferences/`，不启动、不重启或探测组件，也不写任务/派发状态。保存偏好不代表 Agent 已收到或受硬性拦截。
+> Electron 启动时包含两个隔离窗口：V3 诊断视图仍只读；MAL 控制窗保存用户的屏幕焦点偏好到 `DATA_ROOT/preferences/`，并显示代理、Dispatcher 与 Runner 的只读状态。它不会启动、停止或重启后台。代理本机监听和外网连通分开显示；没有新鲜专用证据时显示 UNKNOWN。Dispatcher 是按需入口，不会因没有常驻进程显示离线。Runner 当前执行状态也只有真实新鲜证据时才显示，否则为 UNKNOWN。保存偏好只在后续 Dispatcher 交接时使用，不代表 Agent 已收到或平台硬性拦截。
 > 关闭窗口不损失任何可观测性——诊断数据随时可以从 CLI 取：
 >
 > ```bash

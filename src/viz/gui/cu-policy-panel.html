@@ -18,6 +18,16 @@
       <span>绝不</span><span>必要时</span><span>任意</span>
     </div>
     <p id="status" role="status" aria-live="polite">正在读取本机策略…</p>
+    <section aria-label="运行状态">
+      <div class="section-heading"><h2>本机状态</h2><button id="refresh" type="button">刷新</button></div>
+      <div class="status-grid">
+        <article><h3>代理</h3><p id="proxy-status">未知</p></article>
+        <article><h3>Dispatcher</h3><p id="dispatcher-status">未知</p></article>
+        <article><h3>Runner</h3><p id="runner-status">未知</p></article>
+      </div>
+      <p id="consumption-status" class="consumption">最近策略消费：未知</p>
+      <p id="observed-at" class="observed-at">观测时间：未知</p>
+    </section>
   </main>
   <script src="cu-policy-panel.js"></script>
 </body>

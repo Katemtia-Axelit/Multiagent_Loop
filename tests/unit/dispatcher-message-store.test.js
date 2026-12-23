@@ -89,6 +89,16 @@ test('native thread delivery persists intent, exact body, sender acceptance, and
     assert.equal(stored.recipient_processed, false);
     assert.equal(stored.receipt_levels.L3_EXACT_READBACK, true);
     assert.equal(stored.recipient_receipts[0].source, 'CODEX_APP_READ_THREAD');
+    const consumptionFile = path.join(root, 'dispatcher', 'policy-consumption', accepted.message_id + '.json');
+    const consumption = JSON.parse(fs.readFileSync(consumptionFile, 'utf8'));
+    assert.equal(consumption.policy_revision, 0);
+    assert.equal(consumption.mode, null);
+    assert.equal(consumption.effective_mode, 'never');
+    assert.equal(consumption.confirmation_basis, 'exact_message_text_readback');
+    assert.equal(JSON.stringify(consumption).includes(envelope.body), false);
+    assert.equal(recordNativeRecipientReadback(accepted.message_id, envelope.target.id,
+      '02a2a25e-3161-7a01-8e1e-49986b27bed8', 'msg_03a2a25e', stored.final_body_sha256,
+      { dataRoot: root, now }).policy_consumption.status, 'RECORDED');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -763,5 +773,32 @@ test('learning #97 receipt uses only the authorized learning PR route and suppor
       assert.equal(verifyPullRequestTarget(repo, 136, { run: () => ({ status: 0, stdout: JSON.stringify(pull) }) }).ok, true);
     assert.equal(verifyPullRequestTarget(repo, 137, { run: () => ({ status: 0,
       stdout: JSON.stringify({ state: 'open', title: 'unrelated', base: { ref: 'main' } }) }) }).ok, false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('MAL #84 task receipts use the subscribed infrastructure PR marker, not the generic #86 route', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-mal-84-route-'));
+  try {
+    const envelope = { schema_version: 1, message_id: require('crypto').randomUUID(), kind: 'task_receipt',
+      source: { role: 'sub_controller', id: 'infrastructure-controller' },
+      target: { role: 'dot', id: 'main-controller' }, project_id: 'Multiagent_Loop',
+      task_id: 'DOT-INFRA-84-CU-POLICY-20261222', body: 'MAL local control panel delivery.' };
+    ingestEnvelope(envelope, { dataRoot: root });
+    let comment;
+    const repo = 'Katemtia-Axelit/Multiagent_Loop';
+    const sent = publishSystemEvent(envelope.message_id, repo, 103, { dataRoot: root,
+      verifyTarget: () => ({ ok: true }), postComment: (_repo, _pr, body) => {
+        comment = body; return { ok: true, comment_id: 993,
+          url: `https://github.com/${repo}/pull/103#issuecomment-993` };
+      } });
+    assert.equal(sent.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.match(comment, /^\[DOT-WAKE\] #84 DOT-INFRA-84-CU-POLICY-20261222 SYSTEM_EVENT/);
+    assert.match(comment, /project_id: Multiagent_Loop/);
+    assert.match(comment, /task_id: DOT-INFRA-84-CU-POLICY-20261222/);
+    assert.ok(comment.endsWith('【系统信息】 无'));
+    const allowed = verifyPullRequestTarget(repo, 103, { run: () => ({ status: 0,
+      stdout: JSON.stringify({ state: 'open', title: 'feat(control-panel): DOT-INFRA-84',
+        base: { ref: 'master' } }) }) });
+    assert.equal(allowed.code, 'GITHUB_TARGET_VERIFIED');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
