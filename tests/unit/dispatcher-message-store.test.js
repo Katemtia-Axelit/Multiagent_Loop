@@ -633,7 +633,10 @@ test('the GitHub adapter sends JSON on stdin and validates the returned PR comme
       base: { ref: 'master' } }) }) });
   assert.equal(target.code, 'GITHUB_TARGET_VERIFIED');
   assert.equal(verifyPullRequestTarget('Katemtia-Axelit/Multiagent_Loop', 92, { run: () => ({ status: 0,
-    stdout: JSON.stringify({ state: 'closed', title: 'DOT-INFRA-86', base: { ref: 'master' } }) }) }).code,
+    stdout: JSON.stringify({ state: 'closed', merged: true, title: 'feat: DOT-INFRA-86 merged receipt target',
+      base: { ref: 'master' } }) }) }).code, 'GITHUB_TARGET_VERIFIED');
+  assert.equal(verifyPullRequestTarget('Katemtia-Axelit/Multiagent_Loop', 92, { run: () => ({ status: 0,
+    stdout: JSON.stringify({ state: 'closed', merged: false, title: 'DOT-INFRA-86', base: { ref: 'master' } }) }) }).code,
   'GITHUB_TARGET_NOT_SUBSCRIBED_NO_SEND');
 });
 

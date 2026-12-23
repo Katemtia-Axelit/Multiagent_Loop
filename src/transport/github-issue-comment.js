@@ -21,7 +21,8 @@ function verifyPullRequestTarget(repo, issueNumber, options = {}) {
     return { ok: false, code: 'GITHUB_TARGET_READ_FAILED', error_code: result?.error?.code || 'API_NONZERO' };
   let pull;
   try { pull = JSON.parse(result.stdout || ''); } catch {}
-  if (pull?.state !== 'open' || pull?.base?.ref !== 'master' ||
+  const openOrMerged = pull?.state === 'open' || (pull?.state === 'closed' && pull?.merged === true);
+  if (!openOrMerged || pull?.base?.ref !== 'master' ||
       typeof pull?.title !== 'string' || !pull.title.includes('DOT-INFRA-86'))
     return { ok: false, code: 'GITHUB_TARGET_NOT_SUBSCRIBED_NO_SEND' };
   return { ok: true, code: 'GITHUB_TARGET_VERIFIED' };
