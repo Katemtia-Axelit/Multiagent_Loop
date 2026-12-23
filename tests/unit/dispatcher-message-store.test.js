@@ -247,6 +247,8 @@ test('a matching Dot readback appends one attributable recipient receipt without
     assert.equal(stored.recipient_receipts[0].confirmed_by, 'dot');
     assert.equal(stored.recipient_receipts[0].confirmation_basis, 'explicit_reported_local_readback');
     assert.equal(stored.system_event_delivery.comment_id, 312);
+    assert.equal(stored.system_event_delivery.state, 'DOT_READBACK_CONFIRMED');
+    assert.equal(stored.system_event_delivery.transport_state, 'GITHUB_COMMENT_CREATED_UNREAD');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
