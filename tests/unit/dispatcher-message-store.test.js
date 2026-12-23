@@ -144,9 +144,10 @@ test('a persisted marker outcome produces one minimal GitHub system event and le
     assert.equal(result.code, 'GITHUB_COMMENT_CREATED_UNREAD');
     assert.equal(result.recipient_received, false);
     assert.equal(result.recipient_processed, false);
+    assert.ok(result.system_event_message_id);
     assert.equal(captured.repo, 'Katemtia-Axelit/Multiagent_Loop');
     assert.equal(captured.pr, 92);
-    assert.match(captured.body, /^\[DOT-WAKE\] #86 DOT-INFRA-86 SYSTEM_EVENT/);
+    assert.match(captured.body, /^\[DOT-WAKE\] #86 DOT-INFRA-86-DISPATCHER-20261222 SYSTEM_EVENT/);
     assert.match(captured.body, /event_id: 8e4fbb9d-c472-4e17-8a68-97b988654210:queue-outcome/);
     assert.match(captured.body, /outcome: SEND_OUTCOME_UNKNOWN_NO_RETRY/);
     assert.ok(!captured.body.includes(original.body));
@@ -158,6 +159,13 @@ test('a persisted marker outcome produces one minimal GitHub system event and le
     assert.equal(readback.state, 'GITHUB_COMMENT_CREATED_UNREAD');
     assert.equal(readback.comment_id, 987);
     assert.equal(readback.recipient_received, false);
+    assert.equal(readback.event_message_id, result.system_event_message_id);
+    const eventMessage = readMessage(result.system_event_message_id, { dataRoot: root });
+    assert.equal(eventMessage.ok, true);
+    assert.equal(eventMessage.record.source.id, 'local-system-event-outbox');
+    assert.equal(eventMessage.record.target.role, 'dot');
+    assert.equal(eventMessage.record.original_body, captured.body);
+    assert.equal(eventMessage.record.delivery_state, 'GITHUB_COMMENT_CREATED_UNREAD');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -195,14 +203,15 @@ test('the GitHub adapter sends JSON on stdin and validates the returned PR comme
   assert.equal(result.code, 'GITHUB_COMMENT_CREATED_UNREAD');
   assert.ok(!captured.args.includes('minimal marker'));
   assert.equal(JSON.parse(captured.input).body, 'minimal marker');
-  assert.equal(postIssueComment('owner/repo', 92, 'x', {
-    run: () => ({ status: 0, stdout: JSON.stringify({ id: 9, html_url: 'https://github.com/owner/repo/issues/92#issuecomment-9' }) })
+  assert.equal(postIssueComment('Katemtia-Axelit/Multiagent_Loop', 92, 'x', {
+    run: () => ({ status: 0, stdout: JSON.stringify({ id: 9,
+      html_url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/92#issuecomment-9' }) })
   }).code, 'GITHUB_COMMENT_RESPONSE_UNVERIFIED');
-  const target = verifyPullRequestTarget('owner/repo', 92, { run: () => ({ status: 0,
+  const target = verifyPullRequestTarget('Katemtia-Axelit/Multiagent_Loop', 92, { run: () => ({ status: 0,
     stdout: JSON.stringify({ state: 'open', title: 'feat: DOT-INFRA-86 marker system events',
       base: { ref: 'master' } }) }) });
   assert.equal(target.code, 'GITHUB_TARGET_VERIFIED');
-  assert.equal(verifyPullRequestTarget('owner/repo', 92, { run: () => ({ status: 0,
+  assert.equal(verifyPullRequestTarget('Katemtia-Axelit/Multiagent_Loop', 92, { run: () => ({ status: 0,
     stdout: JSON.stringify({ state: 'closed', title: 'DOT-INFRA-86', base: { ref: 'master' } }) }) }).code,
   'GITHUB_TARGET_NOT_SUBSCRIBED_NO_SEND');
 });

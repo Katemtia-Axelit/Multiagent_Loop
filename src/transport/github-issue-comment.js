@@ -4,6 +4,8 @@
 const { spawnSync } = require('node:child_process');
 
 function verifyPullRequestTarget(repo, issueNumber, options = {}) {
+  if (repo !== 'Katemtia-Axelit/Multiagent_Loop')
+    return { ok: false, code: 'GITHUB_COMMENT_REPOSITORY_NOT_AUTHORIZED_NO_SEND' };
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo || '') ||
       !Number.isSafeInteger(issueNumber) || issueNumber < 1)
     return { ok: false, code: 'GITHUB_COMMENT_ARGUMENT_INVALID' };
@@ -26,6 +28,8 @@ function verifyPullRequestTarget(repo, issueNumber, options = {}) {
 }
 
 function postIssueComment(repo, issueNumber, body, options = {}) {
+  if (repo !== 'Katemtia-Axelit/Multiagent_Loop')
+    return { ok: false, code: 'GITHUB_COMMENT_REPOSITORY_NOT_AUTHORIZED_NO_SEND' };
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo || '') ||
       !Number.isSafeInteger(issueNumber) || issueNumber < 1 || typeof body !== 'string' || !body)
     return { ok: false, code: 'GITHUB_COMMENT_ARGUMENT_INVALID' };
