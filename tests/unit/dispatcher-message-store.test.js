@@ -7,10 +7,11 @@ const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
 const { ingestEnvelope, readMessage, beginNativeSend, recordNativeSendAccepted,
-  recordNativeSendUnknown, recordNativeRecipientReadback } = require('../../src/dispatcher/message-store.js');
+  recordNativeSendUnknown, recordNativeRecipientReadback, nativeTargetObservation,
+  recordNativeIngressReceipt, recordNativeIngressProcessed } = require('../../src/dispatcher/message-store.js');
 const { queueMarker } = require('../../src/dispatcher/message-store.js');
 const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox.js');
-const { recordDotReadback } = require('../../src/dispatcher/recipient-receipt.js');
+const { recordDotReadback, recordDotTaskReceiptReadback } = require('../../src/dispatcher/recipient-receipt.js');
 const { verifyPullRequestTarget, postIssueComment } = require('../../src/transport/github-issue-comment.js');
 const { createStore } = require('../../src/transport/cu-screen-policy-store.js');
 
@@ -38,7 +39,11 @@ test('native thread delivery persists intent, exact body, sender acceptance, and
       body: 'Continue the already registered corrective task; report its exact Runner preflight result.'
     });
     const accepted = ingestEnvelope(envelope, { dataRoot: root });
-    const ready = beginNativeSend(accepted.message_id, { dataRoot: root });
+    const now = () => '2026-12-23T10:00:00.000Z';
+    const idle = nativeTargetObservation(accepted.message_id, envelope.target.id, 'IDLE', 'snapshot-idle-1',
+      '01a2a25e-3161-7a01-8e1e-49986b27bed8', { dataRoot: root, now });
+    assert.equal(idle.code, 'NATIVE_TARGET_IDLE_OBSERVED_NO_SEND');
+    const ready = beginNativeSend(accepted.message_id, { dataRoot: root, now });
     assert.equal(ready.code, 'NATIVE_SEND_INTENT_PREPARED');
     assert.equal(ready.target_thread_id, envelope.target.id);
     assert.equal(ready.final_body, readMessage(accepted.message_id, { dataRoot: root }).record.final_body);
@@ -66,7 +71,7 @@ test('native thread delivery persists intent, exact body, sender acceptance, and
     'NATIVE_RECIPIENT_BODY_MISMATCH_NO_WRITE');
     const readback = recordNativeRecipientReadback(accepted.message_id, envelope.target.id,
       '02a2a25e-3161-7a01-8e1e-49986b27bed8', 'msg_03a2a25e',
-      stored.final_body_sha256, { dataRoot: root, now: () => '2026-12-23T10:00:00.000Z' });
+      stored.final_body_sha256, { dataRoot: root, now });
     assert.equal(readback.code, 'NATIVE_RECIPIENT_READBACK_CONFIRMED');
     assert.equal(readback.recipient_received, true);
     assert.equal(readback.recipient_processed, false);
@@ -89,6 +94,9 @@ test('an uncertain native tool call remains no-retry and cannot be marked accept
       target: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' }
     });
     const accepted = ingestEnvelope(envelope, { dataRoot: root });
+    assert.equal(nativeTargetObservation(accepted.message_id, envelope.target.id, 'IDLE', 'snapshot-idle-2',
+      '01a2a25e-3161-7a01-8e1e-49986b27bed8', { dataRoot: root }).code,
+    'NATIVE_TARGET_IDLE_OBSERVED_NO_SEND');
     assert.equal(beginNativeSend(accepted.message_id, { dataRoot: root }).code,
       'NATIVE_SEND_INTENT_PREPARED');
     assert.equal(recordNativeSendUnknown(accepted.message_id, 'APP_TOOL_OUTCOME_UNKNOWN',
@@ -124,6 +132,56 @@ test('native handoff refuses a route changed after the immutable ingress identit
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('active and unknown target states defer without intent; a later idle observation permits one send', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-native-target-state-'));
+  try {
+    const target = '01a2a25e-3161-7a01-8e1e-49986b27bed8';
+    const accepted = ingestEnvelope(fixture(root, { message_id: 'd9331945-b0e9-4da3-aaf9-9ea811e784ea',
+      target: { role: 'sub_controller', id: target } }), { dataRoot: root });
+    const activeTurn = '02a2a25e-3161-7a01-8e1e-49986b27bed8';
+    const active = nativeTargetObservation(accepted.message_id, target, 'ACTIVE', 'snapshot-active-1', activeTurn,
+      { dataRoot: root });
+    assert.equal(active.code, 'NATIVE_TARGET_ACTIVE_DEFERRED_NO_SEND');
+    assert.equal(beginNativeSend(accepted.message_id, { dataRoot: root }).code,
+      'NATIVE_TARGET_ACTIVE_DEFERRED_NO_SEND');
+    assert.equal(readMessage(accepted.message_id, { dataRoot: root }).record.no_retry, false);
+
+    assert.equal(nativeTargetObservation(accepted.message_id, target, 'UNKNOWN', 'snapshot-unknown-1', undefined,
+      { dataRoot: root }).code, 'NATIVE_TARGET_STATUS_UNKNOWN_NO_SEND');
+    assert.equal(beginNativeSend(accepted.message_id, { dataRoot: root }).code,
+      'NATIVE_TARGET_STATUS_UNKNOWN_NO_SEND');
+
+    assert.equal(nativeTargetObservation(accepted.message_id, target, 'IDLE', 'snapshot-idle-3', activeTurn,
+      { dataRoot: root }).code, 'NATIVE_TARGET_IDLE_OBSERVED_NO_SEND');
+    const intent = beginNativeSend(accepted.message_id, { dataRoot: root });
+    assert.equal(intent.code, 'NATIVE_SEND_INTENT_PREPARED');
+    assert.equal(recordNativeSendAccepted(accepted.message_id, target, activeTurn, { dataRoot: root }).code,
+      'NATIVE_SEND_DID_NOT_CREATE_NEW_TURN_NO_WRITE');
+    const newTurn = '03a2a25e-3161-7a01-8e1e-49986b27bed8';
+    assert.equal(recordNativeSendAccepted(accepted.message_id, target, newTurn, { dataRoot: root }).code,
+      'NATIVE_SEND_ACCEPTED_UNVERIFIED');
+    const record = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(record.native_target_observations.length, 3);
+    assert.equal(record.native_transport.idle_observation.prior_turn_id, activeTurn);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an expired idle observation cannot open a send intent', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-native-stale-idle-'));
+  try {
+    const target = '01a2a25e-3161-7a01-8e1e-49986b27bed8';
+    const accepted = ingestEnvelope(fixture(root, { message_id: 'e9331945-b0e9-4da3-aaf9-9ea811e784ea',
+      target: { role: 'sub_controller', id: target } }), { dataRoot: root });
+    const observedNow = () => '2026-12-23T10:00:00.000Z';
+    assert.equal(nativeTargetObservation(accepted.message_id, target, 'IDLE', 'snapshot-idle-stale', undefined,
+      { dataRoot: root, now: observedNow }).code, 'NATIVE_TARGET_IDLE_OBSERVED_NO_SEND');
+    assert.equal(beginNativeSend(accepted.message_id, { dataRoot: root,
+      now: () => '2026-12-23T10:01:01.000Z' }).code, 'NATIVE_TARGET_IDLE_OBSERVATION_STALE_NO_SEND');
+    assert.equal(readMessage(accepted.message_id, { dataRoot: root }).record.delivery_state,
+      'NATIVE_TARGET_IDLE_OBSERVED_NO_SEND');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('dispatcher CLI exposes the native intent and readback protocol without putting the message body in argv', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-native-cli-'));
   try {
@@ -143,6 +201,9 @@ test('dispatcher CLI exposes the native intent and readback protocol without put
       return { ...result, argv, value: JSON.parse(result.stdout) };
     };
     assert.equal(run('ingest', envelopePath).value.code, 'ACCEPTED_LOCAL_NOT_SENT');
+    const targetObservation = run('native-target-observed', envelope.message_id, envelope.target.id, 'IDLE',
+      'snapshot-cli-idle', '01a2a25e-3161-7a01-8e1e-49986b27bed8');
+    assert.equal(targetObservation.value.code, 'NATIVE_TARGET_IDLE_OBSERVED_NO_SEND');
     const ready = run('native-send-ready', envelope.message_id);
     assert.equal(ready.status, 0);
     assert.equal(ready.value.code, 'NATIVE_SEND_INTENT_PREPARED');
@@ -157,6 +218,23 @@ test('dispatcher CLI exposes the native intent and readback protocol without put
     assert.equal(receipt.value.code, 'NATIVE_RECIPIENT_READBACK_CONFIRMED');
     assert.equal(receipt.value.recipient_received, true);
     assert.equal(receipt.value.recipient_processed, false);
+
+    const ingressEnvelope = fixture(root, {
+      message_id: 'c9331945-b0e9-4da3-aaf9-9ea811e784ea', kind: 'task_handoff',
+      source: { role: 'main_controller', id: '6b1c34be-72f8-83ec-bf17-96ca792aa0be' },
+      target: envelope.target, body: 'CLI native ingress command coverage.'
+    });
+    const ingressPath = path.join(root, 'ingress-envelope.json');
+    fs.writeFileSync(ingressPath, JSON.stringify(ingressEnvelope), 'utf8');
+    const ingressAccepted = run('ingest', ingressPath).value;
+    const ingressStored = readMessage(ingressAccepted.message_id, { dataRoot: root }).record;
+    const recipientTurn = '03a2a25e-3161-7a01-8e1e-49986b27bed8';
+    const priorTurn = '02a2a25e-3161-7a01-8e1e-49986b27bed8';
+    assert.equal(run('native-ingress-receipt', ingressAccepted.message_id, ingressEnvelope.source.id,
+      ingressEnvelope.target.id, recipientTurn, 'source-event-cli-1', ingressStored.final_body_sha256,
+      'IDLE_NEW_TURN', priorTurn).value.code, 'NATIVE_INGRESS_RECEIVED');
+    assert.equal(run('native-ingress-processed', ingressAccepted.message_id, recipientTurn, recipientTurn)
+      .value.code, 'NATIVE_INGRESS_PROCESSED');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -352,6 +430,77 @@ test('a persisted Dot ingress receipt can emit a distinct Dispatcher event witho
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a task receipt to Dot gets Dot-only system information and publishes only a hash summary', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-dot-task-receipt-'));
+  try {
+    const fullReceipt = 'Task receipt: PR #96 merged; local and required CI checks passed; live state is distinguished from source validation.';
+    const original = fixture(root, {
+      message_id: '5e4fbb9d-c472-4e17-8a68-97b988654210', kind: 'task_receipt',
+      source: { role: 'sub_controller', id: '01a2785c-625d-79a1-b728-68899efd09e7' },
+      target: { role: 'dot', id: 'main-controller' }, project_id: 'Multiagent_Loop',
+      task_id: 'DOT-INFRA-86-DISPATCHER-20261222', run_id: 'DOT-INFRA-86-ACTIVE-IDLE-20261223',
+      body: fullReceipt
+    });
+    const accepted = ingestEnvelope(original, { dataRoot: root });
+    const stored = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(stored.original_body, fullReceipt);
+    assert.equal(stored.system_information.kind, 'DISPATCHER_ROLE_POLICY');
+    assert.equal(stored.system_information.role, 'dot');
+    assert.match(stored.final_body, /Recipient role: Dot\/main controller/);
+    assert.doesNotMatch(stored.final_body, /Screen-use preference/);
+
+    let captured;
+    const published = publishSystemEvent(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 96,
+      { dataRoot: root, verifyTarget: () => ({ ok: true }), postComment: (_repo, _pr, body) => {
+        captured = body;
+        return { ok: true, comment_id: 976, url:
+          'https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/96#issuecomment-976' };
+      } });
+    assert.equal(published.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.match(captured, /task-receipt-accepted/);
+    assert.ok(!captured.includes(fullReceipt));
+    assert.equal(published.recipient_received, false);
+    assert.equal(published.recipient_processed, false);
+    const event = readMessage(published.system_event_message_id, { dataRoot: root });
+    assert.match(captured, new RegExp(event.record.system_event_delivery.record_sha256));
+    assert.equal(event.record.event_source_message_id, accepted.message_id);
+    assert.equal(event.record.delivery_state, 'GITHUB_COMMENT_CREATED_UNREAD');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Dot task-receipt readback verifies the exact stored body and keeps processing separate', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-dot-task-receipt-readback-'));
+  try {
+    const receipt = ingestEnvelope(fixture(root, {
+      message_id: '6e4fbb9d-c472-4e17-8a68-97b988654210', kind: 'task_receipt',
+      source: { role: 'sub_controller', id: '01a2785c-625d-79a1-b728-68899efd09e7' },
+      target: { role: 'dot', id: 'main-controller' }, project_id: 'Multiagent_Loop',
+      task_id: 'DOT-INFRA-86-DISPATCHER-20261222',
+      body: 'Exact task receipt with source evidence and stable status.'
+    }), { dataRoot: root });
+    const sent = publishSystemEvent(receipt.message_id, 'Katemtia-Axelit/Multiagent_Loop', 96,
+      { dataRoot: root, verifyTarget: () => ({ ok: true }), postComment: () => ({ ok: true,
+        comment_id: 977, url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/96#issuecomment-977' }) });
+    const dotEvent = '74d8110a-feae-11f1-981c-6edd82859319';
+    assert.equal(recordDotReadback(sent.system_event_message_id, 977, dotEvent, { dataRoot: root }).code,
+      'RECIPIENT_RECEIPT_RECORDED');
+    const original = readMessage(receipt.message_id, { dataRoot: root }).record;
+    assert.equal(recordDotTaskReceiptReadback(receipt.message_id, sent.system_event_message_id, 977, dotEvent,
+      '0'.repeat(64), { dataRoot: root }).code, 'TASK_RECEIPT_READBACK_BODY_MISMATCH_NO_WRITE');
+    const result = recordDotTaskReceiptReadback(receipt.message_id, sent.system_event_message_id, 977, dotEvent,
+      original.final_body_sha256, { dataRoot: root });
+    assert.equal(result.code, 'TASK_RECEIPT_READBACK_CONFIRMED');
+    const stored = readMessage(receipt.message_id, { dataRoot: root }).record;
+    assert.equal(stored.recipient_received, true);
+    assert.equal(stored.recipient_processed, false);
+    assert.equal(stored.recipient_receipts[0].final_body_sha256, stored.final_body_sha256);
+    assert.equal(stored.recipient_receipts[0].confirmation_basis,
+      'explicit_reported_exact_message_text_and_system_information_readback');
+    assert.equal(recordDotTaskReceiptReadback(receipt.message_id, sent.system_event_message_id, 977, dotEvent,
+      original.final_body_sha256, { dataRoot: root }).code, 'TASK_RECEIPT_READBACK_ALREADY_RECORDED');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a matching Dot readback appends one attributable recipient receipt without reposting', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-recipient-receipt-'));
   try {
@@ -420,8 +569,56 @@ test('messages addressed to Dot do not receive irrelevant CU policy text', () =>
       target: { role: 'dot', id: 'main-controller' }
     }), { dataRoot: root });
     const loaded = readMessage(result.message_id, { dataRoot: root });
-    assert.equal(loaded.record.system_information, null);
-    assert.equal(loaded.record.final_body, loaded.record.original_body);
+    assert.equal(loaded.record.system_information.kind, 'DISPATCHER_ROLE_POLICY');
+    assert.equal(loaded.record.system_information.role, 'dot');
+    assert.match(loaded.record.final_body, /Recipient role: Dot\/main controller/);
+    assert.doesNotMatch(loaded.record.final_body, /Screen-use preference/);
+    assert.ok(loaded.record.final_body.startsWith(loaded.record.original_body));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a native idle-to-new-turn ingress receipt proves exact body and separates received from processed', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-native-ingress-'));
+  try {
+    const sourceThread = '6b1c34be-72f8-83ec-bf17-96ca792aa0be';
+    const targetThread = '01a2785c-625d-79a1-b728-68899efd09e7';
+    const recipientTurn = '01a2a28f-10c7-70c3-9742-9dbe6fa3f47a';
+    const priorTurn = '01a2a25b-937a-7d60-b3f2-ef427bf6d891';
+    const envelope = fixture(root, {
+      message_id: '49331945-b0e9-4da3-aaf9-9ea811e784ea', kind: 'task_handoff',
+      source: { role: 'main_controller', id: sourceThread },
+      target: { role: 'sub_controller', id: targetThread },
+      body: 'ACTIVE_VS_IDLE_DELIVERY: real idle-to-new-turn task handoff body.'
+    });
+    const accepted = ingestEnvelope(envelope, { dataRoot: root });
+    const stored = readMessage(accepted.message_id, { dataRoot: root }).record;
+    const received = recordNativeIngressReceipt(accepted.message_id, sourceThread, targetThread, recipientTurn,
+      'fco_01a2a28f-10c7-70c3-9742-9dcf9c59228d', stored.final_body_sha256, 'IDLE_NEW_TURN', priorTurn,
+      { dataRoot: root, now: () => '2026-12-23T11:00:00.000Z' });
+    assert.equal(received.code, 'NATIVE_INGRESS_RECEIVED');
+    assert.equal(received.recipient_received, true);
+    assert.equal(received.recipient_processed, false);
+    assert.equal(recordNativeIngressReceipt(accepted.message_id, sourceThread, targetThread, recipientTurn,
+      'fco_01a2a28f-10c7-70c3-9742-9dcf9c59228d', stored.final_body_sha256, 'IDLE_NEW_TURN', priorTurn,
+      { dataRoot: root }).code, 'NATIVE_INGRESS_RECEIPT_ALREADY_RECORDED');
+    assert.equal(recordNativeIngressReceipt(accepted.message_id, sourceThread, targetThread, priorTurn,
+      'fco_wrong', stored.final_body_sha256, 'IDLE_NEW_TURN', priorTurn,
+      { dataRoot: root }).code, 'NATIVE_INGRESS_RECEIPT_ARGUMENT_INVALID_NO_WRITE');
+    assert.equal(recordNativeIngressProcessed(accepted.message_id, priorTurn, recipientTurn,
+      { dataRoot: root }).code, 'NATIVE_INGRESS_PROCESS_ARGUMENT_INVALID_NO_WRITE');
+    assert.equal(recordNativeIngressProcessed(accepted.message_id, recipientTurn, priorTurn,
+      { dataRoot: root }).code, 'NATIVE_INGRESS_PROCESS_ARGUMENT_INVALID_NO_WRITE');
+    assert.equal(recordNativeIngressProcessed(accepted.message_id, recipientTurn, recipientTurn,
+      { dataRoot: root }).code, 'NATIVE_INGRESS_PROCESSED');
+    assert.equal(recordNativeIngressReceipt(accepted.message_id, sourceThread, targetThread, recipientTurn,
+      'fco_01a2a28f-10c7-70c3-9742-9dcf9c59228d', stored.final_body_sha256, 'IDLE_NEW_TURN', priorTurn,
+      { dataRoot: root }).code, 'NATIVE_INGRESS_RECEIPT_ALREADY_RECORDED');
+    const final = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(final.recipient_received, true);
+    assert.equal(final.recipient_processed, true);
+    assert.equal(final.recipient_receipts[0].mode, 'IDLE_NEW_TURN');
+    assert.equal(final.recipient_receipts[0].prior_turn_id, priorTurn);
+    assert.equal(final.recipient_receipts[0].final_body_sha256, final.final_body_sha256);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -3,9 +3,10 @@
 
 const fs = require('node:fs');
 const { ingestEnvelope, readMessage, queueMarker, beginNativeSend, recordNativeSendAccepted,
-  recordNativeSendUnknown, recordNativeRecipientReadback } = require('./message-store.js');
+  recordNativeSendUnknown, recordNativeRecipientReadback, nativeTargetObservation,
+  recordNativeIngressReceipt, recordNativeIngressProcessed } = require('./message-store.js');
 const { publishSystemEvent } = require('./system-event-outbox.js');
-const { recordDotReadback } = require('./recipient-receipt.js');
+const { recordDotReadback, recordDotTaskReceiptReadback } = require('./recipient-receipt.js');
 
 function main(argv) {
   const [action, value, extra] = argv;
@@ -19,6 +20,14 @@ function main(argv) {
   }
   if (action === 'read' && value && !extra) return readMessage(value);
   if (action === 'queue-marker' && value && !extra) return queueMarker(value);
+  if (action === 'native-target-observed' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6])
+    return nativeTargetObservation(value, extra, argv[3], argv[4], argv[5] === '-' ? undefined : argv[5]);
+  if (action === 'native-ingress-receipt' && value && extra && argv[3] && argv[4] && argv[5] && argv[6] &&
+      argv[7] && argv[8] && !argv[9])
+    return recordNativeIngressReceipt(value, extra, argv[3], argv[4], argv[5], argv[6], argv[7],
+      argv[8] === '-' ? 'none' : argv[8]);
+  if (action === 'native-ingress-processed' && value && extra && argv[3] && !argv[4])
+    return recordNativeIngressProcessed(value, extra, argv[3]);
   if (action === 'native-send-ready' && value && !extra) return beginNativeSend(value);
   if (action === 'native-send-accepted' && value && extra && argv[3] && !argv[4])
     return recordNativeSendAccepted(value, extra, argv[3]);
@@ -35,16 +44,24 @@ function main(argv) {
     const commentId = Number(extra);
     return recordDotReadback(value, commentId, argv[3]);
   }
+  if (action === 'record-task-receipt-readback' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6]) {
+    const commentId = Number(argv[3]);
+    return recordDotTaskReceiptReadback(value, extra, commentId, argv[4], argv[5]);
+  }
   return { ok: false, code: 'USAGE', usage: [
     'node src/dispatcher/dispatcher-cli.js ingest ENVELOPE_JSON_PATH',
     'node src/dispatcher/dispatcher-cli.js read MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js queue-marker MESSAGE_UUID',
+    'node src/dispatcher/dispatcher-cli.js native-target-observed MESSAGE_UUID TARGET_THREAD_UUID IDLE|ACTIVE|UNKNOWN EVIDENCE_ID LAST_TURN_UUID_OR_DASH',
+    'node src/dispatcher/dispatcher-cli.js native-ingress-receipt MESSAGE_UUID SOURCE_THREAD_UUID TARGET_THREAD_UUID RECIPIENT_TURN_UUID SOURCE_EVENT_ID FINAL_BODY_SHA256 IDLE_NEW_TURN|ACTIVE_TURN PRIOR_TURN_UUID_OR_DASH',
+    'node src/dispatcher/dispatcher-cli.js native-ingress-processed MESSAGE_UUID RECIPIENT_TURN_UUID PROCESSOR_TURN_UUID',
     'node src/dispatcher/dispatcher-cli.js native-send-ready MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js native-send-accepted MESSAGE_UUID TARGET_THREAD_UUID SENDER_TURN_UUID',
     'node src/dispatcher/dispatcher-cli.js native-send-unknown MESSAGE_UUID ERROR_CODE',
     'node src/dispatcher/dispatcher-cli.js native-readback MESSAGE_UUID TARGET_THREAD_UUID SENDER_TURN_UUID RECIPIENT_MESSAGE_UUID FINAL_BODY_SHA256',
     'node src/dispatcher/dispatcher-cli.js publish-system-event MESSAGE_UUID Katemtia-Axelit/Multiagent_Loop PR_NUMBER',
-    'node src/dispatcher/dispatcher-cli.js record-dot-readback EVENT_MESSAGE_UUID COMMENT_ID DOT_EVENT_UUID'
+    'node src/dispatcher/dispatcher-cli.js record-dot-readback EVENT_MESSAGE_UUID COMMENT_ID DOT_EVENT_UUID',
+    'node src/dispatcher/dispatcher-cli.js record-task-receipt-readback RECEIPT_UUID EVENT_MESSAGE_UUID COMMENT_ID DOT_EVENT_UUID FINAL_BODY_SHA256'
   ] };
 }
 
