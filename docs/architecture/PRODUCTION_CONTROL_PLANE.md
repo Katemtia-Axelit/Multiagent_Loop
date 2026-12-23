@@ -107,6 +107,10 @@ Dispatcher 未启用、维护或确认故障时，降级通道记录原因、实
 
 读 [当前路线图](../PLAN_ROADMAP_REGISTRATION.md) 的修订。先用 #32 建立可靠的现场路径，再用 #33 做一次现有项目的能力覆盖、真实有效产出和连续自主运行试点。既有 M1 多目标、M2 圆桌、M3 可视化、M4 可靠接入、M5 抽象化不是同一条串行流水线；无关且已授权的工作照常推进。跨平台、动态评分、用户自动分级、跨项目并发和量化生产函数未被此修订宣布已实现，也不自动授权开工。
 
+### Development proxy recovery scope
+
+`src/dev-env/mihomo-dev-scope.js` is a read-only Mihomo IPC inspector plus a pure dry-run builder for a Clash Verge Merge overlay. IPC inspection reports only version, rule mode, group-type/count summaries, and counts of development-labelled groups/rules by default. Returning exact group names requires an explicit local planning option. The dry-run accepts only the dedicated `MAL-DEV-PROXY` group name, explicit exact domain suffixes, and known non-reserved current group candidates; it emits `prepend-proxy-groups` plus `prepend-rules` text and never writes or reloads a profile. No input means no plan. Applying an overlay, changing a group selection, or probing user traffic requires a separately verified exact development scope and the existing supported profile workflow.
+
 
 ### 2026-12-23 20:48：Dispatcher 正式主路径生效
 
