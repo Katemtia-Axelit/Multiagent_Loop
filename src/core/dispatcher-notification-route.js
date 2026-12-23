@@ -1,0 +1,27 @@
+'use strict';
+
+// Explicitly authorized notification destinations. This is not a general cross-repository sender.
+const INFRA = 'Katemtia-Axelit/Multiagent_Loop';
+const LEARNING = 'Katemtia-Axelit/super-automation-learning-tool';
+function targetAllowed(repo, number, pull) {
+  const usable = pull?.state === 'open' || (pull?.state === 'closed' && pull?.merged === true);
+  if (!usable || typeof pull?.title !== 'string') return false;
+  if (repo === INFRA) return pull.base?.ref === 'master' && pull.title.includes('DOT-INFRA-86');
+  return repo === LEARNING && pull.base?.ref === 'main' &&
+    (number === 136 || pull.title.includes('DOT-LEARN-97'));
+}
+function messageRoute(record, repo, number) {
+  if (repo === INFRA) {
+    if ((record.project_id && record.project_id !== 'Multiagent_Loop') ||
+        (record.kind === 'task_receipt' && record.project_id !== 'Multiagent_Loop')) return null;
+    return { repo, issue: 86, marker: 'DOT-INFRA-86-DISPATCHER-20261222' };
+  }
+  if (repo === LEARNING && Number.isSafeInteger(number) && number > 0 &&
+      record.project_id === 'super-automation-learning-tool' &&
+      /^DOT[-_]LEARN[-_]97[-_]/.test(record.task_id || '') &&
+      record.kind === 'task_receipt' && record.source?.role === 'sub_controller' &&
+      record.target?.role === 'dot' && record.target.id === 'main-controller')
+    return { repo, issue: 97, marker: 'DOT-LEARN-97-TIMER-20261222-2130' };
+  return null;
+}
+module.exports = { INFRA, LEARNING, targetAllowed, messageRoute };

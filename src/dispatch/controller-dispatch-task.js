@@ -1154,6 +1154,53 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
  }
  return {hooks_file:hooksFile,consumer,hook_adapter:hookAdapter,receiver};
 }
+function reviewedBuildNoSend(root,prior,build,resolvesPriorTaskToken){
+ if(build.status!=='SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND')return false;
+ assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_REVIEWED_BUILD_EXACT_TOKEN_REQUIRED');
+ const stages=build.receiver_stages;
+ assert(build.receiver_status===build.status&&build.receiver_exit_code===4&&build.receiver_ok===false&&
+  build.receiver_send_attempted!==true&&build.receiver_send_method==null&&build.no_retry===true&&
+  build.task_token===prior.task_token&&UUID.test(build.generation_id||'')&&
+  build.event?.hook_event_name==='afterAgentResponse'&&build.event.conversation_id===prior.conversation_id&&
+  build.event.generation_id===build.generation_id&&build.event.model===build.model&&
+  Array.isArray(stages)&&['session_binding_verified','transcript_success_verified','plan_binding_verified',
+   'bound_generation_validated','target_thread_and_composer_verified','draft_readback_verified'].every(x=>stages.includes(x))&&
+  !stages.some(x=>['uia_send_button_invoke_start','uia_send_button_invoke_returned','enter_sent',
+   'message_marker_readback_verified'].includes(x)),'PRIOR_BUILD_NO_SEND_NOT_PROVEN');
+ const token=prior.task_token,collectionFile=path.join(root,'collections',token+'.json');
+ const collection=readMaybe(collectionFile),state=readMaybe(path.join(root,'state',token+'.json')),
+  reviewFile=path.join(root,'reviews',token+'.json'),review=readMaybe(reviewFile),
+  invocation=readMaybe(path.join(root,'state','cursor-build-invocations',token+'.json'));
+ const digest=fs.existsSync(collectionFile)?shaFile(collectionFile):null;
+ assert(collection?.task_token===token&&collection.envelope?.task_id===prior.task_id&&
+  collection.identity?.conversation_id===prior.conversation_id&&collection.identity.generation_id===build.generation_id&&
+  canonicalWorkspacePath(collection.identity.workspace)===canonicalWorkspacePath(prior.expected_workspace)&&
+  state?.state==='CONTROLLER_READY'&&state.task_token===token&&state.collection_sha256===digest&&
+  state.collection_commit?.status==='COMMITTED'&&state.collection_commit.collection_sha256===digest&&
+  state.collection_commit.conversation_id===prior.conversation_id&&
+  state.collection_commit.generation_id===build.generation_id&&
+  state.collection_commit.transaction_id===collection.collection_commit_transaction_id&&
+  review?.task_id===prior.task_id&&review.task_token===token&&review.collection_sha256===digest&&
+  path.resolve(review.collection_path||'')===path.resolve(collectionFile)&&
+  ['ACCEPTED','NEEDS_FOLLOWUP'].includes(review.decision)&&
+  invocation?.status==='BUILD_CLICK_SUBMITTED'&&invocation.no_retry===true&&invocation.task_token===token&&
+  invocation.task_id===prior.task_id&&invocation.conversation_id===prior.conversation_id&&
+  invocation.expected_model===build.model&&invocation.plan_sha256===prior.build_plan_sha256,
+  'PRIOR_BUILD_REVIEWED_COLLECTION_NOT_PROVEN');
+ const memberships=findCanonicalMembership(root,token);
+ assert(memberships.length===1,'PRIOR_BUILD_REVIEWED_BATCH_NOT_UNIQUE');
+ const {ledger,row}=memberships[0];
+ const snapshot=ledger.closure_snapshot?.filter(x=>rowToken(x)===token)||[];
+ assert(ledger.status==='CLOSED'&&review.batch_id===ledger.batch_id&&
+  ledger.closure_digest===sha(JSON.stringify(ledger.closure_snapshot))&&snapshot.length===1&&
+  snapshot[0].task_id===prior.task_id&&snapshot[0].current_collection_sha256===digest&&
+  snapshot[0].review_file_sha256===shaFile(reviewFile)&&snapshot[0].review_decision===review.decision&&
+  snapshot[0].review_collection_sha256===digest&&snapshot[0].resolution===row.resolution&&
+  ((review.decision==='ACCEPTED'&&['ACCEPTED','ACCEPTED_FINAL'].includes(row.resolution))||
+   (review.decision==='NEEDS_FOLLOWUP'&&row.resolution==='COMPLETED_WITH_FOLLOWUP')),
+  'PRIOR_BUILD_REVIEWED_BATCH_NOT_CLOSED');
+ return true;
+}
 function previousBindingSettled(root,prior,resolvesPriorTaskToken){
  const operatorArchive=verifyOperatorArchive(root,prior,resolvesPriorTaskToken);
  if(operatorArchive)return operatorArchive;
@@ -1258,7 +1305,8 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
    const planResolved=(plan.status==='WAKE_CONFIRMED'&&plan.receiver_exit_code===0)||manualPlanValid||
     controllerReviewedPlanValid||recipientPlanValid;
    const receipt=readMaybe(path.join(root,'state','cursor-wake-recipient-receipts',prior.task_token+'.BuildComplete.json'));
-   const buildResolved=(build.status==='WAKE_CONFIRMED'&&build.receiver_exit_code===0)||
+   const reviewedNoSend=reviewedBuildNoSend(root,prior,build,resolvesPriorTaskToken);
+   const buildResolved=reviewedNoSend||(build.status==='WAKE_CONFIRMED'&&build.receiver_exit_code===0)||
     (build.status==='SEND_UNCERTAIN_NO_RETRY'&&receipt?.status==='RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN'&&
      receipt.no_retry===true&&receipt.source==='CODEX_APP_READ_THREAD'&&receipt.sender_attribution==='UNKNOWN'&&
      receipt.task_id===prior.task_id&&receipt.task_token===prior.task_token&&receipt.phase==='BuildComplete'&&
@@ -1269,6 +1317,7 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
    assert(planResolved&&buildResolved,'PRIOR_BUILD_WAKE_NOT_CONFIRMED');
    if(manualPlanValid||controllerReviewedPlanValid||recipientPlanValid||build.status!=='WAKE_CONFIRMED')
     assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_RECIPIENT_RECEIPT_REVIEW_REQUIRED');
+   if(reviewedNoSend)return 'BUILD_COLLECTION_REVIEWED_WAKE_NO_SEND';
    if(controllerReviewedPlanValid)return 'CONTROLLER_REVIEWED_PLAN_READY_BUILD_WAKE_CONFIRMED';
    return manualPlanValid||recipientPlanValid||build.status!=='WAKE_CONFIRMED'?
     'RECIPIENT_TURN_RECONCILED_SENDER_UNCERTAIN':'BUILD_WAKE_CONFIRMED';

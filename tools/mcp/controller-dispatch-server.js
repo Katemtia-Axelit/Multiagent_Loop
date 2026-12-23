@@ -17,6 +17,18 @@ const PROTOCOL_VERSION = '2025-03-26';
 
 const TOOLS = [
   {
+    name: 'controller_dispatcher_observe_turn',
+    description: 'Consume one actual authorized native read_thread snapshot for an L2-bound task. May record an active checkpoint and notify a verified missing closeout via the existing one-shot outbox. Does not poll, send Worker tasks or call native app tools.',
+    inputSchema: { type: 'object', properties: {
+      message_id: { type: 'string', pattern: UUID.source },
+      observer_thread_id: { type: 'string', pattern: UUID.source },
+      source_event_id: { type: 'string', pattern: '^[A-Za-z0-9._:-]{1,160}$' },
+      native_snapshot: { type: 'object' },
+      disposition: { type: 'string', enum: ['WORK_REMAINS','COMPLETED','WAITING_RUNNER','USER_PAUSED','UNKNOWN'] },
+      publish_pr: { type: 'integer', minimum: 1 }
+    }, required: ['message_id','observer_thread_id','source_event_id','native_snapshot'], additionalProperties: false }
+  },
+  {
     name: 'controller_dispatch_plan',
     description: 'Read-only review of one prepared task manifest. Does not create a claim or send work.',
     inputSchema: { type: 'object', properties: { task_token: { type: 'string', pattern: TOKEN.source } }, required: ['task_token'], additionalProperties: false }
@@ -127,6 +139,11 @@ function handle(message) {
       const name = message.params?.name;
       const tool = TOOLS.find(item => item.name === name);
       if (!tool) throw new Error('UNKNOWN_TOOL');
+      if (name === 'controller_dispatcher_observe_turn') {
+        const output = require('../../src/dispatcher/turn-observer.js').observe(message.params?.arguments);
+        response(id, { content: [{ type: 'text', text: JSON.stringify(output) }], isError: !output.ok });
+        return;
+      }
       const action = name.endsWith('_record_recipient_wake') ? 'record-recipient-wake'
         : name.endsWith('_ack_manual_plan_ready') ? 'ack-manual-plan-ready'
         : name.endsWith('_invoke_build') ? 'invoke-build'

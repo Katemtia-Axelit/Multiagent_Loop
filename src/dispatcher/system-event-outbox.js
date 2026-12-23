@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const { INFRA, LEARNING, messageRoute } = require('../core/dispatcher-notification-route.js');
 const { DATA_ROOT } = require('../core/paths.js');
 const { readMessage, recordPath } = require('./message-store.js');
 const { verifyPullRequestTarget, postIssueComment } = require('../transport/github-issue-comment.js');
@@ -24,9 +25,11 @@ function writeRecord(filePath, record) {
   fs.renameSync(temp, filePath);
 }
 
-function eventBody(record, fingerprint, repo, issueNumber, eventType) {
+function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
   return [
-    `[DOT-WAKE] #86 DOT-INFRA-86-DISPATCHER-20261222 SYSTEM_EVENT`,
+    `[DOT-WAKE] #${route.issue} ${route.marker} SYSTEM_EVENT`,
+    `project_id: ${route.repo.split('/')[1]}`,
+    `task_id: ${/^[A-Z0-9_-]{1,110}$/.test(record.task_id || '') ? record.task_id : 'UNKNOWN'}`,
     `source: dispatcher.${eventType}`,
     `event_id: ${record.message_id}:${eventType}`,
     `message_id: ${record.message_id}`,
@@ -34,7 +37,8 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType) {
     `outcome: ${record.delivery_state}`,
     `notification_target: ${repo}#${issueNumber}`,
     'recipient_received: UNVERIFIED',
-    'recipient_processed: UNVERIFIED'
+    'recipient_processed: UNVERIFIED',
+    '【系统信息】 无'
   ].join('\n');
 }
 
@@ -42,7 +46,7 @@ function createEventRecord(source, messageId, body, now) {
   const sourceRef = { role: 'dispatcher', id: 'local-system-event-outbox' };
   const target = { role: 'dot', id: 'main-controller' };
   const identity = { message_id: messageId, kind: 'system_event', source: sourceRef, target,
-    project_id: 'Multiagent_Loop', task_id: source.task_id || null, run_id: source.run_id || null };
+    project_id: source.project_id || 'Multiagent_Loop', task_id: source.task_id || null, run_id: source.run_id || null };
   const stamp = now();
   return { schema_version: 2, ...identity, created_at: stamp, received_at: stamp,
     original_body: body, original_body_sha256: sha256(body),
@@ -76,7 +80,7 @@ function persistEventRecord(dataRoot, record) {
 }
 
 function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
-  if (repo !== 'Katemtia-Axelit/Multiagent_Loop' ||
+  if (![INFRA, LEARNING].includes(repo) ||
       !Number.isSafeInteger(issueNumber) || issueNumber < 1)
     return { ok: false, code: 'SYSTEM_EVENT_TARGET_INVALID_NO_SEND' };
   const dataRoot = options.dataRoot || DATA_ROOT;
@@ -84,6 +88,8 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
   if (!loaded.ok) return loaded;
   const filePath = recordPath(dataRoot, messageId);
   const current = loaded.record;
+  const route = messageRoute(current, repo, issueNumber);
+  if (!route) return { ok: false, code: 'SYSTEM_EVENT_PROJECT_ROUTE_NOT_AUTHORIZED' };
   if (!['system_event', 'task_receipt'].includes(current.kind))
     return { ok: false, code: 'SYSTEM_EVENT_SOURCE_NOT_ELIGIBLE' };
   let eventType;
@@ -122,7 +128,7 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
       final_body_sha256: current.final_body_sha256, delivery_state: current.delivery_state,
       send_finished_at: current.send_finished_at || null, send_exit_code: current.send_exit_code ?? null,
       send_error_code: current.send_error_code || null }));
-    body = eventBody(current, fingerprint, repo, issueNumber, eventType);
+    body = eventBody(current, fingerprint, repo, issueNumber, eventType, route);
     const eventId = eventMessageId(current.message_id + ':' + eventType);
     const eventRecord = createEventRecord(current, eventId, body, options.now || (() => new Date().toISOString()));
     const persistedEvent = persistEventRecord(dataRoot, eventRecord);

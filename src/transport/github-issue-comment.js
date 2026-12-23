@@ -2,9 +2,10 @@
 
 // Transport adapter for bounded, non-sensitive Dispatcher system events.
 const { spawnSync } = require('node:child_process');
+const { INFRA, LEARNING, targetAllowed } = require('../core/dispatcher-notification-route.js');
 
 function verifyPullRequestTarget(repo, issueNumber, options = {}) {
-  if (repo !== 'Katemtia-Axelit/Multiagent_Loop')
+  if (![INFRA, LEARNING].includes(repo))
     return { ok: false, code: 'GITHUB_COMMENT_REPOSITORY_NOT_AUTHORIZED_NO_SEND' };
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo || '') ||
       !Number.isSafeInteger(issueNumber) || issueNumber < 1)
@@ -21,15 +22,13 @@ function verifyPullRequestTarget(repo, issueNumber, options = {}) {
     return { ok: false, code: 'GITHUB_TARGET_READ_FAILED', error_code: result?.error?.code || 'API_NONZERO' };
   let pull;
   try { pull = JSON.parse(result.stdout || ''); } catch {}
-  const openOrMerged = pull?.state === 'open' || (pull?.state === 'closed' && pull?.merged === true);
-  if (!openOrMerged || pull?.base?.ref !== 'master' ||
-      typeof pull?.title !== 'string' || !pull.title.includes('DOT-INFRA-86'))
+  if (!targetAllowed(repo, issueNumber, pull))
     return { ok: false, code: 'GITHUB_TARGET_NOT_SUBSCRIBED_NO_SEND' };
   return { ok: true, code: 'GITHUB_TARGET_VERIFIED' };
 }
 
 function postIssueComment(repo, issueNumber, body, options = {}) {
-  if (repo !== 'Katemtia-Axelit/Multiagent_Loop')
+  if (![INFRA, LEARNING].includes(repo))
     return { ok: false, code: 'GITHUB_COMMENT_REPOSITORY_NOT_AUTHORIZED_NO_SEND' };
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo || '') ||
       !Number.isSafeInteger(issueNumber) || issueNumber < 1 || typeof body !== 'string' || !body)

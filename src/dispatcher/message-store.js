@@ -177,7 +177,7 @@ function ingestEnvelope(envelope, options = {}) {
   const systemInformation = suffix ? { ...suffix, ...(handoff ? { handoff } : {}) } :
     (handoff ? { kind: 'DISPATCHER_HANDOFF', schema_version: 1, handoff } : null);
   const tailText = [suffix?.text, handoff?.text].filter(Boolean).join('\n');
-  const finalBody = tailText ? envelope.body + '\n\n--- System information ---\n' + tailText : envelope.body;
+  const finalBody = envelope.body + (tailText ? '\n\n【系统信息】\n' + tailText : '\n\n【系统信息】 无');
   const record = {
     schema_version: 2,
     message_id: envelope.message_id,
