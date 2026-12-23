@@ -96,6 +96,8 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
   else if (current.kind === 'system_event' && current.source?.role === 'dot' &&
       ['QUEUE_ACCEPTED_UNVERIFIED', 'SEND_OUTCOME_UNKNOWN_NO_RETRY'].includes(current.delivery_state))
     eventType = 'queue-outcome';
+  else if (current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&
+      require('./turn-closeout.js').eventEligible(current, dataRoot)) eventType = 'turn-ended-without-receipt';
   else
     return { ok: false, code: 'SYSTEM_EVENT_OUTCOME_NOT_TERMINAL' };
   if (current.system_event_delivery)
