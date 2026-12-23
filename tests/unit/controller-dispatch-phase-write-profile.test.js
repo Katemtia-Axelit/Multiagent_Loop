@@ -5,8 +5,11 @@ const os=require('node:os');
 const path=require('node:path');
 const {spawnSync}=require('node:child_process');
 const {CODE_ROOT}=require('../../src/core/paths.js');
+const dispatch=require('../../src/dispatch/controller-dispatch-task.js');
+const runner=require('../../src/driver/cursor-primary-task-runner.js');
 
 const token='TEST_PHASE_WRITE_PROFILE_20261219';
+const promptBody='Review the authorized implementation files and validate the cohesive change. '.repeat(4);
 const buildFiles=[
  'src/collect/controller-lifecycle-inspect.js',
  'tests/unit/controller-lifecycle-inspect.test.js',
@@ -18,8 +21,7 @@ function runPlan(manifest){
   fs.mkdirSync(path.join(root,'dispatch-plans'),{recursive:true});
   fs.mkdirSync(path.join(root,'dispatch-prompts'),{recursive:true});
   fs.writeFileSync(path.join(root,'dispatch-plans',token+'.json'),JSON.stringify(manifest));
-  fs.writeFileSync(path.join(root,'dispatch-prompts',token+'.md'),
-   'Review the existing lifecycle diagnostics, identify the first unverified handoff stage, and propose only a minimal change within the Build write scope. '.repeat(3));
+  fs.writeFileSync(path.join(root,'dispatch-prompts',token+'.md'),promptBody);
   return spawnSync(process.execPath,[path.join(CODE_ROOT,'src','dispatch','controller-dispatch-task.js'),'plan',token],
    {cwd:CODE_ROOT,encoding:'utf8',windowsHide:true,timeout:10000,env:{...process.env,CONTROLLER_LOOP_ROOT:root}});
  }finally{fs.rmSync(root,{recursive:true,force:true})}
@@ -46,6 +48,28 @@ assert.deepEqual(output.write_scope,[],'initial Plan submission must stay read-o
 assert.equal(output.plan_model_profile.model,'Claude Opus 5.5');
 assert.equal(output.build_model_profile.model,'Gemini 4 Neon');
 
+const expandedBuildScope=Array.from({length:15},(_,i)=>'src/timer/authorized-file-'+i+'.js');
+const expandedManifest={...base,build_allowed_write_files:expandedBuildScope};
+const expanded=runPlan(expandedManifest);
+assert.equal(expanded.status,0,expanded.stderr||expanded.stdout);
+assert.deepEqual(JSON.parse(expanded.stdout).phase_write_profiles.build.write_scope,expandedBuildScope);
+const generatedContract=dispatch.contract(dispatch.parseManifest(JSON.stringify(expandedManifest),token),promptBody);
+assert.equal(generatedContract.build_allowed_write_files,undefined,
+ 'the generated contract is distinct from the input manifest');
+assert.deepEqual(runner.validateTask(generatedContract),[],
+ 'primary Runner must accept the exact 15-file generated Build scope');
+
+const overLimit=runPlan({...base,build_allowed_write_files:
+ Array.from({length:33},(_,i)=>'src/timer/over-limit-'+i+'.js')});
+assert.notEqual(overLimit.status,0,'33 concrete paths exceed the shared hard limit');
+assert.match(overLimit.stderr+overLimit.stdout,/BUILD_WRITE_FILE_LIST_INVALID/);
+
+const planScopeOverflow=runPlan({...base,mode:'Agent',mutation:'ALLOW',
+ build_mutation:undefined,build_allowed_write_files:undefined,
+ allowed_write_files:Array.from({length:33},(_,i)=>'src/timer/plan-over-limit-'+i+'.js')});
+assert.notEqual(planScopeOverflow.status,0,'all formal manifest write scopes share the bound');
+assert.match(planScopeOverflow.stderr+planScopeOverflow.stdout,/WRITE_FILE_LIST_INVALID/);
+
 const legacy=runPlan({...base,build_mutation:undefined,build_allowed_write_files:undefined});
 assert.equal(legacy.status,0,legacy.stderr||legacy.stdout);
 assert.deepEqual(JSON.parse(legacy.stdout).phase_write_profiles,{
@@ -55,6 +79,9 @@ assert.deepEqual(JSON.parse(legacy.stdout).phase_write_profiles,{
 const unsafe=runPlan({...base,build_allowed_write_files:['src/notes/private.md']});
 assert.notEqual(unsafe.status,0,'protected paths must be rejected before a send intent');
 assert.match(unsafe.stderr+unsafe.stdout,/PROTECTED_SCOPE/);
-console.log(JSON.stringify({ok:true,checks:6,source:'production plan CLI',
+console.log(JSON.stringify({ok:true,checks:11,source:'production plan CLI, manifest contract builder and primary Runner',
  cases:['Plan is read-only','Build has exact allowlist','Plan and Build models remain distinct',
-  'legacy Plan defaults Build to read-only','protected Build paths fail closed']},null,2));
+  '15 concrete Build files pass manifest generation and Runner validation',
+  '33 concrete Build files fail closed','33 concrete manifest files fail closed',
+  'legacy Plan defaults Build to read-only',
+  'protected Build paths fail closed']},null,2));

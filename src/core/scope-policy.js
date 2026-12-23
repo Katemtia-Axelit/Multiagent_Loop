@@ -5,7 +5,7 @@
  * Write-scope authorization and the post-hoc diff gate.
  *
  * Two tracks:
- *   scope.kind = "files"  - up to 8 concrete relative file paths. Exactly
+ *   scope.kind = "files"  - up to 32 concrete relative file paths. Exactly
  *                           the existing `boundedFile` semantics, unchanged.
  *   scope.kind = "module" - a directory root plus include/exclude globs.
  *                           This is what makes a module-level task
@@ -26,8 +26,10 @@ const path = require('node:path');
 /** Prefixes a task may never write, regardless of scope. */
 const PROTECTED_PREFIXES = ['data', 'config', 'src/notes', '.cursor', '.git', 'static/vendor'];
 
-/** Maximum number of concrete files in a `files` scope. */
-const MAX_FILES = 8;
+/** Maximum concrete file paths in a formal task write scope. */
+const MAX_WRITE_SCOPE_FILES = 32;
+/** Deliverable summaries remain separately bounded. */
+const MAX_DELIVERABLES = 8;
 
 /**
  * Validate a concrete file path against the `files` scope rules.
@@ -89,7 +91,7 @@ function validateScope(scope, options = {}) {
     if (!Array.isArray(files)) {
       issues.push('WRITE_SCOPE_INVALID');
     } else {
-      if (files.length > MAX_FILES) issues.push('WRITE_SCOPE_TOO_MANY_FILES');
+      if (files.length > MAX_WRITE_SCOPE_FILES) issues.push('WRITE_SCOPE_TOO_MANY_FILES');
       if (mode === 'ALLOW' && files.length === 0) issues.push('MUTATION_SCOPE_EMPTY');
       if (mode === 'READ_ONLY' && files.length > 0) issues.push('READONLY_SCOPE_NOT_EMPTY');
       if (new Set(files).size !== files.length) issues.push('DUPLICATE_WRITE_SCOPE');
@@ -346,7 +348,7 @@ function checkDeliverables(scope, deliverables) {
     issues.push('DELIVERABLES_REQUIRED');
     return issues;
   }
-  if (deliverables.length > MAX_FILES) issues.push('DELIVERABLES_TOO_MANY');
+  if (deliverables.length > MAX_DELIVERABLES) issues.push('DELIVERABLES_TOO_MANY');
   if ((scope && scope.kind) === 'files') {
     const files = (scope && scope.files) || [];
     for (const item of deliverables) {
@@ -369,7 +371,9 @@ function checkDeliverables(scope, deliverables) {
 
 module.exports = {
   PROTECTED_PREFIXES,
-  MAX_FILES,
+  MAX_FILES: MAX_WRITE_SCOPE_FILES,
+  MAX_WRITE_SCOPE_FILES,
+  MAX_DELIVERABLES,
   checkBoundedFile,
   matchesProtected,
   validateScope,

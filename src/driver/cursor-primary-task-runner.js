@@ -9,6 +9,7 @@ const {checkProfile,label}=require('../core/cursor-model-profile.js');
 const {acquireSharedCursorLock}=require('../core/cursor-shared-lock.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
+const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const registry=require('../core/workspace-registry.js');
 // Workspaces and external tools resolve through src/core/workspace-registry.json
@@ -65,7 +66,7 @@ function validateTask(e){
     fail('PLAN_WRITE_PROFILE_NOT_READ_ONLY');
    if(!build||Object.keys(build).sort().join(',')!=='mutation,write_scope'||
       !['ALLOW','READ_ONLY'].includes(build.mutation)||!Array.isArray(build.write_scope)||
-      build.write_scope.length>8)fail('BUILD_WRITE_PROFILE_INVALID');
+      build.write_scope.length>MAX_WRITE_SCOPE_FILES)fail('BUILD_WRITE_PROFILE_INVALID');
    else{
     if(build.mutation==='ALLOW'&&!build.write_scope.length)fail('BUILD_WRITE_SCOPE_EMPTY');
     if(build.mutation==='READ_ONLY'&&build.write_scope.length)fail('BUILD_READONLY_SCOPE_NOT_EMPTY');
@@ -81,7 +82,7 @@ function validateTask(e){
  if(!/^[A-Z0-9_]{10,110}$/.test(e?.batch_id||''))fail('BATCH_REQUIRED');
  if(!['ALLOW','READ_ONLY'].includes(e?.mutation))fail('MUTATION_INVALID');
  const scope=e?.write_scope;
- if(!Array.isArray(scope)||scope.length>8)fail('WRITE_SCOPE_INVALID');
+ if(!Array.isArray(scope)||scope.length>MAX_WRITE_SCOPE_FILES)fail('WRITE_SCOPE_INVALID');
  else {
   if(e.mutation==='ALLOW'&&scope.length===0)fail('MUTATION_SCOPE_EMPTY');
   if(e.mutation==='READ_ONLY'&&scope.length)fail('READONLY_SCOPE_NOT_EMPTY');

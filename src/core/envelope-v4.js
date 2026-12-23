@@ -30,7 +30,7 @@
  *   },
  *   "scope": {
  *     "kind": "files" | "module",
- *     "files": "string[], <=8 (kind=files)",
+ *     "files": "string[], <=32 concrete paths (kind=files)",
  *     "modules": "{root,include[],exclude[]}[] (kind=module)",
  *     "protected_prefixes": "string[]"
  *   },
@@ -562,7 +562,9 @@ function toV3(envelope, options = {}) {
   } else {
     files = (scope.files || []).slice();
   }
-  if (files.length > scopePolicy.MAX_FILES) files = files.slice(0, scopePolicy.MAX_FILES);
+  if (files.length > scopePolicy.MAX_WRITE_SCOPE_FILES) {
+    throw new Error('WRITE_SCOPE_TOO_MANY_FILES');
+  }
 
   return {
     schema_version: 1,

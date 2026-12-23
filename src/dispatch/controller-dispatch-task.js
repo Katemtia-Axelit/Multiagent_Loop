@@ -25,12 +25,13 @@
  */
 const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=require('crypto'),os=require('os');
 const { DATA_ROOT: ROOT, CODE_ROOT } = require('../core/paths.js');
+const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
 const {PrimaryCursorCDPDriver}=require('../driver/cursor-primary-cdp-driver.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
 const {checkProfile}=require('../core/cursor-model-profile.js');
 const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
-const {workspacePath,workspaceIdFor}=require('../core/workspace-registry.js');
+const {workspacePath,workspaceIdFor,workspaceIds}=require('../core/workspace-registry.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const {activeBindingPath,forceArchivePath,readActiveBinding,writeActiveBinding,
  archiveActiveBinding,bindingDigest}=require('../core/cursor-wake-binding-store.js');
@@ -137,7 +138,8 @@ function parseManifest(raw,token){
  assert(m.mutation==='ALLOW'||m.mutation==='READ_ONLY','INVALID_MUTATION');
  assert(m.mode===undefined||['Agent','Ask','Plan','Debug'].includes(m.mode),'UNSUPPORTED_CURSOR_MODE');
  assert((m.mode===undefined||m.mode==='Agent')||m.mutation==='READ_ONLY','NATIVE_MODE_REQUIRES_READ_ONLY');
- assert(Array.isArray(m.allowed_write_files),'WRITE_FILE_LIST_REQUIRED');
+ assert(Array.isArray(m.allowed_write_files)&&m.allowed_write_files.length<=MAX_WRITE_SCOPE_FILES,
+  'WRITE_FILE_LIST_INVALID');
  const hasBuildMutation=m.build_mutation!==undefined;
  const hasBuildScope=m.build_allowed_write_files!==undefined;
  assert(hasBuildMutation===hasBuildScope,'BUILD_WRITE_PROFILE_INCOMPLETE');
@@ -145,7 +147,7 @@ function parseManifest(raw,token){
   assert(m.mode==='Plan'&&m.mutation==='READ_ONLY'&&m.allowed_write_files.length===0,
    'BUILD_WRITE_PROFILE_REQUIRES_READONLY_PLAN');
   assert(m.build_mutation==='ALLOW'||m.build_mutation==='READ_ONLY','BUILD_MUTATION_INVALID');
-  assert(Array.isArray(m.build_allowed_write_files)&&m.build_allowed_write_files.length<=8,
+  assert(Array.isArray(m.build_allowed_write_files)&&m.build_allowed_write_files.length<=MAX_WRITE_SCOPE_FILES,
    'BUILD_WRITE_FILE_LIST_INVALID');
  }
  assert(Array.isArray(m.deliverables),'DELIVERABLES_REQUIRED');
@@ -1711,6 +1713,13 @@ async function main(argv){
  if(action==='guide'&&argv.length===1)return {ok:true,stage:'READ_ONLY_MODE_GUIDE',modes:GUIDE,
   effort:'None/Low for small specified edits; Medium for genuine mid-level uncertainty; High for deep bounded research; Extra High/Max for consequential high-uncertainty decisions.',
   dimensions:'Cursor mode, model, reasoning effort, context (e.g. 300K vs 1M), and Fast are independent.',
+  formal_task:{runner_repository_workspace_id:'multiagent-loop',
+   task_workspace_registry_ids:workspaceIds(),
+   input_manifest:path.join(ROOT,'dispatch-plans','<TOKEN>.json'),
+   input_prompt:path.join(ROOT,'dispatch-prompts','<TOKEN>.md'),
+   generated_contract:'plan <TOKEN> returns a derived contract on stdout; it does not replace or write either input file.',
+   actions:['plan <TOKEN>','prepare <TOKEN>','preflight <TOKEN>','run <TOKEN>'],
+   distinction:'task_id is the human-readable hyphenated ID; Runner commands use the exact registered task_token.'},
   dispatch:'Use mode in manifest only for a task needing formal Batch/Token; omit mode for legacy Agent. Do not submit example tokens.'};
  if(action==='ack-manual-plan-ready'){
   assert(TOKEN.test(token||'')&&(argv.length===4||argv.length===6),'USAGE: ack-manual-plan-ready TOKEN CONVERSATION_UUID GENERATION_UUID [CODEX_REVIEW_TURN_UUID CONTROLLER_CONFIRMED]');
