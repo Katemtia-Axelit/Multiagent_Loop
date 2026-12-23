@@ -377,7 +377,6 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
     }
     let cursor;
     try { cursor = cursorProcessProbe(); } catch { throw Error('MAINTENANCE_CURSOR_PROCESS_INVENTORY_INCOMPLETE'); }
-    if (!cursorProcessInventory.isQuiescent(cursor)) throw Error('MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT');
     const isolation = legacyTaskIsolation.read(root);
     if (isolation.status !== 'VALID' || !legacyTaskIsolation.isBoundForTransaction(root, transaction)) {
       throw Error('MAINTENANCE_LEGACY_ISOLATION_NOT_BOUND');
@@ -387,6 +386,14 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
       runtimePathScope.hasVerifiedUnknownArchive(root, taskId || null, token);
     const active = runtimePathScope.inspectActiveTasks(root);
     if (active.errors?.length || active.count !== 0) throw Error('MAINTENANCE_TASK_SCOPE_NOT_QUIESCENT');
+    const activeTaskSessionEnds = terminalEvidence.inspectActiveTaskProofs(root, active);
+    const terminalTaskTokens = new Set((activeTaskSessionEnds.tasks || [])
+      .filter((row) => ['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN'].includes(row.status))
+      .map((row) => row.task_token));
+    const taskScopedStopProven = activeTaskSessionEnds.complete_inventory === true &&
+      activeTaskSessionEnds.active_task_count === 0 && activeTaskSessionEnds.all_active_generations_quiescent === true;
+    if (!cursorProcessInventory.isQuiescent(cursor) && !taskScopedStopProven)
+      throw Error('MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT');
     const before = new Map(transaction.record_manifest.map((row) => [row.key_sha256, row.content_sha256]));
     const current = recordManifest(root);
     if (current.unreadable || !current.digest) throw Error('MAINTENANCE_RECORD_SNAPSHOT_UNREADABLE');
@@ -482,7 +489,8 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
         const key = digest(relative);
         if (!deltaSet.has(key)) continue;
         const match = name.match(/^([A-Za-z0-9_.-]{8,160})\.\d{4}-\d{2}-\d{2}\.jsonl$/);
-        if (!match || !taskIsQuarantined(match[1])) throw Error('MAINTENANCE_TRACE_SAMPLE_SCOPE_MISMATCH');
+        if (!match || (!taskIsQuarantined(match[1]) && !terminalTaskTokens.has(match[1])))
+          throw Error('MAINTENANCE_TRACE_SAMPLE_SCOPE_MISMATCH');
         const file = path.join(sampleRoot, name);
         const stat = fs.lstatSync(file);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) {
