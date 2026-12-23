@@ -8,6 +8,7 @@ const path = require('node:path');
 const { ingestEnvelope, readMessage } = require('../../src/dispatcher/message-store.js');
 const { queueMarker } = require('../../src/dispatcher/message-store.js');
 const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox.js');
+const { recordDotReadback } = require('../../src/dispatcher/recipient-receipt.js');
 const { verifyPullRequestTarget, postIssueComment } = require('../../src/transport/github-issue-comment.js');
 const { createStore } = require('../../src/transport/cu-screen-policy-store.js');
 
@@ -215,6 +216,37 @@ test('a persisted Dot ingress receipt can emit a distinct Dispatcher event witho
     assert.equal(event.record.source.role, 'dispatcher');
     assert.equal(event.record.target.role, 'dot');
     assert.equal(event.record.delivery_state, 'GITHUB_COMMENT_CREATED_UNREAD');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a matching Dot readback appends one attributable recipient receipt without reposting', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-recipient-receipt-'));
+  try {
+    const accepted = ingestEnvelope(fixture(root, {
+      message_id: '1a3f8526-76c8-4c39-8a19-4c22a94a8e01', kind: 'system_event',
+      source: { role: 'main_controller', id: 'dot-marker-probe' },
+      target: { role: 'sub_controller', id: 'local-dispatcher-probe' },
+      body: 'DISPATCHER_PROBE:RECEIPT_TEST'
+    }), { dataRoot: root });
+    const sent = publishSystemEvent(accepted.message_id, 'Katemtia-Axelit/Multiagent_Loop', 92,
+      { dataRoot: root, verifyTarget: () => ({ ok: true }), postComment: () => ({ ok: true,
+        comment_id: 312, url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/92#issuecomment-312' }) });
+    assert.equal(recordDotReadback(sent.system_event_message_id, 313,
+      '34d8110a-feae-11f1-981c-6edd82859319', { dataRoot: root }).code,
+    'RECIPIENT_RECEIPT_BINDING_MISMATCH_NO_WRITE');
+    const receipt = recordDotReadback(sent.system_event_message_id, 312,
+      '34d8110a-feae-11f1-981c-6edd82859319', { dataRoot: root,
+        now: () => '2026-12-23T08:53:00.000Z' });
+    assert.equal(receipt.code, 'RECIPIENT_RECEIPT_RECORDED');
+    assert.equal(receipt.recipient_received, true);
+    assert.equal(receipt.recipient_processed, true);
+    assert.equal(recordDotReadback(sent.system_event_message_id, 312,
+      '34d8110a-feae-11f1-981c-6edd82859319', { dataRoot: root }).code,
+    'RECIPIENT_RECEIPT_ALREADY_RECORDED');
+    const stored = readMessage(sent.system_event_message_id, { dataRoot: root }).record;
+    assert.equal(stored.recipient_receipts[0].confirmed_by, 'dot');
+    assert.equal(stored.recipient_receipts[0].confirmation_basis, 'explicit_reported_local_readback');
+    assert.equal(stored.system_event_delivery.comment_id, 312);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
