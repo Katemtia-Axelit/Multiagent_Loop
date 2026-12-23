@@ -80,9 +80,15 @@ function begin(root,{reason,operator='operator',now=()=>new Date()}={}){
   const prior=readState(root);
   if(prior?.state==='DRAINING')return {...prior,idempotent:true};
   const at=now().toISOString();
+  const priorId=prior?.maintenance_id||null;
+  const priorFile=priorId?path.join(root,'state','runtime-maintenance-transactions',priorId+'.json'):null;
+  const priorTransactionPresent=priorFile?fs.existsSync(priorFile):false;
   const record={schema_version:1,state:'DRAINING',maintenance_id:crypto.randomUUID(),
    operator:String(operator||'operator').slice(0,80),reason_code:reason,started_at:at,updated_at:at,
-   admission:'CLOSED',cursor_writes:'UNVERIFIED_NO_SUPPORTED_GENERATION_STOP_PROOF'};
+   admission:'CLOSED',cursor_writes:'UNVERIFIED_NO_SUPPORTED_GENERATION_STOP_PROOF',
+   supersedes_maintenance_id:priorTransactionPresent?priorId:null,
+   superseded_transaction_disposition:priorTransactionPresent?'PRESERVED_AS_NONCURRENT_REQUIRES_INSPECTION':
+    priorId?'NO_TRANSACTION_RECORD_FOUND':'NO_PRIOR_TRANSACTION'};
   writeAtomic(statePath(root),record);
   return record;
  }finally{lease.release()}

@@ -29,6 +29,7 @@ const cp = require('node:child_process');
 
 const { CODE_ROOT, DATA_ROOT } = require('./paths.js');
 const runtimeServices = require('./runtime-services.js');
+const serviceAttestation = require('./runtime-service-attestation.js');
 const runtimeEquivalence = require('./runtime-equivalence.js');
 const runtimeRecords = require('./runtime-records.js');
 const runtimePathScope = require('./runtime-path-scope.js');
@@ -94,6 +95,9 @@ function classifyServiceProcesses(service, inventory, codeRoot, dataRoot) {
     return needles.some((needle) => command.includes(needle));
   });
   const proc = matches[0] || null;
+  const absoluteService = { ...service, absolute_source: repoEntry };
+  const version = proc ? serviceAttestation.observe(dataRoot, absoluteService, proc) :
+    { status: 'NOT_RUNNING', instance_id: null, source_sha256: null, current_source_sha256: null };
   return {
     id: service.id,
     pid: proc ? proc.pid : null,
@@ -101,7 +105,9 @@ function classifyServiceProcesses(service, inventory, codeRoot, dataRoot) {
     from_repo: proc ? normalizePathForMatch(proc.command_line).includes(normalizePathForMatch(repoEntry)) : null,
     probe_status: matches.length > 1 ? 'MULTIPLE_MATCHES' : proc ? 'IDENTIFIED_RUNNING' :
       inventory.complete ? 'PROVEN_ABSENT' : 'UNKNOWN',
-    matching_processes: matches.length
+    matching_processes: matches.length,
+    started_at: proc?.started_at || null,
+    runtime_version: version
   };
 }
 
@@ -111,7 +117,7 @@ function normalizePathForMatch(value) {
 
 function enumerateNodeProcesses() {
   if (process.platform === 'win32') {
-    const script = "$ErrorActionPreference='Stop'; $utf8=[System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$utf8; $OutputEncoding=$utf8; $rows=@(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Select-Object ProcessId,CommandLine); ConvertTo-Json -InputObject $rows -Compress";
+    const script = "$ErrorActionPreference='Stop'; $utf8=[System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$utf8; $OutputEncoding=$utf8; $rows=@(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Select-Object ProcessId,CommandLine,@{Name='StartedAt';Expression={$_.CreationDate.ToUniversalTime().ToString('o')}}); ConvertTo-Json -InputObject $rows -Compress";
     const output = cp.execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
       encoding: 'utf8', windowsHide: true, timeout: 15000, maxBuffer: 8 * 1024 * 1024
     });
@@ -120,7 +126,8 @@ function enumerateNodeProcesses() {
     const rows = Array.isArray(values) ? values : [values];
     return { complete: rows.every((row) => Number.isInteger(Number(row.ProcessId)) && typeof row.CommandLine === 'string'),
       processes: rows.filter((row) => Number.isInteger(Number(row.ProcessId))).map((row) => ({
-        pid: Number(row.ProcessId), command_line: typeof row.CommandLine === 'string' ? row.CommandLine : ''
+        pid: Number(row.ProcessId), command_line: typeof row.CommandLine === 'string' ? row.CommandLine : '',
+        started_at: typeof row.StartedAt === 'string' ? row.StartedAt : null
       })) };
   }
   const output = cp.execFileSync('ps', ['-eo', 'pid=,comm=,args='], { encoding: 'utf8', timeout: 10000, maxBuffer: 8 * 1024 * 1024 });

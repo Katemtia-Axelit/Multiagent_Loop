@@ -72,6 +72,13 @@ function Get-MultiagentRunningProcess {
     return $proc
 }
 
+function Test-MultiagentCommandHasExactPath {
+    param([Parameter(Mandatory = $true)][string]$CommandLine,
+        [Parameter(Mandatory = $true)][string]$Path)
+    $pattern = '(?:^|[\s"''])' + [regex]::Escape($Path) + '(?=$|[\s"''])'
+    return $CommandLine -match $pattern
+}
+
 function Get-MultiagentServiceProcess {
     <#
       Find the running process of a service, by pid file first and then by
@@ -91,6 +98,18 @@ function Get-MultiagentServiceProcess {
             # A corrupt pid file is not a running service.
         }
     }
+    # A stale PID file is not proof that the service is absent. Fall back to
+    # exact registered entry-point matching so a partial restart is resumed
+    # instead of launching a duplicate service.
+    $codeRoot = Get-MultiagentCodeRoot
+    $repoEntry = Join-Path $codeRoot $Service.source
+    $legacyEntry = Join-Path $DataRoot $Service.legacy
+    $serviceProcesses = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction Stop |
+        Where-Object { $_.CommandLine -and
+            ((Test-MultiagentCommandHasExactPath -CommandLine $_.CommandLine -Path $repoEntry) -or
+             (Test-MultiagentCommandHasExactPath -CommandLine $_.CommandLine -Path $legacyEntry)) })
+    if ($serviceProcesses.Count -gt 1) { throw 'RUNTIME_SERVICE_PROCESS_AMBIGUOUS' }
+    if ($serviceProcesses.Count -eq 1) { return $serviceProcesses[0] }
     return $null
 }
 
@@ -136,7 +155,11 @@ function Start-MultiagentService {
     New-Item -ItemType Directory -Force -Path $logs | Out-Null
     $pidFile = Join-Path $DataRoot $Service.pid_file
     $node = Get-MultiagentNodePath
-    $argList = @($EntryPoint) + @($Arguments)
+    $attestationPreload = Join-Path (Get-MultiagentCodeRoot) 'src\core\runtime-service-attestation-preload.js'
+    if (!(Test-Path -LiteralPath $attestationPreload)) {
+        return [pscustomobject]@{ ok = $false; code = 'ATTESTATION_PRELOAD_MISSING'; service = $Service.id }
+    }
+    $argList = @('-r', ('"' + $attestationPreload + '"'), ('"' + $EntryPoint + '"')) + @($Arguments)
     $p = Start-Process -FilePath $node -ArgumentList $argList -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $logs ($Service.id + '.stdout.log')) `
         -RedirectStandardError (Join-Path $logs ($Service.id + '.stderr.log'))

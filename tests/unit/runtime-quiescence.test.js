@@ -30,6 +30,21 @@ test('a maintenance latch closes admission and exact resume reopens it',t=>{
  assert.equal(quiescence.withAdmission(root,'test',()=>true),true);
 });
 
+test('a new maintenance id explicitly supersedes but preserves the prior transaction record', t => {
+ const root=fixture(t);
+ const first=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ maintenanceTransaction.prepare(root,{maintenanceId:first.maintenance_id,
+  authorizationReference:'TEST_APPROVED',processProbe:()=>({process_inventory_status:'COMPLETE',services:[]})});
+ quiescence.resume(root,first.maintenance_id);
+ const priorFile=maintenanceTransaction.transactionPath(root,first.maintenance_id);
+ const priorBytes=fs.readFileSync(priorFile,'utf8');
+ const second=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ assert.notEqual(second.maintenance_id,first.maintenance_id);
+ assert.equal(second.supersedes_maintenance_id,first.maintenance_id);
+ assert.equal(second.superseded_transaction_disposition,'PRESERVED_AS_NONCURRENT_REQUIRES_INSPECTION');
+ assert.equal(fs.readFileSync(priorFile,'utf8'),priorBytes);
+});
+
 test('maintenance closes admission while an already admitted operation remains visible',t=>{
  const root=fixture(t);
  const lease=quiescence.acquireAdmission(root,'test-run');
@@ -347,6 +362,9 @@ test('maintenance transaction flags any post-snapshot record growth before rollb
  fs.writeFileSync(newRecord,'{"status":"SUBMITTED"}\n');
  const inspected=maintenanceTransaction.inspect(root,{maintenanceId:begun.maintenance_id,processProbe:probe});
  assert.equal(inspected.post_snapshot_record_growth_detected,true);
+ assert.equal(inspected.transaction_disposition,'CURRENT_DRAINING');
+ assert.equal(inspected.snapshot_disposition,'STALE_RECORD_SNAPSHOT');
+ assert.equal(inspected.snapshot_delta.added,1);
  assert.equal(inspected.rollback_boundary,'NEW_RUNTIME_ADMISSION_OPENED_OR_POST_SNAPSHOT_WRITE_DETECTED; PRESERVE_AND_RECONCILE_NEW_RUN_AND_RECEIPT_EVIDENCE_BEFORE_ROLLBACK');
  assert.ok(inspected.blockers.includes('LATE_EVENT_FENCE_NOT_PROVEN'));
 });

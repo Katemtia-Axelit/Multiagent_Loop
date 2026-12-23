@@ -115,9 +115,19 @@ test('formal maintenance CLI isolates only the exact ten after all current write
     cursorGone);
   assert.equal(stopProof.stage, 'PRE_STOP_PROVEN');
   assert.deepEqual(stopProof.side_effects, []);
+  const partialStartup = () => ({ process_inventory_status: 'COMPLETE', services:
+    services.map((service, index) => index === 0
+      ? { id: service.id, probe_status: 'IDENTIFIED_RUNNING', from_repo: true,
+        matching_processes: 1, pid: 3999, runtime_version: { status: 'UNKNOWN' } }
+      : { id: service.id, probe_status: 'PROVEN_ABSENT' }) });
+  const recovery = cli.main(['transaction-start-preflight', maintenanceId], root,
+    partialStartup, cursorGone);
+  assert.equal(recovery.stage, 'START_OR_RESUME_REPOSITORY_SERVICES');
+  assert.equal(recovery.services.filter(row => row.status === 'IDENTIFIED_RUNNING').length, 1);
   const startedServices = () => ({ process_inventory_status: 'COMPLETE', services:
     services.map((service, index) => ({ id: service.id, probe_status: 'IDENTIFIED_RUNNING',
-      from_repo: true, matching_processes: 1, pid: 4000 + index })) });
+      from_repo: true, matching_processes: 1, pid: 4000 + index,
+      runtime_version: { status: 'VERIFIED_LOADED_SOURCE_MATCH', instance_id: `instance-${index}` } })) });
   assert.throws(() => transaction.verifyStarted(root, { maintenanceId,
     processProbe: serviceProbe,
     cursorProcessProbe: cursorGone }),
