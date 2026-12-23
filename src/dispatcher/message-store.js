@@ -73,9 +73,9 @@ function handoffTail(envelope, rolePolicy) {
   return { ...metadata, role_policy_revision: policyRevision,
     text: [
       `Dispatcher handoff identity: message_id=${metadata.message_id} task_id=${metadata.task_id} rule_version=${metadata.rule_version}.`,
-      'If this handoff is received, emit the following standalone line exactly, without punctuation:',
+      'In the first response, include the following exact standalone line without punctuation, then immediately continue the assigned work in this same turn. This ACK is an intermediate receipt only; never end the turn after emitting it:',
       `DISPATCHER_ACK message_id=${metadata.message_id} task_id=${metadata.task_id} rule_version=${metadata.rule_version}`,
-      'This ACK confirms functional handoff only; it does not claim the task is complete or its business result is delivered.'
+      'The ACK confirms functional handoff only; it does not claim the task is complete or its business result is delivered.'
     ].join('\n') };
 }
 

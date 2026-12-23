@@ -9,7 +9,7 @@ function targetAllowed(repo, number, pull) {
   if (repo === INFRA) return pull.base?.ref === 'master' &&
     (pull.title.includes('DOT-INFRA-84') || pull.title.includes('DOT-INFRA-86'));
   return repo === LEARNING && pull.base?.ref === 'main' &&
-    (number === 136 || pull.title.includes('DOT-LEARN-97'));
+    (number === 136 || pull.title.includes('DOT-LEARN-97') || pull.title.includes('DOT-LEARN-114'));
 }
 function messageRoute(record, repo, number) {
   if (repo === INFRA) {
@@ -24,10 +24,13 @@ function messageRoute(record, repo, number) {
   }
   if (repo === LEARNING && Number.isSafeInteger(number) && number > 0 &&
       record.project_id === 'super-automation-learning-tool' &&
-      /^DOT[-_]LEARN[-_]97[-_]/.test(record.task_id || '') &&
       record.kind === 'task_receipt' && record.source?.role === 'sub_controller' &&
-      record.target?.role === 'dot' && record.target.id === 'main-controller')
-    return { repo, issue: 97, marker: 'DOT-LEARN-97-TIMER-20261222-2130' };
+      record.target?.role === 'dot' && record.target.id === 'main-controller') {
+    if (/^DOT[-_]LEARN[-_]97[-_]/.test(record.task_id || ''))
+      return { repo, issue: 97, marker: 'DOT-LEARN-97-TIMER-20261222-2130' };
+    if (/^DOT[-_]LEARN[-_]114[-_]/.test(record.task_id || ''))
+      return { repo, issue: 114, marker: record.task_id };
+  }
   return null;
 }
 module.exports = { INFRA, LEARNING, targetAllowed, messageRoute };
