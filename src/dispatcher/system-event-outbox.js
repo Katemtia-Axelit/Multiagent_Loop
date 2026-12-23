@@ -26,7 +26,7 @@ function writeRecord(filePath, record) {
 }
 
 function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
-  return [
+  const lines = [
     `[DOT-WAKE] #${route.issue} ${route.marker} SYSTEM_EVENT`,
     `project_id: ${route.repo.split('/')[1]}`,
     `task_id: ${/^[A-Z0-9_-]{1,110}$/.test(record.task_id || '') ? record.task_id : 'UNKNOWN'}`,
@@ -35,11 +35,26 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
     `message_id: ${record.message_id}`,
     `record_sha256: ${fingerprint}`,
     `outcome: ${record.delivery_state}`,
-    `notification_target: ${repo}#${issueNumber}`,
-    'recipient_received: UNVERIFIED',
-    'recipient_processed: UNVERIFIED',
-    '【系统信息】 无'
-  ].join('\n');
+    `notification_target: ${repo}#${issueNumber}`
+  ];
+  if (eventType === 'runner-wake-failure') {
+    let details;
+    try { details = JSON.parse(record.original_body); } catch {}
+    if (details?.schema_version === 1 && details?.event_type === 'runner-wake-failure') {
+      for (const [label, key] of [
+        ['phase', 'phase'], ['run_id', 'run_id'], ['conversation_id', 'conversation_id'],
+        ['generation_id', 'generation_id'], ['claim_id', 'claim_id'],
+        ['receiver_status', 'receiver_status'], ['receiver_exit_code', 'receiver_exit_code'],
+        ['send_state', 'send_state']
+      ]) {
+        const value = details[key];
+        if (typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value)) lines.push(`${label}: ${value}`);
+        else if (label === 'receiver_exit_code' && Number.isInteger(value)) lines.push(`${label}: ${value}`);
+      }
+    }
+  }
+  lines.push('recipient_received: UNVERIFIED', 'recipient_processed: UNVERIFIED', '【系统信息】 无');
+  return lines.join('\n');
 }
 
 function createEventRecord(source, messageId, body, now) {
@@ -102,6 +117,16 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
   else if (current.kind === 'system_event' && current.source?.role === 'dot' &&
       ['QUEUE_ACCEPTED_UNVERIFIED', 'SEND_OUTCOME_UNKNOWN_NO_RETRY'].includes(current.delivery_state))
     eventType = 'queue-outcome';
+  else if (current.kind === 'system_event' && current.source?.role === 'runner' &&
+      current.source?.id === 'cursor-hook-wake-consumer' && current.project_id === 'Multiagent_Loop' &&
+      current.system_information?.kind === 'DISPATCHER_ROLE_POLICY' &&
+      current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT') {
+    let details;
+    try { details = JSON.parse(current.original_body); } catch {}
+    if (details?.schema_version === 1 && details.event_type === 'runner-wake-failure' &&
+        details.task_id === current.task_id && details.claim_id &&
+        ['NOT_SENT', 'SEND_ATTEMPTED', 'UNKNOWN'].includes(details.send_state)) eventType = 'runner-wake-failure';
+  }
   else if (current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&
       require('./turn-closeout.js').eventEligible(current, dataRoot)) eventType = 'turn-ended-without-receipt';
   else
