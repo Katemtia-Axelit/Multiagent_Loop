@@ -159,6 +159,180 @@ function readMessage(messageId, options = {}) {
   }
 }
 
+function nativeThreadTarget(record) {
+  return record?.schema_version === 2 && record.identity_bound === true &&
+    ['sub_controller', 'dot'].includes(record.target?.role) && UUID.test(record.target?.id || '') &&
+    record.identity_sha256 === identityDigest(record) &&
+    typeof record.final_body === 'string' && hash(record.final_body) === record.final_body_sha256;
+}
+
+function beginNativeSend(messageId, options = {}) {
+  if (typeof messageId !== 'string' || !UUID.test(messageId)) return { ok: false, code: 'MESSAGE_ID_INVALID' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  if (!nativeThreadTarget(loaded.record)) return { ok: false, code: 'NATIVE_SEND_TARGET_INVALID_NO_WRITE' };
+  if (loaded.record.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT')
+    return { ok: false, code: 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY', message_id: messageId,
+      delivery_state: loaded.record.delivery_state };
+
+  const lock = filePath + '.native-send.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return { ok: false, code: error?.code === 'EEXIST' ? 'NATIVE_SEND_LOCKED_NO_WRITE' : 'NATIVE_SEND_LOCK_FAILED_NO_WRITE',
+      message_id: messageId };
+  }
+  try {
+    const current = readMessage(messageId, { dataRoot });
+    if (!current.ok || current.record.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT' ||
+        current.record.identity_sha256 !== loaded.record.identity_sha256 ||
+        current.record.final_body_sha256 !== loaded.record.final_body_sha256 ||
+        !nativeThreadTarget(current.record))
+      return { ok: false, code: 'NATIVE_SEND_STATE_CHANGED_NO_WRITE', message_id: messageId };
+    const intent = { ...current.record, delivery_state: 'NATIVE_SEND_INTENT', no_retry: true,
+      send_intent_at: (options.now || isoNow)(), send_adapter: 'CODEX_APP_TOOL',
+      native_transport: { adapter: 'CODEX_APP_TOOL', target_thread_id: current.record.target.id,
+        final_body_sha256: current.record.final_body_sha256 } };
+    writeRecord(filePath, intent);
+    return { ok: true, code: 'NATIVE_SEND_INTENT_PREPARED', message_id: messageId,
+      target_thread_id: intent.target.id, final_body: intent.final_body,
+      final_body_sha256: intent.final_body_sha256, recipient_received: false, recipient_processed: false,
+      no_retry: true };
+  } catch (error) {
+    return { ok: false, code: 'NATIVE_SEND_INTENT_WRITE_FAILED_NO_SEND', error_code: error?.code || 'WRITE_FAILED',
+      message_id: messageId };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+function recordNativeSendAccepted(messageId, threadId, turnId, options = {}) {
+  if (!UUID.test(messageId || '') || !UUID.test(threadId || '') || !UUID.test(turnId || ''))
+    return { ok: false, code: 'NATIVE_SEND_ARGUMENT_INVALID_NO_WRITE' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const current = loaded.record;
+  if (!nativeThreadTarget(current)) return { ok: false, code: 'NATIVE_SEND_TARGET_INVALID_NO_WRITE' };
+  if (current.delivery_state === 'NATIVE_SEND_ACCEPTED_UNVERIFIED' &&
+      current.native_transport?.target_thread_id === threadId && current.native_transport?.sender_turn_id === turnId)
+    return { ok: true, code: 'NATIVE_SEND_ACCEPTANCE_ALREADY_RECORDED', message_id: messageId,
+      recipient_received: false, recipient_processed: false };
+  if (!nativeThreadTarget(current) || current.delivery_state !== 'NATIVE_SEND_INTENT' || current.no_retry !== true ||
+      current.send_adapter !== 'CODEX_APP_TOOL' || current.target?.id !== threadId ||
+      current.native_transport?.target_thread_id !== threadId ||
+      current.native_transport?.final_body_sha256 !== current.final_body_sha256)
+    return { ok: false, code: current.delivery_state === 'SEND_OUTCOME_UNKNOWN_NO_RETRY' ?
+      'NATIVE_SEND_OUTCOME_ALREADY_FINAL_NO_WRITE' : 'NATIVE_SEND_BINDING_MISMATCH_NO_WRITE' };
+  const lock = filePath + '.native-send.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return { ok: false, code: error?.code === 'EEXIST' ? 'NATIVE_SEND_LOCKED_NO_WRITE' : 'NATIVE_SEND_LOCK_FAILED_NO_WRITE' };
+  }
+  try {
+    const latest = readMessage(messageId, { dataRoot });
+    if (!latest.ok || !nativeThreadTarget(latest.record) || latest.record.delivery_state !== 'NATIVE_SEND_INTENT' ||
+        latest.record.native_transport?.target_thread_id !== threadId ||
+        latest.record.native_transport?.final_body_sha256 !== latest.record.final_body_sha256)
+      return { ok: false, code: 'NATIVE_SEND_STATE_CHANGED_NO_WRITE' };
+    const sent = { ...latest.record, delivery_state: 'NATIVE_SEND_ACCEPTED_UNVERIFIED',
+      native_transport: { ...latest.record.native_transport, sender_turn_id: turnId,
+        sender_accepted_at: (options.now || isoNow)() }, recipient_received: false, recipient_processed: false };
+    writeRecord(filePath, sent);
+    return { ok: true, code: 'NATIVE_SEND_ACCEPTED_UNVERIFIED', message_id: messageId,
+      sender_turn_id: turnId, recipient_received: false, recipient_processed: false };
+  } catch (error) {
+    return { ok: false, code: 'NATIVE_SEND_ACCEPTANCE_WRITE_FAILED_NO_RETRY', error_code: error?.code || 'WRITE_FAILED' };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+function recordNativeSendUnknown(messageId, errorCode, options = {}) {
+  if (!UUID.test(messageId || '') || typeof errorCode !== 'string' || !/^[A-Z][A-Z0-9_]{2,79}$/.test(errorCode))
+    return { ok: false, code: 'NATIVE_SEND_UNKNOWN_ARGUMENT_INVALID_NO_WRITE' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  if (!nativeThreadTarget(loaded.record) || loaded.record.delivery_state !== 'NATIVE_SEND_INTENT' ||
+      loaded.record.no_retry !== true ||
+      loaded.record.send_adapter !== 'CODEX_APP_TOOL')
+    return { ok: false, code: 'NATIVE_SEND_UNKNOWN_STATE_MISMATCH_NO_WRITE' };
+  const lock = filePath + '.native-send.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return { ok: false, code: error?.code === 'EEXIST' ? 'NATIVE_SEND_LOCKED_NO_WRITE' : 'NATIVE_SEND_LOCK_FAILED_NO_WRITE' };
+  }
+  try {
+    const latest = readMessage(messageId, { dataRoot });
+    if (!latest.ok || !nativeThreadTarget(latest.record) || latest.record.delivery_state !== 'NATIVE_SEND_INTENT' ||
+        latest.record.native_transport?.final_body_sha256 !== latest.record.final_body_sha256)
+      return { ok: false, code: 'NATIVE_SEND_STATE_CHANGED_NO_WRITE' };
+    writeRecord(filePath, { ...latest.record, delivery_state: 'SEND_OUTCOME_UNKNOWN_NO_RETRY',
+      native_transport: { ...latest.record.native_transport, outcome: 'UNKNOWN', error_code: errorCode,
+        outcome_recorded_at: (options.now || isoNow)() }, recipient_received: false, recipient_processed: false });
+    return { ok: false, code: 'SEND_OUTCOME_UNKNOWN_NO_RETRY', message_id: messageId, error_code: errorCode,
+      recipient_received: false, recipient_processed: false };
+  } catch (error) {
+    return { ok: false, code: 'NATIVE_SEND_UNKNOWN_WRITE_FAILED_NO_RETRY', error_code: error?.code || 'WRITE_FAILED' };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+function recordNativeRecipientReadback(messageId, threadId, turnId, recipientMessageId,
+  finalBodySha256, options = {}) {
+  if (!UUID.test(messageId || '') || !UUID.test(threadId || '') || !UUID.test(turnId || '') ||
+      typeof recipientMessageId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(recipientMessageId) ||
+      !/^[A-F0-9]{64}$/.test(finalBodySha256 || ''))
+    return { ok: false, code: 'NATIVE_RECIPIENT_RECEIPT_ARGUMENT_INVALID_NO_WRITE' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const current = loaded.record;
+  if (!nativeThreadTarget(current)) return { ok: false, code: 'NATIVE_RECIPIENT_TARGET_INVALID_NO_WRITE' };
+  const existing = current.recipient_receipts?.find(x => x?.source === 'CODEX_APP_READ_THREAD');
+  if (current.delivery_state === 'NATIVE_RECIPIENT_READBACK_CONFIRMED' && existing &&
+      existing.thread_id === threadId && existing.turn_id === turnId &&
+      existing.recipient_message_id === recipientMessageId && existing.final_body_sha256 === finalBodySha256)
+    return { ok: true, code: 'NATIVE_RECIPIENT_READBACK_ALREADY_CONFIRMED', message_id: messageId,
+      recipient_received: true, recipient_processed: false };
+  if (!nativeThreadTarget(current) || current.delivery_state !== 'NATIVE_SEND_ACCEPTED_UNVERIFIED' ||
+      current.target?.id !== threadId ||
+      current.native_transport?.sender_turn_id !== turnId ||
+      current.native_transport?.target_thread_id !== threadId || current.final_body_sha256 !== finalBodySha256)
+    return { ok: false, code: current.final_body_sha256 !== finalBodySha256 ?
+      'NATIVE_RECIPIENT_BODY_MISMATCH_NO_WRITE' : 'NATIVE_RECIPIENT_BINDING_MISMATCH_NO_WRITE' };
+  if (current.recipient_receipts?.length)
+    return { ok: false, code: 'NATIVE_RECIPIENT_RECEIPT_CONFLICT_NO_WRITE' };
+  const lock = filePath + '.native-receipt.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return { ok: false, code: error?.code === 'EEXIST' ? 'NATIVE_RECIPIENT_RECEIPT_LOCKED_NO_WRITE' :
+      'NATIVE_RECIPIENT_RECEIPT_LOCK_FAILED_NO_WRITE' };
+  }
+  try {
+    const latest = readMessage(messageId, { dataRoot });
+    if (!latest.ok || !nativeThreadTarget(latest.record) ||
+        latest.record.delivery_state !== 'NATIVE_SEND_ACCEPTED_UNVERIFIED' ||
+        latest.record.native_transport?.sender_turn_id !== turnId || latest.record.target?.id !== threadId ||
+        latest.record.final_body_sha256 !== finalBodySha256 || latest.record.recipient_receipts?.length)
+      return { ok: false, code: 'NATIVE_RECIPIENT_STATE_CHANGED_NO_WRITE' };
+    const receiptId = hash(`${messageId}|${threadId}|${turnId}|${recipientMessageId}|${finalBodySha256}|CODEX_APP_READ_THREAD`);
+    const receipt = { receipt_id: receiptId, source: 'CODEX_APP_READ_THREAD', thread_id: threadId,
+      turn_id: turnId, recipient_message_id: recipientMessageId, final_body_sha256: finalBodySha256,
+      confirmed_at: (options.now || isoNow)(), confirmation_basis: 'exact_message_text_readback' };
+    writeRecord(filePath, { ...latest.record, delivery_state: 'NATIVE_RECIPIENT_READBACK_CONFIRMED',
+      recipient_received: true, recipient_processed: false, recipient_receipts: [receipt] });
+    return { ok: true, code: 'NATIVE_RECIPIENT_READBACK_CONFIRMED', message_id: messageId,
+      receipt_id: receiptId, recipient_received: true, recipient_processed: false };
+  } catch (error) {
+    return { ok: false, code: 'NATIVE_RECIPIENT_RECEIPT_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
 function queueMarker(messageId, options = {}) {
   const dataRoot = options.dataRoot || DATA_ROOT;
   const filePath = recordPath(dataRoot, messageId);
@@ -226,4 +400,5 @@ function queueMarker(messageId, options = {}) {
     recipient_received: false, recipient_processed: false };
 }
 
-module.exports = { validateEnvelope, ingestEnvelope, readMessage, queueMarker, recordPath };
+module.exports = { validateEnvelope, ingestEnvelope, readMessage, beginNativeSend, recordNativeSendAccepted,
+  recordNativeSendUnknown, recordNativeRecipientReadback, queueMarker, recordPath };
