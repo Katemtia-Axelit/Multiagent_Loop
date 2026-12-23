@@ -1,0 +1,139 @@
+'use strict';
+
+// Bounded, read-only projection of existing operational records for the local
+// control panel. Only stable status metadata is returned; message and prompt
+// bodies, free-form detail text, commands, and paths are never exposed.
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const MAX_ROWS = 120;
+const MAX_FILES_PER_SOURCE = 100;
+const MAX_JSON_BYTES = 256 * 1024;
+const MAX_TRACE_BYTES = 512 * 1024;
+const MAX_TRACE_ROWS_PER_FILE = 12;
+
+function safeLabel(value, fallback = null) {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return trimmed ? trimmed.slice(0, 120) : fallback;
+}
+
+function safeCode(value) {
+  return typeof value === 'string' && /^[A-Z0-9_:-]{1,96}$/.test(value) ? value : null;
+}
+
+function safeTaskToken(value) {
+  return typeof value === 'string' && /^[A-Z0-9][A-Z0-9_-]{2,127}$/.test(value) ? value : null;
+}
+
+function safeTime(value) {
+  const milliseconds = Date.parse(typeof value === 'string' ? value : '');
+  return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString() : null;
+}
+
+function safeJson(file, limit = MAX_JSON_BYTES) {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > limit) return null;
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch { return null; }
+}
+
+function filesByRecentMtime(directory, limit = MAX_FILES_PER_SOURCE) {
+  let names;
+  try { names = fs.readdirSync(directory); } catch { return []; }
+  return names.map((name) => {
+    if (!name.endsWith('.json') && !name.endsWith('.jsonl')) return null;
+    try {
+      const file = path.join(directory, name);
+      const stat = fs.lstatSync(file);
+      return stat.isFile() && !stat.isSymbolicLink() ? { file, mtime: stat.mtimeMs } : null;
+    } catch { return null; }
+  }).filter(Boolean).sort((a, b) => b.mtime - a.mtime).slice(0, limit);
+}
+
+function row({ at, taskId, taskToken, phase, status, errorCode, source, eventType, reference, intervalMs }) {
+  return {
+    at: safeTime(at),
+    task_id: safeLabel(taskId),
+    task_token: safeTaskToken(taskToken),
+    phase: safeLabel(phase, 'UNKNOWN'),
+    status: safeLabel(status, 'UNKNOWN'),
+    error_code: safeCode(errorCode),
+    source,
+    event_type: safeLabel(eventType),
+    reference: safeLabel(reference),
+    sample_interval_ms: Number.isSafeInteger(intervalMs) && intervalMs > 0 ? intervalMs : null
+  };
+}
+
+function readRecentControlEvents(options = {}) {
+  const dataRoot = options.dataRoot;
+  if (typeof dataRoot !== 'string' || !dataRoot) throw new TypeError('CONTROL_EVENTS_DATA_ROOT_REQUIRED');
+  const items = [];
+  const push = (value) => items.push(row(value));
+
+  for (const { file } of filesByRecentMtime(path.join(dataRoot, 'events'))) {
+    const value = safeJson(file);
+    if (!value || typeof value !== 'object') continue;
+    const detail = value.detail && typeof value.detail === 'object' ? value.detail : {};
+    const eventType = safeLabel(value.event_type, 'UNKNOWN');
+    push({ at: value.emitted_at, taskId: detail.task_id || value.task_id, taskToken: value.task_token,
+      phase: detail.phase || detail.phase_name, status: detail.status || detail.state || detail.worker_state || eventType,
+      errorCode: detail.error_code || detail.failure_code || detail.reason_code || detail.code,
+      source: 'event-log', eventType, reference: value.event_id || path.basename(file) });
+  }
+
+  for (const { file } of filesByRecentMtime(path.join(dataRoot, 'dispatches'))) {
+    const value = safeJson(file);
+    if (!value || typeof value !== 'object') continue;
+    const mode = safeLabel(value.verified_mode || value.requested_mode);
+    push({ at: value.updated_at || value.created_at, taskId: value.task_id, taskToken: value.task_token,
+      phase: value.phase || mode, status: value.status, errorCode: value.error_code || value.reason_code,
+      source: 'dispatch-record', eventType: 'DISPATCH_RECORD', reference: path.basename(file, '.json') });
+  }
+
+  for (const { file } of filesByRecentMtime(path.join(dataRoot, 'dispatcher', 'messages'))) {
+    const value = safeJson(file);
+    if (!value || typeof value !== 'object') continue;
+    const delivery = value.system_event_delivery && typeof value.system_event_delivery === 'object'
+      ? value.system_event_delivery : {};
+    push({ at: value.received_at || value.created_at, taskId: value.task_id, taskToken: value.task_token,
+      phase: value.kind, status: value.delivery_state || (value.recipient_received === true ? 'RECIPIENT_RECEIVED' : 'UNKNOWN'),
+      errorCode: delivery.error_code || delivery.code,
+      source: 'dispatcher', eventType: value.kind, reference: value.message_id || path.basename(file, '.json') });
+  }
+
+  for (const { file } of filesByRecentMtime(path.join(dataRoot, 'health'), 32)) {
+    const value = safeJson(file);
+    if (!value || typeof value !== 'object' || !value.component) continue;
+    push({ at: value.observed_at || value.updated_at, phase: value.dimension,
+      status: value.state, errorCode: value.error_code || value.reason_code,
+      source: 'health-record', eventType: value.component, reference: path.basename(file, '.json') });
+  }
+
+  for (const { file } of filesByRecentMtime(path.join(dataRoot, 'state', 'controller-watchdog', 'trace-samples'), 32)) {
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_TRACE_BYTES) continue;
+      const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).slice(-MAX_TRACE_ROWS_PER_FILE);
+      for (const line of lines) {
+        let value;
+        try { value = JSON.parse(line); } catch { continue; }
+        push({ at: value.sampled_at, taskId: value.task_id, taskToken: value.task_token,
+          phase: value.phase, status: value.status || value.interaction_status,
+          errorCode: value.reason_code, source: 'minute-trace', eventType: value.interaction_status || 'TRACE_SAMPLE',
+          reference: value.event_id || path.basename(file), intervalMs: value.sample_interval_ms });
+      }
+    } catch { /* a growing or inaccessible sample is omitted, never guessed */ }
+  }
+
+  items.sort((a, b) => (Date.parse(b.at || '') || 0) - (Date.parse(a.at || '') || 0));
+  const bounded = items.slice(0, MAX_ROWS);
+  return { state: bounded.length ? 'OBSERVED' : 'UNKNOWN', observed_at: new Date().toISOString(),
+    count: bounded.length, source: 'events, dispatches, dispatcher/messages, health, controller-watchdog/trace-samples',
+    items: bounded };
+}
+
+module.exports = { MAX_ROWS, readRecentControlEvents };

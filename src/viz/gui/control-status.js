@@ -6,8 +6,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
+const crypto = require('node:crypto');
 const { DATA_ROOT, CODE_ROOT } = require('../../core/paths.js');
+const runtimeServices = require('../../core/runtime-services.js');
+const runtimeAttestation = require('../../core/runtime-service-attestation.js');
 const { readMihomoPanelStatus } = require('../../dev-env/mihomo-dev-scope.js');
+const { readRecentControlEvents } = require('./control-events.js');
 
 const STATUS_MAX_AGE_MS = 2 * 60 * 1000;
 const SOCKET_TIMEOUT_MS = 500;
@@ -106,6 +110,35 @@ function readPolicyConsumption(directory) {
   } catch { return { state: 'UNKNOWN', reason: 'POLICY_READBACK_RECORD_UNREADABLE' }; }
 }
 
+function readRuntimeServiceAttestations(dataRoot, codeRoot) {
+  return runtimeServices.SERVICES.map((service) => {
+    const observation = runtimeAttestation.read(dataRoot, service.id);
+    if (observation.status !== 'READABLE') {
+      return { service_id: service.id, attestation: observation.status,
+        loaded_source: 'UNKNOWN', process_state: 'UNKNOWN', observed_at: null,
+        reason: observation.status === 'ABSENT' ? 'NO_START_ATTESTATION' : 'ATTESTATION_INVALID' };
+    }
+    const record = observation.record;
+    const source = path.resolve(codeRoot, service.source);
+    let sourceState = 'UNKNOWN';
+    try {
+      if (path.resolve(record.source_path).toLowerCase() === source.toLowerCase()) {
+        const current = crypto.createHash('sha256').update(fs.readFileSync(source)).digest('hex').toUpperCase();
+        sourceState = current === record.source_sha256 ? 'START_ATTESTATION_SOURCE_MATCH' : 'SOURCE_CHANGED_SINCE_ATTESTATION';
+      } else sourceState = 'ATTESTATION_SOURCE_PATH_MISMATCH';
+    } catch { sourceState = 'CURRENT_SOURCE_UNREADABLE'; }
+    return { service_id: service.id, attestation: 'READABLE', loaded_source: sourceState,
+      process_state: 'UNKNOWN', observed_at: safeTimestamp(record.ready_at),
+      source_hash_prefix: /^[0-9A-F]{64}$/.test(record.source_sha256 || '') ? record.source_sha256.slice(0, 12) : null,
+      reason: 'START_ATTESTATION_DOES_NOT_PROVE_CURRENT_PROCESS_LIVENESS' };
+  });
+}
+
+function safeTimestamp(value) {
+  const timestamp = Date.parse(typeof value === 'string' ? value : '');
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
+}
+
 async function readControlStatus(options = {}) {
   const dataRoot = options.dataRoot || DATA_ROOT;
   const codeRoot = options.codeRoot || CODE_ROOT;
@@ -142,6 +175,7 @@ async function readControlStatus(options = {}) {
     ? { state: health.value.state || 'UNKNOWN', observed_at: health.observed_at, source: 'health/watchdog.json' }
     : { state: 'UNKNOWN', observed_at: health.observed_at || null,
       source: 'health/watchdog.json', reason: health.reason || 'LATEST_HEALTH_RECORD_IS_NOT_WATCHDOG' };
+  const recentEvents = readRecentControlEvents({ dataRoot });
 
   return {
     observed_at: observedAt,
@@ -164,10 +198,13 @@ async function readControlStatus(options = {}) {
       entry_source: 'src/dispatch/controller-dispatch-task.js', entry_observed_at: observedAt,
       latest_dispatch: latestDispatch || { status: 'UNKNOWN', updated_at: null },
       current_execution: 'UNKNOWN',
-      watchdog_health: healthComponent
+      watchdog_health: healthComponent,
+      runtime_services: readRuntimeServiceAttestations(dataRoot, codeRoot)
     },
-    policy_consumption: readPolicyConsumption(path.join(dataRoot, 'dispatcher', 'policy-consumption'))
+    policy_consumption: readPolicyConsumption(path.join(dataRoot, 'dispatcher', 'policy-consumption')),
+    recent_events: recentEvents
   };
 }
 
-module.exports = { STATUS_MAX_AGE_MS, parseProxyConfiguration, probeLoopback, readControlStatus };
+module.exports = { STATUS_MAX_AGE_MS, parseProxyConfiguration, probeLoopback, readRuntimeServiceAttestations,
+  readControlStatus };
