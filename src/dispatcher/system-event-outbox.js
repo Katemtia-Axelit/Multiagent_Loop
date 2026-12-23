@@ -121,7 +121,7 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
         latest.record.delivery_state !== current.delivery_state)
       return { ok: false, code: 'SYSTEM_EVENT_STATE_CHANGED_NO_SEND' };
     const target = (options.verifyTarget || verifyPullRequestTarget)(repo, issueNumber,
-      options.transportOptions || {});
+      { ...(options.transportOptions || {}), requiredTitleMarker: route.title_marker || null });
     if (!target?.ok) return { ok: false, code: target?.code || 'GITHUB_TARGET_READ_FAILED_NO_SEND' };
     const fingerprint = sha256(JSON.stringify({ message_id: current.message_id, event_type: eventType,
       identity_sha256: current.identity_sha256, original_body_sha256: current.original_body_sha256,
