@@ -2,7 +2,7 @@
 'use strict';
 
 const fs = require('node:fs');
-const { ingestEnvelope, readMessage } = require('./message-store.js');
+const { ingestEnvelope, readMessage, queueMarker } = require('./message-store.js');
 
 function main(argv) {
   const [action, value, extra] = argv;
@@ -15,9 +15,11 @@ function main(argv) {
     return ingestEnvelope(envelope);
   }
   if (action === 'read' && value && !extra) return readMessage(value);
+  if (action === 'queue-marker' && value && !extra) return queueMarker(value);
   return { ok: false, code: 'USAGE', usage: [
     'node src/dispatcher/dispatcher-cli.js ingest ENVELOPE_JSON_PATH',
-    'node src/dispatcher/dispatcher-cli.js read MESSAGE_UUID'
+    'node src/dispatcher/dispatcher-cli.js read MESSAGE_UUID',
+    'node src/dispatcher/dispatcher-cli.js queue-marker MESSAGE_UUID'
   ] };
 }
 
