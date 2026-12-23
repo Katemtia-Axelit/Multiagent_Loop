@@ -53,6 +53,48 @@ test('approved UIA readback scope matches the exact registered task token', () =
   });
 });
 
+test('a fresh maintenance transaction can inherit the exact unchanged ten-row isolation proof', (t) => {
+  const root = fixture(t);
+  const priorId = quiescence.begin(root, { reason: 'APPROVED_CUTOVER' }).maintenance_id;
+  transaction.prepare(root, { maintenanceId: priorId,
+    authorizationReference: 'USER_APPROVED_EXACT_TEN', processProbe: serviceProbe });
+  cli.main(['isolate-approved-legacy', priorId, 'USER_APPROVED_EXACT_TEN',
+    'USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY'], root, serviceProbe, cursorGone);
+  quiescence.resume(root, priorId);
+  const isolationFile = isolation.filePath(root);
+  const before = fs.readFileSync(isolationFile, 'utf8');
+  const currentId = quiescence.begin(root, { reason: 'APPROVED_RUNTIME_CUTOVER' }).maintenance_id;
+  transaction.prepare(root, { maintenanceId: currentId,
+    authorizationReference: 'USER_APPROVED_FRESH_CUTOVER', processProbe: serviceProbe });
+  const inherited = cli.main(['inherit-prior-legacy-isolation', currentId, 'USER_APPROVED_FRESH_CUTOVER',
+    'INHERIT_PRIOR_EXACT_TEN_SCOPE_NO_RECORD_CHANGES'], root, serviceProbe, cursorGone);
+  assert.equal(inherited.inherited, true);
+  assert.equal(inherited.inherited_by_maintenance_id, currentId);
+  assert.equal(inherited.records_modified, false);
+  assert.equal(fs.readFileSync(isolationFile, 'utf8'), before);
+  assert.equal(isolation.isBoundForTransaction(root, transaction.readTransaction(root, currentId)), true);
+  const plan = cli.main(['migration-plan'], root, serviceProbe, cursorGone);
+  assert.equal(plan.ready_to_migrate, true, JSON.stringify(plan.blockers));
+});
+
+test('inheritance refuses a live Cursor process when no task-generation proof exists', (t) => {
+  const root = fixture(t);
+  const priorId = quiescence.begin(root, { reason: 'APPROVED_CUTOVER' }).maintenance_id;
+  transaction.prepare(root, { maintenanceId: priorId,
+    authorizationReference: 'USER_APPROVED_EXACT_TEN', processProbe: serviceProbe });
+  cli.main(['isolate-approved-legacy', priorId, 'USER_APPROVED_EXACT_TEN',
+    'USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY'], root, serviceProbe, cursorGone);
+  quiescence.resume(root, priorId);
+  const currentId = quiescence.begin(root, { reason: 'APPROVED_RUNTIME_CUTOVER' }).maintenance_id;
+  transaction.prepare(root, { maintenanceId: currentId,
+    authorizationReference: 'USER_APPROVED_FRESH_CUTOVER', processProbe: serviceProbe });
+  const present = () => ({ status: 'COMPLETE', process_count: 1, root_count: 1,
+    descendant_process_count: 0, known_hook_process_count: 0, relevant_process_count: 1 });
+  assert.throws(() => cli.main(['inherit-prior-legacy-isolation', currentId, 'USER_APPROVED_FRESH_CUTOVER',
+    'INHERIT_PRIOR_EXACT_TEN_SCOPE_NO_RECORD_CHANGES'], root, serviceProbe, present),
+  /MAINTENANCE_CURSOR_GENERATION_NOT_QUIESCENT/);
+  assert.equal(isolation.read(root).record.maintenance_id, priorId);
+});
 test('formal maintenance CLI isolates only the exact ten after all current writers are proven absent', (t) => {
   const root = fixture(t);
   const sourceFiles = isolation.APPROVED_RECORDS.map((row) => {

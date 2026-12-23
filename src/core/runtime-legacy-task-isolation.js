@@ -74,6 +74,71 @@ function isBound(root, record = read(root).record) {
   } catch { return false; }
 }
 
+function isBoundForTransaction(root, transaction) {
+  const prior = read(root);
+  if (prior.status !== 'VALID' || !isBound(root, prior.record) ||
+      transaction?.legacy_task_isolation_sha256 !== prior.record.record_sha256) return false;
+  if (prior.record.maintenance_id === transaction.maintenance_id &&
+      prior.record.authorization_reference === transaction.authorization_reference &&
+      transaction.authorization_reference_status === 'OPERATOR_CONFIRMED_EXACT_SCOPE') return true;
+  return transaction.authorization_reference_status === 'INHERITED_OPERATOR_CONFIRMED_EXACT_SCOPE' &&
+    transaction.legacy_task_isolation_inherited_from === prior.record.maintenance_id &&
+    transaction.supersedes_maintenance_id === prior.record.maintenance_id &&
+    transaction.maintenance_id !== prior.record.maintenance_id;
+}
+
+function inheritPrior(root, { maintenanceId, authorizationReference, confirmation, transaction,
+  processProbe, cursorProcessProbe, activeTaskInspector, activeTaskProofInspector, recordManifest } = {}) {
+  if (confirmation !== 'INHERIT_PRIOR_EXACT_TEN_SCOPE_NO_RECORD_CHANGES')
+    throw Error('LEGACY_ISOLATION_INHERIT_CONFIRMATION_REQUIRED');
+  if (!transaction || transaction.maintenance_id !== maintenanceId ||
+      transaction.authorization_reference !== authorizationReference || typeof recordManifest !== 'function')
+    throw Error('MAINTENANCE_TRANSACTION_NOT_PREPARED');
+  const prior = read(root);
+  if (prior.status !== 'VALID' || !isBound(root, prior.record) ||
+      transaction.supersedes_maintenance_id !== prior.record.maintenance_id)
+    throw Error('PRIOR_LEGACY_ISOLATION_NOT_INHERITABLE');
+  const latch = quiescence.inspect(root);
+  if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId ||
+      latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
+      latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents ||
+      latch.shared_ui_lease !== 'ABSENT') throw Error('MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN');
+  let processes;
+  try { processes = processProbe(); } catch { throw Error('MAINTENANCE_SERVICE_INVENTORY_INCOMPLETE'); }
+  const registered = require('./runtime-services.js').SERVICES.map((row) => row.id).sort();
+  const observed = Array.isArray(processes?.services) ? processes.services : [];
+  if (processes?.process_inventory_status !== 'COMPLETE' ||
+      JSON.stringify(observed.map((row) => row.id).sort()) !== JSON.stringify(registered) ||
+      observed.some((row) => !['IDENTIFIED_RUNNING', 'PROVEN_ABSENT'].includes(row.probe_status) ||
+        (row.probe_status === 'IDENTIFIED_RUNNING' && (row.from_repo !== true || row.matching_processes !== 1))))
+    throw Error('MAINTENANCE_SERVICE_IDENTITY_UNVERIFIED');
+  let active;
+  try { active = activeTaskInspector(root); } catch { throw Error('MAINTENANCE_ACTIVE_TASK_SCAN_NOT_CLEAR'); }
+  if (active.errors?.length || active.count !== 0) throw Error('MAINTENANCE_ACTIVE_TASK_SCAN_NOT_CLEAR');
+  let proofs;
+  try { proofs = activeTaskProofInspector(root, active); } catch { throw Error('MAINTENANCE_CURSOR_GENERATION_PROOF_UNAVAILABLE'); }
+  if (proofs?.complete_inventory !== true || proofs?.active_task_count !== 0)
+    throw Error('MAINTENANCE_CURSOR_GENERATION_PROOF_UNAVAILABLE');
+  let generationStopProven = proofs.all_active_generations_quiescent === true;
+  if (!generationStopProven && active.count === 0) {
+    let cursor;
+    try { cursor = cursorProcessProbe(); } catch { throw Error('MAINTENANCE_CURSOR_PROCESS_INVENTORY_INCOMPLETE'); }
+    generationStopProven = require('./cursor-process-inventory.js').isQuiescent(cursor);
+  }
+  if (!generationStopProven) throw Error('MAINTENANCE_CURSOR_GENERATION_NOT_QUIESCENT');
+  const current = recordManifest(root);
+  if (current.unreadable || current.digest !== transaction.record_manifest_digest)
+    throw Error('MAINTENANCE_RECORD_SNAPSHOT_CHANGED');
+  const txFile = path.join(root, 'state', 'runtime-maintenance-transactions', maintenanceId + '.json');
+  const updated = { ...transaction, authorization_reference_status: 'INHERITED_OPERATOR_CONFIRMED_EXACT_SCOPE',
+    legacy_task_isolation_sha256: prior.record.record_sha256,
+    legacy_task_isolation_inherited_from: prior.record.maintenance_id,
+    legacy_isolation_inherited_at: new Date().toISOString() };
+  quiescence.writeAtomic(txFile, updated);
+  return { ...prior.record, inherited: true, inherited_by_maintenance_id: maintenanceId,
+    legacy_task_isolation_sha256: prior.record.record_sha256, records_modified: false };
+}
+
 function apply(root, { maintenanceId, authorizationReference, transaction,
   confirmation, processProbe, cursorProcessProbe, activeTaskInspector, recordManifest, now = () => new Date() } = {}) {
   if (typeof maintenanceId !== 'string' || !maintenanceId) throw Error('RUNTIME_QUIESCENCE_ID_REQUIRED');
@@ -173,4 +238,5 @@ function isTokenIsolated(root, token) {
   return value.status === 'VALID' && isBound(root, value.record) && value.tokens.has(token);
 }
 
-module.exports = { FILE, SCOPE, APPROVED_RECORDS, filePath, read, isBound, apply, isTokenIsolated };
+module.exports = { FILE, SCOPE, APPROVED_RECORDS, filePath, read, isBound, isBoundForTransaction,
+  inheritPrior, apply, isTokenIsolated };

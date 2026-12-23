@@ -305,9 +305,7 @@ function verifyStarted(root, options = {}) {
   }
   const active = runtimePathScope.inspectActiveTasks(root);
   const isolation = legacyTaskIsolation.read(root);
-  const isolated = isolation.status === 'VALID' && isolation.record.maintenance_id === options.maintenanceId &&
-    isolation.record.authorization_reference === evidence.transaction.authorization_reference &&
-    isolation.record.record_sha256 === evidence.transaction.legacy_task_isolation_sha256;
+  const isolated = legacyTaskIsolation.isBoundForTransaction(root, evidence.transaction);
   if (active.errors?.length || active.count !== 0 || !isolated) throw Error('NEW_RUNTIME_TASK_ISOLATION_NOT_VERIFIED');
   const at = (options.now || (() => new Date()))().toISOString();
   const transactionFile = transactionPath(root, options.maintenanceId);
@@ -332,10 +330,7 @@ function startPreflight(root, { maintenanceId, processProbe = require('./cutover
     throw Error('MAINTENANCE_ACTIVE_TASK_SCAN_NOT_CLEAR');
   }
   const isolation = legacyTaskIsolation.read(root);
-  if (isolation.status !== 'VALID' || isolation.record.maintenance_id !== maintenanceId ||
-      isolation.record.authorization_reference !== evidence.transaction.authorization_reference ||
-      evidence.transaction.authorization_reference_status !== 'OPERATOR_CONFIRMED_EXACT_SCOPE' ||
-      isolation.record.record_sha256 !== evidence.transaction.legacy_task_isolation_sha256) {
+  if (isolation.status !== 'VALID' || !legacyTaskIsolation.isBoundForTransaction(root, evidence.transaction)) {
     throw Error('MAINTENANCE_EXACT_LEGACY_ISOLATION_NOT_PROVEN');
   }
   const expected = runtimeServices.SERVICES.map((service) => service.id).sort();
@@ -384,10 +379,7 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
     try { cursor = cursorProcessProbe(); } catch { throw Error('MAINTENANCE_CURSOR_PROCESS_INVENTORY_INCOMPLETE'); }
     if (!cursorProcessInventory.isQuiescent(cursor)) throw Error('MAINTENANCE_CURSOR_PROCESS_TREE_NOT_PROVEN_ABSENT');
     const isolation = legacyTaskIsolation.read(root);
-    if (isolation.status !== 'VALID' || isolation.record.maintenance_id !== maintenanceId ||
-        isolation.record.authorization_reference !== transaction.authorization_reference ||
-        !legacyTaskIsolation.isBound(root, isolation.record) ||
-        transaction.legacy_task_isolation_sha256 !== isolation.record.record_sha256) {
+    if (isolation.status !== 'VALID' || !legacyTaskIsolation.isBoundForTransaction(root, transaction)) {
       throw Error('MAINTENANCE_LEGACY_ISOLATION_NOT_BOUND');
     }
     const isolatedTokens = new Set(isolation.record.records.map((row) => row.task_token));
@@ -557,10 +549,8 @@ function ensureRuntimePreflight(root, { maintenanceId, processProbe = require('.
     throw Error('RUNTIME_ENSURE_CUTOVER_NOT_VERIFIED');
   }
   const isolation = legacyTaskIsolation.read(root);
-  if (isolation.status !== 'VALID' || isolation.record.maintenance_id !== maintenanceId ||
-      isolation.record.authorization_reference !== transaction.authorization_reference ||
-      transaction.legacy_task_isolation_sha256 !== isolation.record.record_sha256 ||
-      !legacyTaskIsolation.isBound(root, isolation.record)) throw Error('RUNTIME_ENSURE_LEGACY_ISOLATION_NOT_BOUND');
+  if (isolation.status !== 'VALID' || !legacyTaskIsolation.isBoundForTransaction(root, transaction))
+    throw Error('RUNTIME_ENSURE_LEGACY_ISOLATION_NOT_BOUND');
   if (latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
       latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents) {
     throw Error('RUNTIME_ENSURE_SEND_RECEIVER_STATE_NOT_CLEAR');
@@ -626,10 +616,7 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   const lateEventFenceConfigured = hookFenceConfigured();
   const legacyIsolation = legacyTaskIsolation.read(root);
   const authorizationVerified = transaction.authorization_reference_status === 'INDEPENDENTLY_VERIFIED' ||
-    (transaction.authorization_reference_status === 'OPERATOR_CONFIRMED_EXACT_SCOPE' &&
-      legacyIsolation.status === 'VALID' && legacyIsolation.record.maintenance_id === maintenanceId &&
-      legacyIsolation.record.authorization_reference === transaction.authorization_reference &&
-      legacyIsolation.record.record_sha256 === transaction.legacy_task_isolation_sha256);
+    legacyTaskIsolation.isBoundForTransaction(root, transaction);
   let cursorProcessTree;
   try { cursorProcessTree = cursorProcessProbe(); }
   catch { cursorProcessTree = { status: 'INCOMPLETE', process_count: null, root_count: null }; }
