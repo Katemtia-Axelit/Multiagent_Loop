@@ -918,6 +918,46 @@ function verifyFailedBuildSettlement(root,prior,resolvesPriorTaskToken){
   'PRIOR_BUILD_FAILURE_EVIDENCE_CHANGED');
  return 'TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED';
 }
+// A detached runner can reject its locked preflight before registering a task
+// or creating a UI journal. Require the exact exit and bounded diagnostic;
+// absence of a receipt alone never proves that a send did not occur.
+function preRegistrationFailureEvidence(root,binding){
+ const token=binding.task_token, file=(...parts)=>path.join(root,...parts,token+'.json');
+ const envelopeFile=file('envelopes'), intentFile=file('state','dispatch-auto');
+ const runtimeFile=file('state','dispatch-auto-runtime'), logFile=path.join(root,'logs','dispatch-workers',token+'.log');
+ const envelope=readMaybe(envelopeFile),intent=readMaybe(intentFile),runtime=readMaybe(runtimeFile);
+ assert(envelope?.task_token===token&&envelope.task_id===binding.task_id&&envelope.mode==='Plan'&&
+  canonicalWorkspacePath(envelope.workspace)===canonicalWorkspacePath(binding.expected_workspace)&&
+  intent?.task_token===token&&intent.task_id===binding.task_id&&intent.requested_mode==='Plan'&&
+  intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&intent.envelope_sha256===shaFile(envelopeFile)&&
+  runtime?.task_token===token&&runtime.task_id===binding.task_id&&runtime.no_retry===true&&
+  runtime.status==='CHILD_EXITED_WITHOUT_RECEIPT'&&runtime.runner_exit_code===1&&
+  runtime.receipt_missing===true&&runtime.state==null&&typeof runtime.runner_exited_at==='string'&&
+  runtime.envelope_sha256===intent.envelope_sha256&&runtime.runner_received_task_token===token,
+  'PRE_REGISTRATION_FAILURE_IDENTITY_MISMATCH');
+ assert(![file('tasks'),file('state'),file('state','cursor-focus-free'),file('dispatches')].some(f=>fs.existsSync(f))&&
+  claimRows(root,token).length===0,'PRE_REGISTRATION_FAILURE_HAS_TASK_OR_SEND_EVIDENCE');
+ const memberships=findCanonicalMembership(root,token);
+ assert(memberships.length===1&&memberships[0].row.task_id===binding.task_id&&
+  (memberships[0].ledger.status==='OPEN'&&!memberships[0].row.resolution||
+   memberships[0].ledger.status==='CLOSED'&&memberships[0].row.resolution==='INTERRUPTED_UNVERIFIED'&&
+   memberships[0].ledger.closure_digest===sha(JSON.stringify(memberships[0].ledger.closure_snapshot))),
+  'PRE_REGISTRATION_FAILURE_BATCH_MISMATCH');
+ const {ledger,row}=memberships[0];
+ const lines=fs.readFileSync(logFile,'utf8').trim().split(/\r?\n/);
+ let diagnostic;try{diagnostic=JSON.parse(lines.join('\n'))}catch{throw Error('PRE_REGISTRATION_FAILURE_LOG_INVALID')}
+ assert(diagnostic.ok===false&&diagnostic.no_retry===true&&
+  diagnostic.error==='PRIMARY_CDP_VERIFY_FAILED:WAITING_FOR_MAIN_CURSOR_CDP:exit=3:win=0:listeners=1',
+  'PRE_REGISTRATION_FAILURE_NOT_PROVEN');
+ const proof={schema_version:1,kind:'PRE_REGISTRATION_DISPATCH_FAILURE',no_retry:true,
+  task_id:binding.task_id,task_token:token,plan_token:binding.plan_token,
+  workspace:path.resolve(binding.expected_workspace),failure_stage:'LOCKED_OR_INITIAL_PREFLIGHT',
+  failure_code:'PRIMARY_CDP_VERIFY_FAILED',batch_id:ledger.batch_id,batch_resolution:row.resolution||null,
+  batch_closure_digest:ledger.closure_digest||null,
+  source_sha256:{binding:sha(JSON.stringify(binding)),envelope:shaFile(envelopeFile),intent:shaFile(intentFile),
+   runtime:shaFile(runtimeFile),diagnostic:shaFile(logFile),batch:sha(JSON.stringify(ledger))}};
+ return {proof,evidence_sha256:sha(JSON.stringify(proof)),batch_status:ledger.status};
+}
 function preSubmitDispatchFailureEvidence(root,binding){
  const token=binding?.task_token;
  assert(TOKEN.test(token||'')&&binding?.phase==='PlanReady'&&binding?.state==='ARMED'&&
@@ -928,6 +968,7 @@ function preSubmitDispatchFailureEvidence(root,binding){
  const stateFile=path.join(root,'state',token+'.json');
  const journalFile=path.join(root,'state','cursor-focus-free',token+'.json');
  const receiptFile=path.join(root,'dispatches',token+'.json');
+ if(!fs.existsSync(taskFile))return preRegistrationFailureEvidence(root,binding);
  const task=readMaybe(taskFile),intent=readMaybe(intentFile),runtime=readMaybe(runtimeFile);
  const state=readMaybe(stateFile),journal=readMaybe(journalFile);
  assert(task?.task_token===token&&task.task_id===binding.task_id&&task.mode==='Plan'&&

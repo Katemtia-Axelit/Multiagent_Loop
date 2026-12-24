@@ -12,7 +12,7 @@ const data = (...p) => path.join(root, ...p);
 // empty selected tab; the original settled tab must still exist in this page.
 function stoppedBeforeWrite(workspace) {
   const active = read(data('state', 'cursor-wake-binding.json'));
-  const token = [active?.task_token, active?.prior_task_resolution_token].find(t => {
+  const token = [active?.task_token, active?.prior_task_resolution_token, active?.preflight?.prior_task_resolution_token].find(t => {
     if (!/^[A-Z0-9_]{12,110}$/.test(t || '')) return false;
     const j = read(data('state', 'cursor-focus-free', t + '.json'));
     return j?.failed_from === 'NEW_CHAT_INTENT' && j.failure_code === 'PRIMARY_CDP_VERIFY_FAILED';
