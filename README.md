@@ -141,6 +141,7 @@ Node 要求 `>= 22`（本机验证于 v24.16.0）。
 - [`AGENTS.md`](AGENTS.md) —— 工程契约（最高工程哲学：��内聚低耦合、可维护可扩展）
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) —— 贡献与 PR 规范
 - [`docs/migration/MIGRATION_MAP.md`](docs/migration/MIGRATION_MAP.md) —— 迁移映射报告（每个文件的来源与去向、每处路径重写）
+- [MAL 模型配置标准](docs/governance/MODEL_SELECTION_POLICY_20261224.md) —— Cursor Worker 的决策与执行分档及验证边界
 - [`docs/governance/`](docs/governance/) —— 治理合同与角色边界
 - [`docs/architecture/`](docs/architecture/) —— 架构设计与已验证基线
 - [`docs/history/`](docs/history/) —— 历史档案（只读）
