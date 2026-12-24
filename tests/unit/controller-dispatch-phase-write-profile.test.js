@@ -104,3 +104,15 @@ console.log(JSON.stringify({ok:true,checks:11,source:'production plan CLI, manif
   '33 concrete Build files fail closed','33 concrete manifest files fail closed',
   'legacy Plan defaults Build to read-only',
   'protected Build paths fail closed']},null,2));
+
+const firstUse={...base,plan_model_profile:{model:'GPT-6.2 Astra',context:'272K',reasoning:'Max',fast:false},
+ build_model_profile:{model:'Claude Sonnet 5.6',context:'picker',reasoning:'Low',fast:false},
+ first_hook_observation:['PlanReady','BuildComplete']};
+const firstUsePlan=runPlan(firstUse);
+assert.equal(firstUsePlan.status,0,firstUsePlan.stderr||firstUsePlan.stdout);
+const firstUseEnvelope=dispatch.contract(dispatch.parseManifest(JSON.stringify(firstUse),token),promptBody);
+assert.deepEqual(firstUseEnvelope.first_hook_observation,['PlanReady','BuildComplete']);
+assert.deepEqual(runner.validateTask(firstUseEnvelope),[]);
+const withoutOpt=runPlan({...firstUse,first_hook_observation:undefined});
+assert.notEqual(withoutOpt.status,0,'unmapped Plan cannot silently opt in');
+assert.match(withoutOpt.stdout+withoutOpt.stderr,/WAKE_MODEL_ID_UNMAPPED/);

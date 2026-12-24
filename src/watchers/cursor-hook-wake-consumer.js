@@ -9,6 +9,7 @@ const crypto=require('node:crypto');
 const cp=require('node:child_process');
 const {DATA_ROOT,CODE_ROOT,TRACE_ROOT,PROJECTS_ROOT}=require('../core/paths.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
+const firstHook=require('../core/first-hook-profile.js');
 const {readActiveBinding}=require('../core/cursor-wake-binding-store.js');
 
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
@@ -574,6 +575,20 @@ function consumeUnlocked(raw,options={}){
         duplicate_ingress:ingress.duplicate===true,binding_present:false,no_retry:true};
     }catch(error){return {status:'UNBOUND_EVENT_AUDIT_WRITE_FAILED_NO_SEND',no_retry:true,
       error_code:String(error.code||'WRITE_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,40)||'WRITE_FAILED'};}
+  }
+  if(binding.expected_model===firstHook.PENDING&&binding.first_hook_pending===true){
+    if(options.validateOnly)return {status:'FIRST_HOOK_REVIEW_REQUIRED_NO_SEND',no_retry:true};
+    try{
+      const result=firstHook.capture(root,binding,event,options.now);
+      if(options.firstHookNotify!==false){
+        const notice=(options.notifyFirstHook||require('../dispatcher/first-hook-notice.js').notifyFirstHook)(root,binding,
+          binding.phase,event.conversation_id,event.generation_id,options.firstHookNoticeOptions||{});
+        return {...result,notice};
+      }
+      return result;
+    }
+    catch(error){return {status:'FIRST_HOOK_CANDIDATE_REJECTED_NO_SEND',
+      reason:String(error.message||error).slice(0,100),no_retry:true};}
   }
   const checked=validate(event,binding);
   if(binding.conversation_id==null&&event.hook_event_name==='afterAgentResponse'&&checked.status!=='MATCHED_EVENT'){

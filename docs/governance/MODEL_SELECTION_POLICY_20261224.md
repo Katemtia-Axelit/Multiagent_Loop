@@ -90,3 +90,13 @@ const {CursorModelProfileController}=require('./src/core/cursor-model-profile.js
 用户菜单截图证明目标标签可见，不能证明服务端 Hook ID、上下文或实际请求成功。现有 afterAgentResponse 保存实际 model、workspace、conversation、generation；消费者要求 model 精确匹配。选择器验证结果目前未作为任务级首次映射审批凭证持久化，因此不能将未知 Hook 自动提升为可信映射。
 
 首次接入的候选方案是复用现有任务和接收链路，在真实业务阶段显式授权观察。提交前持久化精确任务与合同哈希、工作区、阶段、用户选型及实际 picker 参数读回；响应时只保留与该任务、会话、代次和阶段唯一匹配的原始模型标识及证据摘要。未知或不匹配保持拒绝，不发确认、不进入下一阶段。由原目标副控独立审查这组证据，显式记录审查回合和证据哈希后，才可将映射加入按客户端版本和完整配置限定的现有映射表，并通过现有接收入口重新核验同一事件。缺少参数读回、身份不唯一或发送结果未知时保持 UNKNOWN，不重发。该候选流程尚未实现；需要先确定首次观察授权及证据写入/审查入口的实现，再考虑真实业务首单。
+
+## 首次 Hook 映射的实际入口
+
+在真实 Plan 合同中显式设置 first_hook_observation 为包含 PlanReady、BuildComplete 的 JSON 数组。已知映射仍执行精确匹配。未知阶段只在原任务真实提交后保存候选，不发送唤醒。D3 使用常规配置。Sonnet 5.6 Low 可用 context 为 picker 表示保留实际选中的上下文，运行时必须从唯一参数菜单读回真实上下文、Low 和 Fast 状态。菜单不可验证时拒绝。
+
+候选证据由现有 Hook 保存。收到 Dispatcher 系统事件后，原副控执行 node src/dispatch/controller-dispatch-task.js inspect-first-hook TOKEN PHASE CONVERSATION GENERATION，核对实际模型、picker 参数、原任务与证据。若 Hook 到达时证据尚未落盘，可用 notify-first-hook TOKEN PHASE CONVERSATION GENERATION 在证据就绪后发布一次。通知状态未知不得重发。
+
+原目标副控完成独立审查后，使用 review-first-hook TOKEN PHASE CONVERSATION GENERATION THREAD TURN CANDIDATE_SHA256 CONTROLLER_CONFIRMED。此命令记录明确的副控审查回合和候选哈希，再通过现有接收器处理同一原事件。审查确认由绑定的副控负责，UUID 自身不构成审查证明。身份、模型家族及推理、实际菜单、原始响应、完整任务提示、Plan 产物或 Build 点击证据不匹配时拒绝。已经声明发送或发送结果未知的动作不得重放。原始记录保留。首次模型真实可用性仍需生产任务验证。
+
+若审查已持久化但接收器尚未创建任何该阶段 claim，可由同一副控执行 continue-first-hook TOKEN PHASE CONVERSATION GENERATION THREAD REVIEW_TURN CONTROLLER_CONFIRMED。该入口重新核对全部原证据与审查回合，且只允许一次无 claim 恢复；已有 claim、证据变化或发送状态未知均停止。恢复不会重新提交 Plan 或点击 Build。
