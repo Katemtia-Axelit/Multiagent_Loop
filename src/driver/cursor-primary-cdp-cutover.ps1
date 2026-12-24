@@ -9,6 +9,21 @@ $ErrorActionPreference='Stop'
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
+public static class PrimaryWindowInventory {
+ public delegate bool Callback(IntPtr h,IntPtr l);
+ [DllImport("user32.dll")] static extern bool EnumWindows(Callback cb,IntPtr l);
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+ [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,System.Text.StringBuilder text,int size);
+ public sealed class Window { public IntPtr Handle; public string Title; }
+ public static Window[] List(uint pid) {
+  var result=new System.Collections.Generic.List<Window>();
+  EnumWindows((h,l)=>{uint owner;GetWindowThreadProcessId(h,out owner);
+   if(owner==pid && IsWindowVisible(h)){var text=new System.Text.StringBuilder(1024);
+    GetWindowText(h,text,1024);result.Add(new Window{Handle=h,Title=text.ToString()});}
+   return true;},IntPtr.Zero);return result.ToArray();
+ }
+}
 public static class PrimaryCutoverNative {
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h,int how);
@@ -73,11 +88,30 @@ if($Stage -eq 'Launch'){
 if($Stage -eq 'Verify'){
  $win=@(Get-Process Cursor -ErrorAction SilentlyContinue|Where-Object{$_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like ('*'+$workspaceLeaf+'*')})
  $portInUse=@(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+ $targetHandle=[IntPtr]::Zero
+ $fallback=$false
+ if($win.Count -eq 0 -and $portInUse.Count -eq 1 -and $portInUse[0].LocalAddress -eq '127.0.0.1'){
+  # MainWindowHandle can point at a blank window in the same browser process.
+  # Only recover a unique actual top-level window with a settled CDP binding.
+  $owner=[int]$portInUse[0].OwningProcess
+  $native=@([PrimaryWindowInventory]::List([uint32]$owner)|Where-Object{$_.Title -like ('*'+$workspaceLeaf+'*')})
+  if($native.Count -eq 1){
+   $proofText=& node (Join-Path $PSScriptRoot 'cursor-primary-existing-window-proof.js') $workspace $native[0].Title $Port
+   $proofExit=$LASTEXITCODE
+   try{$proof=($proofText -join "`n")|ConvertFrom-Json}catch{$proof=$null}
+   if($proofExit -eq 0 -and $proof.ok -eq $true -and $proof.code -eq 'EXISTING_SETTLED_WINDOW_BOUND'){
+    $win=@(Get-Process -Id $owner -ErrorAction SilentlyContinue)
+    $targetHandle=$native[0].Handle
+    $fallback=$true
+   }
+  }
+ }
  if($win.Count -ne 1 -or $portInUse.Count -ne 1){
   [ordered]@{ok=$false;code='WAITING_FOR_MAIN_CURSOR_CDP';stage=$Stage;win_count=$win.Count;listener_count=$portInUse.Count}|ConvertTo-Json -Compress
   exit 3
  }
  $proc=$win[0]
+ if(!$fallback){$targetHandle=$proc.MainWindowHandle}
  $procInfo=Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.Id)"
  $cmd=[string]$procInfo.CommandLine
  $correctBinary=[string]::Equals([string]$procInfo.ExecutablePath,$exe,[StringComparison]::OrdinalIgnoreCase)
@@ -86,12 +120,12 @@ if($Stage -eq 'Verify'){
  $portInUse[0].OwningProcess -eq $proc.Id -and $portInUse[0].LocalAddress -eq '127.0.0.1')
  $xml=Get-Content (Join-Path $profile 'User\settings.json') -Raw -ErrorAction SilentlyContinue
  [ordered]@{ok=$match;code=if($match){'ORIGINAL_PRIMARY_CDP_VERIFIED'}else{'PRIMARY_BOUNDARY_MISMATCH'};
- stage=$Stage;pid=$proc.Id;process_started_at=$proc.StartTime.ToUniversalTime().ToString('o');title_matches=$true;target_binary_matches=$correctBinary;target_exe=$exe;cdp_owner_matches=($portInUse[0].OwningProcess -eq $proc.Id);
+ stage=$Stage;window_discovery=if($fallback){'NATIVE_ENUM_SETTLED_CDP'}else{'MAIN_WINDOW'};pid=$proc.Id;process_started_at=$proc.StartTime.ToUniversalTime().ToString('o');title_matches=$true;target_binary_matches=$correctBinary;target_exe=$exe;cdp_owner_matches=($portInUse[0].OwningProcess -eq $proc.Id);
  loopback_only=($portInUse[0].LocalAddress -eq '127.0.0.1');
  profile_arg_matches_original=($cmd.IndexOf($profile,[StringComparison]::OrdinalIgnoreCase) -ge 0);
  workspace=$workspace;workspace_leaf=$workspaceLeaf;
- main_minimized=[PrimaryCutoverNative]::IsIconic($proc.MainWindowHandle);
- main_is_foreground=([PrimaryCutoverNative]::GetForegroundWindow() -eq $proc.MainWindowHandle);
+ main_minimized=[PrimaryCutoverNative]::IsIconic($targetHandle);
+ main_is_foreground=([PrimaryCutoverNative]::GetForegroundWindow() -eq $targetHandle);
  original_settings_exists=($null -ne $xml)}|ConvertTo-Json -Compress
  if(!$match){exit 6}
 }
