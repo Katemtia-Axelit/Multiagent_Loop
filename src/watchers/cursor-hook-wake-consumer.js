@@ -170,9 +170,14 @@ function loadBindingForEvent(root,event){
   const workspace=normalizeWorkspace(event?.workspace_roots?.length===1?event.workspace_roots[0]:'');
   const candidates=leases.filter(l=>['RESERVED','ACTIVE'].includes(l.state)&&
     normalizeWorkspace(l.workspace_path)===workspace&&
+    ['browser_key','target_key','window_id','cdp_page_id'].every(f=>!event[f]||!l[f]||event[f]===l[f])&&
     (!event.conversation_id||!l.conversation_id||l.conversation_id===event.conversation_id));
   if(candidates.length!==1)return {binding:null,pool_isolated:true,ambiguous:candidates.length>1};
   const lease=candidates[0];
+  for(const field of ['browser_key','target_key','window_id','cdp_page_id']){
+   if(event[field]&&lease[field]&&event[field]!==lease[field])
+    return {binding:null,pool_isolated:true,ambiguous:false,identity_mismatch:true};
+  }
   const source=readTaskBinding(root,lease.task_token)||readActiveBinding(root);
   return {binding:source?.task_token===lease.task_token?{...source,expected_workspace:lease.workspace_path,
     expected_model:source.expected_model||null,plan_token:source.plan_token,
@@ -644,7 +649,11 @@ function consumeUnlocked(raw,options={}){
     task_token:binding.task_token,phase:binding.phase,conversation_id:event.conversation_id,
     generation_id:event.generation_id,workspace:binding.expected_workspace,model:event.model,
     ...(selected.lease?{worker_id:selected.lease.worker_id,controller_id:selected.lease.controller_id,
-     identity_sha256:selected.lease.identity_sha256}:{}),
+     identity_sha256:selected.lease.identity_sha256,
+     ...(selected.lease.browser_key?{browser_key:selected.lease.browser_key}:{}),
+     ...(selected.lease.target_key?{target_key:selected.lease.target_key}:{}),
+     ...(selected.lease.window_id?{window_id:selected.lease.window_id}:{}),
+     ...(selected.lease.cdp_page_id?{cdp_page_id:selected.lease.cdp_page_id}:{})}:{}),
     binding,event:safeEvent,claimed_at:(options.now||(()=>new Date()))().toISOString(),
     safe_no_send_retry_count:0,no_retry:true};
   try{writeExclusive(claims,claim)}catch(error){

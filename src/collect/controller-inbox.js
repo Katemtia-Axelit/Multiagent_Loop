@@ -28,8 +28,11 @@ function networkRecoveryHandoff(token,{root=ROOT,projectsRoot=PROJECTS}={}){
   return {ok:false,code:'DISPATCH_RECEIPT_BINDING_INVALID'};
  if(receipt.pool_identity?.worker_id){
   const lease=require('../core/worker-pool-store.js').readLease(root,receipt.pool_identity.worker_id);
+  const poolIdentity=receipt.pool_identity;
+  const targetFields=['browser_key','target_key','window_id','cdp_page_id'];
+  const targetMismatch=targetFields.some(f=>lease[f]!==undefined&&poolIdentity[f]!==undefined&&lease[f]!==poolIdentity[f]);
   if(!lease||lease.task_token!==token||lease.task_id!==task.task_id||
-     lease.identity_sha256!==receipt.pool_identity.identity_sha256||
+     lease.identity_sha256!==poolIdentity.identity_sha256||targetMismatch||
      path.resolve(lease.workspace_path).toLowerCase()!==path.resolve(task.workspace).toLowerCase())
    return {ok:false,code:'POOL_RECEIPT_IDENTITY_MISMATCH'};
  }
@@ -114,8 +117,11 @@ function questionHandoff(token,{root=ROOT,includeQuestion=false,projectsRoot=PRO
   return {ok:false,code:'DISPATCH_RECEIPT_BINDING_INVALID'};
  if(receipt.pool_identity?.worker_id){
   const lease=require('../core/worker-pool-store.js').readLease(root,receipt.pool_identity.worker_id);
+  const poolIdentity=receipt.pool_identity;
+  const targetFields=['browser_key','target_key','window_id','cdp_page_id'];
+  const targetMismatch=targetFields.some(f=>lease[f]!==undefined&&poolIdentity[f]!==undefined&&lease[f]!==poolIdentity[f]);
   if(!lease||lease.task_token!==token||lease.task_id!==task.task_id||
-     lease.identity_sha256!==receipt.pool_identity.identity_sha256||
+     lease.identity_sha256!==poolIdentity.identity_sha256||targetMismatch||
      path.resolve(lease.workspace_path).toLowerCase()!==path.resolve(task.workspace).toLowerCase())
    return {ok:false,code:'POOL_RECEIPT_IDENTITY_MISMATCH'};
  }
