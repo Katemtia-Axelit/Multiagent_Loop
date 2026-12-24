@@ -64,9 +64,21 @@ function baseline(workspace) {
   check(/^[0-9a-f]{40}$/i.test(head), 'DERIVED_SCOPE_BASE_INVALID');
   return { head, dirty: dirtySnapshot(workspace) };
 }
+function verifyCommittedScope(workspace, from, to, files) {
+  check(/^[0-9a-f]{40}$/i.test(from || '') && /^[0-9a-f]{40}$/i.test(to || ''),
+    'DERIVED_SCOPE_BASE_CHANGED');
+  if (from === to) return;
+  check(git(workspace, ['merge-base', from, to]).trim() === from, 'DERIVED_SCOPE_BASE_CHANGED');
+  const paths = files.map(file => checkBoundedFile(file.path));
+  check(!git(workspace, ['diff', '--name-only', '--no-renames', '-z', from, to, '--', ...paths]),
+    'DERIVED_SCOPE_BASE_CHANGED');
+}
 function verifyBase(workspace, base, files) {
   const current = baseline(workspace);
-  check(base && current.head === base.head, 'DERIVED_SCOPE_BASE_CHANGED');
+  check(base, 'DERIVED_SCOPE_BASE_CHANGED');
+  verifyCommittedScope(workspace, base.head, current.head, files);
+  const currentDirty = new Map(current.dirty.map(x => [x.path, x.sha256]));
+  check(base.dirty.every(x => currentDirty.get(x.path) === x.sha256), 'DERIVED_SCOPE_BASE_CHANGED');
   const dirty = new Set([...base.dirty, ...current.dirty].map(x => x.path.toLowerCase()));
   for (const file of files) {
     check(!dirty.has(file.path.toLowerCase()), 'DERIVED_SCOPE_EXISTING_CHANGE');
@@ -118,6 +130,11 @@ function verifyFrozen(root, token, binding, policy, expected) {
     record.plan_sha256 === expected.planSha && record.plan_file === expected.planFile &&
     record.base_sha256 === binding.derived_scope_base?.sha256 &&
     record.policy_sha256 === hash(JSON.stringify(validatePolicy(policy))), 'DERIVED_SCOPE_FROZEN_BINDING_MISMATCH');
+  const originalBase = readBase(root, token, binding);
+  verifyCommittedScope(binding.expected_workspace, originalBase.head, record.execution_base_head || originalBase.head,
+    record.proposal.files);
+  if(record.execution_base_head)check(baseline(binding.expected_workspace).head===record.execution_base_head,
+    'DERIVED_SCOPE_EXECUTION_BASE_CHANGED');
   const review = path.join(root, 'reviews', token + '.json');
   const collection = path.join(root, 'collections', token + '.json');
   const reviewBytes = fs.readFileSync(review), collectionBytes = fs.readFileSync(collection);
@@ -168,7 +185,8 @@ function freeze(root, binding, policy, expected, reviewSha) {
     conversation_id: expected.conversation, generation_id: expected.generation, plan_file: expected.planFile,
     plan_sha256: expected.planSha, base_sha256: binding.derived_scope_base.sha256,
     policy_sha256: hash(JSON.stringify(policy)), review_sha256: hash(reviewBytes), collection_sha256: hash(collectionBytes),
-    proposal, frozen_at: new Date().toISOString(), authorization: 'EXISTING_CONTROLLER_REVIEW_ACCEPTED' };
+    proposal, execution_base_head: baseline(binding.expected_workspace).head,
+    frozen_at: new Date().toISOString(), authorization: 'EXISTING_CONTROLLER_REVIEW_ACCEPTED' };
   const prior = readFrozen(root, token);
   if (prior) {
     check(JSON.stringify({ ...prior, frozen_at: null }) === JSON.stringify({ ...record, frozen_at: null }),

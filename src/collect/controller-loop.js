@@ -1509,7 +1509,9 @@ function collectLocked(token, matches) {
     try {
       const scope = require('../transport/derived-build-scope-store.js');
       derivedScopeVerdict = scope.inspectBuildDiff(envelope.workspace,
-        scope.readBase(ROOT, token, derivedEvidence.binding), derivedEvidence.record.proposal.files);
+        { ...scope.readBase(ROOT, token, derivedEvidence.binding),
+          ...(derivedEvidence.record.execution_base_head ? {head:derivedEvidence.record.execution_base_head} : {}) },
+        derivedEvidence.record.proposal.files);
     } catch (error) {
       derivedScopeVerdict = { status: 'UNKNOWN', code: String(error.message || 'SCOPE_INSPECTION_FAILED').slice(0, 80) };
     }
