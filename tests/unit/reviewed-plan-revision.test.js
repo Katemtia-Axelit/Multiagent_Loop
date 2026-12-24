@@ -1,0 +1,23 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),crypto=require('node:crypto');
+const {verifyRevisionSegment}=require('../../src/core/reviewed-plan-revision.js');
+const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
+const msg=(role,text)=>({role,message:{content:[{type:'text',text}]}});
+function fixture(){
+ const originalPrompt='original task',marker='PLAN_REVISION_REQUEST_11111111-1111-4111-8111-111111111111',
+  prompt=marker+' revise',body='actual plan',responseText='completed';
+ return {args:{originalPrompt,marker,promptSha:sha(prompt),planSha:sha(body),responseText},
+  tx:[msg('user',originalPrompt),msg('assistant','old'),{type:'turn_ended',status:'success'},
+   msg('user',prompt),{role:'assistant',message:{content:[{type:'tool_use',name:'Write',input:{path:'plan.plan.md',contents:body}}]}},
+   msg('assistant',responseText),{type:'turn_ended',status:'success'}]};
+}
+test('binds revision to its own response and write, preserving earlier turn',()=>{
+ const {tx,args}=fixture();assert.equal(verifyRevisionSegment(tx,args),'plan.plan.md');
+});
+test('rejects wrong prompt, artifact, response and ambiguous revisions',()=>{
+ const {tx,args}=fixture();
+ for(const change of [{promptSha:sha('other')},{planSha:sha('other')},{responseText:'old'}])
+  assert.throws(()=>verifyRevisionSegment(tx,{...args,...change}),/REVISION_/);
+ assert.throws(()=>verifyRevisionSegment([...tx,msg('user',args.marker)],args),/REVISION_PROMPT_NOT_UNIQUE/);
+ assert.throws(()=>verifyRevisionSegment(tx.map(x=>x.type==='turn_ended'?{...x,status:'error'}:x),args),/REVISION_TERMINAL_NOT_PROVEN/);
+});

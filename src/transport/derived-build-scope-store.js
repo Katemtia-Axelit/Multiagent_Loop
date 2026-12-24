@@ -174,7 +174,7 @@ function freeze(root, binding, policy, expected, reviewSha) {
     collection.task_token === token && collection.envelope?.task_id === binding.task_id &&
     collection.identity?.conversation_id === expected.conversation && collection.identity?.generation_id === expected.generation &&
     path.resolve(collection.identity?.workspace || '') === path.resolve(binding.expected_workspace) &&
-    collection.plan_artifact?.sha256 === expected.planSha && collection.plan_artifact?.path === expected.planFile,
+    collection.plan_artifact?.sha256 === expected.planSha && path.resolve(collection.plan_artifact?.path || '').toLowerCase() === path.resolve(expected.planFile).toLowerCase(),
   'DERIVED_SCOPE_REVIEW_NOT_PROVEN');
   const proposal = parseProposal(fs.readFileSync(expected.planFile, 'utf8'), policy);
   check(proposal.files.length <= MAX_WRITE_SCOPE_FILES, 'DERIVED_SCOPE_BUILD_FILE_LIMIT');
