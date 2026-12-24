@@ -21,11 +21,13 @@ function tabs(planSelected=false,duplicatePlan=false){
 function pageFor(tabRows,actions){
  const model={innerText:'Gemini 4 Neon High'};
  const build={innerText:'Build',disabled:false,getAttribute:()=>null,getClientRects:()=>[{}],
+  getBoundingClientRect:()=>({x:10,y:10,width:20,height:20}),
   click(){actions.build++}};
  const card={textContent:taskId};
  return {evaluate:async(fn,arg)=>{
   const prior=global.document;
-  global.document={querySelectorAll(selector){
+  global.innerWidth=800;global.innerHeight=600;
+  global.document={elementFromPoint:()=>build,querySelectorAll(selector){
    if(selector==='[role="tab"][data-resource-name]')return tabRows;
    if(selector==='.composer-rendered-message')return [card];
    if(selector==='.plan-breadcrumb-controls button')return [{
