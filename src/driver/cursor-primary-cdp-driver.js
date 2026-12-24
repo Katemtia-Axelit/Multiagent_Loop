@@ -465,7 +465,10 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    if(planTabs.length!==1)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
    const cards=[...document.querySelectorAll('.composer-rendered-message')]
     .filter(x=>(x.textContent||'').includes(taskId));
-   if(cards.length!==1)throw Error('BUILD_TASK_PLAN_CARD_NOT_UNIQUE');
+   // Cursor may virtualize the chat card out of the DOM. The exact selected
+   // conversation and Plan tabs and the on-disk Plan hash are already checked.
+   // A duplicate matching card remains ambiguous.
+   if(cards.length>1)throw Error('BUILD_TASK_PLAN_CARD_NOT_UNIQUE');
    const modelControls=[...document.querySelectorAll('.plan-breadcrumb-controls button')].filter(x=>
     x.querySelector('.vscode-model-picker__trigger-text')&&x.getBoundingClientRect().width>0&&
     x.getBoundingClientRect().height>0);
@@ -483,7 +486,8 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    if(click)controls[0].click();
    return {ready:true,clicked:click,conversation_id:conversationId,plan_name:planName,task_id:taskId,
     plan_tab_selected:true,requires_plan_selection:false,
-    build_control_text:(controls[0].innerText||'').trim(),build_model:modelNames[0]};
+    build_control_text:(controls[0].innerText||'').trim(),build_model:modelNames[0],
+    matching_task_card_count:cards.length};
   },{conversationId,planName,taskId,click,expectedModel:this.expectedModel});
   const after=this.osGuard();
   if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
