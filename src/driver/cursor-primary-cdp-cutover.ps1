@@ -3,7 +3,11 @@
  [int]$OldPid=0,
  [int]$Port=41383,
  # 目标工作区。留空则使用历史上的 trae 工作区（保持既有行为不变）。
- [string]$Workspace=''
+ [string]$Workspace='',
+ [string]$BoundWindowHandle='',
+ [string]$BoundPageId='',
+ [int]$BoundPid=0,
+ [string]$BoundStartedAt=''
 )
 $ErrorActionPreference='Stop'
 Add-Type @'
@@ -90,7 +94,24 @@ if($Stage -eq 'Verify'){
  $portInUse=@(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
  $targetHandle=[IntPtr]::Zero
  $fallback=$false
- if($win.Count -eq 0 -and $portInUse.Count -eq 1 -and $portInUse[0].LocalAddress -eq '127.0.0.1'){
+ $boundRequested=([bool]$BoundWindowHandle -or [bool]$BoundPageId -or $BoundPid -ne 0 -or [bool]$BoundStartedAt)
+ if($boundRequested){
+  $win=@()
+  if($BoundWindowHandle -notmatch '^\d+$' -or $BoundPageId -notmatch '^[A-Fa-f0-9]{32}$' -or
+     $BoundPid -le 0 -or !$BoundStartedAt -or $portInUse.Count -ne 1 -or
+     $portInUse[0].LocalAddress -ne '127.0.0.1' -or $portInUse[0].OwningProcess -ne $BoundPid){throw 'BOUND_WINDOW_IDENTITY_INVALID'}
+  $p=Get-Process -Id $BoundPid -ErrorAction Stop
+  if($p.StartTime.ToUniversalTime().ToString('o') -ne $BoundStartedAt){throw 'BOUND_PROCESS_CHANGED'}
+  $native=@([PrimaryWindowInventory]::List([uint32]$BoundPid)|Where-Object{$_.Handle.ToInt64().ToString() -eq $BoundWindowHandle -and $_.Title -like ('*'+$workspaceLeaf+'*')})
+  if($native.Count -ne 1){throw 'BOUND_WINDOW_CHANGED'}
+  $proofText=& node (Join-Path $PSScriptRoot 'cursor-primary-existing-window-proof.js') $workspace $native[0].Title $Port $BoundPageId
+  if($LASTEXITCODE -ne 0){throw 'BOUND_PAGE_CHANGED'}
+  $proof=($proofText -join "`n")|ConvertFrom-Json
+  if(!$proof.ok -or $proof.code -ne 'PHYSICAL_PAGE_CONTINUITY' -or $proof.page_id -ne $BoundPageId){throw 'BOUND_PAGE_CHANGED'}
+  $win=@($p);$targetHandle=$native[0].Handle;$fallback=$true
+  $pageId=$proof.page_id
+ }
+ if(!$boundRequested -and $win.Count -eq 0 -and $portInUse.Count -eq 1 -and $portInUse[0].LocalAddress -eq '127.0.0.1'){
   # MainWindowHandle can point at a blank window in the same browser process.
   # Only recover a unique actual top-level window with a settled CDP binding.
   $owner=[int]$portInUse[0].OwningProcess
@@ -102,6 +123,7 @@ if($Stage -eq 'Verify'){
    if($proofExit -eq 0 -and $proof.ok -eq $true -and $proof.code -eq 'EXISTING_SETTLED_WINDOW_BOUND'){
     $win=@(Get-Process -Id $owner -ErrorAction SilentlyContinue)
     $targetHandle=$native[0].Handle
+    $pageId=$proof.page_id
     $fallback=$true
    }
   }
@@ -120,7 +142,7 @@ if($Stage -eq 'Verify'){
  $portInUse[0].OwningProcess -eq $proc.Id -and $portInUse[0].LocalAddress -eq '127.0.0.1')
  $xml=Get-Content (Join-Path $profile 'User\settings.json') -Raw -ErrorAction SilentlyContinue
  [ordered]@{ok=$match;code=if($match){'ORIGINAL_PRIMARY_CDP_VERIFIED'}else{'PRIMARY_BOUNDARY_MISMATCH'};
- stage=$Stage;window_discovery=if($fallback){'NATIVE_ENUM_SETTLED_CDP'}else{'MAIN_WINDOW'};pid=$proc.Id;process_started_at=$proc.StartTime.ToUniversalTime().ToString('o');title_matches=$true;target_binary_matches=$correctBinary;target_exe=$exe;cdp_owner_matches=($portInUse[0].OwningProcess -eq $proc.Id);
+ stage=$Stage;window_handle=$targetHandle.ToInt64().ToString();page_id=$pageId;window_discovery=if($fallback){'NATIVE_ENUM_SETTLED_CDP'}else{'MAIN_WINDOW'};pid=$proc.Id;process_started_at=$proc.StartTime.ToUniversalTime().ToString('o');title_matches=$true;target_binary_matches=$correctBinary;target_exe=$exe;cdp_owner_matches=($portInUse[0].OwningProcess -eq $proc.Id);
  loopback_only=($portInUse[0].LocalAddress -eq '127.0.0.1');
  profile_arg_matches_original=($cmd.IndexOf($profile,[StringComparison]::OrdinalIgnoreCase) -ge 0);
  workspace=$workspace;workspace_leaf=$workspaceLeaf;

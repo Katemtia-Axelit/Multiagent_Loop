@@ -2,55 +2,85 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { findPuppeteer } = require('../transport/focus-free-transport');
-const { DATA_ROOT: ROOT } = require('../core/paths');
+const { DATA_ROOT: root } = require('../core/paths');
 const norm = x => typeof x === 'string' ? path.resolve(x).toLowerCase() : '';
 const read = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').toUpperCase();
+const data = (...p) => path.join(root, ...p);
 
-// Read-only fallback for an existing single-slot window. The selected chat must
-// independently match a settled dispatch and its unchanged reviewed Plan.
-async function prove(workspace, title, port) {
+// This is a read-only initial proof. A stopped pre-submit chat may leave an
+// empty selected tab; the original settled tab must still exist in this page.
+function stoppedBeforeWrite(workspace) {
+  const active = read(data('state', 'cursor-wake-binding.json'));
+  const token = [active?.task_token, active?.prior_task_resolution_token].find(t => {
+    if (!/^[A-Z0-9_]{12,110}$/.test(t || '')) return false;
+    const j = read(data('state', 'cursor-focus-free', t + '.json'));
+    return j?.failed_from === 'NEW_CHAT_INTENT' && j.failure_code === 'PRIMARY_CDP_VERIFY_FAILED';
+  });
+  if (!/^[A-Z0-9_]{12,110}$/.test(token || '')) return false;
+  const j = read(data('state', 'cursor-focus-free', token + '.json'));
+  const t = read(data('tasks', token + '.json'));
+  return t && norm(t.workspace) === norm(workspace) && j?.task_id === t.task_id &&
+    j.task_token === token && j.state === 'PAUSED_NO_RETRY' &&
+    j.failed_from === 'NEW_CHAT_INTENT' && j.failure_code === 'PRIMARY_CDP_VERIFY_FAILED' &&
+    j.no_retry === true && !j.submit_intent_at && !j.prepared_at && !j.verified_mode &&
+    !fs.existsSync(data('dispatches', token + '.json'));
+}
+async function prove(workspace, title, port, boundPageId = null) {
   const browser = await findPuppeteer().connect({
     browserURL: 'http://127.0.0.1:' + port, protocolTimeout: 10000
   });
   try {
     const pages = [];
     for (const page of await browser.pages()) {
-      if (await page.title() === title) pages.push(page);
+      if (await page.title() !== title) continue;
+      const session = await page.createCDPSession();
+      let target;
+      try { target = (await session.send('Target.getTargetInfo')).targetInfo.targetId; }
+      finally { await session.detach(); }
+      if (!boundPageId || target === boundPageId) pages.push({ page, target });
     }
     if (pages.length !== 1) throw Error('PAGE_NOT_UNIQUE');
-    const selected = await pages[0].evaluate(() => {
+    const { page, target } = pages[0];
+    if (boundPageId) return { ok: true, code: 'PHYSICAL_PAGE_CONTINUITY', page_id: target };
+    const view = await page.evaluate(() => {
       const tabs = [...document.querySelectorAll('[role="tab"][data-resource-name]')]
-        .filter(e => e.getAttribute('aria-selected') === 'true' &&
-          /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(e.getAttribute('data-resource-name') || ''));
-      return tabs.map(e => e.getAttribute('data-resource-name'));
+        .filter(e => /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(e.getAttribute('data-resource-name') || ''));
+      const selected = tabs.filter(e => e.getAttribute('aria-selected') === 'true');
+      const editors = [...document.querySelectorAll('.aislash-editor-input')];
+      return { tabs: tabs.map(e => e.getAttribute('data-resource-name')),
+        selected: selected.map(e => e.getAttribute('data-resource-name')),
+        empty: editors.length === 1 && !(editors[0].innerText || '').trim(),
+        busy: !!document.querySelector('[aria-label="Stop generating"],[title="Stop generating"],[aria-label="Stop"]') };
     });
-    if (selected.length !== 1) throw Error('SELECTED_CHAT_NOT_UNIQUE');
+    if (view.selected.length !== 1) throw Error('SELECTED_CHAT_NOT_UNIQUE');
     const matches = [];
-    for (const file of fs.readdirSync(path.join(ROOT, 'collections'))) {
+    for (const file of fs.readdirSync(data('collections'))) {
       if (!/^[A-Z0-9_]+\.json$/.test(file)) continue;
-      const c = read(path.join(ROOT, 'collections', file));
+      const c = read(data('collections', file));
       if (!c || norm(c.identity?.workspace) !== norm(workspace) ||
-          c.identity?.conversation_id !== selected[0] || !c.plan_artifact?.path ||
-          !title.includes(path.basename(c.plan_artifact.path))) continue;
-      const token = c.task_token;
+          view.tabs.filter(x => x === c.identity?.conversation_id).length !== 1 ||
+          !c.plan_artifact?.path || !title.includes(path.basename(c.plan_artifact.path))) continue;
+      const token = c.task_token, conversation = c.identity.conversation_id;
       if (!/^[A-Z0-9_]{12,110}$/.test(token || '')) continue;
-      const d = read(path.join(ROOT, 'dispatches', token + '.json'));
-      const s = read(path.join(ROOT, 'state', 'cursor-wake-failure-settlements', token + '.BuildComplete.json'));
-      if (!d || d.conversation_id !== selected[0] || norm(d.workspace) !== norm(workspace) ||
+      const d = read(data('dispatches', token + '.json'));
+      const s = read(data('state', 'cursor-wake-failure-settlements', token + '.BuildComplete.json'));
+      if (!d || d.conversation_id !== conversation || norm(d.workspace) !== norm(workspace) ||
           !s?.no_retry || s.status !== 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY' ||
           s.review?.source !== 'CONTROLLER_VERIFIED_CODEX_REVIEW' ||
-          s.evidence?.task_token !== token || s.evidence?.conversation_id !== selected[0] ||
+          s.evidence?.task_token !== token || s.evidence?.conversation_id !== conversation ||
           norm(s.evidence?.workspace) !== norm(workspace) ||
           s.evidence?.plan_sha256 !== c.plan_artifact.sha256 ||
           !fs.existsSync(c.plan_artifact.path) || sha(c.plan_artifact.path) !== c.plan_artifact.sha256) continue;
-      matches.push({ token, conversation_id: selected[0], plan_sha256: c.plan_artifact.sha256 });
+      if (view.selected[0] !== conversation &&
+          !(view.empty && !view.busy && stoppedBeforeWrite(workspace))) continue;
+      matches.push({ token, conversation_id: conversation, plan_sha256: c.plan_artifact.sha256 });
     }
     if (matches.length !== 1) throw Error('SETTLED_BINDING_NOT_UNIQUE');
-    return { ok: true, code: 'EXISTING_SETTLED_WINDOW_BOUND', ...matches[0] };
+    return { ok: true, code: 'EXISTING_SETTLED_WINDOW_BOUND', page_id: target, ...matches[0] };
   } finally { browser.disconnect(); }
 }
-if (require.main === module) prove(process.argv[2], process.argv[3], Number(process.argv[4]))
+if (require.main === module) prove(process.argv[2], process.argv[3], Number(process.argv[4]), process.argv[5] || null)
   .then(x => console.log(JSON.stringify(x)), e => {
     console.log(JSON.stringify({ ok: false, code: e.message })); process.exitCode = 1;
   });

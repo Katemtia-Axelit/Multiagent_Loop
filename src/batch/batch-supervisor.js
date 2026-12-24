@@ -146,7 +146,7 @@ function hasVerifiedPreSubmitDispatchStop(root, batch, row, state) {
       journal.state === 'PAUSED_NO_RETRY' && journal.failed_from === 'NEW_CHAT_INTENT' &&
       journal.requested_mode === 'Plan' && journal.verified_mode == null &&
       !journal.submit_intent_at &&
-      String(journal.failure_code || '').startsWith('MODEL_EDIT_RETRIES_EXHAUSTED:') &&
+      require('../core/pre-submit-dispatch-stop.js').preSubmitStopCode(journal) !== null &&
       !fs.existsSync(path.join(root, 'dispatches', token + '.json')))) return false;
   const claimsDir = path.join(root, 'state', 'cursor-wake-event-claims');
   if (!fs.existsSync(claimsDir)) return true;
