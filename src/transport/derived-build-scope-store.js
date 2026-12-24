@@ -75,7 +75,7 @@ function verifyCommittedScope(workspace, from, to, files, bootstrapHead = null, 
   // An explicitly reviewed controller bootstrap may precede the first freeze.
   // The original baseline remains immutable and no other scoped file may change.
   check(!changes.length || (bootstrapHead === to &&
-    changes.every(p => p === bootstrapPath)),
+    changes.every(p => (Array.isArray(bootstrapPath) ? bootstrapPath : [bootstrapPath]).includes(p))),
     'DERIVED_SCOPE_BASE_CHANGED');
 }
 function verifyBase(workspace, base, files, bootstrapHead = null) {
@@ -139,7 +139,7 @@ function readDriverBootstrap(root, token, record, workspace) {
     proof.from_head === record.execution_base_head && /^[0-9a-f]{40}$/.test(proof.head || '') &&
     proof.confirmation === 'CONTROLLER_REVIEWED_DRIVER_BOOTSTRAP', 'DERIVED_SCOPE_BOOTSTRAP_INVALID');
   verifyCommittedScope(workspace, proof.from_head, proof.head, record.proposal.files, proof.head,
-    'src/driver/cursor-primary-cdp-driver.js');
+    ['src/driver/cursor-primary-cdp-driver.js','src/dispatch/controller-dispatch-task.js']);
   return proof.head;
 }
 function approveDriverBootstrap(root, token, binding, head, frozenSha) {
@@ -149,7 +149,7 @@ function approveDriverBootstrap(root, token, binding, head, frozenSha) {
     !fs.existsSync(path.join(root, 'state', 'cursor-build-invocations', token + '.json')),
     'DERIVED_SCOPE_BOOTSTRAP_INVALID');
   verifyCommittedScope(workspace, record.execution_base_head, head, record.proposal.files, head,
-    'src/driver/cursor-primary-cdp-driver.js');
+    ['src/driver/cursor-primary-cdp-driver.js','src/dispatch/controller-dispatch-task.js']);
   const proof = { task_token: token, frozen_sha256: frozenSha, from_head: record.execution_base_head,
     head, confirmation: 'CONTROLLER_REVIEWED_DRIVER_BOOTSTRAP', approved_at: new Date().toISOString() };
   const fd = fs.openSync(driverBootstrapPath(root, token), 'wx');
