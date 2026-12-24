@@ -15,3 +15,11 @@ test('only exact pre-write verification failure is settleable', () => {
   assert.equal(preSubmitStopCode({ ...stopped, failure_code: 'MODEL_EDIT_RETRIES_EXHAUSTED:3' }),
     'MODEL_EDIT_RETRIES_EXHAUSTED');
 });
+
+test('native observation failure is only settleable before any write or submit', () => {
+  const native = { ...stopped, failure_message: 'PRIMARY_CDP_VERIFY_FAILED:POOL_TARGET_OBSERVATION_UNPROVEN:exit=6:win=2:listeners=1' };
+  assert.equal(preSubmitStopCode(native), 'PRIMARY_CDP_VERIFY_FAILED');
+  for (const change of [{ submit_intent_at: 'x' }, { prepared_at: 'x' }, { failed_from: 'SUBMITTING' },
+    { failure_message: native.failure_message.replace('listeners=1', 'listeners=2') }])
+    assert.equal(preSubmitStopCode({ ...native, ...change }), null);
+});

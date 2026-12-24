@@ -10,6 +10,11 @@ function preSubmitStopCode(j) {
   if (j.no_retry === true && j.failure_code === 'PRIMARY_CDP_VERIFY_FAILED' &&
       /^PRIMARY_CDP_VERIFY_FAILED:WAITING_FOR_MAIN_CURSOR_CDP:exit=3:win=0:listeners=1$/.test(j.failure_message || ''))
     return 'PRIMARY_CDP_VERIFY_FAILED';
+  // Native target proof may cease to match after New Chat. This is still
+  // pre-submit only when the enclosing journal and exact verifier agree.
+  if (j.no_retry === true && j.failure_code === 'PRIMARY_CDP_VERIFY_FAILED' &&
+      /^PRIMARY_CDP_VERIFY_FAILED:POOL_TARGET_OBSERVATION_UNPROVEN:exit=6:win=\d+:listeners=1$/.test(j.failure_message || ''))
+    return 'PRIMARY_CDP_VERIFY_FAILED';
   return null;
 }
 module.exports = { preSubmitStopCode };
