@@ -54,6 +54,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  constructor({workspace,root,modelProfile=null}){
   super({workspace,root,port:41383,profilePath:path.join(process.env.APPDATA||'', 'Cursor')});
   this.primary=true;
+  this.boundPhysical=null;
   this.modelProfile=modelProfile;
   this.expectedModel=modelProfile?label(modelProfile):EXPECTED_MODEL;
  }
@@ -80,9 +81,13 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   const script=path.join(__dirname, './cursor-primary-cdp-cutover.ps1');
   let s;
   try{
-   s=cp.execFileSync('powershell.exe',['-NoProfile','-NonInteractive',
-    '-ExecutionPolicy','Bypass','-File',script,'-Stage','Verify','-Workspace',this.workspace],{
-      encoding:'utf8',timeout:18000,windowsHide:true});
+   const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,
+    '-Stage','Verify','-Workspace',this.workspace];
+   if(this.boundPhysical){
+    const b=this.boundPhysical;
+    args.push('-BoundWindowHandle',b.handle,'-BoundPageId',b.page,'-BoundPid',String(b.pid),'-BoundStartedAt',b.started);
+   }
+   s=cp.execFileSync('powershell.exe',args,{encoding:'utf8',timeout:18000,windowsHide:true});
   }catch(error){
    // execFileSync throws on the script's expected fail-closed exit codes and
    // its default error message drops the script's bounded JSON diagnostics.
@@ -108,6 +113,12 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   if(!d.process_started_at)throw Error('PRIMARY_START_TIME_NOT_DETERMINED');
   if(this.boundInstance!==null&&this.boundInstance!==id)
     throw Error('ORIGINAL_CURSOR_RESTARTED_MID_TASK_NO_RETRY');
+  if(d.page_id){
+   const b={handle:d.window_handle,page:d.page_id,pid:d.pid,started:d.process_started_at};
+   if(this.boundPhysical&&JSON.stringify(this.boundPhysical)!==JSON.stringify(b))
+    throw Error('ORIGINAL_CURSOR_PHYSICAL_TARGET_CHANGED_NO_RETRY');
+   this.boundPhysical=b;
+  }else if(this.boundPhysical)throw Error('ORIGINAL_CURSOR_PHYSICAL_TARGET_LOST_NO_RETRY');
   this.boundInstance=id;this.pid=d.pid;
   return d;
  }
@@ -133,7 +144,17 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
      mode:document.querySelector('.composer-unified-dropdown')?.getAttribute('data-mode')};
   });
  }
+ async selectedChatIds(){
+  const page=await this.getPage();
+  return page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
+   .filter(x=>x.getAttribute('aria-selected')==='true'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(x.getAttribute('data-resource-name')||''))
+   .map(x=>x.getAttribute('data-resource-name')));
+ }
  async guardModel(){
+  if(this.boundChat){
+   const selected=await this.selectedChatIds();
+   if(selected.length!==1||selected[0]!==this.boundChat)throw Error('PRIMARY_BOUND_CHAT_CHANGED_NO_RETRY');
+  }
   const m=await this.auditModel();
   if(m.count<1||m.count>3||m.unique!==true||m.names[0]!==this.expectedModel)
     throw Error('CURSORFREE_HIGH_END_MODEL_NOT_SELECTED');
@@ -335,6 +356,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  }
  async newChat(){
   this.assertStealthWindow();await this.guardModel();
+  const priorChats=await this.selectedChatIds();
   const page=await this.getPage();
   const res=await page.evaluate(()=>{
    const els=[...document.querySelectorAll('a[role="button"],button,[role="button"]')].filter(e=>
@@ -354,6 +376,10 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   });
   await wait(700);
   this.osGuard();
+  const selected=await this.selectedChatIds();
+  if(priorChats.length!==1||selected.length!==1||selected[0]===priorChats[0])
+   throw Error('PRIMARY_NEW_CHAT_IDENTITY_NOT_UNIQUE_NO_RETRY');
+  this.boundChat=selected[0];
   // Cursor may reset Context/Reasoning/Fast when a new Agent chat opens.
   // Re-apply the exact profile and verify it before inserting any prompt.
   // Fail closed if the UI still does not match; never silently downgrade.

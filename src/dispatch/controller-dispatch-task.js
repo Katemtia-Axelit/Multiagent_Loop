@@ -945,7 +945,7 @@ function preSubmitDispatchFailureEvidence(root,binding){
   state.detail?.reason==='PAUSED_NO_RETRY','PRE_SUBMIT_FAILURE_CONTROLLER_STATE_MISMATCH');
  assert(journal?.task_token===token&&journal.task_id===task.task_id&&journal.state==='PAUSED_NO_RETRY'&&
   journal.failed_from==='NEW_CHAT_INTENT'&&journal.requested_mode==='Plan'&&journal.verified_mode==null&&
-  !journal.submit_intent_at&&String(journal.failure_code||'').startsWith('MODEL_EDIT_RETRIES_EXHAUSTED:'),
+  !journal.submit_intent_at&&require('../core/pre-submit-dispatch-stop.js').preSubmitStopCode(journal)!==null,
   'PRE_SUBMIT_FAILURE_STAGE_NOT_PROVEN');
  assert(!fs.existsSync(receiptFile),'PRE_SUBMIT_FAILURE_DISPATCH_RECEIPT_EXISTS');
  assert(claimRows(root,token).length===0,'PRE_SUBMIT_FAILURE_EVENT_CLAIM_EXISTS');
@@ -965,7 +965,7 @@ function preSubmitDispatchFailureEvidence(root,binding){
  const proof={schema_version:1,kind:'PRE_SUBMIT_DISPATCH_FAILURE',no_retry:true,
   task_id:task.task_id,task_token:token,plan_token:binding.plan_token,
   workspace:path.resolve(binding.expected_workspace),failure_stage:journal.failed_from,
-  failure_code:'MODEL_EDIT_RETRIES_EXHAUSTED',batch_id:task.batch_id,
+  failure_code:require('../core/pre-submit-dispatch-stop.js').preSubmitStopCode(journal),batch_id:task.batch_id,
   batch_resolution:row.resolution||null,batch_closure_digest:batch.closure_digest||null,
   source_sha256:{binding:sha(JSON.stringify(binding)),task:shaFile(taskFile),intent:shaFile(intentFile),
    runtime:shaFile(runtimeFile),state:shaFile(stateFile),journal:shaFile(journalFile),
@@ -977,7 +977,7 @@ function inspectPreSubmitFailure(m,e,{root=ROOT,workspace=e.workspace}={}){
  const binding=readActiveBinding(root);
  assert(binding?.task_token===m.task_token&&binding.task_id===m.task_id&&
   binding.plan_token===m.plan_token&&path.resolve(binding.expected_workspace||'').toLowerCase()===
-  path.resolve(workspace).toLowerCase()&&hookFor(m,'PlanReady',root)===
+  path.resolve(workspace).toLowerCase()&&hookFor(m,'PlanReady',root,true)===
   (binding.plan_expected_model||binding.expected_model),'PRE_SUBMIT_FAILURE_BINDING_MISMATCH');
  const evidence=preSubmitDispatchFailureEvidence(root,binding);
  const file=path.join(root,'state','dispatch-failure-settlements',m.task_token+'.PreSubmit.json');
