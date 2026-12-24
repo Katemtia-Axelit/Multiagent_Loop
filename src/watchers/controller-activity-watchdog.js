@@ -177,7 +177,7 @@ function nativeInteractionObservation(root,task,receipt,binding,identity,opts={}
  const runner=path.join(__dirname,'..','driver','cursor-primary-task-runner.js');
  let result;
  try{result=cp.spawnSync(process.execPath,[runner,'observe-interaction',receipt.task_token],{
-   encoding:'utf8',timeout:12000,windowsHide:true,maxBuffer:64*1024})}
+   encoding:'utf8',timeout:25000,windowsHide:true,maxBuffer:64*1024})}
  catch(error){return unknown(String(error.code||'NATIVE_OBSERVER_START_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,48))}
  if(result.error)return unknown(String(result.error.code||'NATIVE_OBSERVER_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,48));
  if(result.status!==0)return unknown('NATIVE_OBSERVER_NONZERO');
@@ -231,16 +231,29 @@ function traceProgressSample(root,task,receipt,state,previous,now,opts={}){
  const identity=resolveTraceIdentity(task,receipt,binding);
  const bound=identity.status==='BOUND'&&identity.phase!=='UNKNOWN';
  const file=cursorToolTracePath(identity,opts.traceRoot);
- const at=stamp(now),base={schema_version:1,event_id:crypto.randomUUID(),
+ const at=stamp(now),interaction=opts.nativeInteraction||{},base={schema_version:1,event_id:crypto.randomUUID(),
   task_token:receipt?.task_token||state?.task_token||null,task_id:task?.task_id||receipt?.task_id||null,
   run_id:receipt?.run_id||null,phase:bound?identity.phase:'UNKNOWN',
   task_state:state?.state||'UNKNOWN',conversation_id:identity.conversation_id||null,
-  generation_id:identity.generation_id||receipt?.generation_id||null,
+  generation_id:identity.generation_id||null,generation_bound:Boolean(identity.generation_id),
   trace_identity_source:identity.source,
   sampled_at:at,sample_interval_ms:POLL_MS,component_version:COMPONENT_VERSION,
   interaction_status:opts.interactionStatus||'UNKNOWN',
   question_observation_source:opts.questionObservationSource||'UNKNOWN',
   native_question_surface:opts.nativeQuestionSurface||'NOT_OBSERVED',
+  native_interaction_status:interaction.status||'UNKNOWN',
+  native_interaction_source:interaction.source||'UNKNOWN',
+  native_interaction_reason_code:interaction.reason_code||null,
+  execution_evidence_status:['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(interaction.status)?interaction.status:
+   opts.interactionStatus==='WAITING_FOR_ANSWER'?'WAITING_FOR_ANSWER':
+   opts.interactionStatus==='QUESTION_ANSWERED'?'QUESTION_ANSWERED':null,
+  execution_evidence_source:['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(interaction.status)?interaction.source||'PRIMARY_CURSOR_CDP_DOM_READ_ONLY':
+   opts.interactionStatus==='WAITING_FOR_ANSWER'||opts.interactionStatus==='QUESTION_ANSWERED'?opts.questionObservationSource||'CURSOR_AGENT_TRANSCRIPT':null,
+  observation_window_start_at:previous?.trace_sample?.sampled_at||null,
+  observation_window_end_at:at,
+  activity_accounting:['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(interaction.status)||
+   ['WAITING_FOR_ANSWER','QUESTION_ANSWERED'].includes(opts.interactionStatus)?
+    'OBSERVED_STATUS_ONLY_NO_DURATION_INFERENCE':'UNKNOWN_UNLESS_EXPLICIT_ACTIVITY_EVIDENCE',
   source:'PINNED_CURSOR_TOOLS_TRACE_STAT',trace_content_read:false};
  let current;
  if(!file)return {record:{...base,status:'UNAVAILABLE',reason_code:identity.reason_code||'TRACE_BINDING_UNAVAILABLE',
@@ -271,10 +284,16 @@ function traceProgressSample(root,task,receipt,state,previous,now,opts={}){
   (current.bytes_total!==prior.bytes_total||current.mtime_ms!==prior.mtime_ms);
  const status=rotated?'ROTATED':cursorChanged?'GROWING':'UNCHANGED';
  const deltaBytes=baseline||rotated?null:current.bytes_total-prior.bytes_total;
- const record={...base,status,baseline,reason_code:rotated?'TRACE_FILE_ROTATED':
+ const record={...base,status,baseline,trace_activity_status:status,
+   active_activity_observed:status==='GROWING',reason_code:rotated?'TRACE_FILE_ROTATED':
    baseline?'BASELINE_CAPTURED':null,bytes_total:current.bytes_total,delta_bytes:deltaBytes,
    file_cursor:{identity:current.file_identity,size_bytes:current.bytes_total,mtime_ms:current.mtime_ms},
-   cursor_changed:cursorChanged};
+   cursor_changed:cursorChanged,
+   execution_evidence_status:base.execution_evidence_status||
+    (status==='GROWING'?'ACTIVE_ACTIVITY_OBSERVED':'UNKNOWN'),
+   execution_evidence_source:base.execution_evidence_source||
+    (status==='GROWING'?'PINNED_CURSOR_TOOLS_TRACE_STAT':null),
+   activity_accounting:base.execution_evidence_status||status==='GROWING'?'OBSERVED_STATUS_ONLY_NO_DURATION_INFERENCE':'UNKNOWN_NO_ACTIVE_TIME_CREDIT'};
  return {record,tracker:{status,sampled_at:at,reason_code:record.reason_code,
    bytes_total:current.bytes_total,mtime_ms:current.mtime_ms,file_identity:current.file_identity}};
 }
@@ -296,6 +315,45 @@ function appendTraceSamples(root,samples,tracker){
  }
  return {written,failed};
 }
+function nativePendingConversationObservation(root,task,receipt,binding,opts={}){
+ const unknown=(reason,source='PRIMARY_CURSOR_CDP_TASK_MARKERS_READ_ONLY')=>({status:'UNKNOWN',
+  reason_code:reason,source,observed_at:new Date().toISOString()});
+ if(opts.nativePendingConversationObserver===false)return unknown('NATIVE_PENDING_OBSERVER_DISABLED');
+ let value;
+ try{
+  if(typeof opts.nativePendingConversationObserver==='function')
+   value=opts.nativePendingConversationObserver({task,receipt,binding});
+  else{
+   if(path.resolve(root)!==path.resolve(ROOT))return unknown('NATIVE_OBSERVER_NOT_CONFIGURED');
+   const runner=path.join(__dirname,'..','driver','cursor-primary-task-runner.js');
+   const result=cp.spawnSync(process.execPath,[runner,'observe-pending-conversation',receipt.task_token],
+    {encoding:'utf8',timeout:25000,windowsHide:true,maxBuffer:64*1024});
+   if(result.error)return unknown(String(result.error.code||'NATIVE_PENDING_OBSERVER_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,48));
+   if(result.status!==0)return unknown('NATIVE_PENDING_OBSERVER_NONZERO');
+   try{value=JSON.parse(result.stdout)}catch{return unknown('NATIVE_PENDING_OBSERVER_OUTPUT_INVALID')}
+  }
+ }catch(error){return unknown(String(error.code||error.message||'NATIVE_PENDING_OBSERVER_FAILED')
+   .replace(/[^A-Z0-9_]/gi,'_').slice(0,48))}
+ if(value?.ok!==true||value.stage!=='PENDING_CONVERSATION_OBSERVATION'||
+    value.task_token!==receipt.task_token||value.task_id!==task.task_id||
+    value.workspace_binding!=='EXACT_REGISTERED_TASK')return unknown('NATIVE_PENDING_OBSERVER_IDENTITY_MISMATCH');
+ const allowed=new Set(['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING',
+  'GENERATING','NO_NATIVE_INTERACTION_OBSERVED','UNKNOWN']);
+ const validConversation=typeof value.conversation_id==='string'&&/^[a-f0-9-]{36}$/i.test(value.conversation_id);
+ const exactMarkers=value.task_identity_source==='EXACT_TASK_AND_TOKEN_IN_SELECTED_CONVERSATION'&&
+  value.task_marker_visible===true&&value.task_id_marker_visible===true&&
+  value.task_marker_message_count===1&&value.selected_conversation_count===1&&
+  value.no_focus===true&&value.focus_state_unchanged===true;
+ if(!allowed.has(value.status)||!validConversation||!exactMarkers)
+  return unknown(value.reason_code||(!validConversation?'PENDING_CONVERSATION_ID_UNVERIFIED':'TASK_MARKER_PROOF_INCOMPLETE'),
+   typeof value.source==='string'?value.source:'PRIMARY_CURSOR_CDP_TASK_MARKERS_READ_ONLY');
+ return {ok:true,status:value.status,reason_code:value.reason_code||null,
+  source:value.source||'PRIMARY_CURSOR_CDP_TASK_MARKERS_READ_ONLY',observed_at:value.observed_at||new Date().toISOString(),
+  conversation_id:value.conversation_id,task_identity_source:value.task_identity_source,
+  task_marker_message_count:value.task_marker_message_count,selected_conversation_count:value.selected_conversation_count,
+  question_surface:value.question_surface||'NOT_OBSERVED',question_option_count:value.question_option_count??null,
+  generation_id:null,generation_bound:false,no_focus:true,focus_state_unchanged:true};
+}
 function reconcilePendingConversationBindings(root=ROOT,opts={}){
  const dir=path.join(root,'dispatches');let names=[];
  try{names=fs.readdirSync(dir).filter(name=>name.endsWith('.json'))}catch(error){
@@ -313,12 +371,10 @@ function reconcilePendingConversationBindings(root=ROOT,opts={}){
      receipt.workspace!==task.workspace||receipt.no_retry!==true||typeof task.prompt!=='string'){
    items.push({task_token:token,status:'RECEIPT_TASK_IDENTITY_MISMATCH'});continue;
   }
-  const submittedAt=Date.parse(receipt.updated_at||'');
-  if(!Number.isFinite(submittedAt)){items.push({task_token:token,status:'RECEIPT_TIME_INVALID'});continue}
-  let match;
-  try{match=userTranscript(token,task.task_id,submittedAt,task.prompt,opts.transcriptRoot||null,task.workspace)}
-  catch(error){items.push({task_token:token,status:error?.message==='MULTIPLE_USER_TRANSCRIPTS'?'AMBIGUOUS':'TRANSCRIPT_UNAVAILABLE'});continue}
-  if(!match){items.push({task_token:token,status:'TRANSCRIPT_NOT_YET_VISIBLE'});continue}
+  const state=read(path.join(root,'state',token+'.json'));
+  if(state?.task_token!==token||!ALLOWED.has(state.state)){
+   items.push({task_token:token,status:'TASK_STATE_NOT_ACTIVE'});continue;
+  }
   let binding;
   try{binding=readActiveBinding(root)}catch(error){
    items.push({task_token:token,status:'ACTIVE_BINDING_UNAVAILABLE',error_code:String(error.code||error.message||'BINDING_READ_FAILED').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,48)});continue;
@@ -329,29 +385,56 @@ function reconcilePendingConversationBindings(root=ROOT,opts={}){
      !['PlanReady','BuildComplete','BuildAnomaly'].includes(binding.phase)){
    items.push({task_token:token,status:'ACTIVE_BINDING_SCOPE_MISMATCH'});continue;
   }
+  const submittedAt=Date.parse(receipt.updated_at||'');
+  if(!Number.isFinite(submittedAt)){items.push({task_token:token,status:'RECEIPT_TIME_INVALID'});continue}
+  let match,proof=null,transcriptReason=null;
+  try{match=userTranscript(token,task.task_id,submittedAt,task.prompt,opts.transcriptRoot||null,task.workspace)}
+  catch(error){
+   if(error?.message==='MULTIPLE_USER_TRANSCRIPTS'){
+    items.push({task_token:token,status:'AMBIGUOUS'});continue;
+   }
+   transcriptReason=String(error?.code||error?.message||'TRANSCRIPT_UNAVAILABLE')
+    .replace(/[^A-Za-z0-9_.-]/g,'').slice(0,48)||'TRANSCRIPT_UNAVAILABLE';
+  }
+  if(!match&&typeof binding.conversation_id==='string'&&/^[a-f0-9-]{36}$/i.test(binding.conversation_id))
+   match={conversation_id:binding.conversation_id,proof_format:'EXACT_ACTIVE_WAKE_BINDING'};
+  if(!match&&!opts.dryRun){
+   const observed=nativePendingConversationObservation(root,task,receipt,binding,opts);
+   if(observed.ok){match={conversation_id:observed.conversation_id,
+    proof_format:'EXACT_TASK_AND_TOKEN_IN_SELECTED_CONVERSATION'};proof=observed;}
+   else{items.push({task_token:token,status:'TRANSCRIPT_AND_NATIVE_BINDING_UNAVAILABLE',
+    transcript_reason_code:transcriptReason,native_reason_code:observed.reason_code,
+    source:observed.source,observed_at:observed.observed_at});continue}
+  }
+  if(!match){items.push({task_token:token,status:'TRANSCRIPT_NOT_YET_VISIBLE'});continue}
   if(binding.conversation_id&&binding.conversation_id!==match.conversation_id){
    items.push({task_token:token,status:'CONVERSATION_BINDING_CONFLICT'});continue;
   }
   if(opts.dryRun){items.push({task_token:token,status:'WOULD_BIND_UNIQUE_TRANSCRIPT'});continue}
   try{
-   if(!binding.conversation_id)writeActiveBinding(root,{...binding,conversation_id:match.conversation_id},
-    {expectedActiveSha256:bindingDigest(binding)});
    const currentText=fs.readFileSync(receiptFile,'utf8'),current=JSON.parse(currentText);
    if(current.task_token!==token||current.task_id!==task.task_id||current.workspace!==task.workspace||
       current.status!=='SUBMITTED'||current.no_retry!==true||
-      (current.conversation_id&&current.conversation_id!==match.conversation_id))
+      current.conversation_id||current.conversation_binding_pending!==true)
     throw Error('RECEIPT_CHANGED_DURING_BINDING');
-   if(!current.conversation_id){
-    const next={...current,conversation_id:match.conversation_id,conversation_binding_pending:false,
-     conversation_binding:{kind:'CURSOR_USER_TRANSCRIPT',proof_format:match.proof_format,
-      observed_at:new Date().toISOString()}};
-    atomic(receiptFile,next);
-   }
-   items.push({task_token:token,status:'BOUND_UNIQUE_TRANSCRIPT'});
+   if(!binding.conversation_id)writeActiveBinding(root,{...binding,conversation_id:match.conversation_id},
+    {expectedActiveSha256:bindingDigest(binding)});
+   const next={...current,conversation_id:match.conversation_id,conversation_binding_pending:false,
+    conversation_binding:{kind:proof?'PRIMARY_CURSOR_CDP_TASK_MARKERS':
+     match.proof_format==='EXACT_ACTIVE_WAKE_BINDING'?'EXACT_ACTIVE_WAKE_BINDING':'CURSOR_USER_TRANSCRIPT',
+     proof_format:match.proof_format,observed_at:proof?.observed_at||new Date().toISOString(),
+     ...(proof?{source:proof.source,native_status:proof.status,question_surface:proof.question_surface,
+      question_option_count:proof.question_option_count,generation_id:null,generation_bound:false,
+      task_marker_message_count:proof.task_marker_message_count,selected_conversation_count:proof.selected_conversation_count}:{} )}};
+   atomic(receiptFile,next);
+   items.push({task_token:token,status:proof?'BOUND_UNIQUE_NATIVE_TASK_MARKER':
+    match.proof_format==='EXACT_ACTIVE_WAKE_BINDING'?'BOUND_FROM_ACTIVE_BINDING':'BOUND_UNIQUE_TRANSCRIPT',
+    conversation_id:match.conversation_id,...(proof?{native_status:proof.status,source:proof.source,observed_at:proof.observed_at}:{})});
   }catch(error){items.push({task_token:token,status:'BINDING_WRITE_FAILED',
    error_code:String(error.code||error.message||'BINDING_WRITE_FAILED').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,48)});}
  }
- return {checked:items.length,bound:items.filter(x=>x.status==='BOUND_UNIQUE_TRANSCRIPT').length,items};
+ return {checked:items.length,bound:items.filter(x=>
+  ['BOUND_UNIQUE_TRANSCRIPT','BOUND_UNIQUE_NATIVE_TASK_MARKER','BOUND_FROM_ACTIVE_BINDING'].includes(x.status)).length,items};
 }
 function pendingFor(root,token){
  for(const dir of ['events','events/inflight']){
@@ -427,7 +510,7 @@ function inspect(root=ROOT,now=Date.now(),opts={}){
    const nativeEventId=nativeEventStatus?sha([token,traceIdentity.conversation_id,nativeEventStatus,
     nativeInteraction.reason_code||'',nativeEpisode].join('|')):null;
    const sampled=traceProgressSample(root,task,receipt,state,old,now,{...opts,interactionStatus,
-    questionObservationSource,nativeQuestionSurface});
+    questionObservationSource,nativeQuestionSurface,nativeInteraction});
    traceSamples.push(sampled.record);
    const transcriptSample=sampleTranscriptErrors(source,{
     ...traceIdentity,task_id:task?.task_id||receipt?.task_id||null,task_token:token},old,now);

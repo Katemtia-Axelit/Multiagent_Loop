@@ -39,6 +39,16 @@ function classifyNativeInteractionEvidence(value){
   resume_control_count:resumeCount,
   assistant_busy:value.assistant_busy===true};
 }
+function classifyPendingQuestionMetadata(value,{taskToken,processId,now=Date.now()}={}){
+ const at=Date.parse(value?.observed_at||'');
+ if(value?.ok!==true||value.code!=='PENDING_QUESTION'||value.pending!==true||value.task_token_match!==true||
+    value.process_id!==processId||value.toolbar_count!==1||!Number.isSafeInteger(value.option_count)||value.option_count<1||
+    value.source!=='CURSOR_UIA_QUESTIONNAIRE_READ_ONLY'||typeof taskToken!=='string'||!/^[A-Z0-9_]{12,110}$/.test(taskToken)||
+    !Number.isFinite(at)||at>now||now-at>30000)return null;
+ return {status:'WAITING_FOR_ANSWER',reason_code:null,question_surface:'CURSOR_QUESTIONNAIRE_UIA',
+  question_option_count:value.option_count,selected_question_option_count:null,
+  source:value.source,observed_at:value.observed_at};
+}
 class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  constructor({workspace,root,modelProfile=null}){
   super({workspace,root,port:41383,profilePath:path.join(process.env.APPDATA||'', 'Cursor')});
@@ -174,7 +184,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  // Read only the interaction surface for one exact, already-bound chat. This
  // intentionally returns categories/counts only; it never returns UI text or
  // selects an answer, presses Resume, or changes focus.
- async observeInteraction({conversationId}){
+ async observeInteraction({conversationId,taskToken=null}){
   if(typeof conversationId!=='string'||!/^[a-f0-9-]{36}$/i.test(conversationId))
    throw Error('INTERACTION_CONVERSATION_ID_INVALID');
   const before=this.osGuard(),page=await this.getPage();
@@ -206,14 +216,82 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
     selected_question_option_count:selectedOptions.length,network_failure_visible:network,
     agent_stopped_retrying_visible:stopped,resume_control_count:resume.length,assistant_busy:busy};
   },conversationId);
-  const classified=classifyNativeInteractionEvidence(view);
+  let classified=classifyNativeInteractionEvidence(view),uiaEvidence=null;
+  if(typeof taskToken==='string'&&/^[A-Z0-9_]{12,110}$/.test(taskToken)&&
+     ['UNKNOWN','NO_NATIVE_INTERACTION_OBSERVED'].includes(classified.status)&&
+     view.assistant_busy!==true){
+   // Reuse the supported, read-only UIA probe when the DOM label is incomplete.
+   // Its metadata mode never returns question text or choices.
+   try{
+    const probe=path.join(__dirname,'..','..','tools','probes','inspect-pending-question.ps1');
+    const raw=cp.execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
+     '-File',probe,'-ExpectedTaskToken',taskToken,'-ExpectedProcessId',String(before.pid),'-MetadataOnly'],
+     {encoding:'utf8',timeout:12000,windowsHide:true,maxBuffer:16384});
+    const metadata=JSON.parse(raw.trim());
+    const evidence=classifyPendingQuestionMetadata(metadata,{taskToken,processId:before.pid});
+    if(evidence){
+     const stillSelected=await page.evaluate(expected=>{
+      const tabs=[...document.querySelectorAll('[role="tab"][data-resource-name]')]
+       .filter(x=>x.getAttribute('data-resource-name')===expected);
+      return tabs.length===1&&tabs[0].getAttribute('aria-selected')==='true';
+     },conversationId);
+     if(stillSelected){classified={...classified,...evidence};uiaEvidence=evidence;}
+    }
+   }catch{/* An unavailable UIA probe leaves the DOM result unverified. */}
+  }
   const after=this.osGuard();
-  if(before.process_id!==after.process_id||before.process_started_at!==after.process_started_at)
+  if(before.pid!==after.pid||before.process_started_at!==after.process_started_at)
    throw Error('PRIMARY_CURSOR_CHANGED_DURING_INTERACTION_OBSERVE');
   if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
    throw Error('INTERACTION_OBSERVE_FOCUS_STATE_CHANGED');
-  return {...classified,conversation_id:conversationId,source:'PRIMARY_CURSOR_CDP_DOM_READ_ONLY',
-   observed_at:new Date().toISOString(),no_focus:true,focus_state_unchanged:true};
+  return {...classified,conversation_id:conversationId,source:uiaEvidence?.source||'PRIMARY_CURSOR_CDP_DOM_READ_ONLY',
+   observed_at:uiaEvidence?.observed_at||new Date().toISOString(),no_focus:true,focus_state_unchanged:true};
+ }
+ // During the first Plan turn, the formal receipt may still be waiting for a
+ // transcript row and therefore have no conversation ID. Discover only the
+ // currently selected conversation when its rendered message contains both
+ // exact registered task markers outside the composer; return metadata only.
+ async observePendingInteraction({taskToken,taskId}){
+  if(typeof taskToken!=='string'||!/^[A-Z0-9_]{12,110}$/.test(taskToken)||
+     typeof taskId!=='string'||!/^[A-Za-z0-9_.:-]{8,160}$/.test(taskId))
+   throw Error('PENDING_INTERACTION_TASK_IDENTITY_INVALID');
+  const before=this.osGuard(),page=await this.getPage();
+  const identity=await page.evaluate(({token,id})=>{
+   const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+   const tabs=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
+   // Each editor group can have its own selected tab. Only conversation UUID
+   // resources are candidates; selected source/Plan files are not chats.
+   const selected=tabs.filter(x=>uuid.test(x.getAttribute('data-resource-name')||'')&&
+    x.getAttribute('aria-selected')==='true');
+   const visible=el=>!!el?.getClientRects().length&&getComputedStyle(el).visibility!=='hidden'&&
+    getComputedStyle(el).display!=='none';
+   if(selected.length!==1)return {status:'UNKNOWN',reason_code:'SELECTED_CONVERSATION_NOT_UNIQUE',
+    selected_conversation_count:selected.length};
+   const conversationId=selected[0].getAttribute('data-resource-name');
+   if(!uuid.test(conversationId||''))return {status:'UNKNOWN',reason_code:'SELECTED_CONVERSATION_ID_INVALID'};
+   const messages=[...document.querySelectorAll('.composer-rendered-message')].filter(visible);
+   const tokenMatches=messages.filter(el=>String(el.innerText||el.textContent||'').includes(token));
+   const exactMatches=tokenMatches.filter(el=>String(el.innerText||el.textContent||'').includes(id));
+   if(tokenMatches.length!==1||exactMatches.length!==1)return {status:'UNKNOWN',
+    reason_code:tokenMatches.length===0?'TASK_TOKEN_NOT_VISIBLE':tokenMatches.length>1?
+     'TASK_TOKEN_VISIBLE_IN_MULTIPLE_MESSAGES':'TASK_ID_TOKEN_PAIR_NOT_UNIQUE',
+    selected_conversation_count:1,token_message_count:tokenMatches.length,exact_task_message_count:exactMatches.length};
+   return {status:'IDENTITY_VERIFIED',conversation_id:conversationId,selected_conversation_count:1,
+    token_message_count:1,exact_task_message_count:1,task_token_visible:true,task_id_visible:true};
+  },{token:taskToken,id:taskId});
+  const after=this.osGuard();
+  if(before.pid!==after.pid||before.process_started_at!==after.process_started_at)
+   throw Error('PRIMARY_CURSOR_CHANGED_DURING_PENDING_INTERACTION_OBSERVE');
+  if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
+   throw Error('PENDING_INTERACTION_OBSERVE_FOCUS_STATE_CHANGED');
+  if(identity.status!=='IDENTITY_VERIFIED')return {...identity,task_token:taskToken,task_id:taskId,
+   source:'PRIMARY_CURSOR_CDP_TASK_MARKERS_READ_ONLY',observed_at:new Date().toISOString(),
+   no_focus:true,focus_state_unchanged:true};
+  const interaction=await this.observeInteraction({conversationId:identity.conversation_id,taskToken});
+  return {...interaction,task_token:taskToken,task_id:taskId,
+   task_identity_source:'EXACT_TASK_AND_TOKEN_IN_SELECTED_CONVERSATION',
+   task_marker_visible:true,task_id_marker_visible:true,task_marker_message_count:1,
+   selected_conversation_count:1,no_focus:true,focus_state_unchanged:true};
  }
  async resumeNetworkOnce({conversationId}){
   const before=this.osGuard(),page=await this.getPage();
@@ -408,4 +486,5 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   return super.submit(e);
  }
 }
-module.exports={PrimaryCursorCDPDriver,EXPECTED_MODEL,classifyPlanBuildTabs,classifyNativeInteractionEvidence};
+module.exports={PrimaryCursorCDPDriver,EXPECTED_MODEL,classifyPlanBuildTabs,classifyNativeInteractionEvidence,
+ classifyPendingQuestionMetadata};
