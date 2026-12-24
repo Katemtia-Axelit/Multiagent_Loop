@@ -171,3 +171,14 @@ test('observed labels do not authorize a profile or select a model during inspec
   assert.equal(edited,1);assert.equal(selected,0);assert.equal(closed,1);
  }finally{if(previous===undefined)delete global.document;else global.document=previous}
 });
+
+test('D2 Opus 5.6 uses observed picker parameters without assuming a hook ID',()=>{
+ const {checkProfile,label,MODELS}=require('../../src/core/cursor-model-profile.js');
+ const p={model:'Claude Opus 5.6',context:'picker',reasoning:'High',fast:false};
+ assert.equal(checkProfile(p),p);
+ assert.equal(label(p),'Claude Opus 5.6 High');
+ assert.equal(MODELS[p.model].observedOnly,true);
+ assert.throws(()=>checkProfile({...p,context:'300K'}),/MODEL_PROFILE_UNSUPPORTED/);
+ assert.throws(()=>checkProfile({...p,reasoning:'Low'}),/MODEL_PROFILE_UNSUPPORTED/);
+ assert.throws(()=>checkProfile({...p,fast:true}),/MODEL_PROFILE_UNSUPPORTED/);
+});
