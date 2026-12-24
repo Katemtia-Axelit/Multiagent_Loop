@@ -29,3 +29,13 @@ test('accepted collection is independent of wake telemetry and remains bound to 
   put(plan,'changed');assert.throws(()=>reviewedPlan(args),/ARTIFACT_CHANGED/);
  }finally{fs.rmSync(root,{recursive:true,force:true})}
 });
+
+test('completed Build tolerates only hash-proven Plan todo status changes',()=>{
+ const {verifiedPlanBytes}=require('../../src/core/reviewed-plan-evidence.js');
+ const original='---\ntodos:\n  - status: pending\n---\nPlan body\n';
+ const digest=sha(original),completed=original.replace('status: pending','status: completed');
+ assert.equal(verifiedPlanBytes(completed,digest,false),null);
+ assert.equal(verifiedPlanBytes(completed,digest,true).toString(),original);
+ assert.equal(verifiedPlanBytes(completed.replace('Plan body','changed'),digest,true),null);
+ assert.equal(verifiedPlanBytes(original,digest,false).toString(),original);
+});

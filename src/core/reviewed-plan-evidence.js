@@ -12,6 +12,17 @@ function bytes(file,max=32*1024*1024){
 }
 const json=file=>JSON.parse(bytes(file,4*1024*1024));
 const workspace=x=>path.resolve(x||'').toLowerCase();
+// Cursor may mark Plan todos completed after an authorized Build. Return the
+// exact original bytes only when the original digest proves that sole change.
+function verifiedPlanBytes(content, expectedSha, completedBuild=false) {
+ const original=Buffer.isBuffer(content)?content:Buffer.from(content);
+ if(sha(original)===expectedSha)return original;
+ if(!completedBuild)return null;
+ const text=original.toString('utf8'),front=text.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/)?.[0];
+ if(!front)return null;
+ const restored=Buffer.from(front.replace(/status: completed/g,'status: pending')+text.slice(front.length));
+ return sha(restored)===expectedSha?restored:null;
+}
 function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false}){
  check(/^[A-Z0-9_]{12,110}$/.test(m.task_token||'')&&binding?.task_id===m.task_id&&
   binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
@@ -39,7 +50,7 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false}){
   'REVIEWED_PLAN_COLLECTION_NOT_PROVEN');
  check(p?.sha256&&p.token_verified===true&&p.mode==='Plan'&&
   workspace(path.dirname(path.resolve(p.path)))===workspace(binding.plans_directory)&&
-  sha(bytes(p.path,200000))===p.sha256&&
+  !!verifiedPlanBytes(bytes(p.path,200000),p.sha256,completedBuild)&&
   (completedBuild||sha(bytes(c.transcript.path))===c.transcript.sha256),
   'REVIEWED_PLAN_ARTIFACT_CHANGED');
  const body=bytes(p.path,200000).toString('utf8');
@@ -50,4 +61,4 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false}){
   plan_file:p.path,plan_sha256:p.sha256,collection_sha256:digest,
   source:'COMMITTED_ACCEPTED_PLAN_COLLECTION_NO_WAKE'};
 }
-module.exports={reviewedPlan};
+module.exports={reviewedPlan,verifiedPlanBytes};
