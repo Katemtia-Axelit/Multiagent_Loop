@@ -11,6 +11,7 @@ const { DATA_ROOT, CODE_ROOT } = require('../../core/paths.js');
 const runtimeServices = require('../../core/runtime-services.js');
 const runtimeAttestation = require('../../core/runtime-service-attestation.js');
 const { readMihomoPanelStatus } = require('../../dev-env/mihomo-dev-scope.js');
+const { readControlQueue } = require('./control-queue.js');
 const { readRecentControlEvents } = require('./control-events.js');
 const { readRunSummaries } = require('./control-run-summary.js');
 
@@ -176,7 +177,8 @@ async function readControlStatus(options = {}) {
     ? { state: health.value.state || 'UNKNOWN', observed_at: health.observed_at, source: 'health/watchdog.json' }
     : { state: 'UNKNOWN', observed_at: health.observed_at || null,
       source: 'health/watchdog.json', reason: health.reason || 'LATEST_HEALTH_RECORD_IS_NOT_WATCHDOG' };
-  const recentEvents = readRecentControlEvents({ dataRoot });
+  const recentEvents = readRecentControlEvents({ dataRoot, now });
+  const queue = readControlQueue({ dataRoot, now });
 
   return {
     observed_at: observedAt,
@@ -204,6 +206,7 @@ async function readControlStatus(options = {}) {
     },
     policy_consumption: readPolicyConsumption(path.join(dataRoot, 'dispatcher', 'policy-consumption')),
     recent_events: recentEvents,
+    queue,
     run_summaries: readRunSummaries({ dataRoot, now })
   };
 }

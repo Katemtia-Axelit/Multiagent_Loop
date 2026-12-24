@@ -7,7 +7,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const MAX_ROWS = 120;
+const { MAX_ROWS, readControlQueue, freshness: queueFreshness, evidenceKind, issueRef, issueRefFromStructured } = require('./control-queue.js');
+
+const FRESH_MS = 120000;
 const MAX_FILES_PER_SOURCE = 100;
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_TRACE_BYTES = 512 * 1024;
@@ -89,9 +91,12 @@ function filesByRecentMtime(directory, limit = MAX_FILES_PER_SOURCE) {
 }
 
 function row({ at, taskId, taskToken, phase, status, errorCode, source, eventType, reference, intervalMs,
-  conversationId, generationId, receiverStage, composerDiagnostics, transportDiagnostics }) {
+  conversationId, generationId, receiverStage, composerDiagnostics, transportDiagnostics, runId,
+  issue, now }) {
+  const timestamp = safeTime(at);
+  const fresh = queueFreshness(timestamp, now);
   return {
-    at: safeTime(at),
+    at: timestamp,
     task_id: safeLabel(taskId),
     task_token: safeTaskToken(taskToken),
     phase: safeLabel(phase, 'UNKNOWN'),
@@ -106,8 +111,18 @@ function row({ at, taskId, taskToken, phase, status, errorCode, source, eventTyp
     receiver_stage: typeof receiverStage === 'string' && /^[A-Za-z0-9_:-]{1,96}$/.test(receiverStage)
       ? receiverStage : null,
     composer_diagnostics: safeComposerDiagnostics(composerDiagnostics),
-    transport_diagnostics: safeTransportDiagnostics(transportDiagnostics)
+    transport_diagnostics: safeTransportDiagnostics(transportDiagnostics),
+    run_id: safeRunId(runId),
+    issue_ref: issueRef(issue) || issueRefFromStructured(issue),
+    freshness: fresh,
+    evidence_kind: evidenceKind(fresh, /FAIL|ERROR|STALL|TIMEOUT|TERMINAL|DONE|CLOSE/.test(
+      String(status || '') + ' ' + String(eventType || '')
+    ) ? 'TERMINAL' : 'RUNNING')
   };
+}
+
+function safeRunId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,96}$/.test(value) ? value : null;
 }
 
 function runnerPhaseDetails(value) {
@@ -123,8 +138,9 @@ function runnerPhaseDetails(value) {
 function readRecentControlEvents(options = {}) {
   const dataRoot = options.dataRoot;
   if (typeof dataRoot !== 'string' || !dataRoot) throw new TypeError('CONTROL_EVENTS_DATA_ROOT_REQUIRED');
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
   const items = [];
-  const push = (value) => items.push(row(value));
+  const push = (value) => items.push(row({ ...value, now }));
 
   for (const { file } of filesByRecentMtime(path.join(dataRoot, 'events'))) {
     const value = safeJson(file);
@@ -134,6 +150,7 @@ function readRecentControlEvents(options = {}) {
     push({ at: value.emitted_at, taskId: detail.task_id || value.task_id, taskToken: value.task_token,
       phase: detail.phase || detail.phase_name, status: detail.status || detail.state || detail.worker_state || eventType,
       errorCode: detail.error_code || detail.failure_code || detail.reason_code || detail.code,
+      runId: value.run_id || detail.run_id, issue: value.issue_ref || value.issue_url,
       source: 'event-log', eventType, reference: value.event_id || path.basename(file) });
   }
 
@@ -143,6 +160,7 @@ function readRecentControlEvents(options = {}) {
     const mode = safeLabel(value.verified_mode || value.requested_mode);
     push({ at: value.updated_at || value.created_at, taskId: value.task_id, taskToken: value.task_token,
       phase: value.phase || mode, status: value.status, errorCode: value.error_code || value.reason_code,
+      runId: value.run_id, issue: value.issue_ref || value.issue_url,
       source: 'dispatch-record', eventType: 'DISPATCH_RECORD', reference: path.basename(file, '.json') });
   }
 
@@ -167,6 +185,7 @@ function readRecentControlEvents(options = {}) {
     push({ at: value.received_at || value.created_at, taskId: value.task_id, taskToken: value.task_token,
       phase: value.kind, status: value.delivery_state || (value.recipient_received === true ? 'RECIPIENT_RECEIVED' : 'UNKNOWN'),
       errorCode: delivery.error_code || delivery.code,
+      runId: value.run_id, issue: delivery,
       source: 'dispatcher', eventType: value.kind, reference: value.message_id || path.basename(file, '.json'),
       transportDiagnostics: delivery.transport_diagnostic || delivery.target_read_diagnostic ||
         value.transport_observations?.at(-1)?.diagnostic });

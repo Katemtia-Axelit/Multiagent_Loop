@@ -13,15 +13,19 @@
   const eventCount = document.getElementById('event-count');
   const eventList = document.getElementById('event-list');
   const runSummaries = document.getElementById('run-summaries');
+  const queueList = document.getElementById('queue-list');
+  const queueCount = document.getElementById('queue-count');
   const filters = {
     task: document.getElementById('filter-task'),
     phase: document.getElementById('filter-phase'),
     status: document.getElementById('filter-status'),
     source: document.getElementById('filter-source'),
     timeFrom: document.getElementById('filter-time-from'),
-    timeTo: document.getElementById('filter-time-to')
+    timeTo: document.getElementById('filter-time-to'),
+    run: document.getElementById('filter-run')
   };
   let recentEvents = [];
+  let selectedRunId = '';
   let preference = null;
   let busy = false;
 
@@ -128,10 +132,12 @@
     const phase = filters.phase.value.trim();
     const state = filters.status.value.trim();
     const source = filters.source.value.trim();
+    const run = selectedRunId;
     const timeFrom = filters.timeFrom.value ? Date.parse(filters.timeFrom.value) : null;
     const timeTo = filters.timeTo.value ? Date.parse(filters.timeTo.value) : null;
     const shown = items.filter((item) =>
       matchesFilter(item.task_id + ' ' + item.task_token, task) &&
+      (!run || item.run_id === run) &&
       matchesFilter(item.phase, phase) &&
       matchesFilter(item.status + ' ' + item.error_code + ' ' + item.event_type, state) &&
       matchesFilter(item.source, source) &&
@@ -169,10 +175,77 @@
           item.transport_diagnostics.attempts.map(a => a.category +
             (Number.isInteger(a.exit_code) ? ' exit=' + a.exit_code : '') +
             (Number.isInteger(a.elapsed_ms) ? ' ' + a.elapsed_ms + 'ms' : '')).join(' → ') : null,
+        item.run_id ? 'Run ' + item.run_id : null,
+        item.freshness ? '时效 ' + item.freshness : null,
+        item.evidence_kind ? '证据 ' + item.evidence_kind : null,
+        item.issue_ref?.url ? 'Issue ' + item.issue_ref.url : null,
         item.reference ? '记录 ' + item.reference : null].filter(Boolean);
       metadata.textContent = parts.join(' · ');
       entry.append(primary, metadata);
       eventList.appendChild(entry);
+    }
+  }
+
+  function filterToQueueRow(item) {
+    const task = item.task_token || item.task_id || '';
+    selectedRunId = item.run_id || '';
+    filters.task.value = task;
+    if (filters.run) filters.run.value = selectedRunId;
+    renderEvents({ state: recentEvents.length ? 'OBSERVED' : 'UNKNOWN', count: recentEvents.length,
+      observed_at: null, items: recentEvents });
+  }
+
+  function renderQueue(snapshot) {
+    if (!queueList || !queueCount) return;
+    queueList.replaceChildren();
+    const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
+    queueCount.textContent = snapshot?.state === 'OBSERVED'
+      ? '显示 ' + items.length + ' 条；读取 ' + time(snapshot.observed_at)
+      : 'UNKNOWN (' + (snapshot?.reason || '没有可用结构化记录') + ')';
+    if (!items.length) {
+      const p = document.createElement('p');
+      p.textContent = 'UNKNOWN：没有可用队列记录。';
+      queueList.appendChild(p);
+      return;
+    }
+    for (const item of items) {
+      const card = document.createElement('article');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'queue-row';
+      button.addEventListener('click', () => filterToQueueRow(item));
+      const title = document.createElement('h3');
+      title.textContent = (item.task_id || item.task_token || '任务 UNKNOWN') +
+        ' · ' + (item.queue_bucket || 'UNKNOWN') + ' · ' + (item.evidence_kind || 'UNKNOWN');
+      button.appendChild(title);
+      const line = text => { const p = document.createElement('p'); p.textContent = text; button.appendChild(p); };
+      line('项目 ' + (item.project || 'UNKNOWN') + '；token ' + (item.task_token || 'UNKNOWN') +
+        '；Run ' + (item.run_id || 'UNKNOWN') + '；Worker ' + (item.worker_id || 'UNKNOWN'));
+      line('状态 ' + (item.status || 'UNKNOWN') + '（阶段 ' + (item.phase || 'UNKNOWN') + '）' +
+        '；来源时间 ' + time(item.source_at) + '；时效 ' + (item.freshness || 'UNKNOWN') +
+        '；来源 ' + (item.source || 'UNKNOWN'));
+      line('下一次触发 ' + (item.next_run?.state === 'EVIDENCED'
+        ? time(item.next_run.at) + '（' + item.next_run.source + '）'
+        : 'UNKNOWN (' + (item.next_run?.reason || '无证据') + ')'));
+      line('最近协作事件 ' + (item.latest_event_ref
+        ? time(item.latest_event_ref.at) + ' · ' + item.latest_event_ref.status +
+          ' · ' + item.latest_event_ref.reference
+        : 'UNKNOWN（没有可关联事件）'));
+      card.appendChild(button);
+      if (item.issue_ref?.url) {
+        const link = document.createElement('p');
+        link.className = 'queue-link';
+        const anchor = document.createElement('a');
+        anchor.href = item.issue_ref.url;
+        anchor.textContent = item.issue_ref.url;
+        link.appendChild(anchor);
+        card.appendChild(link);
+      } else {
+        const none = document.createElement('p');
+        none.textContent = 'Issue 链接：UNKNOWN（没有结构化证据）';
+        card.appendChild(none);
+      }
+      queueList.appendChild(card);
     }
   }
 
@@ -241,6 +314,7 @@
         : '最近策略消费：UNKNOWN (' + (consumed.reason || '尚无精确正文读回记录') + ')';
       observedAt.textContent = '观测时间：' + time(value.observed_at) +
         '；所有在线状态只代表列出的证据，不会启停后台。';
+      renderQueue(value.queue);
       renderEvents(value.recent_events);
       renderRuns(value.run_summaries);
     } catch {
@@ -250,16 +324,21 @@
       serviceList.replaceChildren();
       const unknown = document.createElement('li'); unknown.textContent = 'UNKNOWN (读取失败)';
       serviceList.appendChild(unknown);
+      renderQueue({ state: 'UNKNOWN', reason: '读取失败', items: [] });
       renderEvents({ state: 'UNKNOWN', reason: '读取失败', items: [] });
       renderRuns(null);
     } finally { refresh.disabled = false; }
   }
 
   refresh.addEventListener('click', loadStatus);
-  for (const input of Object.values(filters)) input.addEventListener('input', () => renderEvents({
-    state: recentEvents.length ? 'OBSERVED' : 'UNKNOWN', count: recentEvents.length,
-    observed_at: null, items: recentEvents
-  }));
+  for (const input of Object.values(filters)) if (input) input.addEventListener('input', () => {
+    if (input !== filters.task && input !== filters.run) selectedRunId = '';
+    if (input === filters.run) selectedRunId = filters.run.value.trim();
+    renderEvents({
+      state: recentEvents.length ? 'OBSERVED' : 'UNKNOWN', count: recentEvents.length,
+      observed_at: null, items: recentEvents
+    });
+  });
 
   slider.addEventListener('change', async () => {
     if (!preference || busy || (preference.status !== 'UNSET' && preference.status !== 'READY')) return;

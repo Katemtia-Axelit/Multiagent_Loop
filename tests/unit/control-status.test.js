@@ -43,6 +43,8 @@ test('status projection uses configured proxy port and keeps local listener sepa
     assert.equal(status.runner.entry_state, 'ENTRY_AVAILABLE');
     assert.equal(status.runner.current_execution, 'UNKNOWN');
     assert.equal(status.runner.watchdog_health.state, 'UNKNOWN');
+    assert.equal(status.queue.observed_at, '2026-12-23T10:00:00.000Z');
+    assert.equal(status.queue.state, 'UNKNOWN');
     fs.rmSync(codeRoot, { recursive: true, force: true });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -103,6 +105,9 @@ test('non-loopback proxy is never probed and stale health remains unknown', asyn
     assert.equal(status.runner.watchdog_health.state, 'UNKNOWN');
     assert.equal(status.runner.watchdog_health.reason, 'OBSERVATION_STALE_OR_UNTIMED');
     assert.equal(status.policy_consumption.state, 'UNKNOWN');
+    assert.equal(status.queue.state, 'UNKNOWN');
+    assert.equal(status.queue.reason, 'NO_READABLE_QUEUE_RECORDS');
+    assert.equal(status.recent_events.items.every(e => e.freshness === 'STALE' || e.freshness === 'UNKNOWN'), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(codeRoot, { recursive: true, force: true });
