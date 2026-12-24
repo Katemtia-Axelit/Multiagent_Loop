@@ -603,6 +603,13 @@ function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
  for(const e of result.alerts)files.push(emit(root,e,now));
  for(const e of result.interaction_events||[])files.push(emit(root,e,now));
  atomic(trackerFile(root),result.tracker);
+ const quotaOptions={...opts};
+ if(path.resolve(root)===path.resolve(os.homedir(),'.cursor','controller-loop')&&!quotaOptions.publish)
+  quotaOptions.publish=(item,file)=>require('../dispatcher/quota-escalation.js').publish(item,file,{dataRoot:root});
+ let quotaObservation;
+ try {quotaObservation=require('../core/cursor-quota-evidence.js').cycle(root,quotaOptions);}
+ catch(e){quotaObservation={observed:0,published:0,code:'QUOTA_OBSERVATION_FAILED_NO_RETRY',
+  error_code:String(e.code||'OBSERVATION_FAILED').replace(/[^A-Z0-9_]/gi,'').slice(0,40)};}
  const latePlanReconciliation=reconcileLatePlanClaims(root,{traceRoot:opts.traceRoot});
  const outcome={...result.status,dry_run:false,events_emitted:files.length,event_files:files,
    trace_samples_written:sampleWrites.written,trace_sample_write_failures:sampleWrites.failed,
@@ -610,7 +617,7 @@ function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
    transcript_error_duplicate_records:transcriptErrorWrites.duplicates,
    transcript_error_write_failures:transcriptErrorWrites.failed,
    conversation_binding_reconciliation:conversationBindingReconciliation,
-   late_plan_reconciliation:latePlanReconciliation};
+   quota_observation:quotaObservation,late_plan_reconciliation:latePlanReconciliation};
  atomic(lastFile(root),outcome);
  return outcome;
 }

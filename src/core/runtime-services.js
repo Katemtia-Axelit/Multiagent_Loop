@@ -67,6 +67,14 @@ const SERVICES = [
     expected_differences: [],
     reviewed_rewrites: [
       {
+        id: 'WATCHDOG_PINNED_QUOTA_ESCALATION',
+        covers: 'ALL',
+        legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
+        current_sha256: '9BB33CC49274CE4B8E9782E6F17C375932864AC75BBA51D741A221E63496EBDC',
+        reason: 'The reviewed watchdog adds bounded quota error observation and a one-shot authorized Dispatcher escalation. It never retries or marks the task complete.',
+        evidence: 'tests/unit/cursor-quota-evidence.test.js; tests/unit/runtime-cutover.test.js'
+      },
+      {
         id: 'WATCHDOG_PINNED_TRACE_SAMPLING_LATE_PLAN_AND_NATIVE_INTERACTION',
         covers: 'ALL',
         legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
