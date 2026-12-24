@@ -177,6 +177,8 @@ test('bound trace progress is append-recorded without reading or storing trace t
   assert.equal(firstRow.generation_id,'00000000-0000-0000-0000-000000000052');
   assert.equal(firstRow.status,'UNCHANGED');
   assert.equal(firstRow.baseline,true);
+  assert.equal(firstRow.execution_evidence_status,'UNKNOWN');
+  assert.equal(firstRow.activity_accounting,'UNKNOWN_NO_ACTIVE_TIME_CREDIT');
   assert.equal(firstRow.bytes_total,19);
   assert.equal(JSON.stringify(firstRow).includes('private trace line'),false);
   fs.appendFileSync(traceFile,'another private line\n');
@@ -185,6 +187,18 @@ test('bound trace progress is append-recorded without reading or storing trace t
   assert.equal(rows.length,2);
   assert.equal(rows[1].status,'GROWING');
   assert.equal(rows[1].delta_bytes,21);
+  assert.equal(rows[1].execution_evidence_status,'ACTIVE_ACTIVITY_OBSERVED');
+  assert.equal(rows[1].execution_evidence_source,'PINNED_CURSOR_TOOLS_TRACE_STAT');
+  assert.equal(rows[1].activity_accounting,'OBSERVED_STATUS_ONLY_NO_DURATION_INFERENCE');
+  assert.equal(rows[1].observation_window_start_at,rows[0].sampled_at);
+  const resumed=w.traceProgressSample(f.root,task,receipt,{state:'DISPATCHED'},
+   {conversation_id:receipt.conversation_id,native_interaction:{status:'NETWORK_FAILURE_VISIBLE',
+    observed_at:new Date(now+60000).toISOString(),source:'PRIMARY_CURSOR_CDP_DOM_READ_ONLY'}},now+120000,
+   {traceRoot,nativeInteraction:{status:'GENERATING',source:'PRIMARY_CURSOR_CDP_DOM_READ_ONLY'}}).record;
+  assert.equal(resumed.execution_evidence_status,'ACTIVE_GENERATING_OBSERVED');
+  assert.equal(resumed.interruption_transition.status,'ACTIVITY_OBSERVED_AFTER_INTERRUPTION');
+  assert.equal(resumed.interruption_transition.interval_precision,'BOUNDED_BY_OBSERVATIONS_NO_DURATION_INFERENCE');
+  assert.equal(resumed.interruption_transition.current_generation_id,'00000000-0000-0000-0000-000000000052');
   assert.equal(second.jobs[0].idle_seconds,0);
  }finally{f.cleanup()}
 });
@@ -433,6 +447,86 @@ test('watchdog binds a late unique exact transcript once and leaves ambiguous re
   fs.rmSync(root,{recursive:true,force:true});
  };
  runCase(false);runCase(true);
+});
+
+test('pending binding uses unique native task markers to classify Questions without storing question text',()=>{
+ const f=fixture(8),conversation='00000000-0000-4000-8000-000000000091',taskId='TEST_PENDING_NATIVE_QUESTION';
+ try{
+  const prompt='TASK_TOKEN: '+TOKEN+'\nTASK_ID: '+taskId+'\nExact registered task prompt.';
+  const receiptFile=path.join(f.root,'dispatches',TOKEN+'.json');
+  write(receiptFile,{task_token:TOKEN,task_id:taskId,status:'SUBMITTED',workspace:f.workspace,
+   updated_at:new Date(now-8*60000).toISOString(),conversation_id:null,conversation_binding_pending:true,
+   no_retry:true,envelope_sha256:'a'.repeat(64)});
+  write(path.join(f.root,'tasks',TOKEN+'.json'),{task_token:TOKEN,task_id:taskId,workspace:f.workspace,
+   prompt,deliverables:[]});
+  write(path.join(f.root,'state',TOKEN+'.json'),{task_token:TOKEN,state:'DISPATCHED',updated_at:new Date(now-8*60000).toISOString()});
+  write(path.join(f.root,'batch-ledgers',BATCH+'.json'),{batch_id:BATCH,status:'OPEN',tasks:[{task_token:TOKEN,task_id:taskId,resolution:null}]});
+  bindingStore.writeActiveBinding(f.root,{task_id:taskId,task_token:TOKEN,plan_token:'TEST_PENDING_PLAN_0001',
+   run_id:'TEST_PENDING_RUN_0001',expected_workspace:f.workspace,state:'ARMED',no_retry:true,phase:'PlanReady',
+   expected_model:{model:'test-model'},conversation_id:null,generation_id:null});
+  const options={nativePendingConversationObserver:()=>({ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',
+    task_token:TOKEN,task_id:taskId,workspace_binding:'EXACT_REGISTERED_TASK',status:'WAITING_FOR_ANSWER',
+    conversation_id:conversation,task_identity_source:'EXACT_TASK_AND_TOKEN_IN_SELECTED_CONVERSATION',
+    task_marker_visible:true,task_id_marker_visible:true,task_marker_message_count:1,selected_conversation_count:1,
+    question_surface:'CURSOR_QUESTIONNAIRE_DOM',question_option_count:3,observed_at:new Date(now).toISOString(),
+    no_focus:true,focus_state_unchanged:true}),
+   nativeInteractionObserver:scope=>({status:'WAITING_FOR_ANSWER',source:'PRIMARY_CURSOR_CDP_DOM_READ_ONLY',
+    observed_at:scope.observed_at,conversation_id:scope.identity.conversation_id,generation_id:null,
+    generation_bound:false,question_surface:'CURSOR_QUESTIONNAIRE_DOM',question_option_count:3,
+    selected_question_option_count:0,task_outcome:'UNKNOWN',no_retry:true,no_auto_action:true}),
+   transcriptRoot:path.join(f.root,'isolated-transcripts'),traceRoot:path.join(f.root,'traces'),
+   projectsRoot:path.join(f.root,'projects')};
+  const first=w.cycle(f.root,now,false,options);
+  assert.equal(first.conversation_binding_reconciliation.bound,1);
+  const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
+  assert.equal(receipt.conversation_id,conversation);
+  assert.equal(receipt.conversation_binding_pending,false);
+  assert.equal(receipt.conversation_binding.generation_bound,false);
+  assert.equal(bindingStore.readActiveBinding(f.root).generation_id,null);
+  assert.equal(first.jobs[0].waiting_for_answer,true);
+  assert.equal(first.jobs[0].native_interaction_status,'WAITING_FOR_ANSWER');
+  const traceSample=JSON.parse(fs.readFileSync(path.join(f.root,'state','controller-watchdog','trace-samples',TOKEN+'.2026-10-23.jsonl'),'utf8').trim());
+  assert.equal(traceSample.execution_evidence_status,'WAITING_FOR_ANSWER');
+  assert.equal(traceSample.execution_evidence_source,'PRIMARY_CURSOR_CDP_DOM_READ_ONLY');
+  assert.equal(traceSample.activity_accounting,'OBSERVED_STATUS_ONLY_NO_DURATION_INFERENCE');
+  assert.equal(traceSample.generation_id,null);
+  assert.equal(first.interaction_events_due,1);
+  assert.equal(first.events_emitted,1);
+  const event=JSON.parse(fs.readFileSync(first.event_files[0],'utf8'));
+  assert.equal(event.detail.conversation_id,conversation);
+  assert.equal(event.detail.generation_bound,false);
+  assert.equal(event.detail.no_auto_action,true);
+  assert.equal(JSON.stringify(first).includes('question text must never persist'),false);
+  const saved=fs.readFileSync(path.join(f.root,'dispatches',TOKEN+'.json'),'utf8');
+  assert.equal(w.cycle(f.root,now+60000,false,options).events_emitted,0);
+  assert.equal(fs.readFileSync(path.join(f.root,'dispatches',TOKEN+'.json'),'utf8'),saved);
+ }finally{f.cleanup()}
+});
+
+test('pending native identity ambiguity never binds a conversation or emits a question event',()=>{
+ const f=fixture(8),taskId='TEST_PENDING_NATIVE_AMBIGUOUS';
+ try{
+  const prompt='TASK_TOKEN: '+TOKEN+'\nTASK_ID: '+taskId+'\nExact registered task prompt.';
+  write(path.join(f.root,'dispatches',TOKEN+'.json'),{task_token:TOKEN,task_id:taskId,status:'SUBMITTED',
+   workspace:f.workspace,updated_at:new Date(now-8*60000).toISOString(),conversation_id:null,
+   conversation_binding_pending:true,no_retry:true,envelope_sha256:'b'.repeat(64)});
+  write(path.join(f.root,'tasks',TOKEN+'.json'),{task_token:TOKEN,task_id:taskId,workspace:f.workspace,prompt,deliverables:[]});
+  write(path.join(f.root,'state',TOKEN+'.json'),{task_token:TOKEN,state:'DISPATCHED',updated_at:new Date(now-8*60000).toISOString()});
+  write(path.join(f.root,'batch-ledgers',BATCH+'.json'),{batch_id:BATCH,status:'OPEN',tasks:[{task_token:TOKEN,task_id:taskId,resolution:null}]});
+  bindingStore.writeActiveBinding(f.root,{task_id:taskId,task_token:TOKEN,plan_token:'TEST_PENDING_PLAN_0002',
+   run_id:'TEST_PENDING_RUN_0002',expected_workspace:f.workspace,state:'ARMED',no_retry:true,phase:'PlanReady',conversation_id:null,generation_id:null});
+  const result=w.cycle(f.root,now,false,{transcriptRoot:path.join(f.root,'isolated-transcripts'),
+   nativePendingConversationObserver:()=>({ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',task_token:TOKEN,
+    task_id:taskId,workspace_binding:'EXACT_REGISTERED_TASK',status:'WAITING_FOR_ANSWER',
+    conversation_id:'00000000-0000-4000-8000-000000000092',task_identity_source:'EXACT_TASK_AND_TOKEN_IN_SELECTED_CONVERSATION',
+    task_marker_visible:true,task_id_marker_visible:true,task_marker_message_count:2,selected_conversation_count:1,
+    no_focus:true,focus_state_unchanged:true})});
+  assert.equal(result.conversation_binding_reconciliation.items[0].status,'TRANSCRIPT_AND_NATIVE_BINDING_UNAVAILABLE');
+  assert.equal(result.conversation_binding_reconciliation.items[0].native_reason_code,'TASK_MARKER_PROOF_INCOMPLETE');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root,'dispatches',TOKEN+'.json'),'utf8')).conversation_id,null);
+  assert.equal(bindingStore.readActiveBinding(f.root).conversation_id,null);
+  assert.equal(result.interaction_events_due,0);
+ }finally{f.cleanup()}
 });
 
 test('watchdog records waiting-for-answer separately and suppresses only that stall alert',()=>{

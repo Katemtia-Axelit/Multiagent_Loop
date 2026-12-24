@@ -4,7 +4,8 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const crypto=require('node:crypto');
-const {PrimaryCursorCDPDriver,classifyPlanBuildTabs,classifyNativeInteractionEvidence}=require('../../src/driver/cursor-primary-cdp-driver.js');
+const {PrimaryCursorCDPDriver,classifyPlanBuildTabs,classifyNativeInteractionEvidence,
+ classifyPendingQuestionMetadata}=require('../../src/driver/cursor-primary-cdp-driver.js');
 
 const conversationId='11111111-1111-4111-8111-111111111111';
 const planName='exact-plan.plan.md';
@@ -50,6 +51,14 @@ async function run(){
  const nativeMismatch=classifyNativeInteractionEvidence({conversation_tab_count:1,selected_conversation_count:0,
   question_label_visible:true,question_option_count:4,network_failure_visible:true});
  equal(nativeMismatch.status,'UNKNOWN');equal(nativeMismatch.reason_code,'CONVERSATION_NOT_SELECTED');
+ const at=Date.parse('2026-12-24T04:30:00Z'),token='TEST_PENDING_QUESTION_0001';
+ const ui={ok:true,code:'PENDING_QUESTION',pending:true,task_token_match:true,process_id:123,
+  toolbar_count:1,option_count:4,source:'CURSOR_UIA_QUESTIONNAIRE_READ_ONLY',observed_at:new Date(at).toISOString()};
+ equal(classifyPendingQuestionMetadata(ui,{taskToken:token,processId:123,now:at}).status,'WAITING_FOR_ANSWER');
+ for(const bad of [{...ui,process_id:456},{...ui,task_token_match:false},{...ui,toolbar_count:2},
+  {...ui,option_count:0},{...ui,source:'UNTRUSTED'}])
+  equal(classifyPendingQuestionMetadata(bad,{taskToken:token,processId:123,now:at}),null);
+ equal(classifyPendingQuestionMetadata(ui,{taskToken:token,processId:123,now:at+30001}),null);
  assert.deepEqual(classifyPlanBuildTabs(tabs(false),{conversationId,planName}),
   {ok:true,plan_selected:false,conversation_selected:true,plan_match_count:1,conversation_match_count:1});checks++;
  equal(classifyPlanBuildTabs(tabs(false,true),{conversationId,planName}).code,'BUILD_PLAN_TAB_NOT_UNIQUE');

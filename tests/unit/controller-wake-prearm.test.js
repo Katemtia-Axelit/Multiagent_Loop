@@ -716,6 +716,61 @@ check('closed reviewed collection settles transport-only Plan and Build no-send 
  assert.equal(JSON.parse(fs.readFileSync(f.bindingFile,'utf8')).preflight.prior_task_resolution_token,old.token);
  assert.equal(JSON.parse(fs.readFileSync(planFile,'utf8')).receiver_send_attempted,false);
 });
+function reviewedPlanOnlyFixture(f){
+ const token=f.template.task_token,taskId=f.template.task_id,conversation=f.template.conversation_id,
+  generation='b1b2c3d4-1234-4234-8234-123456789abc',batchId='TEST_PLAN_ONLY_BATCH_20261224';
+ const hash=data=>crypto.createHash('sha256').update(data).digest('hex').toUpperCase();
+ const write=(file,obj)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(obj,null,2)+'\n')};
+ const binding={...f.template,phase:'PlanReady'};write(f.bindingFile,binding);
+ const claimDir=path.join(f.root,'state','cursor-wake-event-claims');fs.rmSync(claimDir,{recursive:true,force:true});
+ const claim={task_id:taskId,task_token:token,phase:'PlanReady',status:'COMPOSER_NOT_EMPTY',
+  receiver_status:'COMPOSER_NOT_EMPTY',receiver_exit_code:4,receiver_ok:false,receiver_send_attempted:false,
+  receiver_send_method:null,no_retry:true,workspace:f.workspace,model:binding.expected_model,
+  conversation_id:conversation,generation_id:generation,receiver_stages:['session_binding_verified',
+   'transcript_success_verified','plan_binding_verified','bound_generation_validated',
+   'target_thread_idle_readback_complete','target_thread_and_composer_verified','post_idle_composer_pattern_verified'],
+  event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,generation_id:generation,model:binding.expected_model}};
+ const claimFile=path.join(claimDir,'plan.json');write(claimFile,claim);
+ const taskFile=path.join(f.root,'tasks',token+'.json');
+ write(taskFile,{task_id:taskId,task_token:token,batch_id:batchId,mode:'Plan',mutation:'READ_ONLY',workspace:f.workspace});
+ const planFile=path.join(binding.plans_directory,'reviewed.plan.md');
+ fs.writeFileSync(planFile,`TASK_ID: ${taskId}\nTASK_TOKEN: ${token}\nPLAN_TOKEN: ${binding.plan_token}\n`);
+ const collectionFile=path.join(f.root,'collections',token+'.json');
+ const collection={task_token:token,collection_commit_transaction_id:'tx-plan-only',
+  identity:{conversation_id:conversation,generation_id:generation,workspace:f.workspace},
+  envelope:{task_id:taskId,mode:'Plan',mutation:'READ_ONLY',workspace:f.workspace},
+  dispatch:{task_token:token,status:'SUBMITTED',no_retry:true,verified_mode:'Plan',envelope_sha256:hash(fs.readFileSync(taskFile))},
+  response_evidence:{conversation_id:conversation,generation_id:generation,model:binding.expected_model},
+  plan_artifact:{path:planFile,sha256:hash(fs.readFileSync(planFile)),mode:'Plan',token_verified:true,final_response_empty:true}};
+ write(collectionFile,collection);const digest=hash(fs.readFileSync(collectionFile));
+ write(path.join(f.root,'state',token+'.json'),{task_token:token,state:'CONTROLLER_READY',collection_sha256:digest,
+  collection_commit:{status:'COMMITTED',transaction_id:'tx-plan-only',task_id:taskId,task_token:token,
+   batch_id:batchId,collection_sha256:digest,conversation_id:conversation,generation_id:generation}});
+ const reviewFile=path.join(f.root,'reviews',token+'.json');
+ write(reviewFile,{task_id:taskId,task_token:token,batch_id:batchId,collection_path:collectionFile,
+  collection_sha256:digest,decision:'NEEDS_FOLLOWUP'});
+ const row={task_token:token,task_id:taskId,resolution:'COMPLETED_WITH_FOLLOWUP'};
+ const snapshot=[{...row,current_collection_sha256:digest,review_collection_sha256:digest,
+  review_decision:'NEEDS_FOLLOWUP',review_file_sha256:hash(fs.readFileSync(reviewFile))}];
+ const ledgerFile=path.join(f.root,'batch-ledgers',batchId+'.json');
+ write(ledgerFile,{batch_id:batchId,status:'CLOSED',tasks:[row],closure_snapshot:snapshot,closure_digest:hash(JSON.stringify(snapshot))});
+ return {token,claimFile,planFile,ledgerFile};
+}
+check('reviewed Plan-only follow-up releases exactly its token without a Build or wake replay',f=>{
+ const old=reviewedPlanOnlyFixture(f),before=fs.readFileSync(old.claimFile,'utf8'),next=request(f);
+ next.m.resolves_prior_task_token=old.token;
+ const result=preparePlanWakeBinding(next.m,next.e,next.options);
+ assert.equal(result.previous_task_disposition,'PLAN_ONLY_REVIEWED_NEEDS_FOLLOWUP_NO_SEND');
+ assert.equal(fs.readFileSync(old.claimFile,'utf8'),before);
+});
+for(const [label,mutate] of [
+ ['unknown send',old=>{const c=JSON.parse(fs.readFileSync(old.claimFile));c.receiver_send_attempted=null;fs.writeFileSync(old.claimFile,JSON.stringify(c));}],
+ ['changed plan',old=>fs.appendFileSync(old.planFile,'changed')],
+ ['open batch',old=>{const b=JSON.parse(fs.readFileSync(old.ledgerFile));b.status='OPEN';fs.writeFileSync(old.ledgerFile,JSON.stringify(b));}]
+])check('Plan-only follow-up rejects '+label,f=>{
+ const old=reviewedPlanOnlyFixture(f);mutate(old);const next=request(f);next.m.resolves_prior_task_token=old.token;
+ assert.throws(()=>preparePlanWakeBinding(next.m,next.e,next.options),/PRIOR_PLAN_/);
+});
 check('reviewed collection does not settle a Plan claim with unknown send state',f=>{
  const old=reviewedNoSendBuildFixture(f),claimDir=path.join(f.root,'state','cursor-wake-event-claims');
  const planFile=path.join(claimDir,'prior-plan.json'),plan=JSON.parse(fs.readFileSync(planFile,'utf8'));

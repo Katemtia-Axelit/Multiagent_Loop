@@ -309,10 +309,34 @@ function buildReceipt(e,j,digest,journalPath){
   updated_at:new Date().toISOString()};
 }
 async function runUnlocked(action,token,observationId=null){
- check(['validate','preflight','send','verify-recovery','observe-interaction','resume-network-once'].includes(action),
-  'USAGE: validate|preflight|send|verify-recovery|observe-interaction|resume-network-once TASK_TOKEN [OBSERVATION_ID]');
+ check(['validate','preflight','send','verify-recovery','observe-interaction','observe-pending-conversation','resume-network-once'].includes(action),
+  'USAGE: validate|preflight|send|verify-recovery|observe-interaction|observe-pending-conversation|resume-network-once TASK_TOKEN [OBSERVATION_ID]');
  const {file,e,digest}=readInput(token);
  gateBatch(e);
+ if(action==='observe-pending-conversation'){
+  const receiptFile=path.join(ROOT,'dispatches',token+'.json'),stateFile=path.join(ROOT,'state',token+'.json');
+  let receipt,state,binding;
+  try{receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));state=JSON.parse(fs.readFileSync(stateFile,'utf8'));
+   binding=readTaskBinding(ROOT,token)}catch{return {ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',status:'UNKNOWN',
+    reason_code:'FORMAL_TASK_BINDING_UNAVAILABLE',task_token:token,observed_at:new Date().toISOString()}}
+  if(receipt?.task_token!==token||receipt.task_id!==e.task_id||receipt.status!=='SUBMITTED'||
+     receipt.no_retry!==true||receipt.envelope_sha256!==digest||normWin(receipt.workspace)!==normWin(e.workspace)||
+     receipt.conversation_id||receipt.conversation_binding_pending!==true||
+     state?.task_token!==token||!['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY'].includes(state.state)||
+     binding?.task_token!==token||binding.task_id!==e.task_id||binding.state!=='ARMED'||binding.no_retry!==true||
+     binding.conversation_id||normWin(binding.expected_workspace)!==normWin(e.workspace)||
+     !/^TASK_TOKEN: [A-Z0-9_]{12,110}\nTASK_ID: [A-Za-z0-9_.:-]{8,160}\n/.test(e.prompt)||
+     !e.prompt.startsWith('TASK_TOKEN: '+token+'\nTASK_ID: '+e.task_id+'\n'))
+   return {ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',status:'UNKNOWN',
+    reason_code:'PENDING_TASK_SCOPE_UNVERIFIED',task_token:token,observed_at:new Date().toISOString()};
+  const driver=new PrimaryCursorCDPDriver({root:ROOT,workspace:e.workspace,modelProfile:null});
+  try{
+   const result=await withTimeout(driver.observePendingInteraction({taskToken:token,taskId:e.task_id}),22000,
+    'PENDING_INTERACTION_OBSERVE_TIMEOUT');
+   return {ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',task_token:token,task_id:e.task_id,
+    workspace_binding:'EXACT_REGISTERED_TASK',generation_id:null,generation_bound:false,...result};
+  }finally{await driver.close()}
+ }
  if(action==='observe-interaction'){
   const receiptFile=path.join(ROOT,'dispatches',token+'.json'),stateFile=path.join(ROOT,'state',token+'.json');
   let receipt,state,binding;
@@ -339,7 +363,7 @@ async function runUnlocked(action,token,observationId=null){
    generation_bound:!!binding.generation_id};
   const driver=new PrimaryCursorCDPDriver({root:ROOT,workspace:e.workspace,modelProfile:null});
   try{
-   const result=await withTimeout(driver.observeInteraction({conversationId}),10000,'INTERACTION_OBSERVE_TIMEOUT');
+   const result=await withTimeout(driver.observeInteraction({conversationId,taskToken:token}),22000,'INTERACTION_OBSERVE_TIMEOUT');
    return {ok:true,stage:'INTERACTION_OBSERVATION',task_token:token,task_id:e.task_id,
     workspace_binding:'EXACT_REGISTERED_TASK',generation_id:binding.generation_id||null,
     generation_bound:!!binding.generation_id,...result};

@@ -1303,6 +1303,55 @@ function reviewedBuildSenderUncertain(root,prior,build,resolvesPriorTaskToken){
  const message=reviewedBuildL2Evidence(root,prior,collection,review);
  return message.message_id;
 }
+// A Plan-only task can finish with a reviewed correction request without ever
+// arming a Build. Its transport failure remains a failure; the committed Plan,
+// independent review and closed batch authorize only the explicitly linked
+// successor, not a replay or an invented receiver acknowledgement.
+function reviewedPlanOnlyFollowup(root,prior,claim,resolvesPriorTaskToken){
+ assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_PLAN_REVIEW_EXACT_TOKEN_REQUIRED');
+ assert(provenNoSendPhaseClaim(prior,claim,'PlanReady'),'PRIOR_PLAN_NO_SEND_NOT_PROVEN');
+ const token=prior.task_token,taskFile=path.join(root,'tasks',token+'.json'),
+  collectionFile=path.join(root,'collections',token+'.json'),reviewFile=path.join(root,'reviews',token+'.json');
+ const task=readMaybe(taskFile),collection=readMaybe(collectionFile),state=readMaybe(path.join(root,'state',token+'.json')),
+  review=readMaybe(reviewFile),digest=fs.existsSync(collectionFile)?shaFile(collectionFile):null;
+ const commit=state?.collection_commit,artifact=collection?.plan_artifact,identity=collection?.identity;
+ assert(task?.task_token===token&&task.task_id===prior.task_id&&task.mode==='Plan'&&task.mutation==='READ_ONLY'&&
+  canonicalWorkspacePath(task.workspace)===canonicalWorkspacePath(prior.expected_workspace)&&
+  collection?.task_token===token&&collection.envelope?.task_id===prior.task_id&&collection.envelope.mode==='Plan'&&
+  collection.envelope.mutation==='READ_ONLY'&&canonicalWorkspacePath(collection.envelope.workspace)===canonicalWorkspacePath(prior.expected_workspace)&&
+  collection.dispatch?.task_token===token&&collection.dispatch.status==='SUBMITTED'&&collection.dispatch.no_retry===true&&
+  collection.dispatch.verified_mode==='Plan'&&collection.dispatch.envelope_sha256===shaFile(taskFile)&&
+  identity?.conversation_id===prior.conversation_id&&identity.conversation_id===claim.conversation_id&&
+  identity.generation_id===claim.generation_id&&canonicalWorkspacePath(identity.workspace)===canonicalWorkspacePath(prior.expected_workspace)&&
+  collection.response_evidence?.conversation_id===identity.conversation_id&&
+  collection.response_evidence?.generation_id===identity.generation_id&&collection.response_evidence?.model===claim.model&&
+  artifact?.mode==='Plan'&&artifact.token_verified===true&&artifact.final_response_empty===true&&
+  state?.task_token===token&&state.state==='CONTROLLER_READY'&&state.collection_sha256===digest&&
+  commit?.status==='COMMITTED'&&commit.collection_sha256===digest&&commit.transaction_id===collection.collection_commit_transaction_id&&
+  commit.task_id===prior.task_id&&commit.task_token===token&&commit.conversation_id===identity.conversation_id&&
+  commit.generation_id===identity.generation_id&&commit.batch_id===task.batch_id&&
+  !fs.existsSync(path.join(root,'state','cursor-build-invocations',token+'.json')),
+  'PRIOR_PLAN_ONLY_COLLECTION_NOT_PROVEN');
+ assert(typeof artifact.path==='string'&&path.resolve(path.dirname(artifact.path))===path.resolve(prior.plans_directory)&&
+  fs.existsSync(artifact.path)&&fs.lstatSync(artifact.path).isFile()&&!fs.lstatSync(artifact.path).isSymbolicLink()&&
+  fs.statSync(artifact.path).size<=200000&&shaFile(artifact.path)===artifact.sha256,'PRIOR_PLAN_ARTIFACT_NOT_PROVEN');
+ const plan=fs.readFileSync(artifact.path,'utf8');
+ assert(plan.includes(prior.task_id)&&plan.includes(token)&&
+  plan.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+prior.plan_token,'PRIOR_PLAN_ARTIFACT_IDENTITY_MISMATCH');
+ assert(review?.task_id===prior.task_id&&review.task_token===token&&review.collection_sha256===digest&&
+  path.resolve(review.collection_path||'')===path.resolve(collectionFile)&&review.decision==='NEEDS_FOLLOWUP',
+  'PRIOR_PLAN_REVIEW_NOT_PROVEN');
+ const memberships=findCanonicalMembership(root,token);
+ assert(memberships.length===1,'PRIOR_PLAN_BATCH_NOT_UNIQUE');
+ const {ledger,row}=memberships[0],snap=ledger.closure_snapshot?.filter(x=>rowToken(x)===token)||[];
+ assert(ledger.status==='CLOSED'&&review.batch_id===ledger.batch_id&&task.batch_id===ledger.batch_id&&
+  row.task_id===prior.task_id&&row.resolution==='COMPLETED_WITH_FOLLOWUP'&&snap.length===1&&
+  ledger.closure_digest===sha(JSON.stringify(ledger.closure_snapshot))&&snap[0].task_id===prior.task_id&&
+  snap[0].resolution===row.resolution&&snap[0].current_collection_sha256===digest&&
+  snap[0].review_decision===review.decision&&snap[0].review_collection_sha256===digest&&
+  snap[0].review_file_sha256===shaFile(reviewFile),'PRIOR_PLAN_BATCH_NOT_CLOSED');
+ return 'PLAN_ONLY_REVIEWED_NEEDS_FOLLOWUP_NO_SEND';
+}
 function previousBindingSettled(root,prior,resolvesPriorTaskToken){
  const operatorArchive=verifyOperatorArchive(root,prior,resolvesPriorTaskToken);
  if(operatorArchive)return operatorArchive;
@@ -1315,6 +1364,9 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
  if(claims.length){
   assert(claims.every(x=>x.no_retry===true&&x.status!=='WAKE_RECEIVER_RUNNING_NO_RETRY'),
    'PRIOR_WAKE_CLAIM_UNSETTLED_NO_RETRY');
+  if(prior.phase==='PlanReady'&&claims.length===1&&
+     ['COMPOSER_NOT_EMPTY','SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND'].includes(claims[0].status))
+   return reviewedPlanOnlyFollowup(root,prior,claims[0],resolvesPriorTaskToken);
   if(prior.phase==='PlanReady'&&prior.codex_wake_receipt_only===true&&claims.length===1&&
      claims[0].phase==='PlanReady'&&claims[0].status==='WAKE_CONFIRMED'){
    assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_PLAN_RECEIPT_REVIEW_REQUIRED');
