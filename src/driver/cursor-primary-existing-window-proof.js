@@ -12,7 +12,19 @@ const data = (...p) => path.join(root, ...p);
 // empty selected tab; the original settled tab must still exist in this page.
 function stoppedBeforeWrite(workspace) {
   const active = read(data('state', 'cursor-wake-binding.json'));
-  const token = [active?.task_token, active?.prior_task_resolution_token].find(t => {
+  const candidates = [active?.task_token, active?.prior_task_resolution_token, active?.preflight?.prior_task_resolution_token];
+  // A settled pre-registration stop has no UI journal of its own. Follow only
+  // its exact preserved prior binding, never an arbitrary historical token.
+  for (const t of [...candidates]) {
+    if (!/^[A-Z0-9_]{12,110}$/.test(t || '')) continue;
+    const settlement = read(data('state', 'dispatch-failure-settlements', t + '.PreSubmit.json'));
+    const scoped = read(data('state', 'cursor-wake-bindings', t + '.json'));
+    if (settlement?.status === 'PRE_SUBMIT_DISPATCH_FAILURE_SETTLED' && settlement.no_retry === true &&
+        settlement.evidence?.kind === 'PRE_REGISTRATION_DISPATCH_FAILURE' && settlement.evidence.task_token === t &&
+        scoped?.binding?.task_token === t && norm(scoped.binding.expected_workspace) === norm(workspace))
+      candidates.push(scoped.binding.preflight?.prior_task_resolution_token);
+  }
+  const token = candidates.find(t => {
     if (!/^[A-Z0-9_]{12,110}$/.test(t || '')) return false;
     const j = read(data('state', 'cursor-focus-free', t + '.json'));
     return j?.failed_from === 'NEW_CHAT_INTENT' && j.failure_code === 'PRIMARY_CDP_VERIFY_FAILED';
