@@ -38,7 +38,7 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false}){
   dispatch.envelope_sha256===sha(bytes(path.join(root,'envelopes',m.task_token+'.json'))),
   'REVIEWED_PLAN_COLLECTION_NOT_PROVEN');
  check(p?.sha256&&p.token_verified===true&&p.mode==='Plan'&&
-  path.dirname(path.resolve(p.path))===path.resolve(binding.plans_directory)&&
+  workspace(path.dirname(path.resolve(p.path)))===workspace(binding.plans_directory)&&
   sha(bytes(p.path,200000))===p.sha256&&
   (completedBuild||sha(bytes(c.transcript.path))===c.transcript.sha256),
   'REVIEWED_PLAN_ARTIFACT_CHANGED');

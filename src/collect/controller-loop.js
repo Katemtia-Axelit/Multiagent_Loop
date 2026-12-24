@@ -901,11 +901,13 @@ function collectPlan(token) {
   return collectPlanArtifact(token, info.proof);
 }
 
-function collectPlanArtifact(token, proposedProof) {
+function collectPlanArtifact(token, proposedProof, revision=null) {
   sanitizeToken(token);
   if (derivedBuildPhase(token)) return fail('DERIVED_BUILD_PHASE_ALREADY_STARTED', 'Plan Collection remains preserved');
   const located = findTaskTranscript(token);
-  const proofs = located.matches.map(m => probePlanArtifact(token, m.path)).filter(Boolean);
+  const proofs = revision
+    ? [require('../core/reviewed-plan-revision.js').probeReviewedRevision(token,revision)]
+    : located.matches.map(m => probePlanArtifact(token, m.path)).filter(Boolean);
   const proof = proofs.length === 1 ? proofs[0] : null;
   if (!proof || (proposedProof && proof.plan_sha256 !== proposedProof.plan_sha256)) {
     return fail('PLAN_ARTIFACT_UNVERIFIED', 'Plan file could not be uniquely bound to this completed Cursor turn', { task_token: token });
@@ -963,7 +965,7 @@ function collectPlanArtifact(token, proposedProof) {
         return { kind: 'FAIL', code: 'PLAN_STATE_NOT_ELIGIBLE', state: prior?.state || null };
       }
       const evidence = resolveResponseAndTranscript(match, token);
-      if (!evidence.response || evidence.response.final_response_text !== '' ||
+      if (!evidence.response || (!revision && evidence.response.final_response_text !== '') ||
           evidence.response.conversation_id !== proof.conversation_id ||
           evidence.response.generation_id !== proof.generation_id || !evidence.transcript.exists ||
           !transcriptHasExactPrompt(evidence.transcript.path, task.prompt)) {
@@ -990,7 +992,8 @@ function collectPlanArtifact(token, proposedProof) {
           final_response_time: proof.response_time, same_conversation_intermediate_handoffs: [] },
         response_evidence: { ...evidence.response, artifact_identity_source: 'CURSOR_PLAN_FILE', token_in_plan_artifact: true },
         plan_artifact: { path: proof.plan_path, sha256: proof.plan_sha256, bytes: proof.plan_bytes,
-          token_verified: true, final_response_empty: true, mode: 'Plan' },
+          token_verified: true, final_response_empty: !revision, mode: 'Plan' },
+        ...(revision ? { revision_evidence: proof.revision_review } : {}),
         tools_evidence: evidence.tools, transcript: evidence.transcript,
         internal_subagents_detected: evidence.subagents.length, internal_subagents: evidence.subagents,
         dispatch: { path: dispatchFile, ...dispatch },
@@ -2195,6 +2198,10 @@ if (require.main === module) {
   try {
     if (command === 'register' && args[1]) registerEnvelope(args[1]);
     else if (command === 'collect' && args[1]) collect(args[1]);
+    else if (command === 'collect-reviewed-revision' && args.length === 8 && args[7] === 'CONTROLLER_CONFIRMED') {
+      const [,token,conversation,generation,marker,planSha,reviewId]=args;
+      collectPlanArtifact(token,null,{conversation,generation,marker,planSha,reviewId,confirmed:true});
+    }
     else if (command === 'collect-plan' && args[1]) collectPlan(args[1]);
     else if (command === 'watch' && args[1]) watch(args[1], args[2], args[3]);
     else if (command === 'mark' && args[1] && args[2]) markState(args[1], args[2], args[3]);
