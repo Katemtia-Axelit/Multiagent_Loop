@@ -28,3 +28,19 @@
 ## 证据与校准
 
 CursorBench 4.1 是报告先验，非本机成功率或实际订阅扣费；测量每验收 Issue 总成本（Plan/Build/审查/返工）、首次/最终验收、墙钟与净活动、人工介入、失败严重度、任务复杂度及实际配置/客户端版本。旧 trace 是假设生成与缺陷模式，少量难度匹配的对照在相同合同/权限/工具/环境下验证，不复跑所有历史、不用一次偶然成功推翻用户定下的基线、不以输出Token或步骤数替代成本和质量。记录模型或 Worker 重大改版变更的具体证据与受影响配置，才触发专项重新评价。
+
+
+## 2026-12-24 本机 Hook 核验
+
+本机 Cursor 可执行文件版本 3.27.12。只读检查已有 afterAgentResponse 元数据，不读取对话正文。现役任务保持原绑定。已有 picker 配置来自此前读取的菜单，不能单独证明模型服务可用。
+
+| 档位 | 本机配置表 | 真实 Hook 证据 | 待验证 |
+|---|---|---|---|
+| D3 Astra 6.2 Max | 272K/1M、Max、非 Fast 可配置 | 3.27.12 有 `gpt-6.2-astra-medium` 16 条 | Max 完整标签与当前模型可用性 |
+| D2 Opus 5.6 High | 未列入 | 3.27.12 有 `claude-opus-5-6-medium-fast` 6 条 | High 非 Fast、菜单参数与适配 |
+| D1 Sol 6.2 High | 已列入 | 本次扫描未见目标系列标签 | High 非 Fast Hook |
+| E3 Sonnet 5.6 Low | 未列入 | 本次扫描未见目标系列标签 | 菜单、参数、Hook |
+| E2 Sol 6.1 Medium | 已列入 | 本次扫描未见目标系列标签 | Medium 非 Fast Hook |
+| E1 Luna Max | 未列入 | 本次扫描未见目标系列标签 | 菜单、参数、Hook |
+
+检查覆盖本机 477 个现存 responses.jsonl（单文件不超过 16 MB）；记录数不代表独立任务数或当前可用性。CLI 2026.08.04-aaa8809 的 `agent --list-models` 返回 Authentication required、exit 1。未登录、未发模型请求。当前 Hook 映射不含上述六个模型；不从其他推理档或 Fast 标签推导目标完整 ID。Plan 合同校验提前拒绝缺失的映射，防止先注册再在绑定时失败。待空槽后，通过实际 picker 参数及 Hook 读回验证目标组合，再维护映射；不变更在途 Worker。
