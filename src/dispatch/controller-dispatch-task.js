@@ -1996,7 +1996,7 @@ function derivedPlanEvidence(root,m,e,binding){
  if(reviewed)assert(manual.plan_file===planFile&&manual.plan_sha256===planSha,'MANUAL_PLAN_ACK_ARTIFACT_CHANGED_NO_RETRY');
  return {conversation:claim.conversation_id,generation:claim.generation_id,planFile,planSha};
 }
-function freezeBuildScope(m,e,reviewSha,{root=ROOT}={}){
+function freezeBuildScope(m,e,reviewSha,{root=ROOT,bootstrapHead=null}={}){
  return runtimeQuiescence.withAdmission(root,'controller-dispatch-task:freeze-build-scope',()=>{
   const binding=readActiveBinding(root);
   assert(binding?.phase==='PlanReady','DERIVED_SCOPE_FREEZE_PHASE_INVALID');
@@ -2008,13 +2008,13 @@ function freezeBuildScope(m,e,reviewSha,{root=ROOT}={}){
   assert(fs.existsSync(envelope)&&dispatch?.status==='SUBMITTED'&&dispatch.task_id===m.task_id&&
    dispatch.envelope_sha256===shaFile(envelope)&&sha(JSON.stringify(e,null,2)+'\n')===shaFile(envelope),
    'DERIVED_SCOPE_DISPATCH_MISMATCH');
-  return derivedScope.freeze(root,binding,m.build_scope_policy,expected,reviewSha);
+  return derivedScope.freeze(root,binding,m.build_scope_policy,expected,reviewSha,bootstrapHead);
  });
 }
 function frozenBuildProfile(root,m,e,binding,expected,{checkBase=true}={}){
  if(!m.build_scope_policy)return null;
  const frozen=derivedScope.verifyFrozen(root,m.task_token,binding,m.build_scope_policy,expected);
- if(checkBase)derivedScope.verifyBase(e.workspace,derivedScope.readBase(root,m.task_token,binding),frozen.proposal.files);
+ if(checkBase)derivedScope.verifyBase(e.workspace,derivedScope.readBase(root,m.task_token,binding),frozen.proposal.files,frozen.reviewed_bootstrap_head||null);
  return {mutation:'ALLOW',write_scope:frozen.proposal.files.map(x=>x.path),
   frozen_sha256:shaFile(derivedScope.frozenPath(root,m.task_token))};
 }
@@ -2412,10 +2412,10 @@ async function main(argv){
    distinction:'task_id is the human-readable hyphenated ID; Runner commands use the exact registered task_token.'},
   dispatch:'Use mode in manifest only for a task needing formal Batch/Token; omit mode for legacy Agent. Do not submit example tokens.'};
  if(action==='freeze-build-scope'){
-  assert(TOKEN.test(token||'')&&argv.length===3&&/^[0-9a-f]{64}$/i.test(argv[2]||''),
+  assert(TOKEN.test(token||'')&&(argv.length===3||(argv.length===5&&/^[0-9a-f]{40}$/.test(argv[3]||'')&&argv[4]==='CONTROLLER_REVIEWED_BOOTSTRAP'))&&/^[0-9a-f]{64}$/i.test(argv[2]||''),
    'USAGE: freeze-build-scope TOKEN ACCEPTED_REVIEW_SHA256');
   const {m,e}=load(token);
-  const frozen=freezeBuildScope(m,e,argv[2]);
+  const frozen=freezeBuildScope(m,e,argv[2],{bootstrapHead:argv[3]||null});
   return {ok:true,stage:'BUILD_SCOPE_FROZEN',token,plan_sha256:frozen.plan_sha256,
    file_count:frozen.proposal.files.length,record_sha256:shaFile(derivedScope.frozenPath(ROOT,token))};
  }

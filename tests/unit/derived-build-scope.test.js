@@ -100,3 +100,22 @@ test('unrelated descendant commits may advance the execution baseline but scoped
   assert.throws(()=>scope.verifyBase(tmp,base,files),/BASE_CHANGED/);
  }finally{fs.rmSync(tmp,{recursive:true,force:true})}
 });
+
+test('explicit reviewed bootstrap permits only the controller file at the exact head', () => {
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'scope-bootstrap-'));
+ const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:tmp,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','pipe']});
+ const controller='src/dispatch/controller-dispatch-task.js';
+ try {
+  git('init');git('config','user.name','Test');git('config','user.email','test@example.invalid');
+  fs.mkdirSync(path.dirname(path.join(tmp,controller)),{recursive:true});
+  fs.writeFileSync(path.join(tmp,controller),'base');fs.writeFileSync(path.join(tmp,'other.js'),'base');
+  git('add','.');git('commit','-m','base');const base=scope.baseline(tmp);
+  const files=[{path:controller,intent:'MODIFY'},{path:'other.js',intent:'MODIFY'}];
+  fs.writeFileSync(path.join(tmp,controller),'reviewed');git('add','.');git('commit','-m','bootstrap');
+  const head=scope.baseline(tmp).head;
+  assert.throws(()=>scope.verifyBase(tmp,base,files),/BASE_CHANGED/);
+  assert.doesNotThrow(()=>scope.verifyBase(tmp,base,files,head));
+  fs.writeFileSync(path.join(tmp,'other.js'),'changed');git('add','.');git('commit','-m','other');
+  assert.throws(()=>scope.verifyBase(tmp,base,files,scope.baseline(tmp).head),/BASE_CHANGED/);
+ } finally {fs.rmSync(tmp,{recursive:true,force:true})}
+});

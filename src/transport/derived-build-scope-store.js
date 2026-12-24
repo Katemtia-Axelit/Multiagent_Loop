@@ -64,19 +64,24 @@ function baseline(workspace) {
   check(/^[0-9a-f]{40}$/i.test(head), 'DERIVED_SCOPE_BASE_INVALID');
   return { head, dirty: dirtySnapshot(workspace) };
 }
-function verifyCommittedScope(workspace, from, to, files) {
+function verifyCommittedScope(workspace, from, to, files, bootstrapHead = null) {
   check(/^[0-9a-f]{40}$/i.test(from || '') && /^[0-9a-f]{40}$/i.test(to || ''),
     'DERIVED_SCOPE_BASE_CHANGED');
   if (from === to) return;
   check(git(workspace, ['merge-base', from, to]).trim() === from, 'DERIVED_SCOPE_BASE_CHANGED');
   const paths = files.map(file => checkBoundedFile(file.path));
-  check(!git(workspace, ['diff', '--name-only', '--no-renames', '-z', from, to, '--', ...paths]),
+  const changes = git(workspace, ['diff', '--name-only', '--no-renames', '-z', from, to, '--', ...paths])
+    .split('\0').filter(Boolean);
+  // An explicitly reviewed controller bootstrap may precede the first freeze.
+  // The original baseline remains immutable and no other scoped file may change.
+  check(!changes.length || (bootstrapHead === to &&
+    changes.every(p => p === 'src/dispatch/controller-dispatch-task.js')),
     'DERIVED_SCOPE_BASE_CHANGED');
 }
-function verifyBase(workspace, base, files) {
+function verifyBase(workspace, base, files, bootstrapHead = null) {
   const current = baseline(workspace);
   check(base, 'DERIVED_SCOPE_BASE_CHANGED');
-  verifyCommittedScope(workspace, base.head, current.head, files);
+  verifyCommittedScope(workspace, base.head, current.head, files, bootstrapHead);
   const currentDirty = new Map(current.dirty.map(x => [x.path, x.sha256]));
   check(base.dirty.every(x => currentDirty.get(x.path) === x.sha256), 'DERIVED_SCOPE_BASE_CHANGED');
   const dirty = new Set([...base.dirty, ...current.dirty].map(x => x.path.toLowerCase()));
@@ -132,7 +137,7 @@ function verifyFrozen(root, token, binding, policy, expected) {
     record.policy_sha256 === hash(JSON.stringify(validatePolicy(policy))), 'DERIVED_SCOPE_FROZEN_BINDING_MISMATCH');
   const originalBase = readBase(root, token, binding);
   verifyCommittedScope(binding.expected_workspace, originalBase.head, record.execution_base_head || originalBase.head,
-    record.proposal.files);
+    record.proposal.files, record.reviewed_bootstrap_head || null);
   // A reviewed infrastructure fix may land after freezing. Allow only a
   // descendant with no changes to any frozen write path.
   if(record.execution_base_head)verifyCommittedScope(binding.expected_workspace,record.execution_base_head,
@@ -153,7 +158,7 @@ function verifyFrozen(root, token, binding, policy, expected) {
   check(JSON.stringify(proposal) === JSON.stringify(record.proposal), 'DERIVED_SCOPE_PROPOSAL_CHANGED');
   return record;
 }
-function freeze(root, binding, policy, expected, reviewSha) {
+function freeze(root, binding, policy, expected, reviewSha, bootstrapHead = null) {
   check(/^[0-9a-f]{64}$/i.test(reviewSha || ''), 'DERIVED_SCOPE_REVIEW_HASH_REQUIRED');
   const token = binding.task_token, base = readBase(root, token, binding);
   const reviewBytes = fs.readFileSync(path.join(root, 'reviews', token + '.json'));
@@ -182,12 +187,14 @@ function freeze(root, binding, policy, expected, reviewSha) {
   check(proposal.files.length <= MAX_WRITE_SCOPE_FILES, 'DERIVED_SCOPE_BUILD_FILE_LIMIT');
   check(collection.derived_scope_proposal_sha256 === hash(JSON.stringify(proposal)),
     'DERIVED_SCOPE_COLLECTION_PROPOSAL_MISMATCH');
-  verifyBase(binding.expected_workspace, base, proposal.files);
+  if (bootstrapHead) check(/^[0-9a-f]{40}$/i.test(bootstrapHead) &&
+    baseline(binding.expected_workspace).head === bootstrapHead, 'DERIVED_SCOPE_BOOTSTRAP_HEAD_MISMATCH');
+  verifyBase(binding.expected_workspace, base, proposal.files, bootstrapHead);
   const record = { schema_version: 1, task_id: binding.task_id, task_token: token, plan_token: binding.plan_token,
     conversation_id: expected.conversation, generation_id: expected.generation, plan_file: expected.planFile,
     plan_sha256: expected.planSha, base_sha256: binding.derived_scope_base.sha256,
     policy_sha256: hash(JSON.stringify(policy)), review_sha256: hash(reviewBytes), collection_sha256: hash(collectionBytes),
-    proposal, execution_base_head: baseline(binding.expected_workspace).head,
+    proposal, ...(bootstrapHead ? { reviewed_bootstrap_head: bootstrapHead } : {}), execution_base_head: baseline(binding.expected_workspace).head,
     frozen_at: new Date().toISOString(), authorization: 'EXISTING_CONTROLLER_REVIEW_ACCEPTED' };
   const prior = readFrozen(root, token);
   if (prior) {
