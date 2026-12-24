@@ -69,7 +69,10 @@ function FailReport([string]$code,[int]$exitCode,[int]$listenerCount=0,[int]$win
   window_count=$windowCount}|ConvertTo-Json -Compress
  exit $exitCode
 }
-if(!(Test-Path -LiteralPath $exe -PathType Leaf) -or !(Test-Path -LiteralPath $profile -PathType Container)){throw 'PREREQUISITE_MISSING'}
+$synthetic=([bool]$SyntheticInventoryFile -or [bool]$SyntheticCdpPagesFile)
+if($synthetic -and (!$SyntheticInventoryFile -or !$SyntheticCdpPagesFile -or
+   $Stage -notin @('VerifyTarget','ObserveTarget','EnsureWorkspaceWindow'))){throw 'SYNTHETIC_OBSERVATION_ONLY'}
+if(!$synthetic -and (!(Test-Path -LiteralPath $exe -PathType Leaf) -or !(Test-Path -LiteralPath $profile -PathType Container))){throw 'PREREQUISITE_MISSING'}
 if($Port -lt 1024 -or $Port -gt 65535){throw 'INVALID_PORT'}
 # Layer A: 共享浏览器实例身份，必须绑定原 profile、原可执行文件与唯一 loopback CDP 监听者。
 function Get-BrowserIdentity {
@@ -258,7 +261,9 @@ if($Stage -eq 'Launch'){
  exit 0
 }
 # All remaining stages require a verified shared browser identity (Layer A).
-$b=Get-BrowserIdentity
+if($synthetic){
+ $b=@{ok=$true;listener_count=1;owner=@{pid=0;process_started_at='synthetic';handle=[IntPtr]::Zero}}
+}else{$b=Get-BrowserIdentity}
 if(!$b.ok){$b|ConvertTo-Json -Compress;exit 3}
 $owner=$b.owner
 $ownerPid=[int]$owner.pid
