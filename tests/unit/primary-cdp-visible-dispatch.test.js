@@ -1,14 +1,18 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {PrimaryCursorCDPDriver}=require('../../src/driver/cursor-primary-cdp-driver.js');
+const {buildReceipt}=require('../../src/driver/cursor-primary-task-runner.js');
 const {requireReady}=require('../../src/driver/cursor-focus-free-core.js');
 const workspace='D:\\Axelit\\.工作\\trae\\超级自动化学习工具';
 let checks=0;
 const passed=()=>{checks++};
-function fake(windowState,viewOverrides={}){
-  const d=new PrimaryCursorCDPDriver({root:__dirname,workspace});
+function fake(windowState,viewOverrides={},target=null){
+  const d=new PrimaryCursorCDPDriver({root:__dirname,workspace,target,
+    browserKey:target?.browser_key||null,targetKey:target?.target_key||null,
+    windowId:target?.window_id||null,cdpPageId:target?.cdp_page_id||null});
   const state={ok:true,cdp_owner_matches:true,loopback_only:true,
-    main_minimized:windowState.minimized,main_is_foreground:windowState.foreground};
+    main_minimized:windowState.minimized,main_is_foreground:windowState.foreground,
+    browser_window_count:target?2:1,target_window_id:target?.window_id||undefined};
   const view={editor_count:1,input_empty:true,new_agent_invokable:true,
     mode_dropdown_invokable:true,assistant_busy:false,selected_mode:'agent',
     ...viewOverrides};
@@ -62,6 +66,29 @@ function fake(windowState,viewOverrides={}){
   const alias=fake({minimized:false,foreground:true});
   alias.d.assertStealthWindow();
   assert.equal(alias.stats().identityGuards,1);
+  passed();
+  // Target-bound driver accepts two workspace windows in one shared browser.
+  const bound=fake({minimized:true,foreground:false},{},
+   {browser_key:'BROWSER-SHARED',target_key:'TARGET-B',cdp_host:'127.0.0.1',cdp_port:41383,
+    window_id:'2002',cdp_page_id:'PAGE-B',controller_id:'ctrl-b'});
+  const boundReport=await bound.d.inspect(workspace);
+  assert.equal(boundReport.browser_window_count,2);
+  assert.equal(boundReport.target_window_id,'2002');
+  assert.doesNotThrow(()=>requireReady(boundReport));
+  passed();
+  // Independent receipts carry exact target identity for each slot.
+  for(const which of ['A','B']){
+   const receipt=buildReceipt({task_token:'TEST_TARGET_'+which+'_TOKEN',task_id:'TEST-TARGET-'+which,
+    mode:'Agent',workspace,chat:'chat-'+which,write_scope:['docs/ops.md'],
+    model_profile:{model:'Claude Opus 5.5',context:'1M',reasoning:'Extra High',fast:true}},
+   {state:'CONFIRMED',confirmation:'UNIQUE_CHAT_TOKEN_VISIBLE',task_token:'TEST_TARGET_'+which+'_TOKEN',
+    task_id:'TEST-TARGET-'+which,requested_mode:'Agent',verified_mode:'Agent',
+    evidence:{kind:'CURSOR_DOM_SUBMISSION_ACK',task_token:'TEST_TARGET_'+which+'_TOKEN',
+     editor_empty:true,token_visible_outside_composer:true,token_nodes:1}},
+   'A'.repeat(64),'journal.json',{root:__dirname,workerId:null});
+   assert.equal(receipt.status,'SUBMITTED');
+   assert.equal(receipt.no_retry,true);
+  }
   passed();
   console.log(JSON.stringify({ok:true,checks,synthetic_only:true,
     accepts_minimized_visible_and_foreground:true,

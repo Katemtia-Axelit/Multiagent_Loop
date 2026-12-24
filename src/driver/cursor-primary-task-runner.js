@@ -15,6 +15,7 @@ const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const {readTaskBinding}=require('../core/cursor-wake-binding-store.js');
 const poolStore=require('../core/worker-pool-store.js');
 const poolContract=require('../core/worker-resource-pool.js');
+const targetContract=require('../core/worker-resource-target.js');
 const registry=require('../core/workspace-registry.js');
 // Workspaces and external tools resolve through src/core/workspace-registry.json
 // (the single manifest allowed to name a machine path). Never hardcode them here.
@@ -292,9 +293,39 @@ class PrimaryProvenDriver extends PrimaryCursorCDPDriver{
    binding_status:bindingStatus}};
  }
 }
+function activeTargetForEnvelope(e,{root=ROOT}={}){
+ const workerId=process.env.CONTROLLER_LOOP_WORKER_ID||null;
+ if(!fs.existsSync(poolStore.configPath(root)))return null;
+ const config=poolStore.readConfig(root);
+ const targets=targetContract.validateTargets(config,registry).resources;
+ const lease=workerId?poolStore.readLease(root,workerId):null;
+ let selected=lease?targets.find(t=>t.worker_id===lease.worker_id):null;
+ if(!selected){
+  const wanted=poolContract.normalizeWorkspace(e.workspace);
+  const matches=targets.filter(t=>poolContract.normalizeWorkspace(t.workspace_path)===wanted);
+  check(matches.length===1,matches.length?'POOL_TARGET_AMBIGUOUS':'POOL_TARGET_NOT_REGISTERED');
+  selected=matches[0];
+ }
+ if(lease){
+  check(lease.task_token===e.task_token||!fs.existsSync(path.join(root,'dispatches',e.task_token+'.json')),
+   'POOL_LEASE_IDENTITY_MISMATCH');
+  check(poolContract.normalizeWorkspace(lease.workspace_path)===poolContract.normalizeWorkspace(selected.workspace_path),
+   'POOL_TARGET_WORKSPACE_MISMATCH');
+  if(lease.target_key)check(lease.target_key===selected.target_key,'POOL_TARGET_IDENTITY_MISMATCH');
+  if(lease.browser_key)check(lease.browser_key===selected.browser_key,'POOL_TARGET_IDENTITY_MISMATCH');
+ }
+ return {...selected,identity_sha256:targetContract.targetKeyHash(selected)};
+}
+function driverOptions(e,{root=ROOT,target=activeTargetForEnvelope(e,{root})}={}){
+ return {root,workspace:e.workspace,modelProfile:null,
+  ...(target?{target,port:target.cdp_port,profilePath:target.profile_path,
+   browserKey:target.browser_key,targetKey:target.target_key,
+   windowId:target.window_id,cdpPageId:target.cdp_page_id,
+   expectedControllerId:target.controller_id}:{})};
+}
 // Shared receipt shape expected by controller-loop.js collect().
 // Build only from a confirmed one-shot journal and the matching task contract.
-function buildReceipt(e,j,digest,journalPath,{root=ROOT,workerId=process.env.CONTROLLER_LOOP_WORKER_ID||null}={}){
+function buildReceipt(e,j,digest,journalPath,{root=ROOT,workerId=process.env.CONTROLLER_LOOP_WORKER_ID||null,target=activeTargetForEnvelope(e,{root})}={}){
  const transcriptProof=j?.state==='CONFIRMED'&&j.confirmation==='CURSOR_USER_TRANSCRIPT_CONFIRMED'&&
   j.evidence?.kind==='CURSOR_USER_TRANSCRIPT'&&!!j.evidence.conversation_id;
  const uiAckProof=j?.state==='CONFIRMED'&&j.confirmation==='UNIQUE_CHAT_TOKEN_VISIBLE'&&
@@ -312,9 +343,19 @@ function buildReceipt(e,j,digest,journalPath,{root=ROOT,workerId=process.env.CON
    'POOL_RECEIPT_IDENTITY_MISMATCH');
   poolIdentity={worker_id:lease.worker_id,project_id:lease.project_id,
    workspace_id:lease.workspace_id,controller_id:lease.controller_id,
-   identity_sha256:lease.identity_sha256};
+   identity_sha256:lease.identity_sha256,
+   ...(lease.browser_key?{browser_key:lease.browser_key}:{}),
+   ...(lease.target_key?{target_key:lease.target_key}:{}),
+   ...(lease.window_id?{window_id:lease.window_id}:{}),
+   ...(lease.cdp_page_id?{cdp_page_id:lease.cdp_page_id}:{})};
  }
- return {schema_version:1,task_token:e.task_token,task_id:e.task_id,
+  if(target){
+   poolIdentity={...(poolIdentity||{}),
+    browser_key:target.browser_key,target_key:target.target_key,
+    window_id:target.window_id,cdp_page_id:target.cdp_page_id,
+    controller_id:target.controller_id,identity_sha256:target.identity_sha256};
+  }
+  return {schema_version:1,task_token:e.task_token,task_id:e.task_id,
   status:'SUBMITTED',workspace:e.workspace,chat:e.chat,
   requested_mode:e.mode,verified_mode:j.verified_mode,
   mutation:e.mutation,allowed_write_scope:e.write_scope,envelope_sha256:digest,
@@ -348,7 +389,7 @@ async function runUnlocked(action,token,observationId=null){
      !e.prompt.startsWith('TASK_TOKEN: '+token+'\nTASK_ID: '+e.task_id+'\n'))
    return {ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',status:'UNKNOWN',
     reason_code:'PENDING_TASK_SCOPE_UNVERIFIED',task_token:token,observed_at:new Date().toISOString()};
-  const driver=new PrimaryCursorCDPDriver({root:ROOT,workspace:e.workspace,modelProfile:null});
+  const driver=new PrimaryCursorCDPDriver(driverOptions(e));
   try{
    const result=await withTimeout(driver.observePendingInteraction({taskToken:token,taskId:e.task_id}),22000,
     'PENDING_INTERACTION_OBSERVE_TIMEOUT');
@@ -380,7 +421,7 @@ async function runUnlocked(action,token,observationId=null){
   if(!conversationId)return {ok:true,stage:'INTERACTION_OBSERVATION',status:'UNKNOWN',
    reason_code:'CONVERSATION_BINDING_UNAVAILABLE',task_token:token,observed_at:new Date().toISOString(),
    generation_bound:!!binding.generation_id};
-  const driver=new PrimaryCursorCDPDriver({root:ROOT,workspace:e.workspace,modelProfile:null});
+  const driver=new PrimaryCursorCDPDriver(driverOptions(e));
   try{
    const result=await withTimeout(driver.observeInteraction({conversationId,taskToken:token}),22000,'INTERACTION_OBSERVE_TIMEOUT');
    return {ok:true,stage:'INTERACTION_OBSERVATION',task_token:token,task_id:e.task_id,
@@ -418,7 +459,7 @@ async function runUnlocked(action,token,observationId=null){
    error.code==='EEXIST'?'RESUME_ALREADY_ATTEMPTED_NO_RETRY':'RESUME_INTENT_WRITE_FAILED',no_retry:true}}
   const traceFile=path.join(TRACE_ROOT,path.basename(e.workspace),conversationId,'tools.jsonl');
   let beforeBytes=null;try{beforeBytes=fs.statSync(traceFile).size}catch{}
-  const driver=new PrimaryCursorCDPDriver({root:ROOT,workspace:e.workspace,modelProfile:null});
+  const driver=new PrimaryCursorCDPDriver(driverOptions(e));
   let action;
   try{
    const current=await driver.observeInteraction({conversationId});
@@ -445,7 +486,7 @@ async function runUnlocked(action,token,observationId=null){
  if(action==='verify-recovery'){
   // Read-only, task-scoped channel check after a recorded network failure.
   // It does not clear no-retry, configure a model, or call submit().
-  const driver=new PrimaryProvenDriver({root:ROOT,workspace:e.workspace,modelProfile:null});
+  const driver=new PrimaryProvenDriver(driverOptions(e));
   driver.expectedToken=token;driver.expectedTaskId=e.task_id;driver.expectedPrompt=e.prompt;driver.expectedWorkspace=e.workspace;
   try{
    const result=await withTimeout(new OneShotDispatcher({root:ROOT,driver,transport:'PRIMARY_CURSOR_CDP'}).verifyNetworkRecovery(e),30000,
@@ -453,12 +494,12 @@ async function runUnlocked(action,token,observationId=null){
    return {stage:'NETWORK_RECOVERY_OBSERVATION',...result};
   }finally{await driver.close()}
  }
- const driver=new PrimaryProvenDriver({root:ROOT,workspace:e.workspace,modelProfile:e.model_profile||null});
+ const driver=new PrimaryProvenDriver({...driverOptions(e),modelProfile:e.model_profile||null});
  driver.expectedToken=token;driver.expectedTaskId=e.task_id;driver.expectedPrompt=e.prompt;driver.expectedWorkspace=e.workspace;
  try {
   // Parameter selection is a verified preflight mutation under the existing shared UI lock.
   if(e.model_profile){
-   const lease=await acquireSharedCursorLock(ROOT,e.task_token,{waitMs:800});
+   const lease=await acquireSharedCursorLock(ROOT,e.task_token,{waitMs:800,browserKey:driver.browserKey||null});
    try{await withTimeout(driver.configureModelProfile(),35000,'MODEL_PROFILE_PREFLIGHT_TIMEOUT')}
    finally{await lease.release()}
   }

@@ -104,6 +104,17 @@ test('capacity 3 config admits three independent resources with executed overlap
     assert.equal(poolSnapshot.workspace_locks.length, 3);
     assert.equal(new Set(poolSnapshot.workspace_locks.map(l => l.workspace_path)).size, 3);
     assert.equal(new Set(store.readLeases(env.root).map(l => l.identity_sha256)).size, 3);
+    const leases = store.readLeases(env.root), locks = store.readWorkspaceLocks(env.root);
+    assert.equal(new Set(leases.map(l => l.browser_key)).size, 1);
+    assert.equal(new Set(leases.map(l => l.target_key)).size, 3);
+    assert.equal(leases.length, locks.filter(l => l.target_key).length);
+    for (const lock of locks) {
+      const matching = leases.find(l => l.worker_id === lock.worker_id);
+      assert.equal(lock.target_key, matching.target_key);
+      assert.equal(lock.browser_key, matching.browser_key);
+    }
+    assert.throws(() => pool.validateLease({ ...leases[0], target_key: 'X'.repeat(200) }), /POOL_LEASE_TARGET_KEY_INVALID/);
+    assert.throws(() => pool.validateWorkspaceLock({ ...locks[0], target_key: 'X'.repeat(200) }), /POOL_WORKSPACE_LOCK_TARGET_INVALID/);
     const released = ids.map((id, i) => store.releaseSlotLease(env.root, id, { now: () => clock(i * 2 + 1) }));
     assert.deepEqual(released.map(x => x.ok), [true, true, true]);
     assert.equal(store.inspectPool(env.root).active_leases, 0);

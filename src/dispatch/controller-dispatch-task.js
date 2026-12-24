@@ -37,9 +37,11 @@ const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.
 const {checkProfile}=require('../core/cursor-model-profile.js');
 const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
 const {workspacePath,workspaceIdFor,workspaceIds}=require('../core/workspace-registry.js');
+const registry=require('../core/workspace-registry.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const poolStore=require('../core/worker-pool-store.js');
 const poolContract=require('../core/worker-resource-pool.js');
+const targetContract=require('../core/worker-resource-target.js');
 const {observedBuildDeviationEvidence,verifyReviewedBuildSettlement}=require('../core/reviewed-build-evidence.js');
 const {activeBindingPath,forceArchivePath,readActiveBinding,writeActiveBinding,
  archiveActiveBinding,bindingDigest}=require('../core/cursor-wake-binding-store.js');
@@ -393,7 +395,13 @@ function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new 
   throw error;
  }
  recordPreflightAttempt(m,{result:'READY',code:r.code,diagnostic:r},{root,now});
- return {...stage,stage:'PREFLIGHT',report:r.report};
+ const poolResource=selectPoolResource(root,e);
+ const poolTarget=poolResource?selectPoolTarget(root,e,poolResource):null;
+ if(poolTarget)ensureTargetWorkspaceWindow(root,e,poolResource);
+ return {...stage,stage:'PREFLIGHT',report:r.report,
+  ...(poolTarget?{pool_target:{browser_key:poolTarget.browser_key,
+   target_key:poolTarget.target_key,window_id:poolTarget.window_id,
+   cdp_page_id:poolTarget.cdp_page_id}}:{})};
 }
 function writeRuntime(file,obj){
  const tmp=file+'.'+process.pid+'.'+crypto.randomBytes(5).toString('hex')+'.tmp';
@@ -405,12 +413,21 @@ function selectPoolResource(root,e){
  if(!poolEnabled(root))return null;
  const config=poolStore.readConfig(root);
  const workspace=path.resolve(e.workspace);
- const requestedId=m=>m?.worker_id;
  return config.resources.find(r=>poolContract.normalizeWorkspace(r.workspace_path)===poolContract.normalizeWorkspace(workspace))||null;
 }
+function selectPoolTarget(root,e,resource=null){
+ const resolved=resource||selectPoolResource(root,e);
+ if(!resolved)return null;
+ const config=poolStore.readConfig(root);
+ return targetContract.validateTargets(config,registry).resources.find(t=>t.worker_id===resolved.worker_id)||null;
+}
 function poolIdentityFromManifest(root,e,resource,extra={}){
+ const target=selectPoolTarget(root,e,resource);
  return {worker_id:resource.worker_id,project_id:resource.project_id,workspace_id:resource.workspace_id,
   workspace_path:resource.workspace_path,controller_id:resource.controller_id,
+  ...(target?{browser_key:target.browser_key,target_key:target.target_key,slot_id:target.slot_id,
+   cdp_host:target.cdp_host,cdp_port:target.cdp_port,profile_path:target.profile_path,
+   window_id:target.window_id,cdp_page_id:target.cdp_page_id}:{}),
   task_id:e.task_id,task_token:e.task_token,run_id:extra.run_id||null,
   ...extra};
 }
@@ -418,13 +435,32 @@ function assertPoolLease(root,e,{requireActive=false}={}){
  if(!poolEnabled(root))return null;
  const resource=selectPoolResource(root,e);
  if(!resource)throw Error('POOL_WORKSPACE_NOT_REGISTERED');
+ const target=selectPoolTarget(root,e,resource);
  const lease=poolStore.readLease(root,resource.worker_id);
  if(!lease)throw Error('POOL_LEASE_MISSING');
  if(lease.task_token!==e.task_token||lease.task_id!==e.task_id||
     poolContract.normalizeWorkspace(lease.workspace_path)!==poolContract.normalizeWorkspace(e.workspace))
   throw Error('POOL_LEASE_IDENTITY_MISMATCH');
+ if(target&&((lease.target_key&&lease.target_key!==target.target_key)||
+    (lease.browser_key&&lease.browser_key!==target.browser_key)))
+  throw Error('POOL_TARGET_IDENTITY_MISMATCH');
  if(requireActive&&!['RESERVED','ACTIVE'].includes(lease.state))throw Error('POOL_LEASE_NOT_ACTIVE');
- return {resource,lease};
+ return {resource,target,lease};
+}
+function ensureTargetWorkspaceWindow(root,e,resource,{execFileSyncFn=cp.execFileSync}={}){
+ const target=selectPoolTarget(root,e,resource);
+ if(!target)return null;
+ const script=path.join(CODE_ROOT,'src','driver','cursor-primary-cdp-cutover.ps1');
+ const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,
+  '-Stage','EnsureWorkspaceWindow','-Workspace',target.workspace_path,
+  '-Port',String(target.cdp_port),'-ProfilePath',target.profile_path];
+ if(target.window_id)args.push('-ExpectedWindowId',String(target.window_id));
+ if(target.controller_id)args.push('-ExpectedControllerId',String(target.controller_id));
+ const output=execFileSyncFn('powershell.exe',args,{encoding:'utf8',timeout:18000,windowsHide:true});
+ const report=JSON.parse(String(output||'').trim());
+ if(report.ok!==true||report.forced_kill===true||report.cookie_copy_performed===true)
+  throw Error('ENSURE_WORKSPACE_WINDOW_FAILED');
+ return report;
 }
 function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  workerScript=path.join(CODE_ROOT,'src','dispatch','controller-dispatch-worker.js')}={}){

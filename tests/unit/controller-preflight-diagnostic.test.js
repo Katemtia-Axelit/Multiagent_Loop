@@ -11,19 +11,34 @@ function envelope(){return {mode:'Plan'}}
 
 // A failed Verify emits only a bounded JSON code/counts. execFileSync throws
 // for the script's expected nonzero status; osGuard must preserve that signal.
+const targetContract=require('../../src/core/worker-resource-target.js');
 const original=cp.execFileSync;
 try{
  cp.execFileSync=()=>{const error=Error('Command failed: powershell.exe PRIVATE_PATH');
   error.status=3;error.stdout=Buffer.from(JSON.stringify({ok:false,code:'WAITING_FOR_MAIN_CURSOR_CDP',
-   stage:'Verify',win_count:0,listener_count:0,workspace:'PRIVATE_PATH'}));throw error;};
+   stage:'Verify',win_count:0,listener_count:1,workspace:'PRIVATE_PATH'}));throw error;};
  const driver=Object.create(PrimaryCursorCDPDriver.prototype);driver.workspace='PRIVATE_PATH';
+ driver.port=41383;driver.profilePath='PRIVATE_PROFILE';driver.target=null;
  assert.throws(()=>driver.osGuard(),error=>{
   assert.equal(error.code,'PRIMARY_CDP_VERIFY_FAILED');
-  assert.equal(error.message,'PRIMARY_CDP_VERIFY_FAILED:WAITING_FOR_MAIN_CURSOR_CDP:exit=3:win=0:listeners=0');
+  assert.equal(error.message,'PRIMARY_CDP_VERIFY_FAILED:WAITING_FOR_MAIN_CURSOR_CDP:exit=3:win=0:listeners=1');
   assert.equal(error.message.includes('PRIVATE_PATH'),false);
+  assert.equal(error.diagnostic.window_count,0);
+  assert.equal(error.diagnostic.listener_count,1);
   return true;
  });
 }finally{cp.execFileSync=original}
+// Target resolution in preflight does not require explicit ports/profiles.
+const resolved=targetContract.validateTargets({resources:[
+ {worker_id:'infra-worker',workspace_id:'multiagent-loop',workspace_path:'D:\\ws\\loop',
+  controller_id:'ctrl-infra'},
+ {worker_id:'learning-worker',workspace_id:'main',workspace_path:'D:\\ws\\learn',
+  controller_id:'ctrl-learn'}]},
+ {workspacePath:id=>'D:\\ws\\'+(id==='main'?'learn':'loop'),
+  toolPath:id=>id==='cursor'?'C:\\Cursor\\Cursor.exe':null});
+assert.equal(resolved.browser.cdp_host,'127.0.0.1');
+assert.equal(resolved.browser.cdp_port,41383);
+assert.equal(new Set(resolved.resources.map(r=>r.browser_key)).size,1);
 
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'runner-preflight-diagnostic-'));
 try{

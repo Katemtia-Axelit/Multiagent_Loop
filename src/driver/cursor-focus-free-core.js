@@ -188,7 +188,8 @@ class OneShotDispatcher{
   // The original dispatch.ps1 holds the SAME dispatch-ui.lock with FileShare.None.
   // A Windows FileStream lease is released by the OS on process crash.
   let sharedLock;
-  try{sharedLock=await acquireSharedCursorLock(this.root,e.task_token,{waitMs:800})}
+  try{sharedLock=await acquireSharedCursorLock(this.root,e.task_token,
+   {waitMs:800,browserKey:this.driver?.browserKey||null})}
   catch{return {ok:false,code:'CURSOR_DISPATCH_LOCKED'}}
   // Recheck after entering the *shared* lock: the UI may have changed while waiting.
   try{requireReady(await this.driver.inspect(e.workspace))}

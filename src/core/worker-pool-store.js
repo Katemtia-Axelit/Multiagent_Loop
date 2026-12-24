@@ -17,6 +17,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const pool = require('./worker-resource-pool.js');
 const registry = require('./workspace-registry.js');
+const targetContract = require('./worker-resource-target.js');
 const quiescence = require('./runtime-quiescence.js');
 const { withLedgerMutationLock } = require('./batch-token-ownership.js');
 
@@ -73,6 +74,7 @@ function validateConfigWithRegistry(root, config) {
     if (pool.normalizeWorkspace(expected) !== pool.normalizeWorkspace(resource.workspace_path))
       throw Error('POOL_WORKSPACE_PATH_MISMATCH');
   }
+  targetContract.validateTargets(validated, registry);
   return validated;
 }
 function defaultConfig() {
@@ -158,12 +160,21 @@ function readWorkspaceLock(root, workspacePath) {
 }
 
 function makeIdentity(request, resource) {
+  const target = targetContract.resolveResourceTarget(resource, registry);
   const identity = {
     worker_id: resource.worker_id,
     project_id: resource.project_id,
     workspace_id: resource.workspace_id,
     workspace_path: resource.workspace_path,
     controller_id: resource.controller_id,
+    browser_key: target.browser_key,
+    target_key: target.target_key,
+    slot_id: target.slot_id,
+    cdp_host: target.cdp_host,
+    cdp_port: target.cdp_port,
+    profile_path: target.profile_path,
+    window_id: target.window_id,
+    cdp_page_id: target.cdp_page_id,
     task_id: request.task_id,
     task_token: request.task_token,
     run_id: request.run_id || null,
@@ -181,8 +192,10 @@ function acquireSlotLease(root, request, { now = () => new Date() } = {}) {
     const state = quiescence.readState(root);
     if (state && state.state !== 'OPEN') return { ok: false, code: 'RUNTIME_QUIESCING_NO_SEND', no_retry: true };
     const config = readConfig(root);
+    const targets = targetContract.validateTargets(config, registry).resources;
     const leases = readLeases(root), locks = readWorkspaceLocks(root);
-    const admission = pool.canAdmit(config, leases, locks, request);
+    const admission = pool.canAdmit(config, leases, locks, request,
+      { registeredWorkspaces: registry.workspaceIds(), targets });
     if (!admission.ok) return admission;
     const resource = admission.resource;
     const identity = makeIdentity(request, resource);
@@ -197,6 +210,7 @@ function acquireSlotLease(root, request, { now = () => new Date() } = {}) {
       schema_version: 1, workspace_path: resource.workspace_path,
       workspace_key: admission.workspace_key, worker_id: resource.worker_id,
       task_token: request.task_token, lease_epoch: epoch,
+      browser_key: identity.browser_key, target_key: identity.target_key,
       owner: String(request.owner || 'pool-slot').slice(0, 160),
       acquired_at: at
     };
@@ -212,15 +226,27 @@ function verifyIdentity(root, request) {
   if (lease.task_token !== request.task_token || lease.task_id !== request.task_id ||
       pool.normalizeWorkspace(lease.workspace_path) !== pool.normalizeWorkspace(request.workspace_path))
     return { ok: false, code: 'POOL_LEASE_IDENTITY_MISMATCH', no_retry: true };
-  const expected = pool.poolIdentityKey({
+  if (request.target_key && lease.target_key && lease.target_key !== request.target_key)
+    return { ok: false, code: 'POOL_TARGET_IDENTITY_MISMATCH', no_retry: true };
+  const expectedBase = {
     worker_id: lease.worker_id, project_id: lease.project_id,
     workspace_id: lease.workspace_id, workspace_path: lease.workspace_path,
-    controller_id: lease.controller_id, task_id: lease.task_id, task_token: lease.task_token,
+    controller_id: lease.controller_id, browser_key: lease.browser_key || null,
+    target_key: lease.target_key || null, slot_id: lease.slot_id || null,
+    cdp_host: lease.cdp_host || null, cdp_port: lease.cdp_port || null,
+    profile_path: lease.profile_path || null, window_id: lease.window_id || null,
+    cdp_page_id: lease.cdp_page_id || null,
+    task_id: lease.task_id, task_token: lease.task_token,
     run_id: lease.run_id, session_id: lease.session_id,
     conversation_id: request.conversation_id ?? lease.conversation_id,
     generation_id: request.generation_id ?? lease.generation_id,
     event_id: request.event_id ?? lease.event_id
-  });
+  };
+  if (request.browser_key && lease.browser_key && request.browser_key !== lease.browser_key)
+    return { ok: false, code: 'POOL_TARGET_IDENTITY_MISMATCH', no_retry: true };
+  if (request.controller_id && request.controller_id !== lease.controller_id)
+    return { ok: false, code: 'POOL_TARGET_IDENTITY_MISMATCH', no_retry: true };
+  const expected = pool.poolIdentityKey(expectedBase);
   if (expected !== lease.identity_sha256 && request.conversation_id === undefined &&
       request.generation_id === undefined && request.event_id === undefined)
     return { ok: false, code: 'POOL_LEASE_IDENTITY_MISMATCH', no_retry: true };

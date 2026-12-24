@@ -51,10 +51,18 @@ function classifyPendingQuestionMetadata(value,{taskToken,processId,now=Date.now
   source:value.source,observed_at:value.observed_at};
 }
 class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
- constructor({workspace,root,modelProfile=null}){
-  super({workspace,root,port:41383,profilePath:path.join(process.env.APPDATA||'', 'Cursor')});
+ constructor({workspace,root,modelProfile=null,target=null,port=null,profilePath=null,
+  browserKey=null,targetKey=null,windowId=null,cdpPageId=null,expectedControllerId=null}={}){
+  super({workspace,root,port:port??target?.cdp_port??41383,
+   profilePath:profilePath??target?.profile_path??path.join(process.env.APPDATA||'', 'Cursor')});
   this.primary=true;
   this.modelProfile=modelProfile;
+  this.target=target||null;
+  this.browserKey=browserKey??target?.browser_key??null;
+  this.targetKey=targetKey??target?.target_key??null;
+  this.windowId=windowId??target?.window_id??null;
+  this.cdpPageId=cdpPageId??target?.cdp_page_id??null;
+  this.expectedControllerId=expectedControllerId??target?.controller_id??null;
   this.expectedModel=modelProfile?label(modelProfile):EXPECTED_MODEL;
  }
  async configureModelProfile(){
@@ -76,13 +84,16 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    this.modelProfile,firstHook.pickerProof(this.modelProfile,await this.verifyTaskModel('plan-build')));
   return result;
  }
- osGuard(){
+ osGuard(stage=this.target?'VerifyTarget':'Verify'){
   const script=path.join(__dirname, './cursor-primary-cdp-cutover.ps1');
+  const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,
+   '-Stage',stage,'-Workspace',this.workspace,'-Port',String(this.port),
+   '-ProfilePath',this.profilePath];
+  if(this.windowId)args.push('-ExpectedWindowId',String(this.windowId));
+  if(this.expectedControllerId)args.push('-ExpectedControllerId',String(this.expectedControllerId));
   let s;
   try{
-   s=cp.execFileSync('powershell.exe',['-NoProfile','-NonInteractive',
-    '-ExecutionPolicy','Bypass','-File',script,'-Stage','Verify','-Workspace',this.workspace],{
-      encoding:'utf8',timeout:18000,windowsHide:true});
+   s=cp.execFileSync('powershell.exe',args,{encoding:'utf8',timeout:18000,windowsHide:true});
   }catch(error){
    // execFileSync throws on the script's expected fail-closed exit codes and
    // its default error message drops the script's bounded JSON diagnostics.
@@ -93,23 +104,43 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    try{result=JSON.parse(raw.trim())}catch{}
    const code=/^[A-Z0-9_]{1,80}$/.test(result?.code||'')?result.code:'VERIFY_CHILD_FAILED';
    const exit=Number.isInteger(error?.status)?error.status:'UNKNOWN';
-   const win=Number.isInteger(result?.win_count)?result.win_count:'UNKNOWN';
+   const win=Number.isInteger(result?.window_count)?result.window_count:
+    Number.isInteger(result?.browser_window_count)?result.browser_window_count:
+    stage==='Verify'?0:'UNKNOWN';
    const listeners=Number.isInteger(result?.listener_count)?result.listener_count:'UNKNOWN';
    const failure=new Error(`PRIMARY_CDP_VERIFY_FAILED:${code}:exit=${exit}:win=${win}:listeners=${listeners}`);
    failure.code='PRIMARY_CDP_VERIFY_FAILED';
-   failure.diagnostic={stage:'VERIFY',code,exit_code:exit,window_count:win,listener_count:listeners};
+   failure.diagnostic={stage,code,exit_code:exit,window_count:win,listener_count:listeners};
    throw failure;
   }
   const d=JSON.parse(s.trim());
   if(d.ok!==true||d.cdp_owner_matches!==true||d.loopback_only!==true||
       d.profile_arg_matches_original!==true||d.original_settings_exists!==true)
    throw Error('ORIGINAL_PRIMARY_PROFILE_AND_CDP_NOT_VERIFIED');
-  const id=d.pid+':'+d.process_started_at;
+  const base=[this.browserKey||'',d.pid,d.process_started_at].join(':');
+  const id=(stage==='Verify'||stage==='VerifyTarget')?base:
+   [base,d.target_window_id||this.windowId||'',this.cdpPageId||''].join(':');
   if(!d.process_started_at)throw Error('PRIMARY_START_TIME_NOT_DETERMINED');
   if(this.boundInstance!==null&&this.boundInstance!==id)
     throw Error('ORIGINAL_CURSOR_RESTARTED_MID_TASK_NO_RETRY');
   this.boundInstance=id;this.pid=d.pid;
   return d;
+ }
+ async selectTargetPage(pages,workspace){
+  if(this.cdpPageId){
+   const exact=pages.filter(p=>p.targetId&&String(p.targetId)===String(this.cdpPageId));
+   if(exact.length!==1)throw Error('CURSOR_TARGET_PAGE_NOT_UNIQUE_'+exact.length);
+   return exact[0];
+  }
+  return super.selectTargetPage(pages,workspace);
+ }
+ async getPage(){
+  if(!this.browser)this.browser=await findPuppeteer().connect(cdpConnectionOptions(this.port));
+  if(!this.page){
+   const pages=await this.browser.pages();
+   this.page=await this.selectTargetPage(pages,this.workspace);
+  }
+  return this.page;
  }
  // CDP dispatch never activates the OS window. Visibility is informational only:
  // do not require a minimized or background Cursor window to submit safely.
@@ -191,6 +222,8 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   });
   return {...view,no_focus_capability:true,workspace_matches:1,original_profile:true,
     high_end_model_verified:true,window_visibility_independent:true,
+    ...(windowState.browser_window_count!==undefined?{browser_window_count:windowState.browser_window_count}:{}),
+    ...(windowState.target_window_id!==undefined?{target_window_id:windowState.target_window_id}:{}),
     main_minimized:windowState.main_minimized,main_is_foreground:windowState.main_is_foreground};
  }
  // Read only the interaction surface for one exact, already-bound chat. This

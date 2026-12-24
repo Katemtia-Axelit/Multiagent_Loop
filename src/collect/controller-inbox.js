@@ -30,7 +30,11 @@ function networkRecoveryHandoff(token,{root=ROOT,projectsRoot=PROJECTS}={}){
   const lease=require('../core/worker-pool-store.js').readLease(root,receipt.pool_identity.worker_id);
   if(!lease||lease.task_token!==token||lease.task_id!==task.task_id||
      lease.identity_sha256!==receipt.pool_identity.identity_sha256||
-     path.resolve(lease.workspace_path).toLowerCase()!==path.resolve(task.workspace).toLowerCase())
+     path.resolve(lease.workspace_path).toLowerCase()!==path.resolve(task.workspace).toLowerCase()||
+     (receipt.pool_identity.target_key&&receipt.pool_identity.target_key!==lease.target_key)||
+     (receipt.pool_identity.browser_key&&receipt.pool_identity.browser_key!==lease.browser_key)||
+     (receipt.pool_identity.window_id&&receipt.pool_identity.window_id!==lease.window_id)||
+     (receipt.pool_identity.cdp_page_id&&receipt.pool_identity.cdp_page_id!==lease.cdp_page_id))
    return {ok:false,code:'POOL_RECEIPT_IDENTITY_MISMATCH'};
  }
  let binding;
@@ -116,7 +120,11 @@ function questionHandoff(token,{root=ROOT,includeQuestion=false,projectsRoot=PRO
   const lease=require('../core/worker-pool-store.js').readLease(root,receipt.pool_identity.worker_id);
   if(!lease||lease.task_token!==token||lease.task_id!==task.task_id||
      lease.identity_sha256!==receipt.pool_identity.identity_sha256||
-     path.resolve(lease.workspace_path).toLowerCase()!==path.resolve(task.workspace).toLowerCase())
+     path.resolve(lease.workspace_path).toLowerCase()!==path.resolve(task.workspace).toLowerCase()||
+     (receipt.pool_identity.target_key&&receipt.pool_identity.target_key!==lease.target_key)||
+     (receipt.pool_identity.browser_key&&receipt.pool_identity.browser_key!==lease.browser_key)||
+     (receipt.pool_identity.window_id&&receipt.pool_identity.window_id!==lease.window_id)||
+     (receipt.pool_identity.cdp_page_id&&receipt.pool_identity.cdp_page_id!==lease.cdp_page_id))
    return {ok:false,code:'POOL_RECEIPT_IDENTITY_MISMATCH'};
  }
  let binding;

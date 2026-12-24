@@ -105,6 +105,12 @@ test('out-of-order completions route to original target receipts without cross-w
     const a = identity(env.resources[0], 1), b = identity(env.resources[1], 2);
     const la = store.acquireSlotLease(env.root, a), lb = store.acquireSlotLease(env.root, b);
     assert.equal(la.ok, true); assert.equal(lb.ok, true);
+    assert.equal(la.lease.browser_key, lb.lease.browser_key);
+    assert.notEqual(la.lease.target_key, lb.lease.target_key);
+    const wrongTargetKey = hookConsumer.consume({ ...hookEvent(a), target_key: lb.lease.target_key },
+      { dataRoot: env.root, firstHookNotify: false, validateOnly: true });
+    assert.equal(wrongTargetKey.no_retry, true);
+    assert.equal(wrongTargetKey.status, 'POOL_TARGET_NOT_BOUND_NO_SEND');
     const messageId = r => UUID(r === 'a' ? 700 : 701), sourceEventId = r => UUID(r === 'a' ? 702 : 703);
     const commentId = r => (r === 'b' ? 912 : 911);
     for (const which of ['b', 'a']) {
