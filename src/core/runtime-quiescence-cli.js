@@ -169,6 +169,10 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
 function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js').processes,
   cursorProcessProbe = require('./cursor-process-inventory.js').inspect) {
   const [action, ...args] = argv;
+  if (action === 'inspect-stale-admission-lock' && args.length === 0)
+    return require('./runtime-admission-recovery.js').inspect(root);
+  if (action === 'quarantine-stale-admission-lock' && args.length === 2)
+    return require('./runtime-admission-recovery.js').quarantine(root,args[0],args[1]);
   if (action === 'migration-plan' && args.length === 0) return migrationPlan(root, processProbe, cursorProcessProbe);
   if (action === 'transaction-prepare' && args.length === 2) return maintenanceTransaction.prepare(root, {
     maintenanceId: args[0], authorizationReference: args[1], processProbe
