@@ -270,7 +270,7 @@ if(!$b.ok){$b|ConvertTo-Json -Compress;exit 3}
 $owner=$b.owner
 $ownerPid=[int]$owner.pid
 $xml=Get-Content (Join-Path $profile 'User\settings.json') -Raw -ErrorAction SilentlyContinue
-$allWindows=@(Get-NativeWindows $ownerPid)
+$allWindows=@((Get-NativeWindows $ownerPid) | ForEach-Object { $_ })
 function Browser-Report {
  [ordered]@{ok=$true;code='ORIGINAL_PRIMARY_CDP_VERIFIED';stage=$Stage;pid=$ownerPid;
   process_started_at=$owner.process_started_at;cdp_owner_matches=$true;loopback_only=$true;
