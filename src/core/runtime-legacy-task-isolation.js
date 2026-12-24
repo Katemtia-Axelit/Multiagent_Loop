@@ -74,17 +74,34 @@ function isBound(root, record = read(root).record) {
   } catch { return false; }
 }
 
+function readPriorTransaction(root, id) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id || '')) return null;
+  try {
+    const file = path.join(root, 'state', 'runtime-maintenance-transactions', id + '.json');
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 2 * 1024 * 1024) return null;
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return value.maintenance_id === id ? value : null;
+  } catch { return null; }
+}
+
 function isBoundForTransaction(root, transaction) {
   const prior = read(root);
-  if (prior.status !== 'VALID' || !isBound(root, prior.record) ||
-      transaction?.legacy_task_isolation_sha256 !== prior.record.record_sha256) return false;
-  if (prior.record.maintenance_id === transaction.maintenance_id &&
-      prior.record.authorization_reference === transaction.authorization_reference &&
-      transaction.authorization_reference_status === 'OPERATOR_CONFIRMED_EXACT_SCOPE') return true;
-  return transaction.authorization_reference_status === 'INHERITED_OPERATOR_CONFIRMED_EXACT_SCOPE' &&
-    transaction.legacy_task_isolation_inherited_from === prior.record.maintenance_id &&
-    transaction.supersedes_maintenance_id === prior.record.maintenance_id &&
-    transaction.maintenance_id !== prior.record.maintenance_id;
+  if (prior.status !== 'VALID' || !isBound(root, prior.record)) return false;
+  const record = prior.record, seen = new Set();
+  for (let row = transaction; row && seen.size < 32;) {
+    if (row.schema_version !== 1 || row.scope !== 'REGISTERED_RUNTIME_SERVICES_AND_EXISTING_DATA_ROOT' ||
+        !row.maintenance_id || seen.has(row.maintenance_id) || row.legacy_task_isolation_sha256 !== record.record_sha256) return false;
+    seen.add(row.maintenance_id);
+    if (row.maintenance_id === record.maintenance_id)
+      return row.authorization_reference === record.authorization_reference &&
+        row.authorization_reference_status === 'OPERATOR_CONFIRMED_EXACT_SCOPE';
+    if (row.authorization_reference_status !== 'INHERITED_OPERATOR_CONFIRMED_EXACT_SCOPE' ||
+        row.legacy_task_isolation_inherited_from !== record.maintenance_id) return false;
+    if (row.supersedes_maintenance_id === record.maintenance_id) return true;
+    row = readPriorTransaction(root, row.supersedes_maintenance_id);
+  }
+  return false;
 }
 
 function inheritPrior(root, { maintenanceId, authorizationReference, confirmation, transaction,
@@ -95,8 +112,9 @@ function inheritPrior(root, { maintenanceId, authorizationReference, confirmatio
       transaction.authorization_reference !== authorizationReference || typeof recordManifest !== 'function')
     throw Error('MAINTENANCE_TRANSACTION_NOT_PREPARED');
   const prior = read(root);
-  if (prior.status !== 'VALID' || !isBound(root, prior.record) ||
-      transaction.supersedes_maintenance_id !== prior.record.maintenance_id)
+  const parent = prior.status === 'VALID' ? readPriorTransaction(root, transaction.supersedes_maintenance_id) : null;
+  if (prior.status !== 'VALID' || !isBound(root, prior.record) || !parent ||
+      !isBoundForTransaction(root, parent))
     throw Error('PRIOR_LEGACY_ISOLATION_NOT_INHERITABLE');
   const latch = quiescence.inspect(root);
   if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId ||

@@ -242,3 +242,29 @@ test('isolation refuses active services, missing authorization, and changed base
 function runtimeTaskCount(root) {
   return require('../../src/core/runtime-path-scope.js').inspectActiveTasks(root).count;
 }
+
+test('inheritance verifies every intervening transaction without rewriting the original isolation', t=>{
+ const root=fixture(t);
+ const original=quiescence.begin(root,{reason:'APPROVED_CUTOVER'}).maintenance_id;
+ transaction.prepare(root,{maintenanceId:original,authorizationReference:'USER_APPROVED_EXACT_TEN',processProbe:serviceProbe});
+ cli.main(['isolate-approved-legacy',original,'USER_APPROVED_EXACT_TEN',
+  'USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY'],root,serviceProbe,cursorGone);
+ const bytes=fs.readFileSync(isolation.filePath(root),'utf8');
+ quiescence.resume(root,original);
+ const inherit=()=>{
+  const id=quiescence.begin(root,{reason:'APPROVED_RUNTIME_CUTOVER'}).maintenance_id;
+  transaction.prepare(root,{maintenanceId:id,authorizationReference:'USER_APPROVED_FRESH_CUTOVER',processProbe:serviceProbe});
+  cli.main(['inherit-prior-legacy-isolation',id,'USER_APPROVED_FRESH_CUTOVER',
+   'INHERIT_PRIOR_EXACT_TEN_SCOPE_NO_RECORD_CHANGES'],root,serviceProbe,cursorGone);
+  return id;
+ };
+ const middle=inherit();quiescence.resume(root,middle);
+ const last=inherit(),row=transaction.readTransaction(root,last);
+ assert.equal(isolation.isBoundForTransaction(root,row),true);
+ assert.equal(fs.readFileSync(isolation.filePath(root),'utf8'),bytes);
+ const middleFile=path.join(root,'state','runtime-maintenance-transactions',middle+'.json');
+ const damaged=JSON.parse(fs.readFileSync(middleFile,'utf8'));
+ damaged.legacy_task_isolation_sha256='0'.repeat(64);
+ fs.writeFileSync(middleFile,JSON.stringify(damaged));
+ assert.equal(isolation.isBoundForTransaction(root,row),false);
+});
