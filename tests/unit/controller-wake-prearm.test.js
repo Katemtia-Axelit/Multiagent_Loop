@@ -1416,3 +1416,22 @@ check('pre-submit failure settlement rejects send-stage, dispatch receipt, claim
 });
 
 console.log('RESULT: '+passed+' passed, 0 failed');
+
+require('node:test')('pool binding preparation consumes the caller lease without acquiring it twice',()=>{
+ const f=fixture({previousClaims:false}),x=request(f),store=require('../../src/core/worker-pool-store.js');
+ const old=process.env.CONTROLLER_LOOP_WS_MAIN;process.env.CONTROLLER_LOOP_WS_MAIN=f.workspace;
+ try{
+  const resource={worker_id:'test-worker',project_id:'test-project',workspace_id:'main',
+   workspace_path:f.workspace,controller_id:'test-controller',status:'REGISTERED'};
+  store.writeConfig(f.root,{schema_version:1,capacity:1,resources:[resource]});
+  x.e={...x.e,task_id:x.m.task_id,task_token:x.m.task_token};
+  const identity={...resource,task_id:x.m.task_id,task_token:x.m.task_token};
+  assert.throws(()=>preparePlanWakeBinding(x.m,x.e,x.options),/POOL_LEASE_MISSING/);
+  assert.equal(store.acquireSlotLease(f.root,identity).ok,true);
+  assert.equal(preparePlanWakeBinding(x.m,x.e,x.options).previous_task_disposition,'PREVIOUS_BINDING_UNSTARTED');
+  assert.equal(store.releaseSlotLease(f.root,identity).ok,true);
+ }finally{
+  if(old===undefined)delete process.env.CONTROLLER_LOOP_WS_MAIN;else process.env.CONTROLLER_LOOP_WS_MAIN=old;
+  fs.rmSync(f.root,{recursive:true,force:true});
+ }
+});

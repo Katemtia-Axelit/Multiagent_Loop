@@ -1785,18 +1785,12 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
    codex_wake_target_source:hasCodexThreadId?'MANIFEST_OVERRIDE':'INHERITED_BINDING',
    prior_task_resolution_token:m.resolves_prior_task_token||null
   }};
+ // The caller owns the slot during binding preparation. Never acquire it twice.
+ if(poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
  fs.mkdirSync(path.dirname(bindingFile),{recursive:true});
  if(['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
     .includes(priorDisposition))archiveSettledBinding(root,prior);
  writeActiveBinding(root,next,{expectedActiveSha256:bindingDigest(prior)});
- if(poolEnabled(root)){
-  const poolResource=selectPoolResource(root,e);
-  if(poolResource){
-   const lease=poolStore.acquireSlotLease(root,poolIdentityFromManifest(root,e,poolResource,{owner:'prepare-plan-wake-binding'}));
-   if(!lease.ok)throw Error(lease.code);
-   poolStore.renewSlotLease(root,poolIdentityFromManifest(root,e,poolResource));
-  }
- }
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
 }
