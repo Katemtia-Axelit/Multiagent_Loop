@@ -96,6 +96,8 @@ function phaseProfiles(m){
  const build=m.build_model_profile||m.model_profile||m.plan_model_profile;
  assert(plan&&build,'MODEL_PROFILE_REQUIRED');
  checkProfile(plan);checkProfile(build);
+ // Both phases need a verifiable Hook identity before prepare can register a task.
+ if(m.mode==='Plan'){hookModelId(plan);hookModelId(build)}
  if(m.mode!=='Plan')assert(!m.plan_model_profile&&!m.build_model_profile,
   'PHASE_MODEL_PROFILES_REQUIRE_PLAN_MODE');
  return {plan,build};

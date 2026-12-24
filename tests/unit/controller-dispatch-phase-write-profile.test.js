@@ -59,6 +59,15 @@ assert.equal(generatedContract.build_allowed_write_files,undefined,
 assert.deepEqual(runner.validateTask(generatedContract),[],
  'primary Runner must accept the exact 15-file generated Build scope');
 
+const missingHook=runPlan({...base,plan_model_profile:{
+ model:'GPT-6.2 Astra',context:'272K',reasoning:'Max',fast:false}});
+assert.notEqual(missingHook.status,0,'a picker profile without a Hook mapping must fail before preparation');
+assert.match(missingHook.stderr+missingHook.stdout,/WAKE_MODEL_ID_UNMAPPED/);
+const missingBuildHook=runPlan({...base,build_model_profile:{
+ model:'GPT-6.1 Sol',context:'272K',reasoning:'Medium',fast:false}});
+assert.notEqual(missingBuildHook.status,0);
+assert.match(missingBuildHook.stderr+missingBuildHook.stdout,/WAKE_MODEL_ID_UNMAPPED/);
+
 const overLimit=runPlan({...base,build_allowed_write_files:
  Array.from({length:33},(_,i)=>'src/timer/over-limit-'+i+'.js')});
 assert.notEqual(overLimit.status,0,'33 concrete paths exceed the shared hard limit');
