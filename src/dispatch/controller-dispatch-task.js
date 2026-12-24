@@ -1384,7 +1384,12 @@ function controllerReviewedPlanReadyFailure(claim,codexThreadId,reviewTurnId){
   'target_thread_busy_waiting','post_idle_composer_pattern_verified','draft_readback_verified']);
  if(!terminalPreSendStages.has(stages.at(-1))||
   !checkpointBranches.some(branch=>branch.every(stage=>stages.includes(stage))))return false;
- if(claim.status==='COMPOSER_NOT_EMPTY'){
+ if(claim.status==='TARGET_THREAD_OR_MODE_MISMATCH'&&stages.at(-1)==='initial_control_tree_read'){
+  return ['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+   'expected_generation_found','transcript_success_verified','plan_binding_verified','bound_generation_validated',
+   'before_chatgpt_window_lookup','chatgpt_window_found','initial_control_tree_read'].every(stage=>stages.includes(stage))&&
+   !stages.some(stage=>/draft_(?:written|readback)|composer_write|submit/i.test(stage));
+ } if(claim.status==='COMPOSER_NOT_EMPTY'){
   return ['target_thread_idle_readback_complete','target_thread_and_composer_verified',
    'post_idle_composer_pattern_verified'].every(stage=>stages.includes(stage));
  }
