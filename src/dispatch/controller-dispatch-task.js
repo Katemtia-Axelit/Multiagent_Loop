@@ -939,7 +939,8 @@ function preRegistrationFailureEvidence(root,binding){
   claimRows(root,token).length===0,'PRE_REGISTRATION_FAILURE_HAS_TASK_OR_SEND_EVIDENCE');
  const memberships=findCanonicalMembership(root,token);
  assert(memberships.length===1&&memberships[0].row.task_id===binding.task_id&&
-  (memberships[0].ledger.status==='OPEN'&&!memberships[0].row.resolution||
+  (memberships[0].ledger.status==='OPEN'&&(!memberships[0].row.resolution||
+    memberships[0].row.resolution==='INTERRUPTED_UNVERIFIED')||
    memberships[0].ledger.status==='CLOSED'&&memberships[0].row.resolution==='INTERRUPTED_UNVERIFIED'&&
    memberships[0].ledger.closure_digest===sha(JSON.stringify(memberships[0].ledger.closure_snapshot))),
   'PRE_REGISTRATION_FAILURE_BATCH_MISMATCH');
