@@ -59,10 +59,13 @@ assert.equal(generatedContract.build_allowed_write_files,undefined,
 assert.deepEqual(runner.validateTask(generatedContract),[],
  'primary Runner must accept the exact 15-file generated Build scope');
 
-const missingHook=runPlan({...base,plan_model_profile:{
+const observedHook=runPlan({...base,plan_model_profile:{
  model:'GPT-6.2 Astra',context:'272K',reasoning:'Max',fast:false}});
-assert.notEqual(missingHook.status,0,'a picker profile without a Hook mapping must fail before preparation');
-assert.match(missingHook.stderr+missingHook.stdout,/WAKE_MODEL_ID_UNMAPPED/);
+assert.equal(observedHook.status,0,observedHook.stderr||observedHook.stdout);
+assert.equal(dispatch.hookModelId({model:'GPT-6.2 Astra',context:'272K',reasoning:'Max',fast:false}),
+ 'gpt-6.2-astra-max');
+assert.throws(()=>dispatch.hookModelId({model:'GPT-6.2 Astra',context:'272K',reasoning:'High',fast:false}),
+ /WAKE_MODEL_ID_UNMAPPED/);
 const missingBuildHook=runPlan({...base,build_model_profile:{
  model:'GPT-6.1 Sol',context:'272K',reasoning:'Medium',fast:false}});
 assert.equal(missingBuildHook.status,0,'unmapped future Build does not block a mapped Plan');
@@ -113,6 +116,7 @@ assert.equal(firstUsePlan.status,0,firstUsePlan.stderr||firstUsePlan.stdout);
 const firstUseEnvelope=dispatch.contract(dispatch.parseManifest(JSON.stringify(firstUse),token),promptBody);
 assert.deepEqual(firstUseEnvelope.first_hook_observation,['PlanReady','BuildComplete']);
 assert.deepEqual(runner.validateTask(firstUseEnvelope),[]);
-const withoutOpt=runPlan({...firstUse,first_hook_observation:undefined});
+const withoutOpt=runPlan({...firstUse,plan_model_profile:{model:'GPT-6.2 Astra',context:'272K',
+ reasoning:'High',fast:false},first_hook_observation:undefined});
 assert.notEqual(withoutOpt.status,0,'unmapped Plan cannot silently opt in');
 assert.match(withoutOpt.stdout+withoutOpt.stderr,/WAKE_MODEL_ID_UNMAPPED/);

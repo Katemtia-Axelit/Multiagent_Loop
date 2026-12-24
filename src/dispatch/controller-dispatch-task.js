@@ -28,6 +28,7 @@ const { DATA_ROOT: ROOT, CODE_ROOT, TRACE_ROOT, PROJECTS_ROOT } = require('../co
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
 const firstHook=require('../core/first-hook-profile.js');
+const {reviewedPlan}=require('../core/reviewed-plan-evidence.js');
 const phasePaths=require('../core/phase-result-paths.js');
 const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
@@ -499,6 +500,10 @@ const HOOK_MODEL_PREFIX={
 };
 function hookModelId(profile){
  checkProfile(profile);
+ // Exact native ID observed in the accepted #1441 Plan response. Do not
+ // extrapolate other efforts or Fast configurations from this observation.
+ if(profile.model==='GPT-6.2 Astra'&&profile.reasoning==='Max'&&profile.fast===false&&profile.context==='272K')
+  return 'gpt-6.2-astra-max';
  const prefix=HOOK_MODEL_PREFIX[profile.model];
  assert(prefix,'WAKE_MODEL_ID_UNMAPPED');
  const effort={'Extra High':'xhigh'}[profile.reasoning]||profile.reasoning.toLowerCase().replace(/[^a-z0-9]+/g,'-');
@@ -591,6 +596,13 @@ function selectPlanReadyClaims(claims,binding){
 function bindingClaimRows(root,binding){
  const claims=claimRows(root,binding.task_token);
  return binding.plan_ready_claim_selection?selectPlanReadyClaims(claims,binding).claims:claims;
+}
+function acceptedPlanWithoutWake(root,m,e,binding,claims,model){
+ // Never bypass an existing, uncertain or conflicting wake claim.
+ if(claims.length||!m.first_hook_observation?.includes('PlanReady')||
+    (binding.expected_model!==firstHook.PENDING&&binding.plan_ready_confirmation!=='REVIEWED_COMMITTED_PLAN_NO_WAKE'))
+  return null;
+ return reviewedPlan({root,m,e,binding,expectedModel:model});
 }
 // Legacy Plan collections remain immutable. A completed Build on a different
 // model can be reviewed as product evidence without asserting a successful wake.
@@ -1790,9 +1802,13 @@ function derivedPlanEvidence(root,m,e,binding){
   UUID.test(binding.conversation_id||'')&&UUID.test(binding.codex_thread_id||'')&&
   canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(e.workspace),
   'DERIVED_SCOPE_BINDING_INVALID');
- const claims=selectPlanReadyClaims(claimRows(root,m.task_token),binding).claims.filter(c=>c.phase==='PlanReady');
- assert(claims.length===1,'DERIVED_SCOPE_PLAN_CLAIM_NOT_UNIQUE');
- const claim=claims[0],model=hookFor(m,'PlanReady',root);
+ const allClaims=claimRows(root,m.task_token);
+ const claims=selectPlanReadyClaims(allClaims,binding).claims.filter(c=>c.phase==='PlanReady');
+ const model=hookFor(m,'PlanReady',root);
+ const accepted=acceptedPlanWithoutWake(root,m,e,binding,allClaims,model);
+ assert(claims.length===1||accepted,'DERIVED_SCOPE_PLAN_CLAIM_NOT_UNIQUE');
+ const claim=accepted||claims[0];
+ if(!accepted){
  assert(claim.task_id===m.task_id&&claim.task_token===m.task_token&&claim.no_retry===true&&
   claim.conversation_id===binding.conversation_id&&UUID.test(claim.generation_id||'')&&claim.model===model&&
   canonicalWorkspacePath(claim.workspace)===canonicalWorkspacePath(e.workspace)&&
@@ -1801,6 +1817,7 @@ function derivedPlanEvidence(root,m,e,binding){
   Array.isArray(claim.event.workspace_roots)&&claim.event.workspace_roots.length===1&&
   canonicalWorkspacePath(claim.event.workspace_roots[0])===canonicalWorkspacePath(e.workspace),
   'DERIVED_SCOPE_PLAN_CLAIM_MISMATCH');
+ }
  const manual=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
  const automatic=claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED'&&claim.receiver_ok===true&&claim.receiver_send_attempted===true&&
@@ -1817,7 +1834,7 @@ function derivedPlanEvidence(root,m,e,binding){
     controllerReviewedComposerDispositionMatches(claim,manual)&&manual.auto_receiver_status===claim.status&&
     manual.auto_receiver_exit_code===claim.receiver_exit_code));
  const recipient=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,path.resolve(e.workspace),model);
- assert(automatic||reviewed||recipient,'DERIVED_SCOPE_PLAN_HANDOFF_UNCONFIRMED');
+ assert(accepted||automatic||reviewed||recipient,'DERIVED_SCOPE_PLAN_HANDOFF_UNCONFIRMED');
  const candidates=fs.readdirSync(binding.plans_directory).filter(n=>n.endsWith('.plan.md')).flatMap(n=>{
   const file=path.join(binding.plans_directory,n),stat=fs.lstatSync(file);
   if(!stat.isFile()||stat.isSymbolicLink()||stat.size>200000)return [];
@@ -1865,23 +1882,27 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   path.resolve(binding.expected_workspace).toLowerCase()===normalizedWorkspace.toLowerCase()&&
   typeof binding.plans_directory==='string'&&binding.plans_directory.trim()&&
   (binding.expected_model===planExpectedModel||
+   (binding.expected_model===firstHook.PENDING&&binding.first_hook_pending===true&&binding.phase==='PlanReady')||
    (binding.phase==='BuildComplete'&&binding.expected_model===buildExpectedModel))&&
-  (binding.plan_expected_model||binding.expected_model)===planExpectedModel&&
+  ((binding.plan_expected_model||binding.expected_model)===planExpectedModel||
+   (binding.phase==='PlanReady'&&binding.first_hook_pending===true&&binding.expected_model===firstHook.PENDING))&&
   matchesBuildHookBinding(binding,buildProfile(m),buildExpectedModel)&&
   UUID.test(binding.codex_thread_id||''),
   'PLAN_READY_BINDING_MISMATCH_NO_RETRY');
- const selection=selectPlanReadyClaims(claimRows(root,m.task_token),binding);
+ const rawClaims=claimRows(root,m.task_token);
+ const accepted=acceptedPlanWithoutWake(root,m,e,binding,rawClaims,planExpectedModel);
+ const selection=selectPlanReadyClaims(rawClaims,binding);
  const claims=selection.claims;
  const planClaims=claims.filter(x=>x.phase==='PlanReady');
- assert(planClaims.length===1,'PLAN_READY_CLAIM_NOT_UNIQUE_NO_RETRY');
- const claim=planClaims[0];
+ assert(planClaims.length===1||accepted,'PLAN_READY_CLAIM_NOT_UNIQUE_NO_RETRY');
+ const claim=accepted||planClaims[0];
  const manualReceiptFile=path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json');
  const manualReceipt=readMaybe(manualReceiptFile);
- const claimIdentity=claim.task_id===m.task_id&&claim.task_token===m.task_token&&claim.no_retry===true&&
+ const claimIdentity=!!accepted||(claim.task_id===m.task_id&&claim.task_token===m.task_token&&claim.no_retry===true&&
   UUID.test(claim.conversation_id||'')&&UUID.test(claim.generation_id||'')&&
   path.resolve(claim.workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&claim.model===planExpectedModel&&
   claim.event?.hook_event_name==='afterAgentResponse'&&claim.event.conversation_id===claim.conversation_id&&
-  claim.event.generation_id===claim.generation_id;
+  claim.event.generation_id===claim.generation_id);
  assert(claimIdentity,'PLAN_READY_EVENT_IDENTITY_MISMATCH');
  const autoConfirmed=claimIdentity&&claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED';
@@ -1900,7 +1921,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
  const recipientReceipt=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,
   normalizedWorkspace,planExpectedModel);
  const recipientConfirmed=!!recipientReceipt;
- assert(autoConfirmed||manualConfirmed||recipientConfirmed,'PLAN_READY_WAKE_NOT_CONFIRMED');
+ assert(accepted||autoConfirmed||manualConfirmed||recipientConfirmed,'PLAN_READY_WAKE_NOT_CONFIRMED');
  assert(binding.conversation_id==null||binding.conversation_id===claim.conversation_id,
   'PLAN_READY_CONVERSATION_MISMATCH_NO_RETRY');
  const plans=[];
@@ -1936,7 +1957,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
    conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,binding_file:bindingFile,
    plan_sha256:binding.build_plan_sha256||null,plan_sha256_verified:binding.build_plan_sha256===planSha256};
  }
- assert(claims.length===1,'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
+ assert(claims.length===(accepted?0:1),'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
  const armedAt=now().toISOString();
  const next={...binding,phase:'BuildComplete',conversation_id:claim.conversation_id,
   ...(derived?{frozen_build_scope_sha256:derived.frozen_sha256}:{}),
@@ -1947,10 +1968,10 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   first_hook_profile_sha256:buildExpectedModel===firstHook.PENDING?firstHook.profileHash(buildProfile(m)):null,
   task_started_utc:armedAt,build_armed_from_generation:claim.generation_id,build_armed_at:armedAt,
   build_plan_file:plans[0],build_plan_sha256:planSha256,
-  plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+  plan_ready_confirmation:accepted?'REVIEWED_COMMITTED_PLAN_NO_WAKE':autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
   preflight:{...(binding.preflight||{}),plan_ready_generation:claim.generation_id,build_armed_at:armedAt,
-   plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+   plan_ready_confirmation:accepted?'REVIEWED_COMMITTED_PLAN_NO_WAKE':autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
    manual_receipt_file:manualConfirmed?manualReceiptFile:null,
    recipient_receipt_file:recipientConfirmed?path.join(root,'state','cursor-wake-recipient-receipts',
@@ -1994,8 +2015,9 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   armedGeneration&&UUID.test(binding.conversation_id||'')&&
   UUID.test(binding.codex_thread_id||''),'BUILD_BINDING_MISMATCH_NO_RETRY');
  const claims=bindingClaimRows(root,binding),planClaims=claims.filter(x=>x.phase==='PlanReady');
- assert(planClaims.length===1&&claims.length===1,'BUILD_EVENT_ALREADY_EXISTS_NO_RETRY');
- const claim=planClaims[0];
+ const accepted=acceptedPlanWithoutWake(root,m,e,binding,claims,planExpectedModel);
+ assert((planClaims.length===1&&claims.length===1)||accepted,'BUILD_EVENT_ALREADY_EXISTS_NO_RETRY');
+ const claim=accepted||planClaims[0];
  const manualReceipt=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
  const autoConfirmed=claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED';
@@ -2014,13 +2036,14 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  const recipientReceipt=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,
   normalizedWorkspace,planExpectedModel);
  const recipientConfirmed=!!recipientReceipt;
- assert(claim.no_retry===true&&claim.task_id===m.task_id&&claim.workspace&&
+ assert((accepted||(claim.no_retry===true&&claim.task_id===m.task_id&&claim.workspace&&
   path.resolve(claim.workspace).toLowerCase()===normalizedWorkspace.toLowerCase()&&
   claim.model===planExpectedModel&&claim.conversation_id===binding.conversation_id&&
   claim.generation_id===armedGeneration&&claim.event?.hook_event_name==='afterAgentResponse'&&
-  claim.event.conversation_id===claim.conversation_id&&claim.event.generation_id===claim.generation_id&&
-  (autoConfirmed||manualConfirmed||recipientConfirmed)&&binding.plan_ready_confirmation===
-   (autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+  claim.event.conversation_id===claim.conversation_id&&claim.event.generation_id===claim.generation_id))&&
+  claim.conversation_id===binding.conversation_id&&claim.generation_id===armedGeneration&&
+  (accepted||autoConfirmed||manualConfirmed||recipientConfirmed)&&binding.plan_ready_confirmation===
+   (accepted?'REVIEWED_COMMITTED_PLAN_NO_WAKE':autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN'),
   'BUILD_PLAN_READY_EVENT_MISMATCH_NO_RETRY');
  const planFiles=[];
