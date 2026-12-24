@@ -28,6 +28,7 @@ const { DATA_ROOT: ROOT, CODE_ROOT } = require('../core/paths.js');
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
 const phasePaths=require('../core/phase-result-paths.js');
+const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
 const {PrimaryCursorCDPDriver}=require('../driver/cursor-primary-cdp-driver.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
@@ -1071,7 +1072,9 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
   if(text.includes(m.task_id)&&text.includes(m.task_token)&&
    text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)plans.push(file);
  }
- assert(plans.length===1,'MANUAL_PLAN_ACK_ARTIFACT_NOT_UNIQUE');
+ const selectedPlan=selectBoundPlan(plans,{workspace:normalizedWorkspace,conversationId,generationId,token:m.task_token});
+ assert(selectedPlan,'MANUAL_PLAN_ACK_ARTIFACT_NOT_UNIQUE');
+ plans.splice(0,plans.length,selectedPlan);
  const file=path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json');
  fs.mkdirSync(path.dirname(file),{recursive:true});
  const receipt={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
@@ -1792,7 +1795,10 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   if(text.includes(m.task_id)&&text.includes(m.task_token)&&
    text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)plans.push(file);
  }
- assert(plans.length===1,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ const selectedPlan=selectBoundPlan(plans,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
+  generationId:claim.generation_id,token:m.task_token});
+ assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ plans.splice(0,plans.length,selectedPlan);
  const planSha256=shaFile(plans[0]);
  const derived= m.build_scope_policy?frozenBuildProfile(root,m,e,binding,{
   conversation:claim.conversation_id,generation:claim.generation_id,planFile:plans[0],planSha:planSha256}):null;
@@ -1906,7 +1912,10 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   if(text.includes(m.task_id)&&text.includes(m.task_token)&&
    text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)planFiles.push(file);
  }
- assert(planFiles.length===1,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ const selectedPlan=selectBoundPlan(planFiles,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
+  generationId:claim.generation_id,token:m.task_token});
+ assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ planFiles.splice(0,planFiles.length,selectedPlan);
  const planSha256=shaFile(planFiles[0]);
  if(m.build_scope_policy){
   const derived=frozenBuildProfile(root,m,e,binding,{conversation:claim.conversation_id,

@@ -56,7 +56,10 @@ function dirtySnapshot(workspace) {
 }
 function baseline(workspace) {
   const top = git(workspace, ['rev-parse', '--show-toplevel']).trim();
-  check(path.resolve(top).toLowerCase() === path.resolve(workspace).toLowerCase(), 'DERIVED_SCOPE_GIT_ROOT_MISMATCH');
+  // Git can expand Windows short paths differently from Node's temporary directory.
+  // Resolve both through the filesystem before comparing their identities.
+  const physical = value => fs.realpathSync.native(path.resolve(value)).toLowerCase();
+  check(physical(top) === physical(workspace), 'DERIVED_SCOPE_GIT_ROOT_MISMATCH');
   const head = git(workspace, ['rev-parse', 'HEAD']).trim();
   check(/^[0-9a-f]{40}$/i.test(head), 'DERIVED_SCOPE_BASE_INVALID');
   return { head, dirty: dirtySnapshot(workspace) };
