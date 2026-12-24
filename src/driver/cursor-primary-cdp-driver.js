@@ -1,6 +1,7 @@
 'use strict';
 const path=require('path'),fs=require('fs'),crypto=require('crypto'),cp=require('child_process');
-const {CursorIsolatedCDPDriver,cdpConnectionOptions}=require('./cursor-cdp-isolated-driver.js');
+const {CursorIsolatedCDPDriver,cdpConnectionOptions,selectTargetPage}=require('./cursor-cdp-isolated-driver.js');
+const {findPuppeteer}=require('../transport/focus-free-transport.js');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const EXPECTED_MODEL='Muse Wonder High'; // Cursor 3.27 active picker baseline; formal tasks override via model_profile
 const {label,CursorModelProfileController}=require('../core/cursor-model-profile.js');
@@ -138,7 +139,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   if(stage==='VerifyTarget'){
    const observedWindow=String(d.target_window_id||'');
    const observedPage=String(d.cdp_page_id||'');
-   if(!observedWindow||!observedPage||d.identity_evidence!=='EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION')
+   if(!observedWindow||!observedPage||!['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP'].includes(d.identity_evidence))
     throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
    if(this.windowId&&this.windowId!==observedWindow)throw Error('TARGET_WINDOW_ID_MISMATCH');
    if(this.cdpPageId&&this.cdpPageId!==observedPage)throw Error('TARGET_PAGE_ID_MISMATCH');
@@ -157,11 +158,16 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  }
  async selectTargetPage(pages,workspace){
   if(this.cdpPageId){
-   const exact=pages.filter(p=>p.targetId&&String(p.targetId)===String(this.cdpPageId));
+   const exact=[];
+   for(const p of pages){
+    const session=await p.createCDPSession();
+    try{if((await session.send('Target.getTargetInfo')).targetInfo.targetId===this.cdpPageId)exact.push(p)}
+    finally{await session.detach()}
+   }
    if(exact.length!==1)throw Error('CURSOR_TARGET_PAGE_NOT_UNIQUE_'+exact.length);
    return exact[0];
   }
-  return super.selectTargetPage(pages,workspace);
+  return selectTargetPage(pages,workspace);
  }
  async getPage(){
   if(!this.browser)this.browser=await findPuppeteer().connect(cdpConnectionOptions(this.port));

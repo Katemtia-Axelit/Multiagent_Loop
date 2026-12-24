@@ -365,11 +365,11 @@ function resolveObservedTarget(root,e,{ensureWindow=false}={}){
     throw Error(report.code||'POOL_TARGET_OBSERVATION_UNPROVEN');
    continue;
   }
-  if(report.ok!==true||report.code==='TARGET_IDENTITY_OBSERVED'){
+  if(report.ok===true&&['TARGET_IDENTITY_OBSERVED','ORIGINAL_PRIMARY_CDP_VERIFIED'].includes(report.code)){
    if(report.ok!==true)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
-   observation={window_id:String(report.window_id||''),cdp_page_id:String(report.cdp_page_id||''),
+   observation={window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
     browser_key:targetContract.browserIdentity(registry).browser_key,
-    evidence:report.evidence,evidence_true:report.evidence==='EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION'};
+    evidence:report.identity_evidence,evidence_true:['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP'].includes(report.identity_evidence)};
    continue;
   }
   if(report.code!=='ORIGINAL_PRIMARY_CDP_VERIFIED')throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
@@ -378,7 +378,7 @@ function resolveObservedTarget(root,e,{ensureWindow=false}={}){
   throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
  const bound=targetContract.resolveResourceTarget({...resource,window_id:observation.window_id,
   cdp_page_id:observation.cdp_page_id},registry,{window_id:observation.window_id,
-  cdp_page_id:observation.cdp_page_id,workspace_path:resource.workspace_path,evidence:true});
+  worker_id:resource.worker_id,cdp_page_id:observation.cdp_page_id,workspace_path:resource.workspace_path,evidence:true});
  return Object.freeze({...bound,owner_pid:null,process_started_at:null,
   browser_key:observation.browser_key,identity_sha256:targetContract.targetKeyHash(bound)});
 }
@@ -515,7 +515,7 @@ async function runUnlocked(action,token,observationId=null){
    return {stage:'NETWORK_RECOVERY_OBSERVATION',...result};
   }finally{await driver.close()}
  }
- const driver=new PrimaryProvenDriver({root:ROOT,workspace:e.workspace,modelProfile:e.model_profile||null});
+ const driver=new PrimaryProvenDriver({...driverOptionsFor(ROOT,e),modelProfile:e.model_profile||null});
  driver.expectedToken=token;driver.expectedTaskId=e.task_id;driver.expectedPrompt=e.prompt;driver.expectedWorkspace=e.workspace;
  try {
   // Parameter selection is a verified preflight mutation under the existing shared UI lock.

@@ -4,6 +4,7 @@
  [int]$Port=41383,
  # 目标工作区。留空则使用历史上的 trae 工作区（保持既有行为不变）。
  [string]$Workspace='',
+ [string]$ProfilePath='',
  [string]$BoundWindowHandle='',
  [string]$BoundPageId='',
  [int]$BoundPid=0,
@@ -58,6 +59,7 @@ Add-Type -AssemblyName UIAutomationClient
 $exe=Get-ControllerToolPath 'cursor'
 $originalProfile=Join-Path $env:APPDATA 'Cursor'
 $profile=$originalProfile
+if($ProfilePath -and ![string]::Equals([IO.Path]::GetFullPath($ProfilePath),[IO.Path]::GetFullPath($originalProfile),[StringComparison]::OrdinalIgnoreCase)){throw 'PRIMARY_PROFILE_MISMATCH'}
 # 目标工作区：显式传入时用传入值（并校验存在），否则回落到注册的主工作区。
 $defaultWorkspace=Get-ControllerWorkspacePath 'main'
 if([string]::IsNullOrWhiteSpace($Workspace)){$workspace=$defaultWorkspace}
@@ -306,7 +308,7 @@ if($Stage -eq 'Verify'){
  if($boundRequested){
   if($BoundWindowHandle -notmatch '^\d+$' -or $BoundPageId -notmatch '^[A-Fa-f0-9]{32}$' -or
      $BoundPid -le 0 -or !$BoundStartedAt -or $b.listener_count -ne 1 -or
-     $b.listener[0].LocalAddress -ne '127.0.0.1' -or [int]$b.listener[0].OwningProcess -ne $BoundPid){throw 'BOUND_WINDOW_IDENTITY_INVALID'}
+     $b.owner.listener.LocalAddress -ne '127.0.0.1' -or [int]$b.owner.listener.OwningProcess -ne $BoundPid){throw 'BOUND_WINDOW_IDENTITY_INVALID'}
   $p=Get-Process -Id $BoundPid -ErrorAction Stop
   if($p.StartTime.ToUniversalTime().ToString('o') -ne $BoundStartedAt){throw 'BOUND_PROCESS_CHANGED'}
   $native=@($allWindows|Where-Object{[string]$_.handle -eq $BoundWindowHandle -and [string]$_.title -like ('*'+$workspaceLeaf+'*')})
@@ -318,10 +320,10 @@ if($Stage -eq 'Verify'){
   $win=@($p);$targetHandle=[IntPtr]::new([long]$native[0].handle);$fallback=$true
   $pageId=$proof.page_id
  }
- if(!$boundRequested -and $win.Count -eq 0 -and $b.listener_count -eq 1 -and $b.listener[0].LocalAddress -eq '127.0.0.1'){
+ if(!$boundRequested -and $win.Count -eq 0 -and $b.listener_count -eq 1 -and $b.owner.listener.LocalAddress -eq '127.0.0.1'){
   # MainWindowHandle can point at a blank window in the same browser process.
   # Only recover a unique actual top-level window with a settled CDP binding.
-  $owner2=[int]$b.listener[0].OwningProcess
+  $owner2=[int]$b.owner.listener.OwningProcess
   $native=@($allWindows|Where-Object{[string]$_.title -like ('*'+$workspaceLeaf+'*')})
   if($native.Count -eq 1){
    $proofText=& node (Join-Path $PSScriptRoot 'cursor-primary-existing-window-proof.js') $workspace $native[0].title $Port
@@ -346,7 +348,7 @@ if($Stage -eq 'Verify'){
  $correctBinary=[string]::Equals([string]$procInfo.ExecutablePath,$exe,[StringComparison]::OrdinalIgnoreCase)
  $match=($correctBinary -and $cmd -like ('*--remote-debugging-port='+$Port+'*') -and $cmd -like '*--user-data-dir*' -and
  $cmd.IndexOf($profile,[StringComparison]::OrdinalIgnoreCase) -ge 0 -and
- [int]$b.listener[0].OwningProcess -eq $proc.Id -and $b.listener[0].LocalAddress -eq '127.0.0.1')
+ [int]$b.owner.listener.OwningProcess -eq $proc.Id -and $b.owner.listener.LocalAddress -eq '127.0.0.1')
  $report=Browser-Report
  $report.window_handle=$targetHandle.ToInt64().ToString()
  $report.page_id=$pageId

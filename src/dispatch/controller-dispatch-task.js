@@ -40,6 +40,8 @@ const {workspacePath,workspaceIdFor,workspaceIds}=require('../core/workspace-reg
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const poolStore=require('../core/worker-pool-store.js');
 const poolContract=require('../core/worker-resource-pool.js');
+const targetContract=require('../core/worker-resource-target.js');
+const registry=require('../core/workspace-registry.js');
 const {observedBuildDeviationEvidence,verifyReviewedBuildSettlement}=require('../core/reviewed-build-evidence.js');
 const {activeBindingPath,forceArchivePath,readActiveBinding,writeActiveBinding,
  archiveActiveBinding,bindingDigest}=require('../core/cursor-wake-binding-store.js');
@@ -467,7 +469,7 @@ function observePoolTargetIdentity(root,e,resource,extra={}){
  if(!report||report.ok!==true||report.code!=='ORIGINAL_PRIMARY_CDP_VERIFIED'||
     !['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP'].includes(report.identity_evidence))
   throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
- const observed={window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
+ const observed={worker_id:resource.worker_id,window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
   workspace_path:resource.workspace_path,evidence:true};
  if(!observed.window_id||!observed.cdp_page_id)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
  return targetContract.resolveResourceTarget({...resource,
