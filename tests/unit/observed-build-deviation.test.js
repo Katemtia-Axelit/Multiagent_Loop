@@ -1,0 +1,76 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),
+ path=require('node:path'),crypto=require('node:crypto');
+const {observedBuildDeviationEvidence}=require('../../src/dispatch/controller-dispatch-task.js');
+const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
+function fixture(){
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'observed-build-')),traceRoot=path.join(root,'trace'),
+  workspace=path.join(root,'workspace'),token='DOT_TEST_OBSERVED_BUILD_20261224',id='DOT-TEST-OBSERVED-BUILD',
+  conv='11111111-1111-4111-8111-111111111111',pg='22222222-2222-4222-8222-222222222222',
+  gen='33333333-3333-4333-8333-333333333333',pt='PLAN_TEST_OBSERVED_BUILD',
+  planFile=path.join(root,'plan.md'),tx=path.join(root,'transcripts',conv,conv+'.jsonl');
+ const put=(f,v)=>{fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,typeof v==='string'?v:JSON.stringify(v))};
+ const original='---\nstatus: pending\n---\n'+id+'\n'+token+'\nPLAN_TOKEN: '+pt;
+ const current=original.replace('status: pending','status: completed');put(planFile,current);
+ const b={state:'ARMED',phase:'BuildComplete',no_retry:true,task_id:id,task_token:token,plan_token:pt,
+  expected_workspace:workspace,conversation_id:conv,codex_thread_id:'44444444-4444-4444-8444-444444444444',
+  build_armed_from_generation:pg,plan_expected_model:'plan-high',build_expected_model:'expected-high',
+  build_plan_file:planFile,build_plan_sha256:sha(original)};
+ const task={task_id:id,task_token:token,mode:'Plan',workspace,prompt:'original '+token};
+ put(path.join(root,'tasks',token+'.json'),task);
+ const coll={task_token:token,envelope:{task_id:id},identity:{conversation_id:conv,generation_id:pg,workspace},
+  plan_artifact:{token_verified:true,path:planFile,sha256:sha(original)},collection_commit_transaction_id:'tx'};
+ put(path.join(root,'collections',token+'.json'),coll);
+ const digest=sha(JSON.stringify(coll));
+ put(path.join(root,'state',token+'.json'),{task_token:token,state:'CONTROLLER_READY',collection_sha256:digest,
+  collection_commit:{status:'COMMITTED',collection_sha256:digest,task_id:id,task_token:token,transaction_id:'tx'}});
+ const inv={status:'BUILD_CLICK_SUBMITTED',no_retry:true,task_id:id,task_token:token,plan_token:pt,
+  conversation_id:conv,workspace,plan_file:planFile,plan_sha256:sha(original),plan_generation_id:pg,
+  expected_model:'expected-high',created_at:'2026-12-24T10:00:00.000Z',
+  click_evidence:{clicked:true,task_id:id,conversation_id:conv,plan_tab_selected:true,plan_name:'plan.md'}};
+ const invFile=path.join(root,'state','cursor-build-invocations',token+'.json');put(invFile,inv);
+ put(path.join(root,'state','cursor-wake-event-claims','plan.json'),{task_id:id,task_token:token,phase:'PlanReady',
+  workspace,status:'WAKE_CONFIRMED',receiver_exit_code:0,no_retry:true,conversation_id:conv,generation_id:pg,model:'plan-high',event:{hook_event_name:'afterAgentResponse',conversation_id:conv,generation_id:pg,model:'plan-high'}});
+ const reply='Finished\nTASK_TOKEN: '+token;
+ const response={hook_event_name:'afterAgentResponse',conversation_id:conv,generation_id:gen,
+  workspace_root:workspace,model:'other-high',timestamp:'2026-12-24T11:00:00.000Z',transcript_path:tx,text:reply};
+ const rf=path.join(traceRoot,path.win32.basename(workspace),conv,'responses.jsonl');
+ put(rf,JSON.stringify(response)+'\n');
+ const message=(role,text)=>({role,message:{content:[{type:'text',text}]}});
+ put(tx,[message('user',task.prompt),message('assistant',reply),{type:'turn_ended',status:'success'}].map(JSON.stringify).join('\n')+'\n');
+ return {root,traceRoot,b,planFile,rf,response,tx,invFile,inv,put,close:()=>fs.rmSync(root,{recursive:true,force:true})};
+}
+test('review evidence preserves plan and recognizes only reversible todo status changes',()=>{
+ const f=fixture();try{
+  const p=observedBuildDeviationEvidence(f.root,f.b,{traceRoot:f.traceRoot,projectsRoot:f.root});
+  assert.equal(p.proof.observed_model,'other-high');assert.equal(p.proof.plan_frontmatter_status_only,true);
+  f.put(f.planFile,fs.readFileSync(f.planFile,'utf8')+' changed');
+  assert.throws(()=>observedBuildDeviationEvidence(f.root,f.b,{traceRoot:f.traceRoot,projectsRoot:f.root}),/PLAN_CHANGED/);
+ }finally{f.close()}
+});
+test('ambiguous response and unproven click fail closed',()=>{
+ const f=fixture();try{
+  f.put(f.rf,JSON.stringify(f.response)+'\n'+JSON.stringify(f.response)+'\n');
+  assert.throws(()=>observedBuildDeviationEvidence(f.root,f.b,{traceRoot:f.traceRoot,projectsRoot:f.root}),/RESPONSE_NOT_UNIQUE/);
+  f.put(f.rf,JSON.stringify(f.response)+'\n');f.inv.click_evidence.clicked=false;f.put(f.invFile,f.inv);
+  assert.throws(()=>observedBuildDeviationEvidence(f.root,f.b,{traceRoot:f.traceRoot,projectsRoot:f.root}),/INVOCATION_INVALID/);
+ }finally{f.close()}
+});
+
+test('settlement requires the bound controller review and preserves original evidence',()=>{
+ const f=fixture();try{
+  const {settleObservedBuild}=require('../../src/dispatch/controller-dispatch-task.js');
+  const binding=path.join(f.root,'state','cursor-wake-binding.json');f.put(binding,f.b);
+  const before=fs.readFileSync(f.planFile,'utf8');
+  const opts={root:f.root,traceRoot:f.traceRoot,projectsRoot:f.root,threadId:f.b.codex_thread_id,
+   turnId:'55555555-5555-4555-8555-555555555555',decision:'NEEDS_FOLLOWUP',controllerConfirmed:true};
+  const task={task_id:f.b.task_id,task_token:f.b.task_token};
+  assert.throws(()=>settleObservedBuild(task,{...opts,threadId:f.b.conversation_id}),/REVIEW_REQUIRED/);
+  assert.throws(()=>settleObservedBuild(task,{...opts,controllerConfirmed:false}),/REVIEW_REQUIRED/);
+  const result=settleObservedBuild(task,opts);
+  assert.equal(result.stage,'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY');
+  assert.equal(settleObservedBuild(task,opts).evidence_sha256,result.evidence_sha256);
+  assert.equal(fs.readFileSync(f.planFile,'utf8'),before);
+  assert.equal(fs.readFileSync(binding,'utf8'),JSON.stringify(f.b));
+ }finally{f.close()}
+});
