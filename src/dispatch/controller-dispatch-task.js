@@ -1381,7 +1381,8 @@ function controllerReviewedPlanReadyFailure(claim,codexThreadId,reviewTurnId){
   ['draft_readback_verified']
  ];
  const terminalPreSendStages=new Set(['plans_root_verified','bound_generation_validated',
-  'target_thread_busy_waiting','post_idle_composer_pattern_verified','draft_readback_verified']);
+  'target_thread_busy_waiting','post_idle_composer_pattern_verified','draft_readback_verified',
+  ...(claim.status==='TARGET_THREAD_OR_MODE_MISMATCH'?['initial_control_tree_read']:[])]);
  if(!terminalPreSendStages.has(stages.at(-1))||
   !checkpointBranches.some(branch=>branch.every(stage=>stages.includes(stage))))return false;
  if(claim.status==='TARGET_THREAD_OR_MODE_MISMATCH'&&stages.at(-1)==='initial_control_tree_read'){
