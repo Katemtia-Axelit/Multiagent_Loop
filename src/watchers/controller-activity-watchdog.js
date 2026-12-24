@@ -640,7 +640,7 @@ if(require.main===module){
  const run=()=>{try{const result=command('once');if(result.events_emitted)console.log(JSON.stringify(result))}
   catch(e){console.error('WATCHDOG_ERROR',e.stack||String(e))}};
  try{
-  if(cmd==='serve'){run();setInterval(run,POLL_MS)}
+  if(cmd==='serve')require('../core/runtime-observer-ownership.js').runObserver('controller-activity-watchdog',run,POLL_MS);
   else console.log(JSON.stringify(command(cmd,args),null,2));
  }catch(e){console.error(JSON.stringify({ok:false,error:String(e.message||e)}));process.exitCode=1}
 }

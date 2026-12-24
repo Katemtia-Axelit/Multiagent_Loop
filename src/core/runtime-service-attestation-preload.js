@@ -3,6 +3,7 @@
 // Loaded before a registered service entry point. The process probe later
 // confirms that this attestation still belongs to the live PID/start time.
 const path = require('node:path');
+require('./runtime-observer-ownership.js').installCapture();
 const runtimeServices = require('./runtime-services.js');
 const { DATA_ROOT } = require('./paths.js');
 const { recordReady } = require('./runtime-service-attestation.js');

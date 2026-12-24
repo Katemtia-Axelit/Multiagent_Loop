@@ -1,0 +1,55 @@
+# Observer handoff and GitHub reconciliation
+
+The Dispatcher outbox makes at most one POST per event. A timeout or an
+unverified response leaves the event unknown. Do not resend it. To check
+whether GitHub actually created the comment, run:
+
+```powershell
+node src/dispatcher/dispatcher-cli.js reconcile-system-event <source-message-uuid>
+```
+
+This only reads the authorized PR and authenticated actor. It records the
+existing comment only when exactly one comment matches the persisted full
+body hash and actor. A missing, inaccessible, duplicate or incomplete result
+remains unknown. A created comment is not proof that Dot received or processed
+it. Use the existing readback commands for those separate facts. GET retries
+are bounded to two attempts for classified transient failures. Diagnostics
+contain categories, exit codes, elapsed time and proxy-variable presence,
+never proxy values or raw stderr.
+
+## Cooperative observer replacement
+
+Only the existing synchronous polling observers are covered:
+`controller-activity-watchdog`, `late-handoff-reconciler` and
+`long-running-watch`. The HTTP relay and other services are not covered.
+Each observer owns an exclusive record and records its startup source tree and
+loaded module hashes. A stop request is bound to the live process, its
+instance, and a separate rollback checkout matching its startup tree and
+loaded modules. The observer finishes its current cycle, records a stop
+receipt and releases ownership. The keeper respects the stop fence.
+
+After an authorized maintenance decision, inspect the live identity and
+prepare a separate, exact rollback checkout. Use the following commands with
+the returned instance and source hashes:
+
+```powershell
+node src/core/runtime-observer-cli.js status <service>
+node src/core/runtime-observer-cli.js source-tree <absolute-rollback-checkout>
+node src/core/runtime-observer-cli.js request-stop <service> <instance> <absolute-rollback-checkout> STOP_OBSERVER_<instance>
+node src/core/runtime-observer-cli.js verify-stopped <service> <instance>
+node src/core/runtime-observer-cli.js source-tree
+.\scripts\start-multiagent-observer.ps1 -Service <service> -PriorInstance <instance> -ExpectedSourceTree <new-tree-sha256>
+node src/core/runtime-observer-cli.js status <service>
+```
+
+Wait for the stop proof before starting the replacement. The start command
+verifies the new owner and source tree before releasing the fence. If startup
+fails, leave the fence and evidence in place. A verified compatible rollback
+checkout can be started using the same supported procedure after confirming
+the prior process is absent. Do not remove a lock or kill an unknown process.
+
+Existing observers started before this protocol do not have cooperative
+ownership evidence. They cannot be hot-swapped by these commands. Their first
+upgrade requires the existing authorized maintenance procedure and proof of
+quiescence. This protocol does not stop Cursor, change network settings, or
+authorize a runtime change during an active task.

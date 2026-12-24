@@ -163,6 +163,7 @@ if(require.main===module){
  const once=process.argv.includes('--once'),dry=process.argv.includes('--dry-run');
  const run=()=>{try{const result=cycle(ROOT,dry);if(once||result.emitted)process.stdout.write(JSON.stringify(result)+'\n')}
  catch(e){process.stderr.write(String(e.stack||e)+'\n');if(once)process.exitCode=1}};
- run();if(!once)setInterval(run,POLL_MS);
+ if(!once&&!dry)require('../core/runtime-observer-ownership.js').runObserver('long-running-watch',run,POLL_MS);
+ else run();
 }
 module.exports={inspect,emit,cycle,rowsFromLedger,rowsFromLegacy,evaluate,THRESHOLD_MINUTES};

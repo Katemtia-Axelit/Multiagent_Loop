@@ -353,7 +353,8 @@ if(require.main===module){
      !['NOT_YET_COMPLETED','CONTROLLER_DECISION_ALREADY_PENDING'].includes(item.status));
    if(!serving||noteworthy)console.log(JSON.stringify(result));
  }catch(e){console.error(String(e.stack||e));process.exitCode=1}};
- run();
- if(process.argv.includes('--serve'))setInterval(run,30000);
+ if(process.argv.includes('--serve'))
+  require('../core/runtime-observer-ownership.js').runObserver('late-handoff-reconciler',run,30000);
+ else run();
 }
 module.exports={findFinal,inspect,cycle,labelledToken,transcriptHasPrompt};
