@@ -19,8 +19,9 @@ const safe = value => String(value).replace(/[^A-Za-z0-9_.-]+/g, '_');
 const now = () => new Date().toISOString();
 const batchPath = (root, id) => path.join(root, 'batch-ledgers', safe(id) + '.json');
 const statePath = (root, token) => path.join(root, 'state', safe(token) + '.json');
-const collectionPath = (root, token) => path.join(root, 'collections', safe(token) + '.json');
-const reviewPath = (root, token) => path.join(root, 'reviews', safe(token) + '.json');
+const phasePaths = require('../core/phase-result-paths.js');
+const collectionPath = (root, token) => phasePaths.resultPath(root, 'collections', safe(token));
+const reviewPath = (root, token) => phasePaths.resultPath(root, 'reviews', safe(token));
 
 function read(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -160,6 +161,8 @@ function hasVerifiedPreSubmitDispatchStop(root, batch, row, state) {
 function validateResolutionEvidence(root, batch, row, resolution, note) {
   if (!RESOLUTIONS.has(resolution)) throw new Error('INVALID_RESOLUTION:' + String(resolution));
   const token = rowToken(row);
+  if (phasePaths.hasDerivedPlan(root, token) && !phasePaths.isBuildPhase(root, token) &&
+      ['ACCEPTED', 'ACCEPTED_FINAL'].includes(resolution)) throw new Error('DERIVED_BUILD_NOT_COMPLETED');
   const state = maybe(statePath(root, token));
   const collectionFile = collectionPath(root, token);
   const reviewFile = reviewPath(root, token);

@@ -10,6 +10,7 @@ const {acquireSharedCursorLock}=require('../core/cursor-shared-lock.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
 const { DATA_ROOT: ROOT, TRACE_ROOT } = require('../core/paths.js');
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
+const derivedScope=require('../core/derived-build-scope.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const {readTaskBinding}=require('../core/cursor-wake-binding-store.js');
 const registry=require('../core/workspace-registry.js');
@@ -44,6 +45,11 @@ function boundedFile(p){
 function validateTask(e){
  const problems=validateEnvelope(e);
  const fail=code=>problems.push(code);
+ if(e?.derived_build_scope!==undefined){
+  try{derivedScope.validatePolicy(e.derived_build_scope)}catch(error){fail(error.message)}
+  if(e.mode!=='Plan'||e.mutation!=='READ_ONLY'||e.phase_write_profiles!==undefined)
+   fail('DERIVED_SCOPE_REQUIRES_READONLY_PLAN');
+ }
  if(e?.contract_version!==3)fail('CONTRACT_VERSION_3_REQUIRED');
  if(e?.model_profile!==undefined)try{checkProfile(e.model_profile)}catch(err){fail(err.message)}
  if(e?.phase_model_profiles!==undefined){

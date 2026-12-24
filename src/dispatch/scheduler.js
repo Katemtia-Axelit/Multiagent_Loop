@@ -22,8 +22,9 @@ function safe(s){ return String(s).replace(/[^A-Za-z0-9_.-]+/g,'_'); }
 function batchStatePath(id){ return path.join(BATCHES, safe(id)+'.json'); }
 function taskStatePath(token){ return path.join(ROOT,'state',String(token).replace(/:/g,'_')+'.json'); }
 function taskFilePath(token){ return path.join(ROOT,'tasks',String(token).replace(/:/g,'_')+'.json'); }
-function collectionPath(token){ return path.join(ROOT,'collections',String(token).replace(/:/g,'_')+'.json'); }
-function reviewPath(token){ return path.join(ROOT,'reviews',String(token).replace(/:/g,'_')+'.json'); }
+const phasePaths=require('../core/phase-result-paths.js');
+function collectionPath(token){ return phasePaths.resultPath(ROOT,'collections',token); }
+function reviewPath(token){ return phasePaths.resultPath(ROOT,'reviews',token); }
 function sha256File(p){ return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex').toUpperCase(); }
 function loadReview(token){
   try {
