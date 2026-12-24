@@ -306,6 +306,8 @@ function stageVergeScript(snapshot, input, dataRoot = DATA_ROOT) {
   if (!planned.ok) return { ok: false, code: planned.code, state: 'NOT_STAGED' };
   const directory = path.join(dataRoot, 'dev-proxy');
   const manifestPath = path.join(directory, 'verge-dev-listener.stage.json');
+  if (fs.existsSync(manifestPath + '.refresh.lock'))
+    return { ok: false, code: 'DEV_SCRIPT_STAGE_REFRESH_BUSY_NO_WRITE', state: 'NOT_STAGED' };
   const hash = crypto.createHash('sha256').update(planned.script, 'utf8').digest('hex');
   const manifest = { schema_version: 1, state: 'STAGED_NOT_INSTALLED', script_sha256: hash,
     observed_at: snapshot.observed_at, mihomo_version: snapshot.version, port: input.port,
@@ -340,6 +342,74 @@ function readVergeScriptStage(dataRoot = DATA_ROOT) {
       return { ok: false, code: 'DEV_SCRIPT_STAGE_HASH_MISMATCH' };
     return { ok: true, code: 'DEV_SCRIPT_STAGE_READBACK_OK', manifest, script };
   } catch (error) { return { ok: false, code: error.code === 'ENOENT' ? 'DEV_SCRIPT_STAGE_NOT_FOUND' : 'DEV_SCRIPT_STAGE_UNREADABLE' }; }
+}
+
+function refreshVergeScriptStage(snapshot, input, dataRoot = DATA_ROOT) {
+  const directory = path.join(dataRoot, 'dev-proxy');
+  const manifestPath = path.join(directory, 'verge-dev-listener.stage.json');
+  const lockPath = manifestPath + '.refresh.lock';
+  let lockFd;
+  try { lockFd = fs.openSync(lockPath, 'wx', 0o600); }
+  catch (error) { return { ok: false, code: error.code === 'EEXIST'
+    ? 'DEV_SCRIPT_STAGE_REFRESH_BUSY_NO_WRITE' : 'DEV_SCRIPT_STAGE_REFRESH_LOCK_FAILED_NO_WRITE' }; }
+  let tempPath = null;
+  try {
+    const current = readVergeScriptStage(dataRoot);
+    if (!current.ok) return { ok: false, code: current.code === 'DEV_SCRIPT_STAGE_NOT_FOUND'
+      ? 'DEV_SCRIPT_STAGE_NOT_FOUND' : 'DEV_SCRIPT_STAGE_INVALID_NO_WRITE' };
+    if (current.manifest.state !== 'STAGED_NOT_INSTALLED' || current.manifest.installed !== false)
+      return { ok: false, code: 'DEV_SCRIPT_STAGE_NOT_PROVEN_UNINSTALLED_NO_WRITE' };
+    const planned = planDevListener(snapshot, input);
+    if (!planned.ok) return { ok: false, code: planned.code, state: 'NOT_REFRESHED' };
+    const scriptHash = crypto.createHash('sha256').update(planned.script, 'utf8').digest('hex');
+    if (current.manifest.script_sha256 === scriptHash)
+      return { ok: true, code: 'DEV_SCRIPT_STAGE_ALREADY_CURRENT', manifest: {
+        state: current.manifest.state, script_sha256: scriptHash, installed: false } };
+    const originalBytes = fs.readFileSync(manifestPath);
+    const originalRecordHash = crypto.createHash('sha256').update(originalBytes).digest('hex');
+    const manifest = { schema_version: 1, state: 'STAGED_NOT_INSTALLED', script_sha256: scriptHash,
+      observed_at: snapshot.observed_at, mihomo_version: snapshot.version, port: input.port,
+      candidate_count: planned.scope.candidate_count, persistence: 'Clash Verge Rev profile Script editor',
+      rollback: 'remove only this staged profile Script through Verge UI; restore the archived prior staged manifest if needed',
+      installed: false, script: planned.script };
+    const nonce = crypto.randomBytes(6).toString('hex');
+    const archiveName = `verge-dev-listener.stage.${current.manifest.script_sha256}.${nonce}.archive.json`;
+    const archivePath = path.join(directory, archiveName);
+    tempPath = path.join(directory, `verge-dev-listener.stage.${nonce}.tmp`);
+    const tempFd = fs.openSync(tempPath, 'wx', 0o600);
+    try { fs.writeFileSync(tempFd, JSON.stringify(manifest, null, 2) + '\n', 'utf8'); fs.fsyncSync(tempFd); }
+    finally { fs.closeSync(tempFd); }
+    const beforeMove = readVergeScriptStage(dataRoot);
+    if (!beforeMove.ok || beforeMove.manifest.script_sha256 !== current.manifest.script_sha256 ||
+        crypto.createHash('sha256').update(fs.readFileSync(manifestPath)).digest('hex') !== originalRecordHash)
+      return { ok: false, code: 'DEV_SCRIPT_STAGE_CHANGED_DURING_REFRESH_NO_WRITE' };
+    fs.renameSync(manifestPath, archivePath);
+    try { fs.renameSync(tempPath, manifestPath); tempPath = null; }
+    catch (error) {
+      try { fs.renameSync(archivePath, manifestPath); }
+      catch { return { ok: false, code: 'DEV_SCRIPT_STAGE_REFRESH_RESTORE_FAILED', archive: archiveName }; }
+      return { ok: false, code: 'DEV_SCRIPT_STAGE_REFRESH_RENAME_FAILED', error_code: error.code || 'RENAME_FAILED' };
+    }
+    const readback = readVergeScriptStage(dataRoot);
+    if (!readback.ok || readback.manifest.script_sha256 !== scriptHash) {
+      const failedPath = path.join(directory, `verge-dev-listener.stage.${nonce}.failed.json`);
+      try {
+        if (fs.existsSync(manifestPath)) fs.renameSync(manifestPath, failedPath);
+        fs.renameSync(archivePath, manifestPath);
+      } catch { return { ok: false, code: 'DEV_SCRIPT_STAGE_REFRESH_RESTORE_FAILED', archive: archiveName }; }
+      return { ok: false, code: 'DEV_SCRIPT_STAGE_REFRESH_READBACK_FAILED_RESTORED', failed_candidate: path.basename(failedPath) };
+    }
+    return { ok: true, code: 'DEV_SCRIPT_STAGE_REFRESHED_NOT_INSTALLED', manifest: {
+      state: readback.manifest.state, script_sha256: scriptHash, observed_at: readback.manifest.observed_at,
+      mihomo_version: readback.manifest.mihomo_version, port: readback.manifest.port,
+      candidate_count: readback.manifest.candidate_count, installed: false }, archive: archiveName };
+  } catch (error) {
+    return { ok: false, code: 'DEV_SCRIPT_STAGE_REFRESH_FAILED', error_code: error.code || 'REFRESH_FAILED' };
+  } finally {
+    if (tempPath) { try { fs.unlinkSync(tempPath); } catch {} }
+    try { fs.closeSync(lockFd); } catch {}
+    try { fs.unlinkSync(lockPath); } catch {}
+  }
 }
 
 async function probeDevelopmentEgress(options = {}) {
@@ -461,4 +531,4 @@ function planDevListener(snapshot, input) {
 
 module.exports = { DEV_LISTENER_PORT, discoverMihomoPipe, inspectMihomo, latestProbeStatus,
   planDevListener, probeDevelopmentEgress, readMihomoPanelStatus, readVergeScriptStage,
-  recordProbeObservation, runDevelopmentCommand, stageVergeScript };
+  recordProbeObservation, refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript };
