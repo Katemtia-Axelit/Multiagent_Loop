@@ -267,6 +267,12 @@ function New-Result([string]$Code,[bool]$Ok,[hashtable]$Extra=@{}) {
   foreach ($key in $Extra.Keys) { $result[$key] = $Extra[$key] }
   return $result
 }
+function Get-MessageSha256([string]$Text) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))).Replace('-','').ToUpperInvariant()
+  } finally { $sha.Dispose() }
+}
 
 function Write-Diagnostic([string]$Stage) {
   if ($DiagnosticLog) { [Console]::Error.WriteLine('UIA_WAKE_STAGE:' + $Stage) }
@@ -614,6 +620,7 @@ if ($ReceiptOnly) {
   }
 }
 $message = $messageLines -join [Environment]::NewLine
+$machineMessageSha256 = Get-MessageSha256 $message
 
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -869,8 +876,10 @@ $sendButtons = @($elements | Where-Object {
 $sendPattern = $null
 if ($sendButtons.Count -ne 1 -or -not $sendButtons[0].TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$sendPattern)) {
   $draftCleanup = 'NOT_EXACT_DRAFT_PRESERVED'
+  $draftMatchedMachineMessageBeforeCleanup = $false
   try {
     if ((Normalize-Message ([string]$valuePattern.Current.Value)) -ceq (Normalize-Message $message)) {
+      $draftMatchedMachineMessageBeforeCleanup = $true
       $valuePattern.SetValue('')
       Start-Sleep -Milliseconds 100
       if ([string]::IsNullOrWhiteSpace([string]$valuePattern.Current.Value)) { $draftCleanup = 'CLEARED' }
@@ -881,6 +890,9 @@ if ($sendButtons.Count -ne 1 -or -not $sendButtons[0].TryGetCurrentPattern([Syst
     generation_id=$event.generation_id
     visible_send_button_count=$sendButtons.Count
     draft_cleanup=$draftCleanup
+    machine_message_length=$message.Length
+    machine_message_sha256=$machineMessageSha256
+    composer_matched_machine_message_before_cleanup=$draftMatchedMachineMessageBeforeCleanup
     foreground_is_target=([CodexUiaWakerNative]::GetForegroundWindow() -eq $windowHandle)
   } | ConvertTo-Json -Compress
   exit 4
@@ -888,10 +900,19 @@ if ($sendButtons.Count -ne 1 -or -not $sendButtons[0].TryGetCurrentPattern([Syst
 $foregroundBeforeSend = [CodexUiaWakerNative]::GetForegroundWindow()
 Write-Diagnostic 'uia_send_button_invoke_start'
 try { $sendPattern.Invoke() } catch {
+  $composerMatchesMachineMessageAfterInvokeError = $false
+  try {
+    $composerMatchesMachineMessageAfterInvokeError =
+      (Normalize-Message ([string]$valuePattern.Current.Value)) -ceq (Normalize-Message $message)
+  } catch { $composerMatchesMachineMessageAfterInvokeError = $false }
   New-Result 'SEND_UNCERTAIN_NO_RETRY' $false @{
     generation_id=$event.generation_id
     error=$_.Exception.Message
     send_method='UIA_INVOKE_NO_FOCUS'
+    machine_message_length=$message.Length
+    machine_message_sha256=$machineMessageSha256
+    draft_readback_verified=$true
+    current_composer_matches_machine_message=$composerMatchesMachineMessageAfterInvokeError
   } | ConvertTo-Json -Compress
   exit 5
 }
@@ -927,6 +948,11 @@ if (-not $confirmed) {
     focus_was_changed=$focusChanged
     send_method='UIA_INVOKE_NO_FOCUS'
     composer_empty_after_send=([string]::IsNullOrWhiteSpace([string]$composerValue))
+    machine_message_length=$message.Length
+    machine_message_sha256=$machineMessageSha256
+    draft_readback_verified=$true
+    current_composer_matches_machine_message=(
+      (Normalize-Message ([string]$composerValue)) -ceq (Normalize-Message $message))
   } | ConvertTo-Json -Compress
   exit 5
 }
@@ -947,5 +973,7 @@ New-Result 'UIA_WAKE_CONFIRMED' $true @{
   focus_restore_requested=$focusRestored
   composer_empty_after_send=$composerEmptyAfterSend
   send_method='UIA_INVOKE_NO_FOCUS'
+  machine_message_length=$message.Length
+  machine_message_sha256=$machineMessageSha256
 } | ConvertTo-Json -Compress
 exit 0
