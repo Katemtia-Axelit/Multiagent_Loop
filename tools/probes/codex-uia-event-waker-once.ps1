@@ -886,6 +886,7 @@ if ($sendButtons.Count -ne 1 -or -not $sendButtons[0].TryGetCurrentPattern([Syst
       else { $draftCleanup = 'CLEAR_READBACK_FAILED' }
     }
   } catch { $draftCleanup = 'CLEAR_FAILED' }
+  Write-Diagnostic ('draft_cleanup_' + $draftCleanup.ToLowerInvariant())
   New-Result 'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND' $false @{
     generation_id=$event.generation_id
     visible_send_button_count=$sendButtons.Count

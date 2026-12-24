@@ -153,23 +153,24 @@ function run(){
     assert.equal(Object.hasOwn(completed,'receiver_failure_details'),false);
     assert.equal(fs.existsSync(claimFile.replace(/\.json$/i,'.log')),false);
   });
-  check('receiver persists only the exact machine-message fingerprint and post-send match state',()=>{
+  check('receiver persists a machine-message fingerprint and exact no-send cleanup audit without raw text',()=>{
     const claimFile=path.join(root,'claim-machine-message-fingerprint.json'),body='private machine message body';
     fs.writeFileSync(claimFile,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',
       no_retry:true,task_token:baseBinding.task_token,phase:'BuildComplete',binding:baseBinding,
       event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
         model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
     const hash='A'.repeat(64);
-    const completed=runClaimWithoutEscalation(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:5,
-      stdout:JSON.stringify({code:'SEND_UNCERTAIN_NO_RETRY',ok:false,send_method:'UIA_INVOKE_NO_FOCUS',
-        machine_message_length:481,machine_message_sha256:hash,draft_readback_verified:true,
-        current_composer_matches_machine_message:true,
-        composer_matched_machine_message_before_cleanup:false})+'\n',
-      stderr:'UIA_WAKE_STAGE:uia_send_button_invoke_start\n'})});
+    const completed=runClaimWithoutEscalation(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:4,
+      stdout:JSON.stringify({code:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',ok:false,
+        machine_message_length:481,machine_message_sha256:hash,
+        current_composer_matches_machine_message:false,
+        composer_matched_machine_message_before_cleanup:true,draft_cleanup:'CLEARED'})+'\n',
+      stderr:'UIA_WAKE_STAGE:draft_cleanup_cleared\n'})});
     assert.equal(completed.receiver_machine_message_length,481);
     assert.equal(completed.receiver_machine_message_sha256,hash);
-    assert.equal(completed.receiver_current_composer_matches_machine_message,true);
-    assert.equal(completed.receiver_composer_matched_machine_message_before_cleanup,false);
+    assert.equal(completed.receiver_current_composer_matches_machine_message,false);
+    assert.equal(completed.receiver_composer_matched_machine_message_before_cleanup,true);
+    assert.equal(completed.receiver_draft_cleanup,'CLEARED');
     assert.equal(JSON.stringify(completed).includes(body),false);
     assert.equal(completed.no_retry,true);
   });

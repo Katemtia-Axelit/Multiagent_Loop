@@ -497,6 +497,8 @@ function runClaim(claimFile,options={}){
     receiver_composer_matched_machine_message_before_cleanup:
       typeof receiver?.composer_matched_machine_message_before_cleanup==='boolean'?
         receiver.composer_matched_machine_message_before_cleanup:null,
+    receiver_draft_cleanup:['NOT_EXACT_DRAFT_PRESERVED','CLEARED','CLEAR_READBACK_FAILED','CLEAR_FAILED'].includes(
+      receiver?.draft_cleanup)?receiver.draft_cleanup:null,
     receiver_stages:stageSummary.stages,receiver_stage_counts:stageSummary.counts,
      receiver_diagnostics:summarizeReceiverDiagnostics(receiver?.diagnostics),
     receiver_error:result.error?String(result.error.message||result.error).slice(0,250):null,
