@@ -64,7 +64,7 @@ function baseline(workspace) {
   check(/^[0-9a-f]{40}$/i.test(head), 'DERIVED_SCOPE_BASE_INVALID');
   return { head, dirty: dirtySnapshot(workspace) };
 }
-function verifyCommittedScope(workspace, from, to, files, bootstrapHead = null) {
+function verifyCommittedScope(workspace, from, to, files, bootstrapHead = null, bootstrapPath = "src/dispatch/controller-dispatch-task.js") {
   check(/^[0-9a-f]{40}$/i.test(from || '') && /^[0-9a-f]{40}$/i.test(to || ''),
     'DERIVED_SCOPE_BASE_CHANGED');
   if (from === to) return;
@@ -75,7 +75,7 @@ function verifyCommittedScope(workspace, from, to, files, bootstrapHead = null) 
   // An explicitly reviewed controller bootstrap may precede the first freeze.
   // The original baseline remains immutable and no other scoped file may change.
   check(!changes.length || (bootstrapHead === to &&
-    changes.every(p => p === 'src/dispatch/controller-dispatch-task.js')),
+    changes.every(p => p === bootstrapPath)),
     'DERIVED_SCOPE_BASE_CHANGED');
 }
 function verifyBase(workspace, base, files, bootstrapHead = null) {
@@ -127,6 +127,36 @@ function readBase(root, token, binding) {
     path.resolve(binding.expected_workspace).toLowerCase(), 'DERIVED_SCOPE_BASE_BINDING_MISMATCH');
   return value;
 }
+// Append-only approval for a narrowly scoped driver repair after the original freeze.
+function driverBootstrapPath(root, token) { return frozenPath(root, token).replace(/\.json$/, '.driver-bootstrap.json'); }
+function readDriverBootstrap(root, token, record, workspace) {
+  const file = driverBootstrapPath(root, token);
+  if (!fs.existsSync(file)) return null;
+  const st = fs.lstatSync(file);
+  check(st.isFile() && !st.isSymbolicLink() && st.size < 4096, 'DERIVED_SCOPE_BOOTSTRAP_INVALID');
+  const proof = JSON.parse(fs.readFileSync(file, 'utf8'));
+  check(proof.task_token === token && proof.frozen_sha256 === hash(fs.readFileSync(frozenPath(root, token))) &&
+    proof.from_head === record.execution_base_head && /^[0-9a-f]{40}$/.test(proof.head || '') &&
+    proof.confirmation === 'CONTROLLER_REVIEWED_DRIVER_BOOTSTRAP', 'DERIVED_SCOPE_BOOTSTRAP_INVALID');
+  verifyCommittedScope(workspace, proof.from_head, proof.head, record.proposal.files, proof.head,
+    'src/driver/cursor-primary-cdp-driver.js');
+  return proof.head;
+}
+function approveDriverBootstrap(root, token, binding, head, frozenSha) {
+  const record = readFrozen(root, token), workspace = binding.expected_workspace;
+  check(record && record.task_id === binding.task_id && record.task_token === token &&
+    frozenSha === hash(fs.readFileSync(frozenPath(root, token))) && baseline(workspace).head === head &&
+    !fs.existsSync(path.join(root, 'state', 'cursor-build-invocations', token + '.json')),
+    'DERIVED_SCOPE_BOOTSTRAP_INVALID');
+  verifyCommittedScope(workspace, record.execution_base_head, head, record.proposal.files, head,
+    'src/driver/cursor-primary-cdp-driver.js');
+  const proof = { task_token: token, frozen_sha256: frozenSha, from_head: record.execution_base_head,
+    head, confirmation: 'CONTROLLER_REVIEWED_DRIVER_BOOTSTRAP', approved_at: new Date().toISOString() };
+  const fd = fs.openSync(driverBootstrapPath(root, token), 'wx');
+  try { fs.writeFileSync(fd, JSON.stringify(proof, null, 2) + '\n'); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+  return proof;
+}
 function verifyFrozen(root, token, binding, policy, expected) {
   const record = readFrozen(root, token);
   check(record && record.schema_version === 1 && record.task_token === token &&
@@ -140,7 +170,8 @@ function verifyFrozen(root, token, binding, policy, expected) {
     record.proposal.files, record.reviewed_bootstrap_head || null);
   // A reviewed infrastructure fix may land after freezing. Allow only a
   // descendant with no changes to any frozen write path.
-  if(record.execution_base_head)verifyCommittedScope(binding.expected_workspace,record.execution_base_head,
+  const driverHead = readDriverBootstrap(root, token, record, binding.expected_workspace);
+  if(record.execution_base_head)verifyCommittedScope(binding.expected_workspace,driverHead || record.execution_base_head,
     baseline(binding.expected_workspace).head,record.proposal.files);
   const review = path.join(root, 'reviews', token + '.json');
   const collection = path.join(root, 'collections', token + '.json');
@@ -156,7 +187,7 @@ function verifyFrozen(root, token, binding, policy, expected) {
   const proposal = parseProposal(planBytes.toString('utf8'), policy);
   check(proposal.files.length <= MAX_WRITE_SCOPE_FILES, 'DERIVED_SCOPE_BUILD_FILE_LIMIT');
   check(JSON.stringify(proposal) === JSON.stringify(record.proposal), 'DERIVED_SCOPE_PROPOSAL_CHANGED');
-  return record;
+  return driverHead ? { ...record, execution_base_head: driverHead } : record;
 }
 function freeze(root, binding, policy, expected, reviewSha, bootstrapHead = null) {
   check(/^[0-9a-f]{64}$/i.test(reviewSha || ''), 'DERIVED_SCOPE_REVIEW_HASH_REQUIRED');
@@ -255,4 +286,4 @@ function inspectBuildDiff(workspace, base, files) {
 
 module.exports = { validatePolicy, parseProposal, frozenPath, readFrozen, writeFrozen, hash, check,
   baseline, verifyBase, safeFile, dirtySnapshot, saveBase, readBase, verifyFrozen, freeze,
-  buildPhaseEvidence, inspectBuildDiff };
+  buildPhaseEvidence, inspectBuildDiff, approveDriverBootstrap, readDriverBootstrap };

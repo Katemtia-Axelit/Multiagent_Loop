@@ -503,7 +503,11 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    if(modelControls.length!==1||modelNames[0]!==expectedModel)throw Error('BUILD_PLAN_MODEL_MISMATCH');
    const controls=[...document.querySelectorAll('button')].filter(x=>{
     const firstLine=(x.innerText||'').trim().split(/\r?\n/)[0].trim();
-    return firstLine==='Build'&&x.getClientRects().length>0&&
+    const r=x.getBoundingClientRect();
+    const hit=r.width>0&&r.height>0&&r.x+r.width/2>=0&&r.y+r.height/2>=0&&
+     r.x+r.width/2<innerWidth&&r.y+r.height/2<innerHeight
+     ?document.elementFromPoint(r.x+r.width/2,r.y+r.height/2):null;
+    return firstLine==='Build'&&!!hit&&(hit===x||x.contains(hit))&&
      x.disabled!==true&&x.getAttribute('aria-disabled')!=='true';
    });
    if(controls.length!==1)throw Error('BUILD_CONTROL_NOT_UNIQUE');
