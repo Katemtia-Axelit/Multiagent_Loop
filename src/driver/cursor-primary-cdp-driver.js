@@ -85,7 +85,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    this.modelProfile,firstHook.pickerProof(this.modelProfile,await this.verifyTaskModel('plan-build')));
   return result;
  }
- osGuard(stage=this.target?.identity_observed?'VerifyTarget':'Verify'){
+ osGuard(stage=this.boundPhysical?'Verify':this.target?.identity_observed?'VerifyTarget':'Verify'){
   const script=path.join(__dirname, './cursor-primary-cdp-cutover.ps1');
   const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,
    '-Stage',stage,'-Workspace',this.workspace,'-Port',String(this.port),
