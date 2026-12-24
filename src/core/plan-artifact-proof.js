@@ -47,6 +47,21 @@ function selectBoundPlan(files,{workspace,conversationId,generationId,token}){
      path.win32.basename(path.win32.dirname(transcript)).toLowerCase()!==conversationId.toLowerCase())return null;
   return selectPlanArtifact(files,transcript,token);
 }
+function submissionTime(dispatch,token,task){
+ // A recovered receipt is written after the original response. Use only the
+ // original confirmed journal time, with its immutable hash and task binding.
+ let observedAt=dispatch.updated_at;
+ if(dispatch.recovery?.kind==='CONFIRMED_UI_JOURNAL_AND_TERMINAL_PLAN'){
+   try{
+     const journalFile=dispatch.transport_journal,j=json(journalFile);
+     if(!j||hash(journalFile)!==dispatch.recovery.journal_sha256||j.state!=='CONFIRMED'||
+        j.task_token!==token||j.task_id!==task.task_id||j.requested_mode!=='Plan'||
+        j.verified_mode!=='Plan'||j.confirmation!=='UNIQUE_CHAT_TOKEN_VISIBLE')return null;
+     observedAt=j.confirmed_at;
+   }catch{return null}
+ }
+ return observedAt||null;
+}
 function probe(token,transcriptPath,{confirmedDispatch=null}={}){
   if(!/^[A-Za-z0-9_.:-]{8,}$/.test(token||'')||!transcriptPath)return null;
   const task=json(path.join(root,'tasks',token+'.json'));
@@ -62,18 +77,8 @@ function probe(token,transcriptPath,{confirmedDispatch=null}={}){
   const project=path.win32.basename(task.workspace);
   const traceDir=path.join(traceRoot,project,conv);
   const responses=rows(path.join(traceDir,'responses.jsonl'));
-  // A recovered receipt is written after the original response. Use only the
-  // original confirmed journal time, with its immutable hash and task binding.
-  let observedAt=dispatch.updated_at;
-  if(dispatch.recovery?.kind==='CONFIRMED_UI_JOURNAL_AND_TERMINAL_PLAN'){
-    try{
-      const journalFile=dispatch.transport_journal,j=json(journalFile);
-      if(!j||hash(journalFile)!==dispatch.recovery.journal_sha256||j.state!=='CONFIRMED'||
-         j.task_token!==token||j.task_id!==task.task_id||j.requested_mode!=='Plan'||
-         j.verified_mode!=='Plan'||j.confirmation!=='UNIQUE_CHAT_TOKEN_VISIBLE')return null;
-      observedAt=j.confirmed_at;
-    }catch{return null}
-  }
+  const observedAt=submissionTime(dispatch,token,task);
+  if(!observedAt)return null;
   const sent=Date.parse(observedAt||'');
   if(!Number.isFinite(sent))return null;
   const eligible=responses.filter(x=>x?.conversation_id===conv&&x.text===''&&Date.parse(x.timestamp||'')>=sent);
@@ -110,4 +115,4 @@ function probe(token,transcriptPath,{confirmedDispatch=null}={}){
     plan_path:plan,plan_sha256:hash(plan),plan_bytes:fs.statSync(plan).size,
     verified_mode:'Plan',token_in_plan:true,final_response_empty:true};
 }
-module.exports={probe,selectPlanArtifact,selectBoundPlan};
+module.exports={probe,submissionTime,selectPlanArtifact,selectBoundPlan};

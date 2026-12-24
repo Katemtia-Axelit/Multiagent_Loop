@@ -870,7 +870,7 @@ function findCompletedPlanArtifact(token) {
   if (!projectSegment) return null;
   const convDir = path.join(TRACE_ROOT, projectSegment, convId);
   const responsesPath = path.join(convDir, 'responses.jsonl');
-  const dispatchedAt = Date.parse(dispatch.updated_at || '');
+  const dispatchedAt = Date.parse(require('../core/plan-artifact-proof.js').submissionTime(dispatch,token,envelope) || '');
   if (!Number.isFinite(dispatchedAt)) return null;
   const responses = parseJsonl(responsesPath).filter(r => r?.conversation_id === convId &&
     Date.parse(r.timestamp || '') >= dispatchedAt);
