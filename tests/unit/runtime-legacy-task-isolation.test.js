@@ -268,3 +268,17 @@ test('inheritance verifies every intervening transaction without rewriting the o
  fs.writeFileSync(middleFile,JSON.stringify(damaged));
  assert.equal(isolation.isBoundForTransaction(root,row),false);
 });
+
+test('maintenance snapshots exclude only registered observer attestation files', t=>{
+ const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'observer-snapshot-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const dir=path.join(root,'state','runtime-observer-ownership');fs.mkdirSync(dir,{recursive:true});
+ const id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+ for(const name of ['controller-activity-watchdog.owner.json','late-handoff-reconciler.'+id+'.version.json',
+  'long-running-watch.'+id+'.stopped.json','unknown.owner.json','controller-activity-watchdog.user.json'])
+  fs.writeFileSync(path.join(dir,name),'{}');
+ const manifest=require('../../src/core/runtime-maintenance-transaction.js').recordManifest(root);
+ assert.equal(manifest.unreadable,0);
+ assert.equal(manifest.records.length,2);
+});
