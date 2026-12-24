@@ -191,6 +191,14 @@ test('bound trace progress is append-recorded without reading or storing trace t
   assert.equal(rows[1].execution_evidence_source,'PINNED_CURSOR_TOOLS_TRACE_STAT');
   assert.equal(rows[1].activity_accounting,'OBSERVED_STATUS_ONLY_NO_DURATION_INFERENCE');
   assert.equal(rows[1].observation_window_start_at,rows[0].sampled_at);
+  const resumed=w.traceProgressSample(f.root,task,receipt,{state:'DISPATCHED'},
+   {conversation_id:receipt.conversation_id,native_interaction:{status:'NETWORK_FAILURE_VISIBLE',
+    observed_at:new Date(now+60000).toISOString(),source:'PRIMARY_CURSOR_CDP_DOM_READ_ONLY'}},now+120000,
+   {traceRoot,nativeInteraction:{status:'GENERATING',source:'PRIMARY_CURSOR_CDP_DOM_READ_ONLY'}}).record;
+  assert.equal(resumed.execution_evidence_status,'ACTIVE_GENERATING_OBSERVED');
+  assert.equal(resumed.interruption_transition.status,'ACTIVITY_OBSERVED_AFTER_INTERRUPTION');
+  assert.equal(resumed.interruption_transition.interval_precision,'BOUNDED_BY_OBSERVATIONS_NO_DURATION_INFERENCE');
+  assert.equal(resumed.interruption_transition.current_generation_id,'00000000-0000-0000-0000-000000000052');
   assert.equal(second.jobs[0].idle_seconds,0);
  }finally{f.cleanup()}
 });

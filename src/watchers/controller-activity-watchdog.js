@@ -244,17 +244,28 @@ function traceProgressSample(root,task,receipt,state,previous,now,opts={}){
   native_interaction_status:interaction.status||'UNKNOWN',
   native_interaction_source:interaction.source||'UNKNOWN',
   native_interaction_reason_code:interaction.reason_code||null,
-  execution_evidence_status:['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(interaction.status)?interaction.status:
+  execution_evidence_status:interaction.status==='GENERATING'?'ACTIVE_GENERATING_OBSERVED':
+   ['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(interaction.status)?interaction.status:
    opts.interactionStatus==='WAITING_FOR_ANSWER'?'WAITING_FOR_ANSWER':
    opts.interactionStatus==='QUESTION_ANSWERED'?'QUESTION_ANSWERED':null,
-  execution_evidence_source:['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(interaction.status)?interaction.source||'PRIMARY_CURSOR_CDP_DOM_READ_ONLY':
+  execution_evidence_source:['GENERATING','WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(interaction.status)?interaction.source||'PRIMARY_CURSOR_CDP_DOM_READ_ONLY':
    opts.interactionStatus==='WAITING_FOR_ANSWER'||opts.interactionStatus==='QUESTION_ANSWERED'?opts.questionObservationSource||'CURSOR_AGENT_TRANSCRIPT':null,
   observation_window_start_at:previous?.trace_sample?.sampled_at||null,
   observation_window_end_at:at,
-  activity_accounting:['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(interaction.status)||
+  activity_accounting:['GENERATING','WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'].includes(interaction.status)||
    ['WAITING_FOR_ANSWER','QUESTION_ANSWERED'].includes(opts.interactionStatus)?
     'OBSERVED_STATUS_ONLY_NO_DURATION_INFERENCE':'UNKNOWN_UNLESS_EXPLICIT_ACTIVITY_EVIDENCE',
+  active_activity_observed:interaction.status==='GENERATING',
   source:'PINNED_CURSOR_TOOLS_TRACE_STAT',trace_content_read:false};
+ const interrupted=['WAITING_FOR_ANSWER','NETWORK_FAILURE_VISIBLE','AGENT_STOPPED_RETRYING'];
+ const priorInteraction=previous?.native_interaction;
+ const transition=source=>({status:'ACTIVITY_OBSERVED_AFTER_INTERRUPTION',
+  prior_status:priorInteraction.status,prior_observed_at:priorInteraction.observed_at||null,
+  observed_at:at,prior_source:priorInteraction.source||null,activity_source:source,
+  prior_generation_id:priorInteraction.generation_id||null,current_generation_id:identity.generation_id||null,
+  interval_precision:'BOUNDED_BY_OBSERVATIONS_NO_DURATION_INFERENCE'});
+ const priorInterruption=interrupted.includes(priorInteraction?.status)&&previous?.conversation_id===identity.conversation_id;
+ if(priorInterruption&&interaction.status==='GENERATING')base.interruption_transition=transition(base.execution_evidence_source);
  let current;
  if(!file)return {record:{...base,status:'UNAVAILABLE',reason_code:identity.reason_code||'TRACE_BINDING_UNAVAILABLE',
    baseline:!previous?.trace_sample,bytes_total:null,delta_bytes:null,file_cursor:null},
@@ -284,16 +295,19 @@ function traceProgressSample(root,task,receipt,state,previous,now,opts={}){
   (current.bytes_total!==prior.bytes_total||current.mtime_ms!==prior.mtime_ms);
  const status=rotated?'ROTATED':cursorChanged?'GROWING':'UNCHANGED';
  const deltaBytes=baseline||rotated?null:current.bytes_total-prior.bytes_total;
+ const activeBytes=Number.isFinite(deltaBytes)&&deltaBytes>0;
  const record={...base,status,baseline,trace_activity_status:status,
-   active_activity_observed:status==='GROWING',reason_code:rotated?'TRACE_FILE_ROTATED':
+   active_activity_observed:activeBytes||interaction.status==='GENERATING',reason_code:rotated?'TRACE_FILE_ROTATED':
    baseline?'BASELINE_CAPTURED':null,bytes_total:current.bytes_total,delta_bytes:deltaBytes,
    file_cursor:{identity:current.file_identity,size_bytes:current.bytes_total,mtime_ms:current.mtime_ms},
    cursor_changed:cursorChanged,
    execution_evidence_status:base.execution_evidence_status||
-    (status==='GROWING'?'ACTIVE_ACTIVITY_OBSERVED':'UNKNOWN'),
+    (activeBytes?'ACTIVE_ACTIVITY_OBSERVED':'UNKNOWN'),
    execution_evidence_source:base.execution_evidence_source||
-    (status==='GROWING'?'PINNED_CURSOR_TOOLS_TRACE_STAT':null),
-   activity_accounting:base.execution_evidence_status||status==='GROWING'?'OBSERVED_STATUS_ONLY_NO_DURATION_INFERENCE':'UNKNOWN_NO_ACTIVE_TIME_CREDIT'};
+    (activeBytes?'PINNED_CURSOR_TOOLS_TRACE_STAT':null),
+   activity_accounting:base.execution_evidence_status||activeBytes?'OBSERVED_STATUS_ONLY_NO_DURATION_INFERENCE':'UNKNOWN_NO_ACTIVE_TIME_CREDIT'};
+ if(priorInterruption&&record.active_activity_observed&&!interrupted.includes(interaction.status))
+  record.interruption_transition=transition(record.execution_evidence_source);
  return {record,tracker:{status,sampled_at:at,reason_code:record.reason_code,
    bytes_total:current.bytes_total,mtime_ms:current.mtime_ms,file_identity:current.file_identity}};
 }
