@@ -80,7 +80,7 @@ function pickerProof(profile,verified,at=new Date().toISOString()){
   reasoning:verified.reasoning,fast:verified.fast,...(profile.thinking===undefined?{}:{thinking:verified.thinking}),
   observed_at:at,source:'CURSOR_PICKER_VERIFIED_BEFORE_SUBMIT'};
 }
-function capture(root,b,event,now=()=>new Date()){
+function capture(root,b,event,now=()=>new Date(),provenance=null){
  if(b.expected_model!==PENDING||b.first_hook_pending!==true||!b.first_hook_profile_sha256||
     event.hook_event_name!=='afterAgentResponse'||!UUID.test(event.conversation_id||'')||
     !UUID.test(event.generation_id||'')||!validModel(event.model)||
@@ -94,6 +94,7 @@ function capture(root,b,event,now=()=>new Date()){
   task_id:b.task_id,task_token:b.task_token,plan_token:b.plan_token,phase:b.phase,
   workspace:b.expected_workspace,profile_sha256:b.first_hook_profile_sha256,
   codex_thread_id:b.codex_thread_id,observed_at:now().toISOString(),
+  ...(provenance?{provenance}:{}),
   event:{hook_event_name:event.hook_event_name,conversation_id:event.conversation_id,
    generation_id:event.generation_id,model:event.model,workspace_roots:event.workspace_roots.slice(),
    timestamp:typeof event.timestamp==='string'?event.timestamp:null},no_retry:true};
@@ -160,6 +161,8 @@ function reviewEvidence({root,traceRoot=TRACE_ROOT,m,e,b,phase,conversationId,ge
  const responses=rows(path.join(dir,'responses.jsonl')).filter(r=>r.conversation_id===conversationId&&r.generation_id===generationId);
  if(responses.length!==1||responses[0].model!==ev.model||responses[0].hook_event_name!=='afterAgentResponse'||
     typeof responses[0].transcript_path!=='string')fail('FIRST_HOOK_RESPONSE_NOT_UNIQUE');
+ if(c.provenance&&(c.provenance.source!=='RECORDED_CURSOR_RESPONSE_PROJECTION'||
+    c.provenance.response_sha256!==sha(JSON.stringify(responses[0]))))fail('FIRST_HOOK_SOURCE_CHANGED');
  const responseTime=Date.parse(responses[0].timestamp||''),observedTime=Date.parse(c.observed_at||'');
  if(!Number.isFinite(responseTime)||!Number.isFinite(observedTime)||responseTime<Date.parse(started)||
     responseTime>observedTime+60000||(ev.timestamp&&ev.timestamp!==responses[0].timestamp))

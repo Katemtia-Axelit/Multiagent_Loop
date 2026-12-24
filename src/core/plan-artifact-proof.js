@@ -47,10 +47,10 @@ function selectBoundPlan(files,{workspace,conversationId,generationId,token}){
      path.win32.basename(path.win32.dirname(transcript)).toLowerCase()!==conversationId.toLowerCase())return null;
   return selectPlanArtifact(files,transcript,token);
 }
-function probe(token,transcriptPath){
+function probe(token,transcriptPath,{confirmedDispatch=null}={}){
   if(!/^[A-Za-z0-9_.:-]{8,}$/.test(token||'')||!transcriptPath)return null;
   const task=json(path.join(root,'tasks',token+'.json'));
-  const dispatch=json(path.join(root,'dispatches',token+'.json'));
+  const dispatch=json(path.join(root,'dispatches',token+'.json'))||confirmedDispatch;
   if(task?.mode!=='Plan'||dispatch?.status!=='SUBMITTED'||
      dispatch?.task_token!==token||dispatch?.verified_mode!=='Plan'||
      dispatch?.requested_mode!=='Plan'||!task.workspace)return null;
