@@ -7,8 +7,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { discoverMihomoPipe, inspectMihomo, latestProbeStatus, planDevListener,
-  probeDevelopmentEgress, readMihomoPanelStatus, readVergeScriptStage, runDevelopmentCommand,
-  stageVergeScript } = require('../../src/dev-env/mihomo-dev-scope.js');
+  probeDevelopmentEgress, readMihomoPanelStatus, readVergeScriptStage, refreshVergeScriptStage,
+  runDevelopmentCommand, stageVergeScript } = require('../../src/dev-env/mihomo-dev-scope.js');
 
 test('read-only Mihomo status returns counts and never exposes proxy/group names', async () => {
   const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
@@ -248,6 +248,31 @@ test('Verge script staging is one-file, hash-checked, non-installing, and never 
     record.script += '// tampered\n';
     fs.writeFileSync(manifestFile, JSON.stringify(record));
     assert.equal(readVergeScriptStage(dataRoot).code, 'DEV_SCRIPT_STAGE_HASH_MISMATCH');
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('explicit stage refresh archives an uninstalled owned candidate and refuses installed or corrupt state', () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-refresh-'));
+  try {
+    const snapshot = planningSnapshot();
+    const firstInput = { port: 17897, occupied_tcp_ports: [], existing_listeners: [] };
+    const first = stageVergeScript(snapshot, firstInput, dataRoot);
+    assert.equal(first.code, 'DEV_SCRIPT_STAGED_NOT_INSTALLED');
+    const refreshed = refreshVergeScriptStage(snapshot, { ...firstInput, port: 17898 }, dataRoot);
+    assert.equal(refreshed.code, 'DEV_SCRIPT_STAGE_REFRESHED_NOT_INSTALLED');
+    assert.equal(refreshed.manifest.installed, false);
+    assert.notEqual(refreshed.manifest.script_sha256, first.manifest.script_sha256);
+    assert.match(refreshed.archive, new RegExp(first.manifest.script_sha256));
+    assert.equal(readVergeScriptStage(dataRoot).manifest.port, 17898);
+    const archivePath = path.join(dataRoot, 'dev-proxy', refreshed.archive);
+    assert.equal(JSON.parse(fs.readFileSync(archivePath, 'utf8')).script_sha256, first.manifest.script_sha256);
+
+    const currentPath = path.join(dataRoot, 'dev-proxy', 'verge-dev-listener.stage.json');
+    const current = JSON.parse(fs.readFileSync(currentPath, 'utf8'));
+    current.installed = true;
+    fs.writeFileSync(currentPath, JSON.stringify(current));
+    assert.equal(refreshVergeScriptStage(snapshot, { ...firstInput, port: 17899 }, dataRoot).code,
+      'DEV_SCRIPT_STAGE_NOT_PROVEN_UNINSTALLED_NO_WRITE');
   } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
 });
 
