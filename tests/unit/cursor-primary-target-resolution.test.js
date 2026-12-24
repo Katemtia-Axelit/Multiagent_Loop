@@ -79,7 +79,7 @@ test('synthetic same-PID multi-window resolution binds exact HWND/targetId and c
       page('PAGE_22222222', wsMain + ' - Multiagent_Loop - Cursor')];
     const safe = runPs('VerifyTarget', inventory, pages,
       ['-ExpectedWindowId', '22222', '-ExpectedCdpPageId', 'PAGE_22222222'], wsMain);
-    assert.equal(safe.status, 0);
+    assert.equal(safe.status, 0, JSON.stringify(safe));
     assert.equal(safe.report.target_window_id, '22222');
     assert.equal(safe.report.cdp_page_id, 'PAGE_22222222');
     assert.equal(safe.report.window_id, undefined, 'expected HWND is never echoed as window_id');
@@ -93,7 +93,7 @@ test('safe EnsureWorkspaceWindow reuses an existing window and never closes or r
     const inventory = [win('11111', 'Cursor'), win('22222', wsMain + ' - Multiagent_Loop - Cursor')];
     const pages = [page('PAGE_22222222', wsMain + ' - Multiagent_Loop - Cursor')];
     const reused = runPs('EnsureWorkspaceWindow', inventory, pages, [], wsMain);
-    assert.equal(reused.status, 0);
+    assert.equal(reused.status, 0, JSON.stringify(reused));
     assert.equal(reused.report.code, 'WORKSPACE_WINDOW_ALREADY_PRESENT');
     assert.equal(reused.report.window_id, '22222');
     assert.equal(reused.report.launched, false);
