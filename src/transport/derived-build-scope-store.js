@@ -182,8 +182,9 @@ function verifyFrozen(root, token, binding, policy, expected) {
     reviewed.collection_sha256 === record.collection_sha256 && collected.task_token === token &&
     collected.identity?.conversation_id === expected.conversation && collected.identity?.generation_id === expected.generation &&
     collected.plan_artifact?.sha256 === expected.planSha, 'DERIVED_SCOPE_REVIEW_CHANGED');
-  const planBytes = fs.readFileSync(expected.planFile);
-  check(hash(planBytes) === expected.planSha, 'DERIVED_SCOPE_PLAN_CHANGED');
+  const planBytes = require('../core/reviewed-plan-evidence.js').verifiedPlanBytes(
+    fs.readFileSync(expected.planFile), expected.planSha, expected.completedBuild === true);
+  check(planBytes, 'DERIVED_SCOPE_PLAN_CHANGED');
   const proposal = parseProposal(planBytes.toString('utf8'), policy);
   check(proposal.files.length <= MAX_WRITE_SCOPE_FILES, 'DERIVED_SCOPE_BUILD_FILE_LIMIT');
   check(JSON.stringify(proposal) === JSON.stringify(record.proposal), 'DERIVED_SCOPE_PROPOSAL_CHANGED');
@@ -253,7 +254,7 @@ function buildPhaseEvidence(root, token, envelope) {
     intent.frozen_build_scope_sha256 === binding.frozen_build_scope_sha256, 'DERIVED_SCOPE_BUILD_INTENT_INVALID');
   const record = verifyFrozen(root, token, binding, envelope.derived_build_scope, {
     conversation: binding.conversation_id, generation: binding.build_armed_from_generation,
-    planFile: binding.build_plan_file, planSha: binding.build_plan_sha256 });
+    planFile: binding.build_plan_file, planSha: binding.build_plan_sha256, completedBuild: true });
   check(hash(fs.readFileSync(frozenPath(root, token))) === intent.frozen_build_scope_sha256 &&
     JSON.stringify(intent.build_write_scope) === JSON.stringify(record.proposal.files.map(x => x.path)),
   'DERIVED_SCOPE_BUILD_INTENT_MISMATCH');
