@@ -76,6 +76,7 @@ function recordManifest(root) {
         if (stat.isSymbolicLink()) throw Error('INVALID');
         if (EXCLUDED.has(relative) || relative.startsWith('state/runtime-maintenance-transactions/') ||
             relative.startsWith('state/runtime-service-attestations/') ||
+            /^state\/runtime-observer-ownership\/(controller-activity-watchdog|late-handoff-reconciler|long-running-watch)\.(owner|stop|[0-9a-f-]{36}\.(version|stopped))\.json$/i.test(relative) ||
             relative.startsWith('state/cursor-terminal-evidence/')) continue;
         if (stat.isDirectory()) {
           for (const name of fs.readdirSync(item.absolute).sort()) stack.push({
