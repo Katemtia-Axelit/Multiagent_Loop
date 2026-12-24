@@ -83,7 +83,8 @@ async function prove(workspace, title, port, boundPageId = null) {
           s.evidence?.task_token !== token || s.evidence?.conversation_id !== conversation ||
           norm(s.evidence?.workspace) !== norm(workspace) ||
           s.evidence?.plan_sha256 !== c.plan_artifact.sha256 ||
-          !fs.existsSync(c.plan_artifact.path) || sha(c.plan_artifact.path) !== c.plan_artifact.sha256) continue;
+          !fs.existsSync(c.plan_artifact.path) || !require('../core/reviewed-plan-evidence').verifiedPlanBytes(
+            fs.readFileSync(c.plan_artifact.path), c.plan_artifact.sha256, true)) continue;
       if (view.selected[0] !== conversation &&
           !(view.empty && !view.busy && stoppedBeforeWrite(workspace))) continue;
       matches.push({ token, conversation_id: conversation, plan_sha256: c.plan_artifact.sha256 });

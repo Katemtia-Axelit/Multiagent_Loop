@@ -149,8 +149,36 @@ function Get-WorkspaceEvidence([string]$text,[string]$expectedPath){
 }
 # Observe a unique native HWND <-> CDP targetId association for the requested workspace.
 function Observe-Target([int]$ownerPid,[string]$expectedPath,[string]$workspaceLeaf){
- $windows=@(Get-NativeWindows $ownerPid)
- $cdp=@(Get-CdpPages $Port)
+ $windows=@((Get-NativeWindows $ownerPid) | ForEach-Object { $_ })
+ $cdp=@((Get-CdpPages $Port) | ForEach-Object { $_ })
+ # Real Cursor titles need not contain an absolute workspace path. Require
+ # independent native and CDP observations, then the existing settled
+ # conversation/dispatch/Plan proof for this exact title and workspace.
+ if(!$SyntheticInventoryFile){
+  $native=@($windows|Where-Object{
+   $_.class -eq 'Chrome_WidgetWin_1' -and $_.title -and
+   ([string]$_.title).IndexOf($workspaceLeaf,[StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+   $_.rect[2] -gt $_.rect[0] -and $_.rect[3] -gt $_.rect[1]
+  })
+  $pairs=@(foreach($w in $native){
+   foreach($p in $cdp){if([string]$p.title -ceq [string]$w.title){@{win=$w;page=$p}}}
+  })
+  if($pairs.Count -gt 1){return @{ok=$false;code='TARGET_WORKSPACE_WINDOW_NOT_UNIQUE';window_count=$windows.Count;cdp_page_count=$cdp.Count}}
+  if($pairs.Count -eq 1){
+   $pair=$pairs[0]
+   $proofText=& node (Join-Path $PSScriptRoot 'cursor-primary-existing-window-proof.js') $expectedPath $pair.win.title $Port
+   if($LASTEXITCODE -eq 0){
+    $proof=($proofText -join "`n")|ConvertFrom-Json
+    if($proof.ok -and $proof.code -eq 'EXISTING_SETTLED_WINDOW_BOUND' -and
+       [string]$proof.page_id -ceq [string]$pair.page.target_id){
+     return @{ok=$true;code='TARGET_IDENTITY_OBSERVED';window_id=[string]$pair.win.handle;
+      cdp_page_id=[string]$pair.page.target_id;observed_page_title=[string]$pair.page.title;
+      evidence='NATIVE_ENUM_SETTLED_CDP';window_count=$windows.Count;cdp_page_count=$cdp.Count}
+    }
+   }
+  }
+  return @{ok=$false;code='POOL_TARGET_OBSERVATION_UNPROVEN';window_count=$windows.Count;cdp_page_count=$cdp.Count}
+ }
  $windowCandidates=New-Object System.Collections.Generic.List[object]
  $uiaSeen=$false
  foreach($w in $windows){
@@ -261,14 +289,8 @@ if($Stage -eq 'EnsureWorkspaceWindow'){
    launched=$false;forced_kill=$false;cookie_copy_performed=$false}|ConvertTo-Json -Compress
   exit 0
  }
- if(!(Test-Path -LiteralPath $workspace -PathType Container)){FailReport 'WORKSPACE_NOT_FOUND' 4 ([int]$b.listener_count) $allWindows.Count}
- $args=@('--user-data-dir="'+$profile+'"','--remote-debugging-address=127.0.0.1',
-   '--remote-debugging-port='+$Port,'--no-first-run','--new-window','"'+$workspace+'"')
- $p=Start-Process -FilePath $exe -ArgumentList $args -PassThru -WindowStyle Minimized
- [ordered]@{ok=$true;code='WORKSPACE_WINDOW_OPEN_REQUESTED';stage=$Stage;owner_pid=$ownerPid;
-  requested_pid=$p.Id;original_profile=$profile;workspace=$workspace;port=$Port;
-  launched=$true;forced_kill=$false;cookie_copy_performed=$false}|ConvertTo-Json -Compress
- exit 0
+ # Unproven identity does not establish absence. Never open another window.
+ FailReport 'TARGET_WORKSPACE_ABSENCE_UNPROVEN' 6 ([int]$b.listener_count) $allWindows.Count
 }
 if($Stage -eq 'Verify'){
  # Backward-compatible single-slot verification: bounded code/counts on failure.

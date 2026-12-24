@@ -98,6 +98,9 @@ test('safe EnsureWorkspaceWindow reuses an existing window and never closes or r
     assert.equal(reused.report.window_id, '22222');
     assert.equal(reused.report.launched, false);
     assert.equal(reused.report.forced_kill, false);
+    const unproven = runPs('EnsureWorkspaceWindow', [win('11111', 'Cursor')], [], [], wsMain);
+    assert.equal(unproven.status, 6);
+    assert.equal(unproven.report.code, 'TARGET_WORKSPACE_ABSENCE_UNPROVEN');
   }));
 
 test('pool leases and workspace locks carry observed identity; wrong target fails closed',
