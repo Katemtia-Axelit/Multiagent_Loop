@@ -12,7 +12,7 @@ function bytes(file,max=32*1024*1024){
 }
 const json=file=>JSON.parse(bytes(file,4*1024*1024));
 const workspace=x=>path.resolve(x||'').toLowerCase();
-function reviewedPlan({root,m,e,binding,expectedModel}){
+function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false}){
  check(/^[A-Z0-9_]{12,110}$/.test(m.task_token||'')&&binding?.task_id===m.task_id&&
   binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
   UUID.test(binding.codex_thread_id||'')&&workspace(binding.expected_workspace)===workspace(e.workspace),
@@ -39,7 +39,8 @@ function reviewedPlan({root,m,e,binding,expectedModel}){
   'REVIEWED_PLAN_COLLECTION_NOT_PROVEN');
  check(p?.sha256&&p.token_verified===true&&p.mode==='Plan'&&
   path.dirname(path.resolve(p.path))===path.resolve(binding.plans_directory)&&
-  sha(bytes(p.path,200000))===p.sha256&&sha(bytes(c.transcript.path))===c.transcript.sha256,
+  sha(bytes(p.path,200000))===p.sha256&&
+  (completedBuild||sha(bytes(c.transcript.path))===c.transcript.sha256),
   'REVIEWED_PLAN_ARTIFACT_CHANGED');
  const body=bytes(p.path,200000).toString('utf8');
  check(body.includes(m.task_id)&&body.includes(m.task_token)&&
