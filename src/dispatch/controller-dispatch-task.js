@@ -465,7 +465,7 @@ function observePoolTargetIdentity(root,e,resource,extra={}){
  const line=String(raw).trim().split(/\r?\n/).pop()||'';
  let report=null;try{report=JSON.parse(line)}catch{}
  if(!report||report.ok!==true||report.code!=='ORIGINAL_PRIMARY_CDP_VERIFIED'||
-    report.identity_evidence!=='EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION')
+    !['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP'].includes(report.identity_evidence))
   throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
  const observed={window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
   workspace_path:resource.workspace_path,evidence:true};
