@@ -13,6 +13,8 @@ const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../core/derived-build-scope.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const {readTaskBinding}=require('../core/cursor-wake-binding-store.js');
+const poolStore=require('../core/worker-pool-store.js');
+const poolContract=require('../core/worker-resource-pool.js');
 const registry=require('../core/workspace-registry.js');
 // Workspaces and external tools resolve through src/core/workspace-registry.json
 // (the single manifest allowed to name a machine path). Never hardcode them here.
@@ -302,6 +304,17 @@ function buildReceipt(e,j,digest,journalPath){
  check(transcriptProof||uiAckProof,'PROOF_MISSING');
  check(j.task_token===e.task_token&&j.task_id===e.task_id&&
   j.requested_mode===e.mode&&j.verified_mode===e.mode,'RECEIPT_IDENTITY_OR_MODE_MISMATCH');
+ const workerId=process.env.CONTROLLER_LOOP_WORKER_ID||null;
+ let poolIdentity=null;
+ if(workerId){
+  const lease=poolStore.readLease(ROOT,workerId);
+  check(lease&&lease.task_token===e.task_token&&lease.task_id===e.task_id&&
+   poolContract.normalizeWorkspace(lease.workspace_path)===poolContract.normalizeWorkspace(e.workspace),
+   'POOL_RECEIPT_IDENTITY_MISMATCH');
+  poolIdentity={worker_id:lease.worker_id,project_id:lease.project_id,
+   workspace_id:lease.workspace_id,controller_id:lease.controller_id,
+   identity_sha256:lease.identity_sha256};
+ }
  return {schema_version:1,task_token:e.task_token,task_id:e.task_id,
   status:'SUBMITTED',workspace:e.workspace,chat:e.chat,
   requested_mode:e.mode,verified_mode:j.verified_mode,
@@ -310,6 +323,7 @@ function buildReceipt(e,j,digest,journalPath){
   submission_proof:transcriptProof?'CURSOR_USER_TRANSCRIPT_CONFIRMED':'CURSOR_DOM_SUBMISSION_ACK',
   conversation_binding_pending:!j.evidence.conversation_id,
   final_handoff_pending:true,no_retry:true,
+  ...(poolIdentity?{pool_identity:poolIdentity}:{}),
   model_profile:e.model_profile||null,model_label:e.model_profile?label(e.model_profile):null,
   phase_model_profiles:e.phase_model_profiles||{plan:e.model_profile||null,build:e.model_profile||null},
   updated_at:new Date().toISOString()};

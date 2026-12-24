@@ -31,13 +31,14 @@ function signalAbsent(pid) {
   try { process.kill(pid, 0); return false; }
   catch (error) { if (error.code === 'ESRCH') return true; throw Error('ADMISSION_PROCESS_IDENTITY_UNKNOWN'); }
 }
-function inspect(root, {processProbe=inventory, signalProbe=signalAbsent}={}) {
+function inspect(root, {processProbe=inventory, signalProbe=signalAbsent,bindingStore=null}={}) {
   const lease = readLease(root), observed = processProbe(lease.pid);
   const absent = observed.complete === true && observed.matches === 0 &&
     lease.pid !== process.pid && signalProbe(lease.pid) === true;
   return {ok:true, code:absent?'DEAD_OBSERVE_LEASE_PROVEN':'ADMISSION_OWNER_LIVE_OR_UNKNOWN',
     owner:lease.owner,pid:lease.pid,acquired_at:lease.acquired_at,sha256:lease.sha256,
-    process_inventory:observed, dead_owner_proven:absent};
+    process_inventory:observed, dead_owner_proven:absent,
+    ...(bindingStore?{pool_bindings:bindingStore.activePoolBindings(root)}:{})};
 }
 function durableNew(file, value) {
   const fd=fs.openSync(file,'wx',0o600);

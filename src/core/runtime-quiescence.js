@@ -73,6 +73,17 @@ function withAdmission(root,operation,fn){
  const lease=acquireAdmission(root,operation);
  try{return fn()}finally{lease.release()}
 }
+function withSlotAdmission(root,workerId,operation,fn){
+ if(typeof fn!=='function')throw Error('RUNTIME_SLOT_ADMISSION_CALLBACK_REQUIRED');
+ const globalLease=acquireAdmission(root,operation);
+ try{
+  const store=require('./worker-pool-store.js');
+  const result=store.acquireSlotLease(root,{worker_id:workerId,owner:operation});
+  if(!result.ok)throw Error(result.code);
+  try{return fn(result)}
+  finally{store.releaseSlotLease(root,{worker_id:workerId,task_token:result.lease.task_token})}
+ }finally{globalLease.release()}
+}
 function begin(root,{reason,operator='operator',now=()=>new Date()}={}){
  if(typeof reason!=='string'||!/^[A-Z][A-Z0-9_]{2,63}$/.test(reason))throw Error('RUNTIME_QUIESCENCE_REASON_CODE_REQUIRED');
  const lease=acquireLease(root,'maintenance-begin',controlLockPath(root));
@@ -201,4 +212,4 @@ function inspect(root){
 }
 
 module.exports={statePath,lockPath,controlLockPath,readState,acquireAdmission,withAdmission,
- acquireMaintenanceControl,writeAtomic,begin,resume,inspect,probeSharedUiLease};
+ withSlotAdmission,acquireMaintenanceControl,writeAtomic,begin,resume,inspect,probeSharedUiLease};

@@ -5,6 +5,14 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
+const DEFAULT_WORKER_ID='single-slot';
+// Optional pool facade: when DATA_ROOT/state/worker-pool/config.json exists,
+// task-indexed bindings are resolved through the bounded resource pool while
+// the legacy single-slot pointer remains intact for capacity=1 compatibility.
+function poolStore(){return require('./worker-pool-store.js')}
+function poolConfigPresent(root){
+ try{return require('node:fs').existsSync(poolStore().configPath(root))}catch{return false}
+}
 const activeBindingPath=root=>path.join(root,'state','cursor-wake-binding.json');
 const forceArchivePath=(root,token)=>{
  if(!TOKEN.test(token||''))throw Error('WAKE_BINDING_TASK_TOKEN_INVALID');
@@ -191,5 +199,18 @@ function archiveActiveBinding(root,{taskId,taskToken,expectedWorkspace,expectedA
  }finally{fs.closeSync(fd);try{fs.unlinkSync(lockFile)}catch{}}
 }
 
+function readBindingForTask(root,token){
+ if(!poolConfigPresent(root))return null;
+ try{return poolStore().readBindingForTask(root,token)}catch{return null}
+}
+function activePoolBindings(root){
+ if(!poolConfigPresent(root))return [];
+ try{
+  const store=poolStore();
+  return store.readLeases(root).filter(l=>['RESERVED','ACTIVE'].includes(l.state))
+   .map(l=>({...l,binding:store.readBindingForTask(root,l.task_token)?.resource||null}));
+ }catch{return []}
+}
 module.exports={activeBindingPath,taskBindingPath,forceArchivePath,readActiveBinding,readTaskBinding,
- writeActiveBinding,preserveTaskBinding,archiveActiveBinding,bindingDigest};
+ writeActiveBinding,preserveTaskBinding,archiveActiveBinding,bindingDigest,
+ readBindingForTask,activePoolBindings,DEFAULT_WORKER_ID};

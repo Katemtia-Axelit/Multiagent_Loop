@@ -10,7 +10,8 @@ const cp=require('node:child_process');
 const {DATA_ROOT,CODE_ROOT,TRACE_ROOT,PROJECTS_ROOT}=require('../core/paths.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const firstHook=require('../core/first-hook-profile.js');
-const {readActiveBinding}=require('../core/cursor-wake-binding-store.js');
+const {readActiveBinding,readTaskBinding}=require('../core/cursor-wake-binding-store.js');
+const poolStore=require('../core/worker-pool-store.js');
 
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -162,6 +163,23 @@ function parseEvent(raw){
   const value=typeof raw==='string'?JSON.parse(raw):raw;
   if(!value||typeof value!=='object'||Array.isArray(value))throw Error('HOOK_EVENT_INVALID');
   return value;
+}
+function loadBindingForEvent(root,event){
+  if(!fs.existsSync(poolStore.configPath(root)))return {binding:loadBinding(root),pool_isolated:false};
+  const leases=poolStore.readLeases(root);
+  const workspace=normalizeWorkspace(event?.workspace_roots?.length===1?event.workspace_roots[0]:'');
+  const candidates=leases.filter(l=>['RESERVED','ACTIVE'].includes(l.state)&&
+    normalizeWorkspace(l.workspace_path)===workspace&&
+    (!event.conversation_id||!l.conversation_id||l.conversation_id===event.conversation_id));
+  if(candidates.length!==1)return {binding:null,pool_isolated:true,ambiguous:candidates.length>1};
+  const lease=candidates[0];
+  const source=readTaskBinding(root,lease.task_token)||readActiveBinding(root);
+  return {binding:source?.task_token===lease.task_token?{...source,expected_workspace:lease.workspace_path,
+    expected_model:source.expected_model||null,plan_token:source.plan_token,
+    codex_thread_id:source.codex_thread_id||lease.controller_id,
+    codex_thread_title:source.codex_thread_title||lease.controller_id,
+    plans_directory:source.plans_directory||'',no_retry:true,state:'ARMED'}:null,
+    pool_isolated:true,lease};
 }
 function loadBinding(root){
   const value=readActiveBinding(root);
@@ -564,10 +582,13 @@ function runClaim(claimFile,options={}){
 function consumeUnlocked(raw,options={}){
   const root=options.dataRoot||DATA_ROOT;
   const event=parseEvent(raw);
-  const binding=loadBinding(root);
+  const selected=loadBindingForEvent(root,event);
+ const binding=selected.binding;
   if(!binding){
     if(event.hook_event_name!=='afterAgentResponse')return {status:'IGNORED_EVENT'};
-    const reason='NO_ACTIVE_WAKE_BINDING';
+    const reason=selected.pool_isolated?
+      (selected.ambiguous?'POOL_TARGET_AMBIGUOUS_NO_SEND':'POOL_TARGET_NOT_BOUND_NO_SEND'):
+      'NO_ACTIVE_WAKE_BINDING';
     if(options.validateOnly)return {status:reason,no_retry:true};
     try{const ingress=recordUnboundHookEntry(root,event,options.now,reason,null);
       if(ingress.status)return {status:ingress.status,no_retry:true};
@@ -622,6 +643,8 @@ function consumeUnlocked(raw,options={}){
   const claim={schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',task_id:binding.task_id,
     task_token:binding.task_token,phase:binding.phase,conversation_id:event.conversation_id,
     generation_id:event.generation_id,workspace:binding.expected_workspace,model:event.model,
+    ...(selected.lease?{worker_id:selected.lease.worker_id,controller_id:selected.lease.controller_id,
+     identity_sha256:selected.lease.identity_sha256}:{}),
     binding,event:safeEvent,claimed_at:(options.now||(()=>new Date()))().toISOString(),
     safe_no_send_retry_count:0,no_retry:true};
   try{writeExclusive(claims,claim)}catch(error){

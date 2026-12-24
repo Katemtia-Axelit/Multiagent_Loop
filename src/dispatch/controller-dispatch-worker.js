@@ -147,7 +147,9 @@ function main(){
  let child;
  try{
   child=cp.spawn(process.execPath,[resolveSibling('cursor-primary-task-runner.js'),'send',token],{
-   cwd: ROOT,windowsHide:true,stdio:['ignore',fd,fd],env:process.env
+   cwd: ROOT,windowsHide:true,stdio:['ignore',fd,fd],
+   env:{...process.env,...(process.env.CONTROLLER_LOOP_WORKER_ID?
+    {CONTROLLER_LOOP_WORKER_ID:process.env.CONTROLLER_LOOP_WORKER_ID}:{})}
   });
  }catch(e){
   close();writeRuntime({status:'SPAWN_FAILED_NO_RETRY',error:String(e.message||e).slice(0,500)});

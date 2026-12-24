@@ -139,10 +139,20 @@ function sha256File(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').toUpperCase();
 }
 
+function withPoolLedgerMutation(root, metadata, fn) {
+  return withLedgerMutationLock(root, {
+    operation: 'POOL_LEDGER:' + String(metadata?.operation || 'UNSPECIFIED'),
+    task_token: metadata?.task_token || null,
+    batch_id: metadata?.batch_id || null,
+    worker_id: metadata?.worker_id || null
+  }, (lockInfo) => require('./worker-pool-store.js').withPoolLock(root, metadata, () => fn(lockInfo)));
+}
+
 module.exports = {
   canonicalBatchFiles,
   rowToken,
   findCanonicalMembership,
   withLedgerMutationLock,
+  withPoolLedgerMutation,
   sha256File
 };
