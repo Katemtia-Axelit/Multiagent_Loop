@@ -1,6 +1,8 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const { DATA_ROOT } = require('../core/paths.js');
 const { ingestEnvelope } = require('./message-store.js');
 const { publishSystemEvent } = require('./system-event-outbox.js');
@@ -17,23 +19,73 @@ function safeToken(value, max = 160) {
   return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value) ? value.slice(0, max) : null;
 }
 
-function escalateWakeFailure(claim, claimFile, options = {}) {
+function claimMatchesFile(claim, claimFile, dataRoot) {
+  try {
+    const conversation = claim?.event?.conversation_id || claim?.conversation_id;
+    const generation = claim?.event?.generation_id || claim?.generation_id;
+    const expected = crypto.createHash('sha256').update([
+      claim?.task_token, claim?.phase, conversation, generation
+    ].join('\n')).digest('hex');
+    if (path.basename(claimFile) !== expected + '.json') return false;
+    const expectedFile = path.resolve(dataRoot, 'state', 'cursor-wake-event-claims', expected + '.json');
+    const suppliedFile = path.resolve(claimFile);
+    const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
+    if (normalize(suppliedFile) !== normalize(expectedFile)) return false;
+    const recorded = JSON.parse(fs.readFileSync(claimFile, 'utf8'));
+    return recorded.no_retry === true && recorded.task_id === claim.task_id &&
+      recorded.task_token === claim.task_token && recorded.phase === claim.phase &&
+      recorded.status === claim.status && recorded.event?.conversation_id === conversation &&
+      recorded.event?.generation_id === generation &&
+      recorded.binding?.codex_thread_id === claim.binding?.codex_thread_id &&
+      recorded.binding?.plan_token === claim.binding?.plan_token &&
+      recorded.binding?.expected_workspace === claim.binding?.expected_workspace &&
+      (recorded.model || recorded.event?.model || recorded.binding?.expected_model) ===
+        (claim.model || claim.event?.model || claim.binding?.expected_model) &&
+      recorded.receiver_send_attempted === claim.receiver_send_attempted &&
+      recorded.receiver_status === claim.receiver_status;
+  } catch { return false; }
+}
+
+function publishRunnerPhaseEvent(claim, claimFile, eventType, options = {}) {
+  const failure = eventType === 'runner-wake-failure';
+  const dataRoot = options.dataRoot || DATA_ROOT;
   if (!claim || claim.no_retry !== true || typeof claim.task_id !== 'string' ||
-      typeof claim.task_token !== 'string' || !['PlanReady', 'BuildComplete'].includes(claim.phase) ||
-      ['WAKE_CONFIRMED', 'VALIDATED_NO_SEND', 'WAKE_RECEIVER_RUNNING_NO_RETRY'].includes(claim.status))
+      typeof claim.task_token !== 'string' || !['PlanReady', 'BuildComplete'].includes(claim.phase))
+    return { ok: false, code: failure ? 'WAKE_FAILURE_EVENT_NOT_ELIGIBLE_NO_SEND' : 'RUNNER_PHASE_EVENT_NOT_ELIGIBLE_NO_SEND' };
+  if (failure && ['WAKE_CONFIRMED', 'VALIDATED_NO_SEND', 'WAKE_RECEIVER_RUNNING_NO_RETRY'].includes(claim.status))
     return { ok: false, code: 'WAKE_FAILURE_EVENT_NOT_ELIGIBLE_NO_SEND' };
+  if (!failure && !(claim.status === 'WAKE_CONFIRMED' && claim.receiver_ok === true &&
+      claim.receiver_status === 'UIA_WAKE_CONFIRMED' && claim.receiver_send_attempted === true &&
+      Array.isArray(claim.receiver_stages) && claim.receiver_stages.includes('message_marker_readback_verified')) &&
+      !(claim.status === 'VALIDATED_NO_SEND' && claim.receiver_ok === true && claim.receiver_send_attempted === false))
+    return { ok: false, code: 'RUNNER_PHASE_EVENT_SUCCESS_NOT_PROVEN_NO_SEND' };
   const claimId = require('node:path').basename(claimFile, '.json');
-  if (!/^[a-f0-9]{64}$/i.test(claimId)) return { ok: false, code: 'WAKE_FAILURE_CLAIM_ID_INVALID_NO_SEND' };
-  const sendState = claim.receiver_send_attempted === false ? 'NOT_SENT' :
-    claim.receiver_send_attempted === true ? 'SEND_ATTEMPTED' : 'UNKNOWN';
+  if (!/^[a-f0-9]{64}$/i.test(claimId)) return { ok: false,
+    code: failure ? 'WAKE_FAILURE_CLAIM_ID_INVALID_NO_SEND' : 'RUNNER_PHASE_CLAIM_ID_INVALID_NO_SEND' };
+  if (!claimMatchesFile(claim, claimFile, dataRoot)) return { ok: false,
+    code: failure ? 'WAKE_FAILURE_CLAIM_EVIDENCE_MISMATCH_NO_SEND' : 'RUNNER_PHASE_CLAIM_EVIDENCE_MISMATCH_NO_SEND' };
+  const sendState = claim.status === 'WAKE_CONFIRMED' ? 'CONFIRMED' :
+    claim.receiver_send_attempted === false ? 'NOT_SENT' :
+      claim.receiver_send_attempted === true ? 'SEND_ATTEMPTED' : 'UNKNOWN';
   const details = {
-    schema_version: 1, event_type: 'runner-wake-failure', task_id: claim.task_id,
+    schema_version: 1, event_type: eventType, task_id: claim.task_id, task_token: safeToken(claim.task_token),
     phase: claim.phase, run_id: safeToken(claim.run_id || claim.binding?.run_id),
     conversation_id: safeToken(claim.event?.conversation_id || claim.conversation_id),
     generation_id: safeToken(claim.event?.generation_id || claim.generation_id),
-    claim_id: claimId, receiver_status: safeToken(claim.receiver_status || claim.status),
+    claim_id: claimId, claim_status: safeToken(claim.status),
+    receiver_status: safeToken(claim.receiver_status || claim.status),
     receiver_exit_code: Number.isInteger(claim.receiver_exit_code) ? claim.receiver_exit_code : null,
-    send_state: sendState
+    send_state: sendState,
+    target_thread_id: safeToken(claim.binding?.codex_thread_id),
+    target_thread_source: safeToken(claim.binding?.codex_wake_target_source),
+    model: safeToken(claim.model || claim.event?.model || claim.binding?.expected_model),
+    workspace_sha256: typeof claim.binding?.expected_workspace === 'string'
+      ? crypto.createHash('sha256').update(claim.binding.expected_workspace.toLowerCase()).digest('hex').toUpperCase() : null,
+    plan_token: safeToken(claim.binding?.plan_token),
+    plan_sha256: /^[a-f0-9]{64}$/i.test(claim.binding?.build_plan_sha256 || claim.binding?.plan_sha256 || '')
+      ? String(claim.binding?.build_plan_sha256 || claim.binding?.plan_sha256).toUpperCase() : null,
+    recommended_action: claim.phase === 'PlanReady' ? 'REVIEW_PLAN_AND_RECORD_RECEIPT' : 'REVIEW_BUILD_COLLECTION',
+    review_turn_id: null, review_turn_source: 'NATIVE_TARGET_READ_REQUIRED'
   };
   const lastStage = Array.isArray(claim.receiver_stages) ? claim.receiver_stages.at(-1) : null;
   if (typeof lastStage === 'string' && /^[A-Za-z0-9_:-]{1,96}$/.test(lastStage))
@@ -54,21 +106,20 @@ function escalateWakeFailure(claim, claimFile, options = {}) {
       composer.observed_at_utc = new Date(source.observed_at_utc).toISOString();
     if (Object.keys(composer).length) details.composer_diagnostics = composer;
   }
-  if (!details.conversation_id || !details.generation_id || !details.receiver_status)
-    return { ok: false, code: 'WAKE_FAILURE_IDENTITY_INCOMPLETE_NO_SEND', task_id: claim.task_id,
+  if (!details.conversation_id || !details.generation_id || !details.receiver_status || !details.target_thread_id)
+    return { ok: false, code: failure ? 'WAKE_FAILURE_IDENTITY_INCOMPLETE_NO_SEND' : 'RUNNER_PHASE_IDENTITY_INCOMPLETE_NO_SEND', task_id: claim.task_id,
       claim_id: claimId, send_state: sendState };
-  const messageId = uuidFrom(`wake-failure:${claim.task_id}:${claim.phase}:${claimId}`);
+  const messageId = uuidFrom(`${eventType}:${claim.task_id}:${claim.phase}:${claimId}`);
   const envelope = { schema_version: 1, message_id: messageId, kind: 'system_event',
     source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
     target: { role: 'dot', id: 'main-controller' }, project_id: 'Multiagent_Loop',
     task_id: claim.task_id, ...(details.run_id ? { run_id: details.run_id } : {}),
     body: JSON.stringify(details) };
-  const dataRoot = options.dataRoot || DATA_ROOT;
   const accepted = ingestEnvelope(envelope, { dataRoot, now: options.now });
-  if (!accepted.ok) return { ok: false, code: 'WAKE_FAILURE_EVENT_PERSIST_FAILED', event_message_id: messageId,
+  if (!accepted.ok) return { ok: false, code: failure ? 'WAKE_FAILURE_EVENT_PERSIST_FAILED' : 'RUNNER_PHASE_EVENT_PERSIST_FAILED', event_message_id: messageId,
     error_code: accepted.code };
   const sent = (options.publishSystemEvent || publishSystemEvent)(messageId,
-    'Katemtia-Axelit/Multiagent_Loop', options.issueNumber || 118, {
+    'Katemtia-Axelit/Multiagent_Loop', options.issueNumber || 125, {
       dataRoot, ...(options.transportOptions ? { transportOptions: options.transportOptions } : {}),
       ...(options.verifyTarget ? { verifyTarget: options.verifyTarget } : {}),
       ...(options.postComment ? { postComment: options.postComment } : {}),
@@ -80,4 +131,12 @@ function escalateWakeFailure(claim, claimFile, options = {}) {
     task_id: claim.task_id, claim_id: claimId, phase: claim.phase, send_state: sendState };
 }
 
-module.exports = { escalateWakeFailure };
+function escalateWakeFailure(claim, claimFile, options = {}) {
+  return publishRunnerPhaseEvent(claim, claimFile, 'runner-wake-failure', options);
+}
+
+function escalateRunnerPhaseTerminal(claim, claimFile, options = {}) {
+  return publishRunnerPhaseEvent(claim, claimFile, 'runner-phase-terminal', options);
+}
+
+module.exports = { escalateRunnerPhaseTerminal, escalateWakeFailure };

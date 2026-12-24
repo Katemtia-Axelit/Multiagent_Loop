@@ -162,8 +162,18 @@ test('control event projection exposes runner wake failure metadata without syst
           user_text: 'must never render' } }),
       final_body: 'private and unnecessary rendered system content'
     }));
+    fs.writeFileSync(path.join(dir, 'terminal.json'), JSON.stringify({
+      kind: 'system_event', source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+      task_id: 'DOT-LEARN-117-AR03-CORRECTIVE-TAGS-20261224-0442',
+      message_id: 'terminal-message-id', created_at: '2026-12-23T22:01:00.000Z',
+      original_body: JSON.stringify({ event_type: 'runner-phase-terminal',
+        task_id: 'DOT-LEARN-117-AR03-CORRECTIVE-TAGS-20261224-0442', phase: 'BuildComplete',
+        receiver_status: 'WAKE_CONFIRMED', conversation_id: '89b34083-1061-4460-8515-0a170c76d308',
+        generation_id: '72f55eb9-8d7c-4d59-b4d2-614062ad26e0', claim_id: 'a'.repeat(64),
+        review_turn_id: null, review_turn_source: 'NATIVE_TARGET_READ_REQUIRED' })
+    }));
     const snapshot = readRecentControlEvents({ dataRoot: root });
-    const item = snapshot.items[0];
+    const item = snapshot.items.find(x => x.source === 'runner-wake-failure');
     assert.equal(item.source, 'runner-wake-failure');
     assert.equal(item.event_type, 'RUNNER_WAKE_FAILURE');
     assert.equal(item.status, 'COMPOSER_NOT_EMPTY');
@@ -173,6 +183,11 @@ test('control event projection exposes runner wake failure metadata without syst
     assert.equal(item.receiver_stage, 'post_idle_composer_pattern_verified');
     assert.equal(item.composer_diagnostics.composer_value_length, 37);
     assert.equal(Object.hasOwn(item.composer_diagnostics, 'user_text'), false);
+    const terminal = snapshot.items.find(x => x.source === 'runner-phase-terminal');
+    assert.equal(terminal.event_type, 'RUNNER_PHASE_TERMINAL');
+    assert.equal(terminal.status, 'WAKE_CONFIRMED');
+    assert.equal(terminal.error_code, null);
+    assert.equal(terminal.conversation_id, '89b34083-1061-4460-8515-0a170c76d308');
     assert.equal(JSON.stringify(snapshot).includes('private and unnecessary'), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

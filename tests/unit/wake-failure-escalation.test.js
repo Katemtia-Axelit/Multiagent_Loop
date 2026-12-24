@@ -5,22 +5,32 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { escalateWakeFailure } = require('../../src/dispatcher/wake-failure-escalation.js');
+const { escalateRunnerPhaseTerminal, escalateWakeFailure } = require('../../src/dispatcher/wake-failure-escalation.js');
 const { readMessage } = require('../../src/dispatcher/message-store.js');
+
+function writeClaim(root, claim) {
+  const key = require('node:crypto').createHash('sha256').update([
+    claim.task_token, claim.phase, claim.event.conversation_id, claim.event.generation_id
+  ].join('\n')).digest('hex');
+  const file = path.join(root, 'state', 'cursor-wake-event-claims', key + '.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(claim));
+  return file;
+}
 
 test('wake failure escalation publishes one metadata-only, identity-bound system event', () => {
   const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wake-failure-escalation-'));
   try {
-    const claimFile = path.join(dataRoot, 'state', 'cursor-wake-event-claims', 'a'.repeat(64) + '.json');
-    fs.mkdirSync(path.dirname(claimFile), { recursive: true });
     const claim = { schema_version: 1, status: 'COMPOSER_NOT_EMPTY', receiver_status: 'COMPOSER_NOT_EMPTY',
       receiver_exit_code: 4, receiver_send_attempted: false, no_retry: true,
       receiver_stages: ['post_idle_composer_pattern_verified'],
       receiver_diagnostics: { composer_count: 1, composer_value_state: 'NONEMPTY',
         composer_value_length: 37, composer_visible: true, user_text: 'never copy this' },
       task_id: 'DOT-LEARN-117-AR03-BACKEND-20261224-0140', task_token: 'DOT_LEARN_117_AR03_BACKEND_20261224_0140',
+      binding: { codex_thread_id: 'e9f00000-0000-4000-8000-000000000008', plan_token: 'DOT_LEARN_117_PLAN_0140' },
       phase: 'PlanReady', run_id: 'run-117', event: { conversation_id: 'e9f00000-0000-4000-8000-000000000004',
         generation_id: 'e9f00000-0000-4000-8000-000000000006' } };
+    const claimFile = writeClaim(dataRoot, claim);
     let comment;
     const options = { dataRoot, issueNumber: 118, verifyTarget: () => ({ ok: true }),
       postComment: (repo, issue, body) => {
@@ -36,7 +46,7 @@ test('wake failure escalation publishes one metadata-only, identity-bound system
     assert.match(comment, /phase: PlanReady/);
     assert.match(comment, /conversation_id: e9f00000-0000-4000-8000-000000000004/);
     assert.match(comment, /generation_id: e9f00000-0000-4000-8000-000000000006/);
-    assert.match(comment, /claim_id: a{64}/);
+    assert.match(comment, new RegExp('claim_id: ' + path.basename(claimFile, '.json')));
     assert.match(comment, /receiver_status: COMPOSER_NOT_EMPTY/);
     assert.match(comment, /receiver_exit_code: 4/);
     assert.match(comment, /send_state: NOT_SENT/);
@@ -63,18 +73,137 @@ test('wake failure escalation publishes one metadata-only, identity-bound system
 test('unknown send status is preserved as unknown and unsafe claims are rejected', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wake-failure-unknown-'));
   try {
-    const claimFile = path.join(root, 'b'.repeat(64) + '.json');
     const base = { status: 'SEND_UNCERTAIN_NO_RETRY', receiver_status: 'SEND_UNCERTAIN_NO_RETRY',
       receiver_exit_code: 5, receiver_send_attempted: null, no_retry: true,
       task_id: 'DOT-LEARN-117-AR03-BACKEND-20261224-0140', task_token: 'DOT_LEARN_117_AR03_BACKEND_20261224_0140',
+      binding: { codex_thread_id: 'e9f00000-0000-4000-8000-000000000008', plan_token: 'DOT_LEARN_117_PLAN_0140' },
       phase: 'PlanReady', event: { conversation_id: 'e9f00000-0000-4000-8000-000000000004',
         generation_id: 'e9f00000-0000-4000-8000-000000000006' } };
-    const event = escalateWakeFailure(base, claimFile, { dataRoot: root,
+    const claimFile = writeClaim(root, base);
+    const event = escalateWakeFailure(base, claimFile, { dataRoot: root, issueNumber: 118,
       verifyTarget: () => ({ ok: true }), postComment: () => ({ ok: true, comment_id: 9,
         url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/118#issuecomment-9' }) });
     assert.equal(event.send_state, 'UNKNOWN');
     assert.equal(event.code, 'GITHUB_COMMENT_CREATED_UNREAD');
     assert.equal(escalateWakeFailure({ ...base, no_retry: false }, claimFile, { dataRoot: root }).code,
       'WAKE_FAILURE_EVENT_NOT_ELIGIBLE_NO_SEND');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('confirmed phase handoff is metadata-only, deduplicated, and leaves review turn unknown', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-phase-terminal-'));
+  try {
+    const claim = { status: 'WAKE_CONFIRMED', receiver_status: 'UIA_WAKE_CONFIRMED', receiver_ok: true,
+      receiver_exit_code: 0, receiver_send_attempted: true, no_retry: true,
+      receiver_stages: ['uia_send_button_invoke_start', 'uia_send_button_invoke_returned', 'message_marker_readback_verified'],
+      task_id: 'DOT-LEARN-117-AR03-BACKEND-20261224-0140', task_token: 'DOT_LEARN_117_AR03_BACKEND_20261224_0140',
+      phase: 'PlanReady', run_id: 'run-117', model: 'gemini-4-neon-high',
+      binding: { codex_thread_id: 'e9f00000-0000-4000-8000-000000000008',
+        codex_wake_target_source: 'registered-binding', plan_token: 'DOT_LEARN_117_PLAN_0140',
+        build_plan_sha256: 'd'.repeat(64) },
+      event: { conversation_id: 'e9f00000-0000-4000-8000-000000000004',
+        generation_id: 'e9f00000-0000-4000-8000-000000000006' } };
+    const claimFile = writeClaim(root, claim);
+    let comment;
+    const options = { dataRoot: root, issueNumber: 125, verifyTarget: () => ({ ok: true }),
+      postComment: (repo, issue, body) => {
+        assert.equal(issue, 125); comment = body;
+        return { ok: true, comment_id: 8124,
+          url: `https://github.com/${repo}/pull/125#issuecomment-8124` };
+      } };
+    const first = escalateRunnerPhaseTerminal(claim, claimFile, options);
+    assert.equal(first.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(first.send_state, 'CONFIRMED');
+    assert.match(comment, /^\[DOT-WAKE\] #86 DOT-INFRA-86-DISPATCHER-20261222 SYSTEM_EVENT/);
+    assert.match(comment, /task_token: DOT_LEARN_117_AR03_BACKEND_20261224_0140/);
+    assert.match(comment, /target_thread_id: e9f00000-0000-4000-8000-000000000008/);
+    assert.match(comment, /plan_token: DOT_LEARN_117_PLAN_0140/);
+    assert.match(comment, /plan_sha256: [dD]{64}/);
+    assert.match(comment, /review_turn_id: UNKNOWN/);
+    assert.match(comment, /review_turn_source: NATIVE_TARGET_READ_REQUIRED/);
+    assert.match(comment, /recommended_action: REVIEW_PLAN_AND_RECORD_RECEIPT/);
+    assert.match(comment, /recipient_received: UNVERIFIED/);
+    const source = readMessage(first.event_message_id, { dataRoot: root });
+    assert.equal(source.ok, true);
+    assert.equal(JSON.parse(source.record.original_body).event_type, 'runner-phase-terminal');
+    assert.equal(escalateRunnerPhaseTerminal(claim, claimFile, options).code, 'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY');
+    assert.equal(escalateRunnerPhaseTerminal({ ...claim, receiver_stages: [] }, claimFile,
+      { dataRoot: root }).code, 'RUNNER_PHASE_EVENT_SUCCESS_NOT_PROVEN_NO_SEND');
+    const validatedNoSend = { ...claim, status: 'VALIDATED_NO_SEND', receiver_status: 'VALIDATED_NO_SEND',
+      receiver_send_attempted: false, receiver_stages: [],
+      event: { ...claim.event, generation_id: 'e9f00000-0000-4000-8000-000000000007' } };
+    const noSendFile = writeClaim(root, validatedNoSend);
+    const noSend = escalateRunnerPhaseTerminal(validatedNoSend, noSendFile, options);
+    assert.equal(noSend.send_state, 'NOT_SENT');
+    assert.equal(noSend.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a forged phase identity without its exact persisted claim cannot publish', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-phase-forgery-'));
+  try {
+    const claim = { status: 'WAKE_CONFIRMED', receiver_status: 'UIA_WAKE_CONFIRMED', receiver_ok: true,
+      receiver_exit_code: 0, receiver_send_attempted: true, no_retry: true,
+      receiver_stages: ['message_marker_readback_verified'],
+      task_id: 'DOT-LEARN-117-AR03-BACKEND-20261224-0140', task_token: 'DOT_LEARN_117_AR03_BACKEND_20261224_0140',
+      phase: 'PlanReady', binding: { codex_thread_id: 'e9f00000-0000-4000-8000-000000000008',
+        plan_token: 'DOT_LEARN_117_PLAN_0140' },
+      event: { conversation_id: 'e9f00000-0000-4000-8000-000000000004',
+        generation_id: 'e9f00000-0000-4000-8000-000000000006' } };
+    const claimFile = writeClaim(root, claim);
+    let publishCalled = false;
+    const forged = { ...claim, event: { ...claim.event, generation_id: 'e9f00000-0000-4000-8000-000000000007' } };
+    const result = escalateRunnerPhaseTerminal(forged, claimFile, { dataRoot: root,
+      publishSystemEvent: () => { publishCalled = true; return { ok: true }; } });
+    assert.equal(result.code, 'RUNNER_PHASE_CLAIM_EVIDENCE_MISMATCH_NO_SEND');
+    assert.equal(publishCalled, false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a fixture claim outside the configured runtime root cannot publish or write a production event', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-fixture-outbound-block-'));
+  try {
+    const claim = { status: 'COMPOSER_NOT_EMPTY', receiver_status: 'COMPOSER_NOT_EMPTY',
+      receiver_exit_code: 4, receiver_send_attempted: false, no_retry: true,
+      receiver_stages: ['post_idle_composer_pattern_verified'],
+      task_id: 'DOT-LEARN-117-AR03-BACKEND-20261224-0140',
+      task_token: 'DOT_LEARN_117_AR03_BACKEND_20261224_0140', phase: 'PlanReady',
+      binding: { codex_thread_id: 'e9f00000-0000-4000-8000-000000000008',
+        plan_token: 'DOT_LEARN_117_PLAN_0140' },
+      event: { conversation_id: 'e9f00000-0000-4000-8000-000000000004',
+        generation_id: 'e9f00000-0000-4000-8000-000000000006' } };
+    const claimFile = writeClaim(root, claim);
+    let postCalled = false;
+    const result = escalateWakeFailure(claim, claimFile, {
+      verifyTarget: () => ({ ok: true }),
+      postComment: () => { postCalled = true; return { ok: true }; }
+    });
+    assert.equal(result.code, 'WAKE_FAILURE_CLAIM_EVIDENCE_MISMATCH_NO_SEND');
+    assert.equal(postCalled, false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an isolated runtime root cannot use the default authenticated GitHub transport', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-isolated-no-network-'));
+  try {
+    const claim = { status: 'COMPOSER_NOT_EMPTY', receiver_status: 'COMPOSER_NOT_EMPTY',
+      receiver_exit_code: 4, receiver_send_attempted: false, no_retry: true,
+      receiver_stages: ['post_idle_composer_pattern_verified'],
+      task_id: 'DOT-LEARN-117-AR03-BACKEND-20261224-0140',
+      task_token: 'DOT_LEARN_117_AR03_BACKEND_20261224_0140', phase: 'PlanReady',
+      binding: { codex_thread_id: 'e9f00000-0000-4000-8000-000000000008',
+        codex_wake_target_source: 'registered-binding', plan_token: 'DOT_LEARN_117_PLAN_0140',
+        expected_workspace: 'D:\\workspace\\repo' },
+      event: { conversation_id: 'e9f00000-0000-4000-8000-000000000004',
+        generation_id: 'e9f00000-0000-4000-8000-000000000006' } };
+    const claimFile = writeClaim(root, claim);
+    const result = escalateWakeFailure(claim, claimFile, { dataRoot: root,
+      verifyTarget: () => ({ ok: true }) });
+    assert.equal(result.code, 'EXTERNAL_TRANSPORT_DISABLED_FOR_NONPRODUCTION_ROOT_NO_SEND');
+    assert.equal(result.comment_id, null);
+    const source = readMessage(result.event_message_id, { dataRoot: root });
+    assert.equal(source.ok, true);
+    assert.equal(source.record.delivery_state, 'ACCEPTED_LOCAL_NOT_SENT');
+    assert.equal(source.record.system_event_delivery, undefined);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

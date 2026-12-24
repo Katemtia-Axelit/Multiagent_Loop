@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const path = require('node:path');
 const crypto = require('node:crypto');
 const { INFRA, LEARNING, messageRoute } = require('../core/dispatcher-notification-route.js');
 const { DATA_ROOT } = require('../core/paths.js');
@@ -8,6 +9,38 @@ const { readMessage, recordPath } = require('./message-store.js');
 const { verifyPullRequestTarget, postIssueComment } = require('../transport/github-issue-comment.js');
 
 function sha256(text) { return crypto.createHash('sha256').update(text).digest('hex').toUpperCase(); }
+
+function runnerClaimEvidenceMatches(details, dataRoot) {
+  try {
+    const key = crypto.createHash('sha256').update([
+      details.task_token, details.phase, details.conversation_id, details.generation_id
+    ].join('\n')).digest('hex');
+    if (key !== details.claim_id) return false;
+    const file = path.join(dataRoot, 'state', 'cursor-wake-event-claims', key + '.json');
+    const claim = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (claim.no_retry !== true || claim.task_id !== details.task_id || claim.task_token !== details.task_token ||
+        claim.phase !== details.phase || claim.status !== details.claim_status ||
+        claim.event?.conversation_id !== details.conversation_id || claim.event?.generation_id !== details.generation_id ||
+        claim.binding?.codex_thread_id !== details.target_thread_id ||
+        (claim.binding?.codex_wake_target_source ?? null) !== details.target_thread_source ||
+        claim.binding?.plan_token !== details.plan_token ||
+        details.workspace_sha256 !== (typeof claim.binding?.expected_workspace === 'string'
+          ? sha256(claim.binding.expected_workspace.toLowerCase()) : null) ||
+        details.receiver_status !== (claim.receiver_status || claim.status) ||
+        details.receiver_exit_code !== (Number.isInteger(claim.receiver_exit_code) ? claim.receiver_exit_code : null) ||
+        details.model !== (claim.model || claim.event?.model || claim.binding?.expected_model || null)) return false;
+    if (details.event_type === 'runner-phase-terminal')
+      return details.claim_status === 'WAKE_CONFIRMED' && claim.receiver_ok === true &&
+        claim.receiver_status === 'UIA_WAKE_CONFIRMED' && claim.receiver_send_attempted === true &&
+        Array.isArray(claim.receiver_stages) && claim.receiver_stages.includes('message_marker_readback_verified') ||
+        details.claim_status === 'VALIDATED_NO_SEND' && claim.receiver_ok === true &&
+        claim.receiver_send_attempted === false;
+    if (details.event_type === 'runner-wake-failure')
+      return details.send_state === (claim.receiver_send_attempted === false ? 'NOT_SENT' :
+        claim.receiver_send_attempted === true ? 'SEND_ATTEMPTED' : 'UNKNOWN');
+    return false;
+  } catch { return false; }
+}
 
 function eventMessageId(seed) {
   const bytes = Buffer.from(sha256(seed).slice(0, 32), 'hex');
@@ -37,19 +70,25 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
     `outcome: ${record.delivery_state}`,
     `notification_target: ${repo}#${issueNumber}`
   ];
-  if (eventType === 'runner-wake-failure') {
+  if (eventType === 'runner-wake-failure' || eventType === 'runner-phase-terminal') {
     let details;
     try { details = JSON.parse(record.original_body); } catch {}
-    if (details?.schema_version === 1 && details?.event_type === 'runner-wake-failure') {
+    if (details?.schema_version === 1 && details?.event_type === eventType) {
       for (const [label, key] of [
-        ['phase', 'phase'], ['run_id', 'run_id'], ['conversation_id', 'conversation_id'],
+        ['phase', 'phase'], ['task_token', 'task_token'], ['run_id', 'run_id'], ['conversation_id', 'conversation_id'],
         ['generation_id', 'generation_id'], ['claim_id', 'claim_id'],
-        ['receiver_status', 'receiver_status'], ['receiver_exit_code', 'receiver_exit_code'],
-        ['send_state', 'send_state'], ['receiver_stage', 'receiver_stage']
+        ['target_thread_id', 'target_thread_id'], ['claim_status', 'claim_status'],
+        ['receiver_status', 'receiver_status'],
+        ['receiver_exit_code', 'receiver_exit_code'], ['send_state', 'send_state'],
+        ['receiver_stage', 'receiver_stage'], ['plan_token', 'plan_token'],
+        ['plan_sha256', 'plan_sha256'], ['recommended_action', 'recommended_action'],
+        ['workspace_sha256', 'workspace_sha256'], ['review_turn_id', 'review_turn_id'],
+        ['review_turn_source', 'review_turn_source']
       ]) {
         const value = details[key];
         if (typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value)) lines.push(`${label}: ${value}`);
         else if (label === 'receiver_exit_code' && Number.isInteger(value)) lines.push(`${label}: ${value}`);
+        else if (label === 'review_turn_id' && value === null) lines.push('review_turn_id: UNKNOWN');
       }
       const source = details.composer_diagnostics;
       if (source && typeof source === 'object' && !Array.isArray(source)) {
@@ -135,9 +174,28 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
       current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT') {
     let details;
     try { details = JSON.parse(current.original_body); } catch {}
-    if (details?.schema_version === 1 && details.event_type === 'runner-wake-failure' &&
-        details.task_id === current.task_id && details.claim_id &&
+    const identityValid = details?.schema_version === 1 && details.task_id === current.task_id &&
+      /^[A-Z0-9_]{12,110}$/.test(details.task_token || '') &&
+      ['PlanReady', 'BuildComplete'].includes(details.phase) &&
+      /^[a-f0-9]{64}$/i.test(details.claim_id || '') &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.conversation_id || '') &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.generation_id || '') &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.target_thread_id || '');
+    if (!identityValid) return { ok: false, code: 'RUNNER_EVENT_IDENTITY_INVALID_NO_SEND' };
+    if (!runnerClaimEvidenceMatches(details, dataRoot))
+      return { ok: false, code: 'RUNNER_EVENT_CLAIM_NOT_VERIFIED_NO_SEND' };
+    if (identityValid && details.event_type === 'runner-wake-failure' &&
         ['NOT_SENT', 'SEND_ATTEMPTED', 'UNKNOWN'].includes(details.send_state)) eventType = 'runner-wake-failure';
+    else if (identityValid && details.event_type === 'runner-phase-terminal' &&
+        ((details.claim_status === 'WAKE_CONFIRMED' && details.receiver_status === 'UIA_WAKE_CONFIRMED' &&
+          details.send_state === 'CONFIRMED') ||
+        (details.claim_status === 'VALIDATED_NO_SEND' && details.send_state === 'NOT_SENT')) &&
+        details.review_turn_id === null && details.review_turn_source === 'NATIVE_TARGET_READ_REQUIRED')
+      eventType = 'runner-phase-terminal';
+    if (!eventType) return { ok: false, code: 'RUNNER_EVENT_SCHEMA_INVALID_NO_SEND', event_type: details.event_type,
+      receiver_status: details.receiver_status, send_state: details.send_state,
+      review_turn_unknown: details.review_turn_id === null,
+      review_source_valid: details.review_turn_source === 'NATIVE_TARGET_READ_REQUIRED' };
   }
   else if (current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&
       require('./turn-closeout.js').eventEligible(current, dataRoot)) eventType = 'turn-ended-without-receipt';
@@ -146,6 +204,19 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
   if (current.system_event_delivery)
     return { ok: false, code: 'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY',
       delivery_state: current.system_event_delivery.state };
+
+  // Tests and dry runs routinely use isolated data roots. Never let a fixture
+  // record escape that root through the authenticated production GitHub CLI.
+  // An explicitly injected transport is the only allowed exception.
+  const sameAsProductionRoot = (() => {
+    const actual = path.resolve(dataRoot);
+    const production = path.resolve(DATA_ROOT);
+    return process.platform === 'win32' ? actual.toLowerCase() === production.toLowerCase() : actual === production;
+  })();
+  const explicitTransport = typeof options.postComment === 'function' ||
+    typeof options.transportOptions?.run === 'function';
+  if (!sameAsProductionRoot && !explicitTransport)
+    return { ok: false, code: 'EXTERNAL_TRANSPORT_DISABLED_FOR_NONPRODUCTION_ROOT_NO_SEND' };
 
   const lockPath = filePath + '.system-event.lock';
   let lockFd;
