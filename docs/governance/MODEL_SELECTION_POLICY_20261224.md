@@ -44,3 +44,40 @@ CursorBench 4.1 是报告先验，非本机成功率或实际订阅扣费；测�
 | E1 Luna Max | 未列入 | 本次扫描未见目标系列标签 | 菜单、参数、Hook |
 
 检查覆盖本机 477 个现存 responses.jsonl（单文件不超过 16 MB）；记录数不代表独立任务数或当前可用性。CLI 2026.08.04-aaa8809 的 `agent --list-models` 返回 Authentication required、exit 1。未登录、未发模型请求。当前 Hook 映射不含上述六个模型；不从其他推理档或 Fast 标签推导目标完整 ID。Plan 合同校验提前拒绝缺失的映射，防止先注册再在绑定时失败。待空槽后，通过实际 picker 参数及 Hook 读回验证目标组合，再维护映射；不变更在途 Worker。
+
+
+### 17:39 用户补充的菜单证据
+
+用户确认当前 picker 显示 GPT-6.2 Astra Max、Claude Sonnet 5.6 Low、Claude Opus 5.6 High、GPT-6.2 Sol High、GPT-6.1 Sol Medium、GPT-6 Luna Max；另外显示 Composer 2.5 Fast 和 GPT-6.3 Astra Max。Auto 与 MAX Mode 开关关闭。其余模型由用户主动取消勾选，保留现状。
+
+标签证明菜单可见。上下文、各模型 Fast 控件及实际 Hook 完整 ID 仍需独立读回。现有选择器的 `OBSERVED_PICKER_LABELS` 保存这些目标标签，`inspectObservedModel` 可在执行槽真实释放且原工作区安全时读取 Edit 参数菜单。该方法不会选择模型或发送请求。不得用标签猜 Hook ID；首次真实任务的响应仍需与目标工作区、会话、代次和所选参数核对。当前 #1243 不切换。
+
+
+### #1441 安全空槽操作清单
+
+原始输入 `DOT_INFRA_1_2_DYNAMIC_WORKER_POOL_20261224_1441` 尚未注册，原 Plan 预览合同 SHA256 为 `B2009D3AD6C682168A5330FED21FBFD64DE12103D7E7F3DE4BC2DBB1123B859F`。输入文件 SHA256 `384A9BF5BE7747549C343BC903614104F02599E6D5A866D5E5E1EB664C747F74`，提示文件 SHA256 `341F054EA707C6366D549FEFA0243301D8360AFF7A64E3375B6794744176DA03`。原预览使用 Opus 5.5 High / Neon High，两个阶段均只读，Build 范围由原 `DERIVED_PLAN_V1` 派生，不能把旧预览当作 D3/E3 已准入。模型调整后重新预览同一 token，保留原输入及预览证据。
+
+1. 等 #1243 原代次真实终态、独立审查和批次结算；确认无发送、接收、共享 UI 租约和在途写入。运行 `node src/core/runtime-quiescence-cli.js status` 与 `migration-plan` 读回，不以进程存在或 OPEN 代替任务结算。当前四服务均来自仓库；本次状态读回仅 relay 为 VERIFIED_LOADED_SOURCE_MATCH，watchdog、late-handoff、long-running 为 UNVERIFIED。
+2. #142 更新 watchdog 的配额观察，#143 更新失效锁恢复，#144 更新额度历史抑制，#145 为治理文档，#146 为 CLI 前置模型映射检查。CLI 每次启动读取当前源码；常驻服务版本须在安全维护窗口经现有事务核验。先按现有运行手册执行 begin、transaction-prepare、pre-stop，满足证明后使用 stop-multiagent-runtime.ps1 -MaintenanceId 和 start-multiagent-runtime.ps1 -MaintenanceId；启动脚本在验证后恢复准入。读回四服务 PID、loaded_source_match 和 OPEN。若事务不通过保留记录，按正式恢复路径处理，不自行改锁或停止 Cursor。
+3. 空槽及正确仓库窗口确认后，现有选择器可检查目标 Edit 菜单。以下是无发送的操作示例，执行会打开参数菜单，须在上述安全窗口使用。只读取实际菜单，不选模型或修改参数。
+
+```powershell
+@"
+const {workspacePath}=require('./src/core/workspace-registry.js');
+const {DATA_ROOT}=require('./src/core/paths.js');
+const {PrimaryCursorCDPDriver}=require('./src/driver/cursor-primary-cdp-driver.js');
+const {CursorModelProfileController}=require('./src/core/cursor-model-profile.js');
+(async()=>{
+ const d=new PrimaryCursorCDPDriver({workspace:workspacePath('multiagent-loop'),root:DATA_ROOT});
+ try {
+  d.osGuard();
+  const c=new CursorModelProfileController(d);
+  for(const model of ['GPT-6.2 Astra','Claude Sonnet 5.6'])
+   console.log(JSON.stringify(await c.inspectObservedModel(model)));
+ } finally {await d.close()}
+})().catch(e=>{console.error(e.message);process.exitCode=1});
+"@ | node
+```
+
+4. 根据真实菜单补现有 MODELS 的上下文、推理和 Fast 能力；使用实际 Hook 完整标签维护 HOOK_MODEL_PREFIX 或对应精确映射。现有 afterAgentResponse 已保存 model、workspace、conversation、generation 到 responses.jsonl，消费者要求预先配置的完整 ID 一致，不能自动将首个未知标签提升为可信映射。若无该组合的历史证据，不猜 ID；先确定受支持的实际取证路径，明确标示仍不可派发。
+5. 映射与参数均有证据后，按正常验证合并，同 token 更新模型并运行 plan、prepare、preflight；仅在任务级准入通过且槽位仍释放时执行一次 run。首个真实响应核对完整 Hook、工作区、会话与代次。保持两阶段模块范围、32 文件 Build 上限及 #1/#2 独立验收。
