@@ -59,3 +59,19 @@ test('quotes, wrong identity, stale responses and later normal output do not tri
   assert.equal(quota.observe(f.root,token,f).code,'QUOTA_NOT_CURRENT_NO_SEND');
  }finally{f.cleanup()}
 });
+test('later bound tool activity supersedes an old quota error without claiming completion',()=>{
+ const f=fixture();try{
+  const file=path.join(f.traceRoot,'learning',conv,'tools.jsonl');
+  const tool={hook_event_name:'postToolUse',project:'learning',conversation_id:conv,
+   generation_id:target,transcript_path:'C:/Users/test/'+conv+'.jsonl',timestamp:'2026-12-24T09:00:00Z'};
+  fs.writeFileSync(file,JSON.stringify({...tool,conversation_id:gen})+'\n');
+  assert.equal(quota.observe(f.root,token,f).code,'QUOTA_EXHAUSTED_OBSERVED');
+  fs.writeFileSync(file,JSON.stringify(tool)+'\n');
+  const r=quota.observe(f.root,token,f);
+  assert.equal(r.code,'QUOTA_SUPERSEDED_BY_LATER_ACTIVITY_NO_SEND');assert.deepEqual(r.observations,[]);
+  let sends=0;assert.equal(quota.cycle(f.root,{...f,publish:()=>{sends++}}).published,0);assert.equal(sends,0);
+  f.set([f.row,{...f.row,generation_id:gen2,timestamp:'2026-12-24T10:00:00Z'}]);
+  const newer=quota.observe(f.root,token,f);
+  assert.equal(newer.observations.length,1);assert.equal(newer.observations[0].generation_id,gen2);
+ }finally{f.cleanup()}
+});
