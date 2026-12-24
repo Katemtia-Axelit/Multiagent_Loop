@@ -104,6 +104,13 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
       }
     }
   }
+  if (eventType === 'runner-quota-exhausted') {
+    const d=JSON.parse(record.original_body);
+    for (const key of ['phase','task_token','conversation_id','generation_id','model','error_category',
+      'error_code','source','source_sha256','response_timestamp','plan_sha256','target_thread_id'])
+      if (typeof d[key]==='string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(d[key])) lines.push(key+': '+d[key]);
+    lines.push('action: REVIEW_QUOTA_FAILURE_NO_RETRY');
+  }
   lines.push('recipient_received: UNVERIFIED', 'recipient_processed: UNVERIFIED', '【系统信息】 无');
   return lines.join('\n');
 }
@@ -168,6 +175,15 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
   else if (current.kind === 'system_event' && current.source?.role === 'dot' &&
       ['QUEUE_ACCEPTED_UNVERIFIED', 'SEND_OUTCOME_UNKNOWN_NO_RETRY'].includes(current.delivery_state))
     eventType = 'queue-outcome';
+  else if (current.kind === 'system_event' && current.source?.role === 'runner' &&
+      current.source?.id === 'cursor-quota-observer' && current.project_id === 'Multiagent_Loop' &&
+      current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT') {
+    let details; try { details=JSON.parse(current.original_body); } catch {}
+    if (details?.task_id !== current.task_id ||
+        !require('../core/cursor-quota-evidence.js').verify(dataRoot,details,options))
+      return {ok:false,code:'QUOTA_EVIDENCE_NOT_VERIFIED_NO_SEND'};
+    eventType='runner-quota-exhausted';
+  }
   else if (current.kind === 'system_event' && current.source?.role === 'runner' &&
       current.source?.id === 'cursor-hook-wake-consumer' && current.project_id === 'Multiagent_Loop' &&
       current.system_information?.kind === 'DISPATCHER_ROLE_POLICY' &&
