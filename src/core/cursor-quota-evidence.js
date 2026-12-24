@@ -21,6 +21,31 @@ function read(file) {
   if (!st.isFile() || st.isSymbolicLink() || st.size > 4 * 1024 * 1024) throw Error('QUOTA_SOURCE_INVALID');
   return fs.readFileSync(file, 'utf8');
 }
+// Tool journals can be large. Only inspect a bounded tail, and never persist or
+// expose tool arguments or output. A later same-conversation tool event makes
+// the earlier quota error historical; it does not prove task completion.
+function latestBoundToolActivity(file, project, conversation, planGeneration) {
+  let fd;
+  try {
+    const stat=fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw Error('QUOTA_ACTIVITY_SOURCE_INVALID');
+    fd=fs.openSync(file,'r');
+    const size=fs.fstatSync(fd).size, length=Math.min(size,256*1024), buf=Buffer.alloc(length);
+    fs.readSync(fd,buf,0,length,size-length);
+    let latest=-Infinity;
+    for (const line of buf.toString('utf8').split(/\r?\n/)) {
+      let row;try{row=JSON.parse(line)}catch{continue}
+      const at=Date.parse(row.timestamp||'');
+      if (row.hook_event_name==='postToolUse' && row.project===project &&
+          row.conversation_id===conversation && UUID.test(row.generation_id||'') &&
+          row.generation_id!==planGeneration &&
+          path.win32.basename(row.transcript_path||'')===conversation+'.jsonl' &&
+          Number.isFinite(at)) latest=Math.max(latest,at);
+    }
+    return latest;
+  } catch (error) { if(error.code==='ENOENT')return -Infinity;throw error; }
+  finally { if(fd!==undefined)fs.closeSync(fd); }
+}
 function observe(root = DATA_ROOT, token, options = {}) {
   if (!TOKEN.test(token || '')) return { ok:false, code:'QUOTA_TOKEN_INVALID' };
   try {
@@ -69,7 +94,15 @@ function observe(root = DATA_ROOT, token, options = {}) {
         no_retry:true, task_outcome:'UNKNOWN' });
     }
     if (latestResponseAt > latestQuotaAt) return {ok:true,code:'QUOTA_NOT_CURRENT_NO_SEND',observations:[]};
-    return {ok:true,code:observations.length?'QUOTA_EXHAUSTED_OBSERVED':'NO_MATCHING_QUOTA_RESPONSE',observations};
+    if (observations.length) {
+      const activity=latestBoundToolActivity(path.join(path.dirname(journal),'tools.jsonl'),
+        project,binding.conversation_id,build.plan_generation_id);
+      if (activity > latestQuotaAt)
+        return {ok:true,code:'QUOTA_SUPERSEDED_BY_LATER_ACTIVITY_NO_SEND',observations:[]};
+      const current=observations.filter(item=>Date.parse(item.response_timestamp)>=activity);
+      return {ok:true,code:current.length?'QUOTA_EXHAUSTED_OBSERVED':'NO_MATCHING_QUOTA_RESPONSE',observations:current};
+    }
+    return {ok:true,code:'NO_MATCHING_QUOTA_RESPONSE',observations:[]};
   } catch (e) {
     return {ok:true,code:'QUOTA_SOURCE_UNAVAILABLE',reason_code:String(e.code||'INVALID').slice(0,40),observations:[]};
   }
