@@ -577,7 +577,7 @@ function reviewedNoSendBuildFixture(f){
  const prior=controllerReviewedPriorWithConfirmedBuild(f),token=f.template.task_token,batch=token;
  const build={...prior.build,status:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',
   receiver_status:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',receiver_exit_code:4,receiver_ok:false,
-  receiver_send_attempted:null,receiver_send_method:null,
+  receiver_send_attempted:false,receiver_send_method:null,
   receiver_stages:['session_binding_verified','transcript_success_verified','plan_binding_verified',
    'bound_generation_validated','target_thread_and_composer_verified','draft_readback_verified']};
  const write=(dir,value)=>{fs.mkdirSync(path.join(f.root,dir),{recursive:true});
@@ -644,7 +644,7 @@ check('controller-reviewed COMPOSER_NOT_EMPTY Build with committed NEEDS_FOLLOWU
  const old=reviewedNoSendBuildFixture(f),claimFile=path.join(f.root,'state','cursor-wake-event-claims','prior-build.json');
  const claim=JSON.parse(fs.readFileSync(claimFile,'utf8'));
  Object.assign(claim,{status:'COMPOSER_NOT_EMPTY',receiver_status:'COMPOSER_NOT_EMPTY',receiver_exit_code:4,
-  receiver_ok:false,receiver_send_attempted:null,receiver_send_method:null,
+  receiver_ok:false,receiver_send_attempted:false,receiver_send_method:null,
   receiver_stages:['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
    'response_journal_read','expected_generation_found','transcript_success_verified','plan_binding_verified',
    'bound_generation_validated','before_chatgpt_window_lookup','chatgpt_window_found','initial_control_tree_read',
@@ -662,6 +662,42 @@ check('controller-reviewed COMPOSER_NOT_EMPTY Build with committed NEEDS_FOLLOWU
  const result=preparePlanWakeBinding(next.m,next.e,next.options);
  assert.equal(result.previous_task_disposition,'BUILD_COLLECTION_REVIEWED_WAKE_NO_SEND');
  assert.equal(fs.readFileSync(claimFile,'utf8'),before);
+});
+check('settled Build selects the collection generation and preserves a second exact no-send claim',f=>{
+ const old=reviewedNoSendBuildFixture(f),claimDir=path.join(f.root,'state','cursor-wake-event-claims');
+ const source=JSON.parse(fs.readFileSync(path.join(claimDir,'prior-build.json'),'utf8'));
+ Object.assign(source,{status:'COMPOSER_NOT_EMPTY',receiver_status:'COMPOSER_NOT_EMPTY',receiver_exit_code:4,
+  receiver_ok:false,receiver_send_attempted:false,receiver_send_method:null,
+  receiver_stages:['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+   'response_journal_read','expected_generation_found','transcript_success_verified','plan_binding_verified',
+   'bound_generation_validated','before_chatgpt_window_lookup','chatgpt_window_found','initial_control_tree_read',
+   'target_thread_idle_readback_complete','target_thread_and_composer_verified','post_idle_composer_pattern_verified']});
+ source.generation_id='11111111-2222-4333-8444-555555555555';
+ source.event.generation_id=source.generation_id;
+ const secondFile=path.join(claimDir,'prior-build-second-generation.json');
+ fs.writeFileSync(secondFile,JSON.stringify(source));
+ const before=fs.readFileSync(secondFile,'utf8'),next=request(f);next.m.resolves_prior_task_token=old.token;
+ const result=preparePlanWakeBinding(next.m,next.e,next.options);
+ assert.equal(result.previous_task_disposition,'BUILD_COLLECTION_REVIEWED_WAKE_NO_SEND');
+ assert.equal(fs.readFileSync(secondFile,'utf8'),before);
+});
+for(const [label,sendAttempted] of [['send status unknown',null],['send was attempted',true]])
+check('settled Build refuses an additional claim when '+label,f=>{
+ const old=reviewedNoSendBuildFixture(f),claimDir=path.join(f.root,'state','cursor-wake-event-claims');
+ const source=JSON.parse(fs.readFileSync(path.join(claimDir,'prior-build.json'),'utf8'));
+ source.generation_id='11111111-2222-4333-8444-555555555555';source.event.generation_id=source.generation_id;
+ source.receiver_send_attempted=sendAttempted;
+ source.receiver_send_method=sendAttempted===true?'UIA_INVOKE_NO_FOCUS':null;
+ fs.writeFileSync(path.join(claimDir,'prior-build-second-generation.json'),JSON.stringify(source));
+ const next=request(f);next.m.resolves_prior_task_token=old.token;
+ assert.throws(()=>preparePlanWakeBinding(next.m,next.e,next.options),/PRIOR_BUILD_EXTRA_CLAIM_NOT_PROVEN_NO_SEND/);
+});
+check('settled Build refuses two claims for the committed generation',f=>{
+ const old=reviewedNoSendBuildFixture(f),claimDir=path.join(f.root,'state','cursor-wake-event-claims');
+ const source=JSON.parse(fs.readFileSync(path.join(claimDir,'prior-build.json'),'utf8'));
+ fs.writeFileSync(path.join(claimDir,'prior-build-duplicate-generation.json'),JSON.stringify(source));
+ const next=request(f);next.m.resolves_prior_task_token=old.token;
+ assert.throws(()=>preparePlanWakeBinding(next.m,next.e,next.options),/PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE/);
 });
 check('reviewed COMPOSER_NOT_EMPTY correction rejects missing no-send proof',f=>{
  const old=reviewedNoSendBuildFixture(f),claimFile=path.join(f.root,'state','cursor-wake-event-claims','prior-build.json');
