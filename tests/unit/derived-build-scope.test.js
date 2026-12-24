@@ -86,3 +86,17 @@ test('freeze binds reviewed Plan, baseline and immutable paths; detects drift', 
     assert.throws(() => scope.verifyFrozen(root, token, binding, policy, expected), /PLAN_CHANGED/);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
+
+test('unrelated descendant commits may advance the execution baseline but scoped changes cannot', () => {
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'scope-ancestor-'));
+ const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:tmp,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','pipe']});
+ try{
+  git('init');git('config','user.name','Test');git('config','user.email','test@example.invalid');
+  fs.writeFileSync(path.join(tmp,'scoped.js'),'original');git('add','.');git('commit','-m','base');
+  const base=scope.baseline(tmp),files=[{path:'scoped.js',intent:'MODIFY'}];
+  fs.writeFileSync(path.join(tmp,'other.js'),'other');git('add','.');git('commit','-m','unrelated');
+  assert.doesNotThrow(()=>scope.verifyBase(tmp,base,files));
+  fs.writeFileSync(path.join(tmp,'scoped.js'),'changed');git('add','.');git('commit','-m','scoped');
+  assert.throws(()=>scope.verifyBase(tmp,base,files),/BASE_CHANGED/);
+ }finally{fs.rmSync(tmp,{recursive:true,force:true})}
+});
