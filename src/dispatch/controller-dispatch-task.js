@@ -58,7 +58,7 @@ function canonicalWorkspacePath(value){
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
- 'inspect-observed-build','settle-observed-build','force-archive-stopped-binding','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
+ 'inspect-confirmed-plan','recover-confirmed-plan','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -457,6 +457,111 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
    runtime_file:runtimeFile,log_file:logFile,no_retry:true,error:String(err?.message||err).slice(0,500)};
  }
 }
+// Recover only an already-confirmed UI submission whose detached receipt writer
+// lost its lease. This never sends or replays the task.
+function recoverConfirmedPlan(m,e,{root=ROOT,inspectOnly=false}={}){
+ return runtimeQuiescence.withAdmission(root,'controller-dispatch-task:recover-confirmed-plan',()=>{
+  const token=m.task_token,read=p=>JSON.parse(fs.readFileSync(p,'utf8'));
+  const file=(...parts)=>path.join(root,...parts,token+'.json');
+  const journalFile=file('state','cursor-focus-free'),intentFile=file('state','dispatch-auto');
+  const receiptFile=file('dispatches'),runtime=read(file('state','dispatch-auto-runtime'));
+  const j=read(journalFile),intent=read(intentFile),task=read(file('tasks'));
+  const envelopeFile=file('envelopes'),digest=shaFile(envelopeFile);
+  const binding=readActiveBinding(root),resource=selectPoolResource(root,e);
+  const picker=j.first_hook_picker_proof,profile=planProfile(m);
+  assert(!fs.existsSync(receiptFile)&&!fs.existsSync(file('collections'))&&
+   runtime.status==='CHILD_EXITED_WITHOUT_RECEIPT'&&runtime.no_retry===true&&
+   runtime.task_token===token&&runtime.task_id===m.task_id&&runtime.runner_exit_code===1&&
+   intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&intent.task_token===token&&intent.task_id===m.task_id&&
+   intent.envelope_sha256===digest&&intent.requested_mode==='Plan'&&resource&&
+   intent.worker_id===resource.worker_id&&intent.project_id===resource.project_id&&
+   intent.workspace_id===resource.workspace_id&&intent.controller_id===resource.controller_id&&
+   task.task_token===token&&task.task_id===m.task_id&&task.prompt===e.prompt&&e.mode==='Plan'&&
+   binding?.task_token===token&&binding.task_id===m.task_id&&binding.plan_token===m.plan_token&&
+   binding.state==='ARMED'&&binding.phase==='PlanReady'&&binding.no_retry===true&&
+   canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(e.workspace),
+   'CONFIRMED_PLAN_RECOVERY_BINDING_MISMATCH');
+  const expectedPicker=firstHook.pickerProof(profile,{...picker,verified:true},picker?.observed_at);
+  assert(j.state==='CONFIRMED'&&j.confirmation==='UNIQUE_CHAT_TOKEN_VISIBLE'&&
+   j.task_token===token&&j.task_id===m.task_id&&j.requested_mode==='Plan'&&j.verified_mode==='Plan'&&
+   j.prompt_hash===crypto.createHash('sha256').update(e.prompt).digest('hex')&&
+   j.workspace_sha256===crypto.createHash('sha256').update(path.resolve(e.workspace).toLowerCase()).digest('hex')&&
+   j.evidence?.kind==='CURSOR_DOM_SUBMISSION_ACK'&&j.evidence.task_token===token&&
+   j.evidence.editor_empty===true&&j.evidence.token_visible_outside_composer===true&&
+   j.evidence.token_nodes===1&&j.evidence.assistant_busy===false&&
+   picker?.source===expectedPicker.source&&picker.profile_sha256===expectedPicker.profile_sha256&&
+   Number.isFinite(Date.parse(picker.observed_at))&&Date.parse(picker.observed_at)<=Date.parse(j.submit_intent_at)&&
+   binding.first_hook_profile_sha256===firstHook.profileHash(profile)&&
+   Date.parse(intent.created_at)<=Date.parse(j.submit_intent_at)&&Date.parse(j.submit_intent_at)<=Date.parse(j.confirmed_at),
+   'CONFIRMED_PLAN_RECOVERY_JOURNAL_MISMATCH');
+  const traceDir=path.join(TRACE_ROOT,path.win32.basename(e.workspace)),proofs=[];
+  const exactPrompt=tx=>{
+   try{
+    const rows=fs.readFileSync(tx,'utf8').split(/\r?\n/).filter(Boolean).map(JSON.parse);
+    const users=rows.filter(r=>r.role==='user');
+    if(users.length!==1)return false;
+    const body=(users[0].message?.content||[]).filter(x=>x.type==='text').map(x=>x.text||'').join('');
+    const wrapped=body.match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/);
+    return (wrapped?wrapped[1]:body).replace(/\s+/g,'')===e.prompt.replace(/\s+/g,'');
+   }catch{return false}
+  };
+  for(const entry of fs.readdirSync(traceDir,{withFileTypes:true})){
+   if(!entry.isDirectory()||!UUID.test(entry.name))continue;
+   let responses;try{
+    const file=path.join(traceDir,entry.name,'responses.jsonl'),st=fs.lstatSync(file);
+    if(!st.isFile()||st.isSymbolicLink()||st.size>32*1024*1024)continue;
+    responses=fs.readFileSync(file,'utf8').split(/\r?\n/).filter(Boolean).map(JSON.parse);
+   }catch{continue}
+   for(const response of responses){
+    const tx=response.transcript_path;
+    if(response.conversation_id!==entry.name||typeof tx!=='string'||
+       path.win32.basename(tx).toLowerCase()!==entry.name.toLowerCase()+'.jsonl'||
+       Date.parse(response.timestamp||'')<Date.parse(j.confirmed_at)||!exactPrompt(tx))continue;
+    const proof=require('../core/plan-artifact-proof.js').probe(token,tx,{confirmedDispatch:{
+     status:'SUBMITTED',task_token:token,verified_mode:'Plan',requested_mode:'Plan',updated_at:j.confirmed_at}});
+    if(proof)proofs.push(proof);
+   }
+  }
+  assert(proofs.length===1,'CONFIRMED_PLAN_RECOVERY_ARTIFACT_NOT_UNIQUE');
+  const proof=proofs[0],responses=fs.readFileSync(proof.response_path,'utf8').split(/\r?\n/).filter(Boolean).map(JSON.parse)
+   .filter(x=>x.conversation_id===proof.conversation_id&&x.generation_id===proof.generation_id);
+  assert(responses.length===1&&responses[0].hook_event_name==='afterAgentResponse'&&
+   canonicalWorkspacePath(responses[0].workspace_root)===canonicalWorkspacePath(e.workspace)&&
+   firstHook.matchesProfileFamily(profile,responses[0].model)&&
+   fs.readFileSync(proof.plan_path,'utf8').includes(m.task_id)&&
+   fs.readFileSync(proof.plan_path,'utf8').trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token,
+   'CONFIRMED_PLAN_RECOVERY_MODEL_OR_PLAN_MISMATCH');
+  if(inspectOnly)return {stage:'CONFIRMED_PLAN_RECOVERY_VERIFIED_NO_SEND',conversation_id:proof.conversation_id,
+   generation_id:proof.generation_id,plan_sha256:proof.plan_sha256,no_retry:true};
+  const acquired=poolStore.acquireSlotLease(root,poolIdentityFromManifest(root,e,resource,{owner:'confirmed-plan-recovery'}));
+  assert(acquired.ok,acquired.code);
+  try{
+   const receipt=require('../driver/cursor-primary-task-runner.js').buildReceipt(e,j,digest,journalFile,{root,workerId:resource.worker_id});
+   receipt.conversation_id=proof.conversation_id;receipt.conversation_binding_pending=false;
+   receipt.recovery={kind:'CONFIRMED_UI_JOURNAL_AND_TERMINAL_PLAN',journal_sha256:shaFile(journalFile),
+    intent_sha256:shaFile(intentFile),plan_sha256:proof.plan_sha256,conversation_id:proof.conversation_id,
+    generation_id:proof.generation_id,lease_acquired_after_submission:true};
+   const fd=fs.openSync(receiptFile,'wx',0o600);
+   try{fs.writeFileSync(fd,JSON.stringify(receipt,null,2)+'\n');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+   const result=cp.spawnSync(process.execPath,[path.join(CODE_ROOT,'src','collect','controller-loop.js'),'mark',token,'DISPATCHED',
+    JSON.stringify({reason:'CONFIRMED_PLAN_RECEIPT_RECOVERED',no_retry:true})],{encoding:'utf8',windowsHide:true});
+   assert(result.status===0,'RECOVERED_RECEIPT_STATE_RECONCILIATION_REQUIRED');
+   if(binding.first_hook_pending===true){
+    const native=responses[0];
+    firstHook.capture(root,binding,{hook_event_name:native.hook_event_name,conversation_id:native.conversation_id,
+     generation_id:native.generation_id,model:native.model,timestamp:native.timestamp,
+     workspace_roots:[binding.expected_workspace]},()=>new Date(),
+     {source:'RECORDED_CURSOR_RESPONSE_PROJECTION',response_sha256:firstHook.sha(JSON.stringify(native))});
+   }
+   return {stage:'CONFIRMED_PLAN_RECEIPT_RECOVERED_NO_SEND',conversation_id:proof.conversation_id,
+    generation_id:proof.generation_id,plan_sha256:proof.plan_sha256,no_retry:true};
+  }catch(error){
+   if(!fs.existsSync(receiptFile))poolStore.releaseSlotLease(root,poolIdentityFromManifest(root,e,resource));
+   throw error;
+  }
+ });
+}
+
 function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWakeBinding,
  startWorkerFn=startSendWorker}={}){
  // The official primary runner takes the same admission lease for preflight.
@@ -483,13 +588,14 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
      controller_id:resource.controller_id,workspace_id:resource.workspace_id}:{}),
     status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
    },null,2)+'\n',{encoding:'utf8',flag:'wx'});
-  }finally{
+  }catch(error){
    if(resource)poolStore.releaseSlotLease(root,poolIdentityFromManifest(root,e,resource));
+   throw error;
   }
  };
  runtimeQuiescence.withAdmission(root,'dispatch-task-run',executeIntent);
- // The detached worker acquires the same lease before sending. Spawn it after
- // releasing the intent lease so it cannot race its parent and fail busy.
+ // Keep the task lease through detached submission, receipt and subsequent Build.
+ // The child verifies the existing lease; it must not acquire a second one.
  return startWorkerFn(m,ready,{root});
 }
 const HOOK_MODEL_PREFIX={
@@ -2153,7 +2259,7 @@ function consumeReviewedHook(event,{dataRoot,traceRoot}){
  try{return JSON.parse(result.stdout)}catch{return {status:'FIRST_HOOK_RECEIVER_OUTCOME_UNKNOWN_NO_RETRY'}}
 }
 function reviewFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generationId,threadId,turnId,candidateSha,controllerConfirmed,
- consumeFn=consumeReviewedHook}){
+ consumeFn=consumeReviewedHook,reviewOnly=false}){
  const prepared=runtimeQuiescence.withAdmission(root,'controller-dispatch-task:review-first-hook',()=>{
   const b=readActiveBinding(root);
   assert(b?.codex_thread_id===threadId&&m.first_hook_observation?.includes(phase),'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
@@ -2161,6 +2267,13 @@ function reviewFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generatio
   const proof=firstHook.reviewEvidence({root,traceRoot,m,e,b,phase,conversationId,generationId,
    reviewTurnId:turnId,controllerConfirmed});
   assert(firstHook.sha(JSON.stringify(proof.candidate))===candidateSha,'FIRST_HOOK_CANDIDATE_REVIEW_MISMATCH');
+  if(reviewOnly){
+   assert(phase==='PlanReady'&&proof.candidate.provenance?.source==='RECORDED_CURSOR_RESPONSE_PROJECTION',
+    'FIRST_HOOK_REVIEW_ONLY_SOURCE_INVALID');
+   const committed=reviewedPlan({root,m,e,binding:b,expectedModel:proof.model});
+   assert(committed.conversation_id===conversationId&&committed.generation_id===generationId,
+    'FIRST_HOOK_REVIEW_ONLY_COLLECTION_MISMATCH');
+  }
   const mapping={schema_version:1,status:'CONTROLLER_REVIEWED_FIRST_HOOK',profile_sha256:firstHook.profileHash(proof.profile),
    model:proof.model,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,phase,
    conversation_id:conversationId,generation_id:generationId,codex_thread_id:threadId,
@@ -2176,14 +2289,17 @@ function reviewFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generatio
     existing.review_turn_id===turnId&&existing.evidence_sha256===proof.evidence_sha256,'FIRST_HOOK_MAPPING_CONFLICT');
   }
   const expected={...b,expected_model:proof.model,first_hook_pending:false,first_hook_profile_sha256:null,
+   ...(reviewOnly?{conversation_id:conversationId,plan_ready_confirmation:'REVIEWED_COMMITTED_PLAN_NO_WAKE'}:{}),
    ...(phase==='PlanReady'?{plan_expected_model:proof.model}:{build_expected_model:proof.model})};
   writeActiveBinding(root,expected,{expectedActiveSha256:bindingDigest(b)});
+  if(reviewOnly)return {reviewOnly:true,model:proof.model,evidence_sha256:proof.evidence_sha256};
   const intentFile=firstHook.file(root,'replay-intents',m.task_token,phase);
   try{firstHook.once(intentFile,{status:'SAME_EVENT_REVIEW_REPLAY_INTENT_NO_RETRY',
    evidence_sha256:proof.evidence_sha256,conversation_id:conversationId,generation_id:generationId});}
   catch(error){if(error.code==='EEXIST')throw Error('FIRST_HOOK_REPLAY_ALREADY_CLAIMED_NO_RETRY');throw error}
   return {event:proof.candidate.event,model:proof.model,evidence_sha256:proof.evidence_sha256};
  });
+ if(prepared.reviewOnly)return {stage:'FIRST_HOOK_REVIEW_RECORDED_NO_SEND',...prepared,no_retry:true};
  const result=consumeFn(prepared.event,{dataRoot:root,traceRoot});
  return {stage:'FIRST_HOOK_REVIEW_RECORDED',model:prepared.model,evidence_sha256:prepared.evidence_sha256,
   replay_status:result.status,no_retry:true};
@@ -2326,11 +2442,20 @@ async function main(argv){
   const {m}=load(token);
   return {ok:true,token,...settleObservedBuild(m,{threadId:argv[2],turnId:argv[3],decision:argv[4],controllerConfirmed:true})};
  }
+ if(action==='review-recorded-plan'){
+  assert(argv.length===8&&TOKEN.test(token||'')&&argv[7]==='CONTROLLER_CONFIRMED',
+   'USAGE: review-recorded-plan TOKEN CONVERSATION GENERATION THREAD TURN CANDIDATE_SHA256 CONTROLLER_CONFIRMED');
+  const {m,e}=load(token);
+  return {ok:true,token,...reviewFirstHook(m,e,{phase:'PlanReady',conversationId:argv[2],generationId:argv[3],
+   threadId:argv[4],turnId:argv[5],candidateSha:argv[6],controllerConfirmed:true,reviewOnly:true})};
+ }
  if(!TOKEN.test(token||'')&&TASK_ID.test(token||''))
   fail('TASK_ID_IS_NOT_RUNNER_TOKEN_USE_RESOLVE_TASK_TOKEN');
   assert(ACTIONS.has(action)&&action!=='guide'&&TOKEN.test(token)&&argv.length===2,
    'USAGE: node controller-dispatch-task.js guide | plan|prepare|preflight|run|arm-build|invoke-build|inspect-failed-build|settle-failed-build|inspect-pre-submit-failure|settle-pre-submit-failure TOKEN | inspect-binding-scope WORKSPACE_ID | resolve-task-token TASK_ID | force-archive-stopped-binding TOKEN TASK_ID WORKSPACE_ID USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY');
  const {m,e}=load(token);
+ if(action==='inspect-confirmed-plan')return {ok:true,token,...recoverConfirmedPlan(m,e,{inspectOnly:true})};
+ if(action==='recover-confirmed-plan')return {ok:true,token,...recoverConfirmedPlan(m,e)};
  if(action==='inspect-observed-build'){
   assert(argv.length===2,'USAGE: inspect-observed-build TOKEN');
   const b=readActiveBinding(ROOT);

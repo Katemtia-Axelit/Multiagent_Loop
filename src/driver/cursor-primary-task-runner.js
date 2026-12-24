@@ -294,7 +294,7 @@ class PrimaryProvenDriver extends PrimaryCursorCDPDriver{
 }
 // Shared receipt shape expected by controller-loop.js collect().
 // Build only from a confirmed one-shot journal and the matching task contract.
-function buildReceipt(e,j,digest,journalPath){
+function buildReceipt(e,j,digest,journalPath,{root=ROOT,workerId=process.env.CONTROLLER_LOOP_WORKER_ID||null}={}){
  const transcriptProof=j?.state==='CONFIRMED'&&j.confirmation==='CURSOR_USER_TRANSCRIPT_CONFIRMED'&&
   j.evidence?.kind==='CURSOR_USER_TRANSCRIPT'&&!!j.evidence.conversation_id;
  const uiAckProof=j?.state==='CONFIRMED'&&j.confirmation==='UNIQUE_CHAT_TOKEN_VISIBLE'&&
@@ -304,10 +304,9 @@ function buildReceipt(e,j,digest,journalPath){
  check(transcriptProof||uiAckProof,'PROOF_MISSING');
  check(j.task_token===e.task_token&&j.task_id===e.task_id&&
   j.requested_mode===e.mode&&j.verified_mode===e.mode,'RECEIPT_IDENTITY_OR_MODE_MISMATCH');
- const workerId=process.env.CONTROLLER_LOOP_WORKER_ID||null;
  let poolIdentity=null;
  if(workerId){
-  const lease=poolStore.readLease(ROOT,workerId);
+  const lease=poolStore.readLease(root,workerId);
   check(lease&&lease.task_token===e.task_token&&lease.task_id===e.task_id&&
    poolContract.normalizeWorkspace(lease.workspace_path)===poolContract.normalizeWorkspace(e.workspace),
    'POOL_RECEIPT_IDENTITY_MISMATCH');
