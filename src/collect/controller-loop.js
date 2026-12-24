@@ -575,14 +575,99 @@ function conversationDirectoryForHandoff(handoffPath) {
   const parent = path.dirname(handoffPath);
   return path.basename(parent).toLowerCase() === 'handoffs' ? path.dirname(parent) : parent;
 }
+function sameWorkspacePath(left, right) {
+  if (typeof left !== 'string' || !left || typeof right !== 'string' || !right) return false;
+  return path.resolve(left).replace(/[\\/]+/g, '\\').toLowerCase() ===
+    path.resolve(right).replace(/[\\/]+/g, '\\').toLowerCase();
+}
+function transcriptHasExactCompletedResponse(rows, response) {
+  if (!response || response.hook_event_name !== 'afterAgentResponse' ||
+      typeof response.text !== 'string' || !response.text) return false;
+  const textOf = row => Array.isArray(row?.message?.content)
+    ? row.message.content.filter(item => item?.type === 'text').map(item => item.text || '').join('') : '';
+  const matches = [];
+  for (let index = 0; index < rows.length; index++) {
+    if (rows[index]?.role === 'assistant' && textOf(rows[index]) === response.text) matches.push(index);
+  }
+  if (matches.length !== 1) return false;
+  const nextBoundary = rows.slice(matches[0] + 1).find(row =>
+    row?.type === 'turn_ended' || row?.role === 'assistant' || row?.role === 'user');
+  return nextBoundary?.type === 'turn_ended' && nextBoundary.status === 'success';
+}
+function buildHandoffHasExactInvocationProof(token, envelope, match, response, transcriptRows) {
+  const invocationPath = path.join(STATE_DIR, 'cursor-build-invocations', sanitizeToken(token) + '.json');
+  if (!fs.existsSync(invocationPath)) return null;
+  const invocation = readJsonMaybe(invocationPath);
+  if (!invocation || invocation.status !== 'BUILD_CLICK_SUBMITTED' || invocation.no_retry !== true ||
+      invocation.task_token !== token || invocation.task_id !== envelope?.task_id ||
+      invocation.conversation_id !== match.conversation_id ||
+      !sameWorkspacePath(invocation.workspace, envelope?.workspace) ||
+      !sameWorkspacePath(match.workspace, envelope?.workspace) ||
+      response?.conversation_id !== match.conversation_id || response?.generation_id !== match.generation_id ||
+      (response?.workspace_root && !sameWorkspacePath(response.workspace_root, envelope?.workspace)) ||
+      invocation.expected_model !== response?.model ||
+      typeof invocation.plan_sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(invocation.plan_sha256) ||
+      !invocation.plan_file || !transcriptHasExactCompletedResponse(transcriptRows, response)) {
+    return false;
+  }
+  const claimRoot = path.join(STATE_DIR, 'cursor-wake-event-claims');
+  let files = [];
+  try { files = fs.readdirSync(claimRoot).filter(name => name.endsWith('.json')); }
+  catch { return false; }
+  const claims = [];
+  for (const name of files) {
+    const claim = readJsonMaybe(path.join(claimRoot, name));
+    if (claim?.task_token === token && claim.task_id === envelope.task_id && claim.phase === 'BuildComplete' &&
+        claim.conversation_id === match.conversation_id && claim.generation_id === match.generation_id)
+      claims.push(claim);
+  }
+  if (claims.length !== 1) return false;
+  const claim = claims[0], binding = claim.binding || {}, event = claim.event || {};
+  const noSend = ['COMPOSER_NOT_EMPTY', 'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND'].includes(claim.status) &&
+    claim.receiver_exit_code === 4 && claim.receiver_send_attempted === false;
+  const sent = claim.status === 'WAKE_CONFIRMED' && claim.receiver_exit_code === 0 && claim.receiver_ok === true;
+  const uncertain = claim.status === 'SEND_UNCERTAIN_NO_RETRY' && claim.receiver_exit_code === 5 &&
+    claim.receiver_send_attempted === true;
+  const checks = {
+    terminal_status: noSend || sent || uncertain,
+    receiver_status: claim.receiver_status === claim.status,
+    no_retry: claim.no_retry === true,
+    model: claim.model === response.model,
+    claim_workspace: sameWorkspacePath(claim.workspace, envelope.workspace),
+    hook: event.hook_event_name === 'afterAgentResponse',
+    event_conversation: event.conversation_id === match.conversation_id,
+    event_generation: event.generation_id === match.generation_id,
+    event_model: event.model === response.model,
+    binding_task: binding.task_id === envelope.task_id && binding.task_token === token,
+    binding_phase: binding.phase === 'BuildComplete',
+    binding_conversation: binding.conversation_id === match.conversation_id,
+    binding_generation: binding.generation_id === match.generation_id,
+    binding_workspace: sameWorkspacePath(binding.expected_workspace, envelope.workspace),
+    binding_model: binding.build_expected_model === invocation.expected_model,
+    binding_plan_file: binding.build_plan_file === invocation.plan_file,
+    binding_plan_sha: binding.build_plan_sha256 === invocation.plan_sha256,
+    binding_plan_token: binding.plan_token === invocation.plan_token,
+    confirmation: typeof invocation.plan_ready_confirmation === 'string' && invocation.plan_ready_confirmation.length > 0,
+    click: invocation.click_evidence?.clicked === true && invocation.click_evidence.task_id === envelope.task_id &&
+      invocation.click_evidence.conversation_id === match.conversation_id &&
+      invocation.click_evidence.plan_tab_selected === true &&
+      invocation.click_evidence.plan_name === path.basename(invocation.plan_file),
+    receiver_stages: Array.isArray(claim.receiver_stages) &&
+      ['session_binding_verified', 'transcript_success_verified', 'plan_binding_verified',
+        'bound_generation_validated'].every(stage => claim.receiver_stages.includes(stage))
+  };
+  return Object.values(checks).every(value => value === true);
+}
 function handoffBindsTaskPrompt(match, token, envelope, submitIntentMs) {
   if (!match.conversation_id || !match.generation_id) return false;
   const convDir = conversationDirectoryForHandoff(match.path);
   const responses = parseJsonl(path.join(convDir, 'responses.jsonl'));
-  const response = responses.find(r =>
+  const matchingResponses = responses.filter(r =>
     r && r.conversation_id === match.conversation_id &&
     r.generation_id === match.generation_id
   );
+  if (matchingResponses.length !== 1) return false;
+  const response = matchingResponses[0];
   if (!response || typeof response.text !== 'string' || !response.text.includes(token)) return false;
   if (match.final_response_time && response.timestamp !== match.final_response_time) return false;
   const responseTime = Date.parse(response.timestamp || '');
@@ -593,9 +678,6 @@ function handoffBindsTaskPrompt(match, token, envelope, submitIntentMs) {
   if (typeof transcriptPath !== 'string' || !fs.existsSync(transcriptPath)) return false;
   if (path.basename(path.dirname(transcriptPath)) !== match.conversation_id) return false;
   const rows = parseJsonl(transcriptPath);
-  const end = rows[rows.length - 1];
-  if (!end || end.type !== 'turn_ended' || end.status !== 'success') return false;
-
   // A token quoted by a later audit/report is not proof that this conversation
   // was the task's Worker. Bind the Handoff to the original task prompt.
   const firstUser = rows.find(r => r && r.role === 'user');
@@ -606,6 +688,11 @@ function handoffBindsTaskPrompt(match, token, envelope, submitIntentMs) {
   if (!promptLines.includes('TASK_TOKEN: ' + token)) return false;
   if (envelope?.task_id && !promptLines.includes('TASK_ID: ' + envelope.task_id)) return false;
   if (!transcriptHasExactPrompt(transcriptPath, envelope?.prompt)) return false;
+
+  const invocationProof = buildHandoffHasExactInvocationProof(token, envelope, match, response, rows);
+  if (invocationProof !== null) return invocationProof;
+  const end = rows[rows.length - 1];
+  if (!end || end.type !== 'turn_ended' || end.status !== 'success') return false;
 
   const finalAssistant = rows.filter(r =>
     r && r.role === 'assistant' && Array.isArray(r.message?.content)

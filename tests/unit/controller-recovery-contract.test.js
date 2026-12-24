@@ -390,3 +390,119 @@ test('collect binds historical Handoffs to the original task prompt before dupli
     f.cleanup();
   }
 });
+
+test('collect binds a Build Handoff to its exact afterAgentResponse generation and invocation', () => {
+  const f = fixture();
+  try {
+    const token = 'RECOVERY_BUILD_GENERATION_TOKEN_20261224';
+    const taskId = 'RECOVERY-BUILD-GENERATION-TASK-20261224';
+    const batchId = 'RECOVERY_BUILD_GENERATION_BATCH_20261224';
+    const conversation = 'build-generation-conversation';
+    const generation = 'build-generation-with-token';
+    const laterGeneration = 'later-generation-without-token';
+    const timestamp = '2026-12-23T22:47:03.864Z';
+    const laterTimestamp = '2026-12-23T22:47:16.044Z';
+    const finalText = 'Verified Build result.\nTASK_TOKEN: ' + token;
+    const laterText = 'A later successful response without the task token.';
+    const promptText = 'TASK_TOKEN: ' + token + '\nTASK_ID: ' + taskId + '\nBuild generation recovery fixture.';
+    const workspace = 'D:\\Synthetic\\controller-recovery-build';
+    const planToken = 'RECOVERY_BUILD_GENERATION_PLAN_20261224';
+    const planFile = path.join(f.home, '.cursor', 'plans', 'recovery-build.plan.md');
+    fs.mkdirSync(path.dirname(planFile), { recursive: true });
+    fs.writeFileSync(planFile, 'Exact reviewed Plan fixture.\\n');
+    const planSha = crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
+    registerTask(f, { token, taskId, batchId, prompt: promptText, workspace });
+    const taskPath = path.join(f.root, 'tasks', token + '.json');
+    const task = JSON.parse(fs.readFileSync(taskPath, 'utf8'));
+    task.plan_token = planToken;
+    fs.writeFileSync(taskPath, JSON.stringify(task, null, 2) + '\n');
+    put(f.root, 'state/' + token + '.json', { task_token: token, state: 'DISPATCHED' });
+    put(f.root, 'dispatches/' + token + '.json', {
+      task_id: taskId, task_token: token, status: 'SUBMITTED', requested_mode: task.mode,
+      verified_mode: task.mode, envelope_sha256: crypto.createHash('sha256')
+        .update(fs.readFileSync(taskPath)).digest('hex').toUpperCase()
+    });
+    put(f.root, 'state/cursor-build-invocations/' + token + '.json', {
+      task_id: taskId, task_token: token, plan_token: planToken, status: 'BUILD_CLICK_SUBMITTED',
+      no_retry: true, workspace, conversation_id: conversation, expected_model: 'gemini-4-neon-high',
+      plan_file: planFile, plan_sha256: planSha, plan_ready_confirmation: 'MANUAL_USER_MESSAGE',
+      click_evidence: { clicked: true, task_id: taskId, conversation_id: conversation,
+        plan_tab_selected: true, plan_name: path.basename(planFile) }
+    });
+    const traceRoot = path.join(f.home, '.cursor', 'agent-traces', '超级自动化学习工具');
+    const conversationTrace = path.join(traceRoot, conversation);
+    const transcriptRoot = path.join(f.home, '.cursor', 'projects', 'd-Axelit-trae', 'agent-transcripts');
+    const transcriptDir = path.join(transcriptRoot, conversation);
+    fs.mkdirSync(path.join(conversationTrace, 'handoffs'), { recursive: true });
+    fs.mkdirSync(transcriptDir, { recursive: true });
+    const transcriptPath = path.join(transcriptDir, conversation + '.jsonl');
+    const transcriptRows = [
+      { role: 'user', message: { content: [{ type: 'text', text: promptText }] } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'Plan result.' }] } },
+      { type: 'turn_ended', status: 'success' },
+      { role: 'assistant', message: { content: [{ type: 'text', text: finalText }] } },
+      { type: 'turn_ended', status: 'success' },
+      { role: 'assistant', message: { content: [{ type: 'text', text: laterText }] } },
+      { type: 'turn_ended', status: 'success' }
+    ];
+    fs.writeFileSync(transcriptPath, transcriptRows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    const responsePath = path.join(conversationTrace, 'responses.jsonl');
+    const responses = [
+      { timestamp, conversation_id: conversation, generation_id: generation,
+        hook_event_name: 'afterAgentResponse', transcript_path: transcriptPath,
+        model: 'gemini-4-neon-high', text: finalText },
+      { timestamp: laterTimestamp, conversation_id: conversation, generation_id: laterGeneration,
+        hook_event_name: 'afterAgentResponse', transcript_path: transcriptPath,
+        model: 'gemini-4-neon-high', text: laterText }
+    ];
+    fs.writeFileSync(responsePath, responses.map(row => JSON.stringify(row)).join('\n') + '\n');
+    function writeHandoff(gen, time, text, fileName) {
+      const content = [
+        '# CURSOR AGENT HANDOFF', '',
+        '| Project | Learning tool |',
+        '| Workspace | ' + workspace + ' |',
+        '| Conversation ID | ' + conversation + ' |',
+        '| Generation ID | ' + gen + ' |',
+        '| Model | gemini-4-neon-high |',
+        '| Final Response | ' + time + ' |', '', text, ''
+      ].join('\n');
+      fs.writeFileSync(path.join(conversationTrace, 'handoffs', fileName), content);
+    }
+    writeHandoff(generation, timestamp, finalText, 'build-generation.md');
+    // This later Handoff quotes the task marker, but its own response record does not.
+    writeHandoff(laterGeneration, laterTimestamp, 'Quoted task token: ' + token, 'later-generation.md');
+    const binding = {
+      task_id: taskId, task_token: token, phase: 'BuildComplete', conversation_id: conversation,
+      generation_id: generation, expected_workspace: workspace, build_expected_model: 'gemini-4-neon-high',
+      build_plan_file: planFile, build_plan_sha256: planSha, plan_token: planToken
+    };
+    put(f.root, 'state/cursor-wake-event-claims/exact-build-claim.json', {
+      task_id: taskId, task_token: token, phase: 'BuildComplete', conversation_id: conversation,
+      generation_id: generation, workspace, model: 'gemini-4-neon-high', status: 'COMPOSER_NOT_EMPTY',
+      receiver_status: 'COMPOSER_NOT_EMPTY', receiver_exit_code: 4, receiver_ok: false,
+      receiver_send_attempted: false, no_retry: true,
+      receiver_stages: ['session_binding_verified', 'transcript_success_verified',
+        'plan_binding_verified', 'bound_generation_validated'],
+      binding, event: { hook_event_name: 'afterAgentResponse', conversation_id: conversation,
+        generation_id: generation, model: 'gemini-4-neon-high' }
+    });
+    put(f.root, 'state/cursor-wake-event-claims/later-generation-claim.json', {
+      task_id: taskId, task_token: token, phase: 'BuildComplete', conversation_id: conversation,
+      generation_id: laterGeneration, workspace, model: 'gemini-4-neon-high', status: 'COMPOSER_NOT_EMPTY',
+      receiver_status: 'COMPOSER_NOT_EMPTY', receiver_exit_code: 4, receiver_ok: false,
+      receiver_send_attempted: false, no_retry: true, binding,
+      event: { hook_event_name: 'afterAgentResponse', conversation_id: conversation,
+        generation_id: laterGeneration, model: 'gemini-4-neon-high' }
+    });
+
+    const collected = run(f, 'controller-loop.js', ['collect', token]);
+    assert.equal(collected.status, 0, collected.stderr + JSON.stringify(collected.output));
+    assert.equal(collected.output.code, 'CONTROLLER_READY');
+    assert.equal(collected.output.evidence.identity.generation_id, generation);
+    assert.equal(collected.output.evidence.response_evidence.token_present, true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'state', token + '.json'), 'utf8')).state,
+      'CONTROLLER_READY');
+  } finally {
+    f.cleanup();
+  }
+});
