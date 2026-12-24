@@ -38,6 +38,8 @@ const {checkProfile}=require('../core/cursor-model-profile.js');
 const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
 const {workspacePath,workspaceIdFor,workspaceIds}=require('../core/workspace-registry.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
+const poolStore=require('../core/worker-pool-store.js');
+const poolContract=require('../core/worker-resource-pool.js');
 const {observedBuildDeviationEvidence,verifyReviewedBuildSettlement}=require('../core/reviewed-build-evidence.js');
 const {activeBindingPath,forceArchivePath,readActiveBinding,writeActiveBinding,
  archiveActiveBinding,bindingDigest}=require('../core/cursor-wake-binding-store.js');
@@ -398,6 +400,32 @@ function writeRuntime(file,obj){
  fs.writeFileSync(tmp,JSON.stringify(obj,null,2)+'\n','utf8');
  fs.renameSync(tmp,file);
 }
+function poolEnabled(root){return fs.existsSync(poolStore.configPath(root))}
+function selectPoolResource(root,e){
+ if(!poolEnabled(root))return null;
+ const config=poolStore.readConfig(root);
+ const workspace=path.resolve(e.workspace);
+ const requestedId=m=>m?.worker_id;
+ return config.resources.find(r=>poolContract.normalizeWorkspace(r.workspace_path)===poolContract.normalizeWorkspace(workspace))||null;
+}
+function poolIdentityFromManifest(root,e,resource,extra={}){
+ return {worker_id:resource.worker_id,project_id:resource.project_id,workspace_id:resource.workspace_id,
+  workspace_path:resource.workspace_path,controller_id:resource.controller_id,
+  task_id:e.task_id,task_token:e.task_token,run_id:extra.run_id||null,
+  ...extra};
+}
+function assertPoolLease(root,e,{requireActive=false}={}){
+ if(!poolEnabled(root))return null;
+ const resource=selectPoolResource(root,e);
+ if(!resource)throw Error('POOL_WORKSPACE_NOT_REGISTERED');
+ const lease=poolStore.readLease(root,resource.worker_id);
+ if(!lease)throw Error('POOL_LEASE_MISSING');
+ if(lease.task_token!==e.task_token||lease.task_id!==e.task_id||
+    poolContract.normalizeWorkspace(lease.workspace_path)!==poolContract.normalizeWorkspace(e.workspace))
+  throw Error('POOL_LEASE_IDENTITY_MISMATCH');
+ if(requireActive&&!['RESERVED','ACTIVE'].includes(lease.state))throw Error('POOL_LEASE_NOT_ACTIVE');
+ return {resource,lease};
+}
 function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  workerScript=path.join(CODE_ROOT,'src','dispatch','controller-dispatch-worker.js')}={}){
  const runtimeDir=path.join(root,'state','dispatch-auto-runtime');
@@ -412,9 +440,11 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  fs.writeFileSync(runtimeFile,JSON.stringify(initial,null,2)+'\n',{encoding:'utf8',flag:'wx'});
  const logFd=fs.openSync(logFile,'a');fs.closeSync(logFd);
  try{
+  const resource=selectPoolResource(root,{workspace:m.workspace});
   const child=spawnFn(process.execPath,[workerScript,m.task_token],
    {cwd:CODE_ROOT,windowsHide:true,detached:true,stdio:'ignore',
-    env:{...process.env,CONTROLLER_LOOP_ROOT:root,CONTROLLER_LOOP_CODE_ROOT:CODE_ROOT}});
+    env:{...process.env,CONTROLLER_LOOP_ROOT:root,CONTROLLER_LOOP_CODE_ROOT:CODE_ROOT,
+     ...(resource?{CONTROLLER_LOOP_WORKER_ID:resource.worker_id}:{})}});
   child.once('spawn',()=>{child.unref?.()});
   child.once('error',err=>writeRuntime(runtimeFile,{...initial,status:'SPAWN_FAILED_NO_RETRY',
    error:String(err?.message||err).slice(0,500),failed_at:new Date().toISOString()}));
@@ -433,19 +463,31 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
  // Do that first, then reacquire admission only for the durable intent. Holding
  // the lease around preflight deadlocks by contract: the child sees EEXIST.
  const ready=preflightFn(m,e,{root});
- runtimeQuiescence.withAdmission(root,'dispatch-task-run',()=>{
-  if(e.mode==='Plan')prepareBindingFn(m,e,{root});
-  // Persist intent BEFORE the official primary runner can alter the GUI.
-  const intent=path.join(root,'state','dispatch-auto',m.task_token+'.json');
-  fs.mkdirSync(path.dirname(intent),{recursive:true});
-  fs.writeFileSync(intent,JSON.stringify({
-   schema_version:1,task_token:m.task_token,task_id:m.task_id,
-   envelope_sha256:ready.sha256,requested_mode:e.mode,
-   requested_model_profile:planProfile(m),requested_plan_model_profile:planProfile(m),
-   requested_build_model_profile:buildProfile(m),
-   status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
-  },null,2)+'\n',{encoding:'utf8',flag:'wx'});
- });
+ const resource=selectPoolResource(root,e);
+ const executeIntent=()=>{
+  if(resource){
+   const acquired=poolStore.acquireSlotLease(root,poolIdentityFromManifest(root,e,resource,{owner:'dispatch-task-run'}));
+   if(!acquired.ok)throw Error(acquired.code);
+  }
+  try{
+   if(e.mode==='Plan')prepareBindingFn(m,e,{root});
+   // Persist intent BEFORE the official primary runner can alter the GUI.
+   const intent=path.join(root,'state','dispatch-auto',m.task_token+'.json');
+   fs.mkdirSync(path.dirname(intent),{recursive:true});
+   fs.writeFileSync(intent,JSON.stringify({
+    schema_version:1,task_token:m.task_token,task_id:m.task_id,
+    envelope_sha256:ready.sha256,requested_mode:e.mode,
+    requested_model_profile:planProfile(m),requested_plan_model_profile:planProfile(m),
+    requested_build_model_profile:buildProfile(m),
+    ...(resource?{worker_id:resource.worker_id,project_id:resource.project_id,
+     controller_id:resource.controller_id,workspace_id:resource.workspace_id}:{}),
+    status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
+   },null,2)+'\n',{encoding:'utf8',flag:'wx'});
+  }finally{
+   if(resource)poolStore.releaseSlotLease(root,poolIdentityFromManifest(root,e,resource));
+  }
+ };
+ runtimeQuiescence.withAdmission(root,'dispatch-task-run',executeIntent);
  // The detached worker acquires the same lease before sending. Spawn it after
  // releasing the intent lease so it cannot race its parent and fail busy.
  return startWorkerFn(m,ready,{root});
@@ -1742,6 +1784,14 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  if(['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
     .includes(priorDisposition))archiveSettledBinding(root,prior);
  writeActiveBinding(root,next,{expectedActiveSha256:bindingDigest(prior)});
+ if(poolEnabled(root)){
+  const poolResource=selectPoolResource(root,e);
+  if(poolResource){
+   const lease=poolStore.acquireSlotLease(root,poolIdentityFromManifest(root,e,poolResource,{owner:'prepare-plan-wake-binding'}));
+   if(!lease.ok)throw Error(lease.code);
+   poolStore.renewSlotLease(root,poolIdentityFromManifest(root,e,poolResource));
+  }
+ }
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
 }
@@ -1927,6 +1977,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
    recipient_receipt_file:recipientConfirmed?path.join(root,'state','cursor-wake-recipient-receipts',
     m.task_token+'.PlanReady.json'):null}};
  writeActiveBinding(root,next,{expectedActiveSha256:bindingDigest(binding)});
+ assertPoolLease(root,e,{requireActive:true});
  return {stage:'BUILD_WAKE_ARMED',task_token:m.task_token,conversation_id:claim.conversation_id,
   plan_generation_id:claim.generation_id,binding_file:bindingFile,build_started_utc:armedAt,
   plan_sha256:planSha256,plan_ready_confirmation:next.plan_ready_confirmation,
@@ -2016,6 +2067,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  }
  assert(binding.build_plan_sha256===planSha256&&path.resolve(binding.build_plan_file||'')===path.resolve(planFiles[0]),
   'BUILD_PLAN_ARTIFACT_CHANGED_NO_RETRY');
+ const poolLease=assertPoolLease(root,e,{requireActive:true});
  if(manualConfirmed)assert(manualReceipt.plan_file===planFiles[0]&&manualReceipt.plan_sha256===planSha256,
   'BUILD_MANUAL_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
  if(recipientConfirmed)assert(recipientReceipt.phase==='PlanReady'&&recipientReceipt.plan_token===m.plan_token,
@@ -2055,6 +2107,8 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  fs.mkdirSync(path.dirname(intentFile),{recursive:true});
  const intent={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
   status:'BUILD_CLICK_INTENT_NO_RETRY',no_retry:true,workspace:normalizedWorkspace,
+  ...(poolLease?{worker_id:poolLease.resource.worker_id,project_id:poolLease.resource.project_id,
+   controller_id:poolLease.resource.controller_id,identity_sha256:poolLease.lease.identity_sha256}:{}),
   ...(firstPickerProof?{first_hook_picker_proof:firstPickerProof,
    first_hook_profile_sha256:firstHook.profileHash(buildProfile(m))}:{}),
   conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
@@ -2078,6 +2132,8 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
    conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
    build_event_pending:true,no_retry:true,intent_file:intentFile};
  }catch(error){
+  if(poolLease)poolStore.markSlotUnknown(root,poolIdentityFromManifest(root,e,poolLease.resource),
+   {reason_code:'BUILD_CLICK_UNCERTAIN'});
   writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_UNCERTAIN_NO_RETRY',failed_at:now().toISOString(),
    error:String(error?.message||error).slice(0,240)});
   throw Error('BUILD_CLICK_UNCERTAIN_NO_RETRY');

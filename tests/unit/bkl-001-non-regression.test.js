@@ -2,13 +2,14 @@
 /**
  * bkl-001-non-regression.test.js
  *
- * BKL-001 (CL01, canonical multi-worker scheduler) is PARKED. The plan is
- * explicit: S2 must NOT un-park it, must NOT rewrite `scheduler.js`, and
- * must only verify that it does not regress.
+ * BKL-001 (CL01, canonical multi-worker scheduler) and BKL-002 (CL02,
+ * multi-target wakeup) are ACTIVE under the 2026-12-24 decision, implemented
+ * as one bounded dynamic Worker Pool — without reviving `scheduler.js`,
+ * adding a second scheduler, or letting the routing layer write ledgers.
  *
- * These assertions keep the parking honest. If someone later wires the
- * routing layer into the old scheduler, or removes the PARKED marker, one
- * of these tests fails and the change has to be an explicit decision.
+ * These assertions keep that boundary honest: the old scheduler stays
+ * isolated from control/routing, and the ACTIVE governance marker is
+ * explicit rather than silently drifting from historical PARKED text.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -33,11 +34,14 @@ function routingFiles() {
   return out;
 }
 
-test('BKL-001 is still PARKED', () => {
+test('BKL-001 and BKL-002 are explicitly ACTIVE with decision note', () => {
   const text = fs.readFileSync(BACKLOG, 'utf8');
-  const section = text.slice(text.indexOf('BKL-001'), text.indexOf('BKL-002'));
-  assert.ok(section.length > 0, 'the BKL-001 section exists');
-  assert.ok(/PARKED/.test(section), 'BKL-001 is still marked PARKED');
+  const section = text.slice(text.indexOf('BKL-001'), text.indexOf('BKL-003'));
+  assert.ok(section.length > 0, 'the BKL-001/BKL-002 section exists');
+  assert.match(section, /BKL-001[\s\S]*?状态：ACTIVE/, 'BKL-001 is ACTIVE');
+  assert.match(section, /BKL-002[\s\S]*?状态：ACTIVE/, 'BKL-002 is ACTIVE');
+  assert.match(section, /2026-12-24/, 'the activation decision is dated');
+  assert.ok(!/状态：PARKED/.test(section), 'no stale PARKED status remains');
 });
 
 test('the routing layer does not require the old scheduler', () => {

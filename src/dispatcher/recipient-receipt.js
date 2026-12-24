@@ -57,6 +57,9 @@ function recordDotReadback(messageId, commentId, sourceEventId, options = {}) {
     const receipt = { receipt_id: receiptId, comment_id: commentId, source_event_id: sourceEventId,
       confirmed_by: 'dot', confirmation_channel: 'direct_dot_controller_message',
       confirmation_basis: 'explicit_reported_local_readback',
+      worker_id: options.worker_id || loaded.record.recipient_receipt_target?.worker_id || null,
+      controller_id: options.controller_id || loaded.record.recipient_receipt_target?.controller_id || null,
+      target_identity_sha256: options.identity_sha256 || loaded.record.recipient_receipt_target?.identity_sha256 || null,
       recorded_at: (options.now || (() => new Date().toISOString()))() };
     const delivery = { ...current.record.system_event_delivery,
       state: 'DOT_READBACK_CONFIRMED', transport_state: 'GITHUB_COMMENT_CREATED_UNREAD',

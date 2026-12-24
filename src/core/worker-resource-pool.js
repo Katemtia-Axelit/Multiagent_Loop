@@ -1,0 +1,187 @@
+'use strict';
+
+/**
+ * worker-resource-pool.js
+ * ---------------------------------------------------------------------------
+ * Pure contract for a bounded, configurable Worker resource pool.
+ *
+ * No I/O side effects: callers supply records and resolved registry paths.
+ * Identity, capacity, admission and same-workspace write conflict rules live
+ * here so that both the store and its tests validate the same invariants.
+ *
+ * Default capacity is 1, which preserves historical single-slot behavior.
+ * Capacity and registered resources are data-driven (DATA_ROOT/state/worker-pool/config.json),
+ * never hardcoded to two projects or two slots.
+ */
+const crypto = require('node:crypto');
+
+const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$/;
+const TOKEN = /^[A-Z0-9_]{12,110}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const SLOT_STATES = new Set(['FREE', 'RESERVED', 'ACTIVE', 'UNKNOWN', 'DRAINING']);
+const RESOURCE_STATUSES = new Set(['REGISTERED', 'BUSY', 'OFFLINE', 'UNKNOWN', 'DRAINING']);
+const UUID_FIELDS = ['task_id', 'run_id', 'session_id', 'conversation_id', 'generation_id', 'event_id', 'controller_id', 'source_controller_id', 'target_controller_id'];
+
+const fail = code => { throw Error(code); };
+const check = (ok, code) => { if (!ok) fail(code); };
+const bounded = (value, max = 160) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
+
+function normalizeWorkspace(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  let normalized = value.trim().replace(/^\/([a-z]):\//i, '$1:/').replace(/\//g, '\\');
+  try { return pathNormalize(normalized).replace(/[\\/]+$/, '').toLowerCase(); }
+  catch { return null; }
+}
+function pathNormalize(value) {
+  // Mirror Node's path.win32.resolve without importing path semantics that
+  // differ across hosts when the manifest names Windows drive paths.
+  const replaced = String(value).replace(/\//g, '\\');
+  const parts = replaced.split('\\');
+  const stack = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') { stack.pop(); continue; }
+    stack.push(part);
+  }
+  return stack.join('\\');
+}
+
+function resourceKey(resource) {
+  const key = [
+    resource.worker_id, resource.project_id, resource.workspace_id,
+    resource.controller_id, resource.session_scope || ''
+  ].join('|');
+  return crypto.createHash('sha256').update(key).digest('hex').toUpperCase();
+}
+
+function validateResource(resource, { registeredWorkspaces = [] } = {}) {
+  check(resource && typeof resource === 'object' && !Array.isArray(resource), 'POOL_RESOURCE_INVALID');
+  check(ID.test(resource.worker_id || ''), 'POOL_WORKER_ID_INVALID');
+  check(ID.test(resource.project_id || ''), 'POOL_PROJECT_ID_INVALID');
+  check(ID.test(resource.workspace_id || ''), 'POOL_WORKSPACE_ID_INVALID');
+  check(bounded(resource.controller_id, 120), 'POOL_CONTROLLER_ID_INVALID');
+  if (resource.source_controller_id !== undefined)
+    check(bounded(resource.source_controller_id, 120), 'POOL_SOURCE_CONTROLLER_INVALID');
+  if (resource.target_controller_id !== undefined)
+    check(bounded(resource.target_controller_id, 120), 'POOL_TARGET_CONTROLLER_INVALID');
+  if (resource.session_scope !== undefined)
+    check(bounded(resource.session_scope, 120), 'POOL_SESSION_SCOPE_INVALID');
+  check(RESOURCE_STATUSES.has(resource.status || 'REGISTERED'), 'POOL_RESOURCE_STATUS_INVALID');
+  if (Array.isArray(registeredWorkspaces) && registeredWorkspaces.length)
+    check(registeredWorkspaces.includes(resource.workspace_id), 'POOL_WORKSPACE_NOT_REGISTERED');
+  return resource;
+}
+
+function validateConfig(config, { registeredWorkspaces = [] } = {}) {
+  check(config && typeof config === 'object' && !Array.isArray(config), 'POOL_CONFIG_INVALID');
+  check(config.schema_version === 1, 'POOL_CONFIG_SCHEMA_INVALID');
+  const capacity = config.capacity === undefined ? 1 : config.capacity;
+  check(Number.isSafeInteger(capacity) && capacity >= 1 && capacity <= 32, 'POOL_CAPACITY_INVALID');
+  check(Array.isArray(config.resources), 'POOL_RESOURCES_INVALID');
+  check(config.resources.length <= capacity, 'POOL_RESOURCES_EXCEED_CAPACITY');
+  const seenWorkers = new Set();
+  const seenWorkspaces = new Set();
+  for (const resource of config.resources) {
+    validateResource(resource, { registeredWorkspaces });
+    const key = resource.worker_id.toLowerCase();
+    check(!seenWorkers.has(key), 'POOL_WORKER_ID_DUPLICATE');
+    seenWorkers.add(key);
+    const workspace = normalizeWorkspace(resource.workspace_path);
+    check(workspace !== null, 'POOL_WORKSPACE_PATH_REQUIRED');
+    check(!seenWorkspaces.has(workspace), 'POOL_SHARED_WORKSPACE_RESOURCE_DUPLICATE');
+    seenWorkspaces.add(workspace);
+  }
+  return { ...config, capacity };
+}
+
+function capacityFor(config) {
+  return validateConfig(config).capacity;
+}
+
+function validateLease(lease) {
+  check(lease && typeof lease === 'object' && !Array.isArray(lease), 'POOL_LEASE_INVALID');
+  check(lease.schema_version === 1, 'POOL_LEASE_SCHEMA_INVALID');
+  check(ID.test(lease.worker_id || ''), 'POOL_LEASE_WORKER_INVALID');
+  check(ID.test(lease.project_id || ''), 'POOL_LEASE_PROJECT_INVALID');
+  check(ID.test(lease.workspace_id || ''), 'POOL_LEASE_WORKSPACE_INVALID');
+  check(TOKEN.test(lease.task_token || ''), 'POOL_LEASE_TOKEN_INVALID');
+  check(bounded(lease.task_id, 110), 'POOL_LEASE_TASK_ID_INVALID');
+  check(bounded(lease.controller_id, 120), 'POOL_LEASE_CONTROLLER_INVALID');
+  check(lease.state !== undefined, 'POOL_LEASE_STATE_INVALID');
+  check(SLOT_STATES.has(lease.state), 'POOL_LEASE_STATE_INVALID');
+  check(Number.isSafeInteger(lease.lease_epoch) && lease.lease_epoch >= 1, 'POOL_LEASE_EPOCH_INVALID');
+  check(normalizeWorkspace(lease.workspace_path) !== null, 'POOL_LEASE_WORKSPACE_PATH_INVALID');
+  for (const field of UUID_FIELDS) {
+    if (lease[field] !== undefined && lease[field] !== null)
+      check(UUID.test(lease[field]) || bounded(lease[field], 120), 'POOL_LEASE_' + field.toUpperCase() + '_INVALID');
+  }
+  if (lease.state === 'UNKNOWN') check(lease.no_retry === true, 'POOL_UNKNOWN_LEASE_REQUIRES_NO_RETRY');
+  return lease;
+}
+
+function validateWorkspaceLock(lock) {
+  check(lock && typeof lock === 'object' && !Array.isArray(lock), 'POOL_WORKSPACE_LOCK_INVALID');
+  check(lock.schema_version === 1, 'POOL_WORKSPACE_LOCK_SCHEMA_INVALID');
+  check(ID.test(lock.worker_id || ''), 'POOL_WORKSPACE_LOCK_WORKER_INVALID');
+  check(TOKEN.test(lock.task_token || ''), 'POOL_WORKSPACE_LOCK_TOKEN_INVALID');
+  check(normalizeWorkspace(lock.workspace_path) !== null, 'POOL_WORKSPACE_LOCK_PATH_INVALID');
+  check(Number.isSafeInteger(lock.lease_epoch) && lock.lease_epoch >= 1, 'POOL_WORKSPACE_LOCK_EPOCH_INVALID');
+  check(bounded(lock.owner, 160), 'POOL_WORKSPACE_LOCK_OWNER_INVALID');
+  return lock;
+}
+
+function poolIdentityKey(identity, resource) {
+  check(identity && typeof identity === 'object', 'POOL_IDENTITY_REQUIRED');
+  check(TOKEN.test(identity.task_token || ''), 'POOL_IDENTITY_TOKEN_INVALID');
+  check(bounded(identity.task_id, 110), 'POOL_IDENTITY_TASK_ID_INVALID');
+  check(ID.test(identity.worker_id || ''), 'POOL_IDENTITY_WORKER_INVALID');
+  const workspace = normalizeWorkspace(identity.workspace_path);
+  check(workspace !== null, 'POOL_IDENTITY_WORKSPACE_INVALID');
+  if (resource) {
+    check(resource.worker_id === identity.worker_id, 'POOL_IDENTITY_WORKER_MISMATCH');
+    check(normalizeWorkspace(resource.workspace_path) === workspace, 'POOL_IDENTITY_WORKSPACE_MISMATCH');
+    if (resource.project_id !== undefined)
+      check(resource.project_id === identity.project_id, 'POOL_IDENTITY_PROJECT_MISMATCH');
+    if (resource.controller_id !== undefined)
+      check(resource.controller_id === identity.controller_id, 'POOL_IDENTITY_CONTROLLER_MISMATCH');
+  }
+  const parts = [
+    identity.worker_id, identity.task_id, identity.task_token,
+    identity.project_id || '', identity.workspace_id || '', workspace,
+    identity.controller_id || '', identity.run_id || '', identity.session_id || '',
+    identity.conversation_id || '', identity.generation_id || '', identity.event_id || ''
+  ];
+  return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex').toUpperCase();
+}
+
+function canAdmit(config, leases, workspaceLocks, request) {
+  const validated = validateConfig(config, { registeredWorkspaces: [] });
+  const candidate = validated.resources.find(r => r.worker_id === request?.worker_id &&
+    normalizeWorkspace(r.workspace_path) === normalizeWorkspace(request?.workspace_path));
+  if (!candidate) return { ok: false, code: 'POOL_WORKSPACE_NOT_REGISTERED', no_retry: true };
+  const active = leases.filter(l => l.worker_id === candidate.worker_id &&
+    ['RESERVED', 'ACTIVE', 'UNKNOWN', 'DRAINING'].includes(l.state));
+  if (active.length) return { ok: false, code: 'POOL_SLOT_BUSY_OR_UNKNOWN', no_retry: true };
+  const workspace = normalizeWorkspace(candidate.workspace_path);
+  const blocking = workspaceLocks.filter(l => normalizeWorkspace(l.workspace_path) === workspace &&
+    l.worker_id !== candidate.worker_id);
+  if (blocking.length) return { ok: false, code: 'WORKSPACE_WRITE_CONFLICT', no_retry: true };
+  return { ok: true, code: 'POOL_ADMISSION_GRANTED', resource: candidate, workspace_key: workspace };
+}
+
+function assertWorkspaceWritable(workspaceLocks, { worker_id, task_token, workspace_path }) {
+  const workspace = normalizeWorkspace(workspace_path);
+  check(workspace !== null, 'POOL_WORKSPACE_PATH_INVALID');
+  const conflicting = workspaceLocks.filter(lock =>
+    normalizeWorkspace(lock.workspace_path) === workspace &&
+    (lock.worker_id !== worker_id || lock.task_token !== task_token));
+  if (conflicting.length) fail('WORKSPACE_WRITE_CONFLICT');
+  return { ok: true, workspace_key: workspace };
+}
+
+module.exports = {
+  ID, TOKEN, UUID, SLOT_STATES, RESOURCE_STATUSES,
+  normalizeWorkspace, resourceKey, validateConfig, validateResource,
+  validateLease, validateWorkspaceLock, poolIdentityKey, capacityFor,
+  canAdmit, assertWorkspaceWritable
+};

@@ -26,6 +26,13 @@ function networkRecoveryHandoff(token,{root=ROOT,projectsRoot=PROJECTS}={}){
  if(receipt.status!=='SUBMITTED'||receipt.no_retry!==true||receipt.task_id!==task.task_id||
     normalizeWorkspace(receipt.workspace)!==normalizeWorkspace(task.workspace))
   return {ok:false,code:'DISPATCH_RECEIPT_BINDING_INVALID'};
+ if(receipt.pool_identity?.worker_id){
+  const lease=require('../core/worker-pool-store.js').readLease(root,receipt.pool_identity.worker_id);
+  if(!lease||lease.task_token!==token||lease.task_id!==task.task_id||
+     lease.identity_sha256!==receipt.pool_identity.identity_sha256||
+     path.resolve(lease.workspace_path).toLowerCase()!==path.resolve(task.workspace).toLowerCase())
+   return {ok:false,code:'POOL_RECEIPT_IDENTITY_MISMATCH'};
+ }
  let binding;
  try{binding=readTaskBinding(root,token)}catch{return {ok:false,code:'TASK_BINDING_INVALID'}}
  if(!binding||binding.task_id!==task.task_id||binding.task_token!==token||
@@ -105,6 +112,13 @@ function questionHandoff(token,{root=ROOT,includeQuestion=false,projectsRoot=PRO
  if(receipt.status!=='SUBMITTED'||receipt.no_retry!==true||receipt.task_id!==task.task_id||
     normalizeWorkspace(receipt.workspace)!==normalizeWorkspace(task.workspace))
   return {ok:false,code:'DISPATCH_RECEIPT_BINDING_INVALID'};
+ if(receipt.pool_identity?.worker_id){
+  const lease=require('../core/worker-pool-store.js').readLease(root,receipt.pool_identity.worker_id);
+  if(!lease||lease.task_token!==token||lease.task_id!==task.task_id||
+     lease.identity_sha256!==receipt.pool_identity.identity_sha256||
+     path.resolve(lease.workspace_path).toLowerCase()!==path.resolve(task.workspace).toLowerCase())
+   return {ok:false,code:'POOL_RECEIPT_IDENTITY_MISMATCH'};
+ }
  let binding;
  try{binding=readTaskBinding(root,token)}catch{return {ok:false,code:'TASK_BINDING_INVALID'}}
  if(!binding||binding.task_id!==task.task_id||binding.task_token!==token||

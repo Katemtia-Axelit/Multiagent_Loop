@@ -1,0 +1,386 @@
+'use strict';
+
+/**
+ * worker-pool-store.js
+ * ---------------------------------------------------------------------------
+ * DATA_ROOT-backed storage for the bounded Worker resource pool.
+ *
+ * All mutations are serialized under the canonical ledger mutation lock
+ * (`batch-token-ownership.js#withLedgerMutationLock`) followed by a dedicated
+ * pool lock, so a canonical ledger row and its slot lease/workspace lock can
+ * never diverge or lose a task update.
+ *
+ * No production transport, process control or automatic retry exists here.
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const pool = require('./worker-resource-pool.js');
+const registry = require('./workspace-registry.js');
+const quiescence = require('./runtime-quiescence.js');
+const { withLedgerMutationLock } = require('./batch-token-ownership.js');
+
+const MAX_BYTES = 256 * 1024;
+const WORKER_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$/;
+const sha = value => crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
+
+function poolDir(root) { return path.join(root, 'state', 'worker-pool'); }
+function configPath(root) { return path.join(poolDir(root), 'config.json'); }
+function poolLockPath(root) { return path.join(poolDir(root), '.pool.lock'); }
+function leaseDir(root) { return path.join(poolDir(root), 'leases'); }
+function leasePath(root, workerId) {
+  if (!WORKER_FILE.test(workerId || '')) throw Error('POOL_WORKER_ID_INVALID');
+  return path.join(leaseDir(root), workerId + '.json');
+}
+function workspaceLockDir(root) { return path.join(poolDir(root), 'workspace-locks'); }
+function workspaceKey(workspacePath) {
+  const normalized = pool.normalizeWorkspace(workspacePath);
+  if (!normalized) throw Error('POOL_WORKSPACE_PATH_INVALID');
+  return crypto.createHash('sha256').update(normalized).digest('hex').toUpperCase().toLowerCase();
+}
+function workspaceLockPath(root, workspacePath) {
+  return path.join(workspaceLockDir(root), workspaceKey(workspacePath) + '.json');
+}
+function readJsonMaybe(file, maxBytes = MAX_BYTES) {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maxBytes) throw Error('POOL_RECORD_UNSAFE');
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+function writeAtomic(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = file + '.' + process.pid + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try { fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n', 'utf8'); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+  try { fs.renameSync(temp, file); }
+  catch (error) { try { fs.unlinkSync(temp); } catch {} throw error; }
+}
+
+function resolveResourcePath(resource) {
+  return registry.workspacePath(resource.workspace_id) || null;
+}
+function validateConfigWithRegistry(root, config) {
+  const registered = registry.workspaceIds();
+  const validated = pool.validateConfig(config, { registeredWorkspaces: registered });
+  for (const resource of validated.resources) {
+    const expected = resolveResourcePath(resource);
+    if (!expected) throw Error('POOL_WORKSPACE_NOT_REGISTERED');
+    if (pool.normalizeWorkspace(expected) !== pool.normalizeWorkspace(resource.workspace_path))
+      throw Error('POOL_WORKSPACE_PATH_MISMATCH');
+  }
+  return validated;
+}
+function defaultConfig() {
+  return { schema_version: 1, capacity: 1, resources: [] };
+}
+function readConfig(root) {
+  const raw = readJsonMaybe(configPath(root));
+  if (!raw) return defaultConfig();
+  return validateConfigWithRegistry(root, raw);
+}
+function writeConfig(root, config, { confirmation = 'POOL_CONFIG_UPDATE_AUTHORIZED' } = {}) {
+  if (confirmation !== 'POOL_CONFIG_UPDATE_AUTHORIZED') throw Error('POOL_CONFIG_CONFIRMATION_REQUIRED');
+  return withPoolLock(root, { operation: 'POOL_CONFIG_WRITE' }, () => {
+    const validated = validateConfigWithRegistry(root, config);
+    writeAtomic(configPath(root), validated);
+    return validated;
+  });
+}
+  function withPoolLock(root, metadata, fn) {
+  if (typeof fn !== 'function') throw Error('POOL_LOCK_CALLBACK_REQUIRED');
+  const lockPath = poolLockPath(root);
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const record = { schema_version: 1, pid: process.pid, created_at: new Date().toISOString(),
+    operation: String(metadata?.operation || 'UNSPECIFIED'),
+    task_token: metadata?.task_token || null, worker_id: metadata?.worker_id || null, nonce };
+  let fd;
+  try { fd = fs.openSync(lockPath, 'wx', 0o600); }
+  catch (error) {
+    if (error.code === 'EEXIST') {
+      const busy = new Error('POOL_LOCK_BUSY');
+      busy.code = 'POOL_LOCK_BUSY';
+      try { busy.lock_metadata = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch {}
+      throw busy;
+    }
+    throw error;
+  }
+  let result, callbackError = null;
+  try {
+    fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n', 'utf8');
+    fs.fsyncSync(fd);
+    result = fn();
+    if (result && typeof result.then === 'function') throw Error('POOL_LOCK_ASYNC_NOT_SUPPORTED');
+  } catch (error) { callbackError = error; }
+  finally {
+    try { fs.closeSync(fd); } catch {}
+    let current = null;
+    try { current = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch {}
+    if (current?.nonce !== nonce) {
+      if (!callbackError) callbackError = new Error('POOL_LOCK_OWNERSHIP_LOST');
+    } else {
+      try { fs.unlinkSync(lockPath); }
+      catch (error) { if (!callbackError) callbackError = new Error('POOL_LOCK_RELEASE_FAILED:' + error.message); }
+    }
+  }
+  if (callbackError) throw callbackError;
+  return result;
+}
+function withPoolTransaction(root, metadata, fn) {
+  return withLedgerMutationLock(root, { ...metadata, ...{ operation: 'POOL:' + String(metadata?.operation || 'UNSPECIFIED') } },
+    () => withPoolLock(root, metadata, fn));
+}
+function listRecords(dir, validate) {
+  let names;
+  try { names = fs.readdirSync(dir).filter(name => name.endsWith('.json')).sort(); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  const out = [];
+  for (const name of names) {
+    const record = readJsonMaybe(path.join(dir, name));
+    if (record) out.push(validate ? validate(record) : record);
+  }
+  return out;
+}
+function readLeases(root) { return listRecords(leaseDir(root), pool.validateLease); }
+function readLease(root, workerId) {
+  const record = readJsonMaybe(leasePath(root, workerId));
+  return record ? pool.validateLease(record) : null;
+}
+function readWorkspaceLocks(root) { return listRecords(workspaceLockDir(root), pool.validateWorkspaceLock); }
+function readWorkspaceLock(root, workspacePath) {
+  const record = readJsonMaybe(workspaceLockPath(root, workspacePath));
+  return record ? pool.validateWorkspaceLock(record) : null;
+}
+
+function makeIdentity(request, resource) {
+  const identity = {
+    worker_id: resource.worker_id,
+    project_id: resource.project_id,
+    workspace_id: resource.workspace_id,
+    workspace_path: resource.workspace_path,
+    controller_id: resource.controller_id,
+    task_id: request.task_id,
+    task_token: request.task_token,
+    run_id: request.run_id || null,
+    session_id: request.session_id || null,
+    conversation_id: request.conversation_id || null,
+    generation_id: request.generation_id || null,
+    event_id: request.event_id || null
+  };
+  identity.identity_sha256 = pool.poolIdentityKey(identity, resource);
+  return identity;
+}
+
+function acquireSlotLease(root, request, { now = () => new Date() } = {}) {
+  return withPoolTransaction(root, { operation: 'ACQUIRE_SLOT_LEASE', task_token: request?.task_token, worker_id: request?.worker_id }, () => {
+    const state = quiescence.readState(root);
+    if (state && state.state !== 'OPEN') return { ok: false, code: 'RUNTIME_QUIESCING_NO_SEND', no_retry: true };
+    const config = readConfig(root);
+    const leases = readLeases(root), locks = readWorkspaceLocks(root);
+    const admission = pool.canAdmit(config, leases, locks, request);
+    if (!admission.ok) return admission;
+    const resource = admission.resource;
+    const identity = makeIdentity(request, resource);
+    const epoch = Math.max(0, ...leases.filter(l => l.worker_id === resource.worker_id).map(l => l.lease_epoch)) + 1;
+    const at = now().toISOString();
+    const lease = {
+      schema_version: 1, state: 'ACTIVE', lease_epoch: epoch,
+      ...identity, workspace_write_owner: resource.worker_id,
+      no_retry: true, acquired_at: at, updated_at: at
+    };
+    const lock = {
+      schema_version: 1, workspace_path: resource.workspace_path,
+      workspace_key: admission.workspace_key, worker_id: resource.worker_id,
+      task_token: request.task_token, lease_epoch: epoch,
+      owner: String(request.owner || 'pool-slot').slice(0, 160),
+      acquired_at: at
+    };
+    writeAtomic(leasePath(root, resource.worker_id), lease);
+    writeAtomic(workspaceLockPath(root, resource.workspace_path), lock);
+    return { ok: true, code: 'POOL_SLOT_LEASED', lease, workspace_lock: lock, identity_sha256: identity.identity_sha256 };
+  });
+}
+
+function verifyIdentity(root, request) {
+  const lease = readLease(root, request?.worker_id);
+  if (!lease) return { ok: false, code: 'POOL_LEASE_MISSING', no_retry: true };
+  if (lease.task_token !== request.task_token || lease.task_id !== request.task_id ||
+      pool.normalizeWorkspace(lease.workspace_path) !== pool.normalizeWorkspace(request.workspace_path))
+    return { ok: false, code: 'POOL_LEASE_IDENTITY_MISMATCH', no_retry: true };
+  const expected = pool.poolIdentityKey({
+    worker_id: lease.worker_id, project_id: lease.project_id,
+    workspace_id: lease.workspace_id, workspace_path: lease.workspace_path,
+    controller_id: lease.controller_id, task_id: lease.task_id, task_token: lease.task_token,
+    run_id: lease.run_id, session_id: lease.session_id,
+    conversation_id: request.conversation_id ?? lease.conversation_id,
+    generation_id: request.generation_id ?? lease.generation_id,
+    event_id: request.event_id ?? lease.event_id
+  });
+  if (expected !== lease.identity_sha256 && request.conversation_id === undefined &&
+      request.generation_id === undefined && request.event_id === undefined)
+    return { ok: false, code: 'POOL_LEASE_IDENTITY_MISMATCH', no_retry: true };
+  return { ok: true, lease };
+}
+
+function renewSlotLease(root, request, { now = () => new Date() } = {}) {
+  return withPoolTransaction(root, { operation: 'RENEW_SLOT_LEASE', task_token: request?.task_token, worker_id: request?.worker_id }, () => {
+    const verified = verifyIdentity(root, request);
+    if (!verified.ok) return verified;
+    const lease = verified.lease;
+    if (!['RESERVED', 'ACTIVE'].includes(lease.state)) return { ok: false, code: 'POOL_LEASE_NOT_ACTIVE', no_retry: true };
+    const next = { ...lease, ...(request.conversation_id ? { conversation_id: request.conversation_id } : {}),
+      ...(request.generation_id ? { generation_id: request.generation_id } : {}),
+      ...(request.event_id ? { event_id: request.event_id } : {}),
+      updated_at: now().toISOString() };
+    next.identity_sha256 = pool.poolIdentityKey(next);
+    pool.validateLease(next);
+    writeAtomic(leasePath(root, lease.worker_id), next);
+    return { ok: true, code: 'POOL_LEASE_RENEWED', lease: next };
+  });
+}
+
+function releaseSlotLease(root, request, { now = () => new Date() } = {}) {
+  return withPoolTransaction(root, { operation: 'RELEASE_SLOT_LEASE', task_token: request?.task_token, worker_id: request?.worker_id }, () => {
+    const verified = verifyIdentity(root, request);
+    if (!verified.ok) return verified;
+    const lease = verified.lease;
+    if (lease.state === 'UNKNOWN') return { ok: false, code: 'POOL_UNKNOWN_LEASE_NO_AUTO_RELEASE', no_retry: true };
+    const lock = readWorkspaceLock(root, lease.workspace_path);
+    if (lock && (lock.worker_id !== lease.worker_id || lock.task_token !== lease.task_token))
+      return { ok: false, code: 'WORKSPACE_WRITE_CONFLICT', no_retry: true };
+    fs.unlinkSync(leasePath(root, lease.worker_id));
+    if (lock) fs.unlinkSync(workspaceLockPath(root, lease.workspace_path));
+    return { ok: true, code: 'POOL_SLOT_RELEASED', worker_id: lease.worker_id, released_at: now().toISOString() };
+  });
+}
+
+function markSlotUnknown(root, request, { reason_code = 'POOL_DELIVERY_UNKNOWN', now = () => new Date() } = {}) {
+  return withPoolTransaction(root, { operation: 'MARK_SLOT_UNKNOWN', task_token: request?.task_token, worker_id: request?.worker_id }, () => {
+    const verified = verifyIdentity(root, request);
+    if (!verified.ok) return verified;
+    const lease = verified.lease;
+    const lock = readWorkspaceLock(root, lease.workspace_path);
+    if (!lock || lock.worker_id !== lease.worker_id || lock.task_token !== lease.task_token)
+      return { ok: false, code: 'POOL_WORKSPACE_LOCK_MISSING_NO_UNKNOWN', no_retry: true };
+    const next = { ...lease, state: 'UNKNOWN', no_retry: true,
+      unknown_reason_code: String(reason_code).replace(/[^A-Z0-9_]/gi, '').slice(0, 64) || 'POOL_DELIVERY_UNKNOWN',
+      unknown_at: now().toISOString(), updated_at: now().toISOString() };
+    writeAtomic(leasePath(root, lease.worker_id), next);
+    return { ok: true, code: 'POOL_SLOT_UNKNOWN_ISOLATED', lease: next, workspace_lock: lock, no_retry: true };
+  });
+}
+
+function acquireWorkspaceWriteLock(root, request, { now = () => new Date() } = {}) {
+  return withPoolTransaction(root, { operation: 'ACQUIRE_WORKSPACE_WRITE_LOCK', task_token: request?.task_token, worker_id: request?.worker_id }, () => {
+    const verified = verifyIdentity(root, request);
+    if (!verified.ok) return verified;
+    const lease = verified.lease;
+    if (lease.state === 'UNKNOWN') return { ok: false, code: 'POOL_UNKNOWN_LEASE_NO_WRITE', no_retry: true };
+    const locks = readWorkspaceLocks(root);
+    pool.assertWorkspaceWritable(locks, { worker_id: lease.worker_id,
+      task_token: lease.task_token, workspace_path: lease.workspace_path });
+    const at = now().toISOString();
+    const lock = readWorkspaceLock(root, lease.workspace_path) || {
+      schema_version: 1, workspace_path: lease.workspace_path,
+      workspace_key: workspaceKey(lease.workspace_path),
+      worker_id: lease.worker_id, task_token: lease.task_token,
+      lease_epoch: lease.lease_epoch, owner: String(request.owner || 'pool-slot').slice(0, 160), acquired_at: at
+    };
+    writeAtomic(workspaceLockPath(root, lease.workspace_path), lock);
+    return { ok: true, code: 'WORKSPACE_WRITE_LOCK_HELD', workspace_lock: lock };
+  });
+}
+
+function releaseWorkspaceWriteLock(root, request) {
+  return withPoolTransaction(root, { operation: 'RELEASE_WORKSPACE_WRITE_LOCK', task_token: request?.task_token, worker_id: request?.worker_id }, () => {
+    const verified = verifyIdentity(root, request);
+    if (!verified.ok) return verified;
+    const lease = verified.lease;
+    if (lease.state === 'UNKNOWN') return { ok: false, code: 'POOL_UNKNOWN_LEASE_NO_AUTO_RELEASE', no_retry: true };
+    const lock = readWorkspaceLock(root, lease.workspace_path);
+    if (lock && (lock.worker_id !== lease.worker_id || lock.task_token !== lease.task_token))
+      return { ok: false, code: 'WORKSPACE_WRITE_CONFLICT', no_retry: true };
+    if (lock) fs.unlinkSync(workspaceLockPath(root, lease.workspace_path));
+    return { ok: true, code: 'WORKSPACE_WRITE_LOCK_RELEASED' };
+  });
+}
+
+function inspectPool(root) {
+  const config = readConfig(root);
+  const leases = readLeases(root);
+  const workspaceLocks = readWorkspaceLocks(root);
+  return {
+    schema_version: 1, capacity: config.capacity,
+    registered_resources: config.resources.length,
+    active_leases: leases.filter(l => ['RESERVED', 'ACTIVE'].includes(l.state)).length,
+    unknown_leases: leases.filter(l => l.state === 'UNKNOWN').length,
+    workspace_locks: workspaceLocks.length,
+    leases, workspace_locks: workspaceLocks,
+    quiescence: quiescence.inspect(root).state
+  };
+}
+
+function readBindingForTask(root, taskToken) {
+  const lease = readLeases(root).find(l => l.task_token === taskToken);
+  if (!lease) return null;
+  const config = readConfig(root);
+  const resource = config.resources.find(r => r.worker_id === lease.worker_id) || null;
+  return { lease, resource, identity_sha256: lease.identity_sha256 };
+}
+
+function durableNew(file, value) {
+  const fd = fs.openSync(file, 'wx', 0o600);
+  try { fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n', 'utf8'); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+}
+
+function drainAndRecover(root, { maintenanceId, confirmation, archiveLease, now = () => new Date() } = {}) {
+  if (confirmation !== 'POOL_DRAIN_RECOVERY_CONFIRMED') throw Error('POOL_DRAIN_CONFIRMATION_REQUIRED');
+  return withPoolTransaction(root, { operation: 'DRAIN_AND_RECOVER' }, () => {
+    const state = quiescence.readState(root);
+    if (!state || state.state !== 'DRAINING') return { ok: false, code: 'POOL_RUNTIME_NOT_DRAINING', no_retry: true };
+    if (state.maintenance_id !== maintenanceId) return { ok: false, code: 'POOL_MAINTENANCE_ID_MISMATCH', no_retry: true };
+    const leases = readLeases(root), locks = readWorkspaceLocks(root);
+    const report = { schema_version: 1, maintenance_id: maintenanceId,
+      observed_at: now().toISOString(), active_leases: leases.length,
+      workspace_locks: locks.length, quarantined: [], preserved: [], new_admissions: 0 };
+    for (const lease of leases) {
+      if (typeof archiveLease === 'function' && archiveLease(lease) === true && lease.state === 'UNKNOWN') {
+        const lock = readWorkspaceLock(root, lease.workspace_path);
+        const leaseBytes = fs.readFileSync(leasePath(root, lease.worker_id));
+        const lockBytes = lock ? fs.readFileSync(workspaceLockPath(root, lease.workspace_path)) : Buffer.alloc(0);
+        const evidence = { lease_sha256: sha(leaseBytes), lock_sha256: lock ? sha(lockBytes) : null };
+  const dir = path.join(poolDir(root), 'recovery-evidence');
+  fs.mkdirSync(dir, { recursive: true });
+  const id = crypto.randomUUID();
+        const leaseArchive = path.join(dir, lease.worker_id + '.' + id + '.lease.json');
+        const lockArchive = path.join(dir, lease.worker_id + '.' + id + '.lock.json');
+        const receipt = path.join(dir, lease.worker_id + '.' + id + '.receipt.json');
+        durableNew(leaseArchive, lease);
+        if (lock) durableNew(lockArchive, lock);
+        durableNew(receipt, { schema_version: 1, code: 'POOL_UNKNOWN_LEASE_QUARANTINED_NO_RETRY',
+          at: report.observed_at, maintenance_id: maintenanceId, evidence,
+          task_records_changed: false, task_settled: false, no_retry: true });
+        fs.unlinkSync(leasePath(root, lease.worker_id));
+        if (lock) fs.unlinkSync(workspaceLockPath(root, lease.workspace_path));
+        report.quarantined.push({ worker_id: lease.worker_id, task_token: lease.task_token, evidence });
+      } else {
+        report.preserved.push({ worker_id: lease.worker_id, task_token: lease.task_token, state: lease.state });
+      }
+    }
+    return { ok: true, code: report.preserved.length ? 'POOL_DRAIN_PRESERVED_ACTIVE_LEASES' : 'POOL_DRAIN_RECOVERY_COMPLETE', ...report };
+  });
+}
+
+module.exports = {
+  poolDir, configPath, poolLockPath, leasePath, workspaceLockPath, workspaceKey,
+  readConfig, writeConfig, readLeases, readLease, readWorkspaceLocks, readWorkspaceLock,
+  withPoolLock, withPoolTransaction, acquireSlotLease, renewSlotLease,
+  releaseSlotLease, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,
+  inspectPool, readBindingForTask, drainAndRecover
+};

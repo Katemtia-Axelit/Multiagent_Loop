@@ -34,14 +34,16 @@
 ## 3. Controller Loop 与开发基础设施
 
 ### BKL-001 — CL01：Canonical Multi-Worker Scheduler + Multi-Workspace Dispatch
-- 状态：PARKED / PLANNING
+- 状态：ACTIVE / IMPLEMENTATION (2026-12-24 决策；原 PARKED / PLANNING 为历史文本)
+- 决策说明：#1/#2 合并为单一有界动态 Worker Pool 正式交付，配置驱动 DATA_ROOT 资源池（默认 capacity 1），不复活旧 scheduler、不新增第二调度器；目标身份、工作区写锁、canonical ledger 串行化与 UNKNOWN 隔离按 `docs/architecture/PRODUCTION_CONTROL_PLANE.md` 执行。生产并发与扩容须另行受控发布。
 - 目标：把 DAG / Wave / conflict 调度接入当前正式 V3 Envelope 与 canonical Batch Ledger；支持多个 Worker 和多个受控 Workspace。
 - 范围：Workspace/Target Registry、唯一识别 Cursor 窗口/CDP target、依赖与冲突波次、Ledger 单一协调写入、独立 Watcher/Collection/Review。
 - 首期验收：两个只读 Worker 并发；两个隔离写入范围 Worker 并发；无 Ledger 丢失更新、Token/Handoff 串线或错误 Workspace 派发。
 - 启动边界：优先在 AR03/AR04 产品主线不受阻的前提下启动；不得复活旧 scheduler 状态机或绕过正式 Dispatcher。
 
 ### BKL-002 — CL02：Multi-Target Relay & Main-Controller Wakeup
-- 状态：PARKED / PLANNING
+- 状态：ACTIVE / IMPLEMENTATION (2026-12-24 决策；原 PARKED / PLANNING 为历史文本)
+- 决策说明：与 BKL-001 同一有界 Worker Pool 包交付目标级身份绑定、事件去重与独立回执；不恢复旧 Relay 服务、不订阅平台权限变更；真实多对话并发验收在受控非生产环境另行进行。
 - 目标：一个 Edge Extension / Relay 服务多个精确 ChatGPT Controller 对话。
 - 范围：Target Registry、controller_id、source/target controller、目标级领取/确认/active lease/去重；将需要全局决策的事件升级给 Main Controller。
 - 验收：至少两个对话正确绑定；事件不错投、不重复发送；目标忙/离线/提交不确定时保留正确状态，不盲目重试。

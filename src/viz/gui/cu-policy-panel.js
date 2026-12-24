@@ -88,6 +88,7 @@
       const line = text => { const p = document.createElement('p'); p.textContent = text; card.appendChild(p); };
       line('任务 ' + (run.task_id || 'UNKNOWN') + '；Run ' + (run.run_id || '未记录') +
         (run.task_token ? '；token ' + run.task_token : ''));
+      line('Worker ' + (run.worker_id || 'UNKNOWN') + '；租约 ' + (run.lease_state || 'UNKNOWN'));
       line('阶段 ' + (run.phase || 'UNKNOWN') + '；最近动作 ' + (run.latest_action || 'UNKNOWN') +
         ' / ' + time(run.observed_at) + '；' + (run.freshness || 'UNKNOWN'));
       line('Agent 证据：Dot ' + (run.agents?.dot || 'UNKNOWN') + '；Codex ' +
