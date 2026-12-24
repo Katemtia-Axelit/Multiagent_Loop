@@ -1179,21 +1179,28 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
  }
  return {hooks_file:hooksFile,consumer,hook_adapter:hookAdapter,receiver};
 }
-function provenBuildNoSend(prior,build){
- if(!['SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND','COMPOSER_NOT_EMPTY'].includes(build.status))return false;
- const stages=build.receiver_stages;
- return build.receiver_status===build.status&&build.receiver_exit_code===4&&build.receiver_ok===false&&
-  build.receiver_send_attempted===false&&build.receiver_send_method==null&&build.no_retry===true&&
-  build.task_token===prior.task_token&&UUID.test(build.generation_id||'')&&
-  build.event?.hook_event_name==='afterAgentResponse'&&build.event.conversation_id===prior.conversation_id&&
-  build.event.generation_id===build.generation_id&&build.event.model===build.model&&
-  canonicalWorkspacePath(build.workspace||'')===canonicalWorkspacePath(prior.expected_workspace||'')&&
+function provenNoSendPhaseClaim(prior,claim,phase){
+ if(!['SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND','COMPOSER_NOT_EMPTY'].includes(claim.status))return false;
+ const model=phase==='PlanReady'?(prior.plan_expected_model||prior.expected_model):
+  (prior.build_expected_model||prior.expected_model);
+ const stages=claim.receiver_stages;
+ return claim.phase===phase&&claim.task_id===prior.task_id&&claim.task_token===prior.task_token&&
+  claim.receiver_status===claim.status&&claim.receiver_exit_code===4&&claim.receiver_ok===false&&
+  claim.receiver_send_attempted===false&&claim.receiver_send_method==null&&claim.no_retry===true&&
+  UUID.test(claim.generation_id||'')&&claim.event?.hook_event_name==='afterAgentResponse'&&
+  claim.event.conversation_id===prior.conversation_id&&claim.event.generation_id===claim.generation_id&&
+  claim.event.model===claim.model&&claim.model===model&&
+  canonicalWorkspacePath(claim.workspace||'')===canonicalWorkspacePath(prior.expected_workspace||'')&&
   Array.isArray(stages)&&['session_binding_verified','transcript_success_verified','plan_binding_verified',
    'bound_generation_validated','target_thread_and_composer_verified'].every(x=>stages.includes(x))&&
-  (build.status==='COMPOSER_NOT_EMPTY'?
+  (claim.status==='COMPOSER_NOT_EMPTY'?
    ['target_thread_idle_readback_complete','post_idle_composer_pattern_verified'].every(x=>stages.includes(x)):
    stages.includes('draft_readback_verified'))&&
   !stages.some(x=>/(?:uia_)?send_button_invoke_(?:start|returned)|enter_sent|message_marker_readback_verified|send_attempted/i.test(x));
+}
+function provenBuildNoSend(prior,build){
+ if(!['SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND','COMPOSER_NOT_EMPTY'].includes(build.status))return false;
+ return provenNoSendPhaseClaim(prior,build,'BuildComplete');
 }
 function reviewedBuildNoSend(root,prior,build,resolvesPriorTaskToken){
  if(!['SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND','COMPOSER_NOT_EMPTY'].includes(build.status))return false;
@@ -1345,7 +1352,8 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
     return verifyFailedBuildSettlement(root,prior,resolvesPriorTaskToken);
    }
    const planClaims=claims.filter(x=>x.phase==='PlanReady'),buildClaims=claims.filter(x=>x.phase==='BuildComplete');
-   assert(planClaims.length===1&&buildClaims.length>=1,'PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE');
+   assert(planClaims.length===1&&buildClaims.length>=1&&planClaims.length+buildClaims.length===claims.length,
+    'PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE');
    const plan=planClaims[0];
    assert(plan.task_id===prior.task_id&&
     canonicalWorkspacePath(plan.workspace||'')===canonicalWorkspacePath(prior.expected_workspace||'')&&
@@ -1424,7 +1432,12 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
      receipt.codex_thread_id===prior.codex_thread_id&&receipt.workspace===prior.expected_workspace&&
      receipt.model===(prior.build_expected_model||prior.expected_model)&&receipt.receiver_exit_code===build.receiver_exit_code&&
      receipt.receiver_focus_was_changed===false);
-   assert(planResolved&&buildResolved,'PRIOR_BUILD_WAKE_NOT_CONFIRMED');
+   const reviewedProductSettledWithoutTransportReceipt=reviewedNoSend&&
+    provenNoSendPhaseClaim(prior,plan,'PlanReady');
+   assert((planResolved&&buildResolved)||reviewedProductSettledWithoutTransportReceipt,
+    'PRIOR_BUILD_WAKE_NOT_CONFIRMED');
+   if(reviewedProductSettledWithoutTransportReceipt)
+    return 'REVIEWED_COLLECTION_SETTLED_TRANSPORT_NO_SEND';
    if(manualPlanValid||controllerReviewedPlanValid||recipientPlanValid||build.status!=='WAKE_CONFIRMED')
     assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_RECIPIENT_RECEIPT_REVIEW_REQUIRED');
    if(reviewedNoSend)return 'BUILD_COLLECTION_REVIEWED_WAKE_NO_SEND';
