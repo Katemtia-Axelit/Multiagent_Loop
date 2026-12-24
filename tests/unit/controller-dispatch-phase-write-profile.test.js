@@ -65,8 +65,18 @@ assert.notEqual(missingHook.status,0,'a picker profile without a Hook mapping mu
 assert.match(missingHook.stderr+missingHook.stdout,/WAKE_MODEL_ID_UNMAPPED/);
 const missingBuildHook=runPlan({...base,build_model_profile:{
  model:'GPT-6.1 Sol',context:'272K',reasoning:'Medium',fast:false}});
-assert.notEqual(missingBuildHook.status,0);
-assert.match(missingBuildHook.stderr+missingBuildHook.stdout,/WAKE_MODEL_ID_UNMAPPED/);
+assert.equal(missingBuildHook.status,0,'unmapped future Build does not block a mapped Plan');
+assert.equal(JSON.parse(missingBuildHook.stdout).stage,'PLAN_ONLY_NO_MUTATIONS');
+assert.throws(()=>dispatch.hookModelId({model:'GPT-6.1 Sol',context:'272K',reasoning:'Medium',fast:false}),
+ /WAKE_MODEL_ID_UNMAPPED/,'Build still requires a real mapping before arming');
+
+const pendingProfile={model:'GPT-6.1 Sol',context:'272K',reasoning:'Medium',fast:false};
+const pendingBinding={phase:'PlanReady',expected_model:'claude-opus-5-5-xhigh-fast',
+ build_expected_model:null,build_hook_pending:true,build_model_profile_sha256:dispatch.modelProfileDigest(pendingProfile)};
+assert.equal(dispatch.matchesBuildHookBinding(pendingBinding,pendingProfile,'verified-model-id'),true);
+assert.equal(dispatch.matchesBuildHookBinding(pendingBinding,{...pendingProfile,reasoning:'High'},'verified-model-id'),false);
+assert.equal(dispatch.matchesBuildHookBinding({...pendingBinding,phase:'BuildComplete'},pendingProfile,'verified-model-id'),false);
+assert.equal(dispatch.matchesBuildHookBinding(pendingBinding,pendingProfile,null),false);
 
 const overLimit=runPlan({...base,build_allowed_write_files:
  Array.from({length:33},(_,i)=>'src/timer/over-limit-'+i+'.js')});
