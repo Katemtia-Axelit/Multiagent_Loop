@@ -81,3 +81,12 @@ const {CursorModelProfileController}=require('./src/core/cursor-model-profile.js
 
 4. 根据真实菜单补现有 MODELS 的上下文、推理和 Fast 能力；使用实际 Hook 完整标签维护 HOOK_MODEL_PREFIX 或对应精确映射。现有 afterAgentResponse 已保存 model、workspace、conversation、generation 到 responses.jsonl，消费者要求预先配置的完整 ID 一致，不能自动将首个未知标签提升为可信映射。若无该组合的历史证据，不猜 ID；先确定受支持的实际取证路径，明确标示仍不可派发。
 5. 映射与参数均有证据后，按正常验证合并，同 token 更新模型并运行 plan、prepare、preflight；仅在任务级准入通过且槽位仍释放时执行一次 run。首个真实响应核对完整 Hook、工作区、会话与代次。保持两阶段模块范围、32 文件 Build 上限及 #1/#2 独立验收。
+
+
+## 首次 Hook 映射与阶段边界
+
+现有 Runner 的模型配置检查与 Hook 身份检查分开执行。Plan 仅要求自身已有精确 Hook 映射，Build 的配置指纹随原绑定保留；进入 arm-build 时仍要求 Build 已有精确映射，并核对原配置。未映射的 Plan 仍拒绝派发，未映射的 Build 仍拒绝 arm。此修改不授权未知 Hook，也不自动切换运行版。
+
+用户菜单截图证明目标标签可见，不能证明服务端 Hook ID、上下文或实际请求成功。现有 afterAgentResponse 保存实际 model、workspace、conversation、generation；消费者要求 model 精确匹配。选择器验证结果目前未作为任务级首次映射审批凭证持久化，因此不能将未知 Hook 自动提升为可信映射。
+
+首次接入的候选方案是复用现有任务和接收链路，在真实业务阶段显式授权观察。提交前持久化精确任务与合同哈希、工作区、阶段、用户选型及实际 picker 参数读回；响应时只保留与该任务、会话、代次和阶段唯一匹配的原始模型标识及证据摘要。未知或不匹配保持拒绝，不发确认、不进入下一阶段。由原目标副控独立审查这组证据，显式记录审查回合和证据哈希后，才可将映射加入按客户端版本和完整配置限定的现有映射表，并通过现有接收入口重新核验同一事件。缺少参数读回、身份不唯一或发送结果未知时保持 UNKNOWN，不重发。该候选流程尚未实现；需要先确定首次观察授权及证据写入/审查入口的实现，再考虑真实业务首单。

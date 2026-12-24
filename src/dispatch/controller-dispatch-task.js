@@ -96,8 +96,8 @@ function phaseProfiles(m){
  const build=m.build_model_profile||m.model_profile||m.plan_model_profile;
  assert(plan&&build,'MODEL_PROFILE_REQUIRED');
  checkProfile(plan);checkProfile(build);
- // Both phases need a verifiable Hook identity before prepare can register a task.
- if(m.mode==='Plan'){hookModelId(plan);hookModelId(build)}
+ // Plan needs its own Hook identity. Build is checked before it is armed.
+ if(m.mode==='Plan')hookModelId(plan)
  if(m.mode!=='Plan')assert(!m.plan_model_profile&&!m.build_model_profile,
   'PHASE_MODEL_PROFILES_REQUIRE_PLAN_MODE');
  return {plan,build};
@@ -454,6 +454,21 @@ function hookModelId(profile){
  assert(prefix,'WAKE_MODEL_ID_UNMAPPED');
  const effort={'Extra High':'xhigh'}[profile.reasoning]||profile.reasoning.toLowerCase().replace(/[^a-z0-9]+/g,'-');
  return prefix+(profile.model==='Auto'?'':'-'+effort)+(profile.fast?'-fast':'');
+}
+function modelProfileDigest(profile){
+ checkProfile(profile);
+ return sha(JSON.stringify([profile.model,profile.context,profile.reasoning,profile.fast,profile.thinking??null]));
+}
+function matchesBuildHookBinding(binding,profile,expected){
+ if(typeof expected!=='string'||!expected)return false;
+ if(binding.build_expected_model===expected)return true;
+ if(binding.build_expected_model===undefined)return binding.expected_model===expected;
+ return binding.phase==='PlanReady'&&binding.build_hook_pending===true&&binding.build_expected_model===null&&
+  binding.build_model_profile_sha256===modelProfileDigest(profile);
+}
+function knownHookModelId(profile){
+ checkProfile(profile);
+ return Object.hasOwn(HOOK_MODEL_PREFIX,profile.model)?hookModelId(profile):null;
 }
 function claimRows(root,taskToken){
  const dir=path.join(root,'state','cursor-wake-event-claims');
@@ -1651,7 +1666,9 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   task_token:m.task_token,plan_token:m.plan_token,phase:'PlanReady',
   expected_workspace:normalizedWorkspace,expected_model:expectedModel,
   ...(derivedBase?{derived_scope_base:derivedBase}:{}),
-  plan_expected_model:expectedModel,build_expected_model:hookModelId(buildProfile(m)),
+  plan_expected_model:expectedModel,build_expected_model:knownHookModelId(buildProfile(m)),
+  ...(!knownHookModelId(buildProfile(m))?{build_hook_pending:true,
+   build_model_profile_sha256:modelProfileDigest(buildProfile(m))}:{}),
   codex_thread_id:codexThreadId,codex_thread_title:codexThreadTitle,
   codex_wake_disposition:wakeDisposition.value,
   codex_wake_disposition_source:wakeDisposition.source,
@@ -1754,7 +1771,8 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   (binding.expected_model===planExpectedModel||
    (binding.phase==='BuildComplete'&&binding.expected_model===buildExpectedModel))&&
   (binding.plan_expected_model||binding.expected_model)===planExpectedModel&&
-  (binding.build_expected_model||binding.expected_model)===buildExpectedModel&&UUID.test(binding.codex_thread_id||''),
+  matchesBuildHookBinding(binding,buildProfile(m),buildExpectedModel)&&
+  UUID.test(binding.codex_thread_id||''),
   'PLAN_READY_BINDING_MISMATCH_NO_RETRY');
  const selection=selectPlanReadyClaims(claimRows(root,m.task_token),binding);
  const claims=selection.claims;
@@ -1828,7 +1846,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   ...(derived?{frozen_build_scope_sha256:derived.frozen_sha256}:{}),
   ...(selection.proof?{plan_ready_claim_selection:selection.proof}:{}),
   expected_model:buildExpectedModel,plan_expected_model:planExpectedModel,
-  build_expected_model:buildExpectedModel,
+  build_expected_model:buildExpectedModel,build_hook_pending:false,
   task_started_utc:armedAt,build_armed_from_generation:claim.generation_id,build_armed_at:armedAt,
   build_plan_file:plans[0],build_plan_sha256:planSha256,
   plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
@@ -2098,7 +2116,7 @@ module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startS
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
- invokeBuildOnce,hookModelId,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
+ invokeBuildOnce,hookModelId,matchesBuildHookBinding,modelProfileDigest,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
  inspectBindingScope,
  resolveTaskToken,
