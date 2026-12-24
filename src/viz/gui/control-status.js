@@ -12,6 +12,7 @@ const runtimeServices = require('../../core/runtime-services.js');
 const runtimeAttestation = require('../../core/runtime-service-attestation.js');
 const { readMihomoPanelStatus } = require('../../dev-env/mihomo-dev-scope.js');
 const { readRecentControlEvents } = require('./control-events.js');
+const { readRunSummaries } = require('./control-run-summary.js');
 
 const STATUS_MAX_AGE_MS = 2 * 60 * 1000;
 const SOCKET_TIMEOUT_MS = 500;
@@ -202,7 +203,8 @@ async function readControlStatus(options = {}) {
       runtime_services: readRuntimeServiceAttestations(dataRoot, codeRoot)
     },
     policy_consumption: readPolicyConsumption(path.join(dataRoot, 'dispatcher', 'policy-consumption')),
-    recent_events: recentEvents
+    recent_events: recentEvents,
+    run_summaries: readRunSummaries({ dataRoot, now })
   };
 }
 
