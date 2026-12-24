@@ -21,3 +21,15 @@ test('rejects wrong prompt, artifact, response and ambiguous revisions',()=>{
  assert.throws(()=>verifyRevisionSegment([...tx,msg('user',args.marker)],args),/REVISION_PROMPT_NOT_UNIQUE/);
  assert.throws(()=>verifyRevisionSegment(tx.map(x=>x.type==='turn_ended'?{...x,status:'error'}:x),args),/REVISION_TERMINAL_NOT_PROVEN/);
 });
+test('accepts only the exact native CreatePlan artifact for an empty response',()=>{
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'revision-plan-')),file=path.join(dir,'native.plan.md');
+ try{
+  const {tx,args}=fixture(),body='actual plan',bytes='---\nname: test\n---\n\n'+body+'\n';
+  fs.writeFileSync(file,bytes);tx[4]={role:'assistant',message:{content:[{type:'tool_use',name:'CreatePlan',input:{plan:body}}]}};
+  const a={...args,responseText:'',planFile:file,planSha:sha(bytes)};
+  assert.equal(verifyRevisionSegment(tx,a),file);
+  assert.throws(()=>verifyRevisionSegment(tx,{...a,planSha:sha('other')}),/REVISION_CREATEPLAN_NOT_PROVEN/);
+  assert.throws(()=>verifyRevisionSegment(tx.map((x,i)=>i===4?{...x,message:{content:[{type:'tool_use',name:'CreatePlan',input:{plan:'other'}}]}}:x),a),/REVISION_CREATEPLAN_NOT_PROVEN/);
+ }finally{fs.rmSync(dir,{recursive:true,force:true})}
+});

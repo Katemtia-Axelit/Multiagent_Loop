@@ -13,7 +13,7 @@ const norm=x=>path.win32.normalize((x||'').replace(/^\/(?=[A-Za-z]:)/,'')).toLow
 const text=x=>(x.message?.content||[]).filter(i=>i.type==='text').map(i=>i.text||'').join('');
 const unwrap=x=>x.match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/)?.[1]||x;
 const compact=x=>x.replace(/\s+/g,'');
-function verifyRevisionSegment(transcript,{originalPrompt,marker,promptSha,responseText,planSha}){
+function verifyRevisionSegment(transcript,{originalPrompt,marker,promptSha,responseText,planSha,planFile=null}){
  const users=transcript.map((x,i)=>x.role==='user'&&unwrap(text(x)).includes(marker)?i:-1).filter(i=>i>=0);
  const original=transcript.find(x=>x.role==='user');
  check(original&&compact(unwrap(text(original)))===compact(originalPrompt)&&users.length===1&&users[0]>transcript.indexOf(original),
@@ -22,8 +22,22 @@ function verifyRevisionSegment(transcript,{originalPrompt,marker,promptSha,respo
  const segment=next<0?revision:revision.slice(0,next);
  check(sha(unwrap(text(transcript[users[0]])))===promptSha,'REVISION_PROMPT_HASH_MISMATCH');
  const ends=segment.filter(x=>x.type==='turn_ended'),matches=segment.filter(x=>x.role==='assistant'&&text(x)===responseText);
- check(ends.length===1&&ends[0].status==='success'&&typeof responseText==='string'&&responseText.length>0&&matches.length===1,
+ check(ends.length===1&&ends[0].status==='success'&&typeof responseText==='string',
   'REVISION_TERMINAL_NOT_PROVEN');
+ // Native CreatePlan may emit an empty afterAgentResponse. Require the exact
+ // reviewed artifact and the unique native tool input in this revision segment.
+ if(responseText===''&&planFile){
+  const creates=segment.filter(x=>x.role==='assistant').flatMap(x=>x.message?.content||[])
+   .filter(i=>i.type==='tool_use'&&i.name==='CreatePlan'&&typeof i.input?.plan==='string');
+  const bytes=read(planFile,200000);
+  const body=bytes.toString('utf8').replace(/\r\n/g,'\n');
+  const divider=body.indexOf('\n---\n');
+  check(sha(bytes)===planSha&&divider>=0&&creates.length===1&&
+   body.slice(divider+5).trim()===creates[0].input.plan.replace(/\r\n/g,'\n').trim(),
+   'REVISION_CREATEPLAN_NOT_PROVEN');
+  return planFile;
+ }
+ check(responseText.length>0&&matches.length===1,'REVISION_TERMINAL_NOT_PROVEN');
  const writes=segment.filter(x=>x.role==='assistant').flatMap(x=>x.message?.content||[])
   .filter(i=>i.type==='tool_use'&&i.name==='Write'&&typeof i.input?.contents==='string'&&sha(i.input.contents)===planSha);
  check(writes.length===1,'REVISION_WRITE_NOT_UNIQUE');
@@ -55,9 +69,13 @@ function probeReviewedRevision(token,{conversation,generation,marker,planSha,rev
   norm(r.workspace_root)===norm(task.workspace)&&
   r.hook_event_name==='afterAgentResponse'&&matchesProfileFamily(task.phase_model_profiles.plan,r.model)&&
   Date.parse(r.timestamp)>=Date.parse(intent.created_at),'REVISION_RESPONSE_IDENTITY_MISMATCH');
+ const plans=path.join(os.homedir(),'.cursor','plans');
+ const matchingFiles=r.text===''?fs.readdirSync(plans).filter(n=>n.endsWith('.plan.md')).map(n=>path.join(plans,n))
+  .filter(f=>{try{return sha(read(f,200000))===planSha}catch{return false}}):[];
+ check(r.text!==''||matchingFiles.length===1,'REVISION_ARTIFACT_NOT_UNIQUE');
  const writePath=verifyRevisionSegment(rows(tx),{originalPrompt:task.prompt,marker,promptSha:intent.prompt_sha256,
-  responseText:r.text,planSha});
- const file=path.resolve(writePath),plans=path.join(os.homedir(),'.cursor','plans');
+  responseText:r.text,planSha,planFile:matchingFiles[0]||null});
+ const file=path.resolve(writePath);
  check(norm(path.dirname(file))===norm(plans)&&file.endsWith('.plan.md')&&sha(read(file,200000))===planSha,
   'REVISION_ARTIFACT_MISMATCH');
  const body=read(file,200000).toString('utf8'),planToken=task.prompt.match(/^PLAN_TOKEN: ([A-Z0-9_]+)\s*$/m)?.[1];
