@@ -388,7 +388,7 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
     if (active.errors?.length || active.count !== 0) throw Error('MAINTENANCE_TASK_SCOPE_NOT_QUIESCENT');
     const activeTaskSessionEnds = terminalEvidence.inspectActiveTaskProofs(root, active);
     const terminalTaskTokens = new Set((activeTaskSessionEnds.tasks || [])
-      .filter((row) => ['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN'].includes(row.status))
+      .filter((row) => ['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN', 'REVIEWED_BUILD_RESPONSE_END_PROVEN'].includes(row.status))
       .map((row) => row.task_token));
     const taskScopedStopProven = activeTaskSessionEnds.complete_inventory === true &&
       activeTaskSessionEnds.active_task_count === 0 && activeTaskSessionEnds.all_active_generations_quiescent === true;
