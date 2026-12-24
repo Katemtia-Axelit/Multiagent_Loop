@@ -68,9 +68,9 @@ function preflightTaskHandoffRoute(record, options = {}) {
   const result = verify(route.repo, number, { ...(options.transportOptions || {}),
     requiredTitleMarker: route.title_marker });
   return result?.ok ? { ok: true, code: 'TASK_HANDOFF_ROUTE_PREFLIGHT_OK', route,
-    target_repo: route.repo, target_issue: number, title_marker: route.title_marker } :
+    target_repo: route.repo, target_issue: number, title_marker: route.title_marker, diagnostic: result.diagnostic || null } :
     { ok: false, code: result?.code || 'TASK_HANDOFF_ROUTE_TARGET_NOT_VERIFIED_NO_SEND', route,
-      target_repo: route.repo, target_issue: number };
+      target_repo: route.repo, target_issue: number, diagnostic: result?.diagnostic || null };
 }
 function messageRoute(record, repo, number) {
   if (repo === INFRA) {

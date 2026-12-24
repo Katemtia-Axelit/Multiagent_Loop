@@ -70,7 +70,8 @@ const SERVICES = [
         id: 'WATCHDOG_PINNED_TRACE_SAMPLING_LATE_PLAN_AND_NATIVE_INTERACTION',
         covers: 'ALL',
         legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
-        current_sha256: '652A91FC35B51FFF106F41C584A9DFB34B017FCB2644C52177B4A7A906201358',
+        current_sha256: 'F801E85C23987001656F3B02FA05BCFD120161AA2767C63214C38AB5C9B755B0',
+        handoff_evidence: 'Subsequent activity accounting and cooperative cycle ownership are covered by tests/unit/runtime-observer-ownership.test.js.',
         reason:
           'The repository watchdog preserves legacy task/ledger behavior and adds receipt-pinned trace sampling, exact late transcript binding, bounded Plan reconciliation, and incremental structured error observations. It now launches a bounded read-only CDP observer only for the exact submitted task, registered workspace, and selected conversation, without requiring generation binding for Plan-stage interaction detection. The observer records only question/network/stopped-retrying categories and control counts, never question or message text. A matching interaction event is finite-deduplicated and revalidated against the current task binding by the bridge and inbox. One-shot network Resume is an explicit task-scoped command with a durable no-retry intent and follow-up trace sample; no watchdog path clicks Resume or resends a task. Source/legacy copy equivalence remains pinned to these exact hashes.',
         evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/unit/cursor-hook-late-plan-evidence.test.js; tests/unit/cursor-primary-task-runner.test.js; #32 ML32-E2E-1219-2116'
@@ -86,6 +87,16 @@ const SERVICES = [
     port: null,
     health_component: 'reconciler',
     description: 'Reconciles late handoffs against the dispatch records.',
+    reviewed_rewrites: [
+      {
+        id: 'COOPERATIVE_LATE_HANDOFF_OBSERVER',
+        covers: 'ALL',
+        legacy_sha256: '1C439DF838201CAEC604FEEECE2433B38DB957250884E81C49B75E723FB5B8DA',
+        current_sha256: '72034AD69CB388AC430BCFC8B349B05DBA13F331379252D781846322D60492F4',
+        reason: 'The previously equivalent polling entry now uses cooperative ownership; one-shot execution is unchanged.',
+        evidence: 'tests/unit/runtime-observer-ownership.test.js'
+      }
+    ],
     expected_differences: [
       {
         // The canonical-ownership helper moved into src/core/.
@@ -117,7 +128,7 @@ const SERVICES = [
         id: 'S0_CANONICAL_LEDGER',
         covers: 'ALL',
         legacy_sha256: 'AF011CEB05C7FE00B1BC94B2B293C1F38C45A25FA03E190D3BBAA380F70B8573',
-        current_sha256: '673E04A5AB18E61089C790752E3CF47E3811D77C313E7EAF1B7FAFC5325934BF',
+        current_sha256: 'AF16251B9175D605BAFE33196AE308DF06C730B6BD85D760DDC91900AF97A5EC',
         reason:
           'S0 fixed a silent failure: the watcher read the legacy `batches/<ID>.json` ' +
           '(`workers[]` rows) while the canonical ledger is `batch-ledgers/<ID>.json` ' +

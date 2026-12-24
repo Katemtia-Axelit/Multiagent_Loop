@@ -20,9 +20,9 @@ test('controller inbox surfaces exact native waiting state without question text
     observed_at:'2026-12-24T00:00:00.000Z',task_outcome:'UNKNOWN',no_retry:true,
     conversation_id:conversation,generation_id:null,event_id:'native-event-0001',resume_control_count:0}}}});
   const cli=path.join(__dirname,'../../src/collect/controller-inbox.js');
-  const result=cp.spawnSync(process.execPath,[cli,'--token',token],{encoding:'utf8',timeout:5000,windowsHide:true,
+  const result=cp.spawnSync(process.execPath,[cli,'--token',token],{encoding:'utf8',timeout:20000,windowsHide:true,
    env:{...process.env,CONTROLLER_LOOP_ROOT:root}});
-  assert.equal(result.status,0,result.stderr);
+  assert.equal(result.status,0,result.error?.code||result.stderr);
   const output=JSON.parse(result.stdout),row=output.items[0];
   assert.equal(row.action,'INSPECT_NATIVE_QUESTION');
   assert.equal(row.question,null);

@@ -20,6 +20,11 @@ $ErrorActionPreference = 'Stop'
 
 $codeRoot = Get-MultiagentCodeRoot
 $dataRoot = Get-MultiagentDataRoot
+$observerFence = Join-Path $dataRoot 'state\runtime-observer-ownership'
+if ((Test-Path -LiteralPath $observerFence) -and
+    @(Get-ChildItem -LiteralPath $observerFence -Filter '*.stop.json' -File).Count -gt 0) {
+    throw 'RUNTIME_OBSERVER_REPLACEMENT_IN_PROGRESS_NO_START'
+}
 $node = Get-MultiagentNodePath
 $maintenanceCli = Join-Path $codeRoot 'src\core\runtime-quiescence-cli.js'
 $preflightOutput = & $node $maintenanceCli ensure-preflight $MaintenanceId 2>&1

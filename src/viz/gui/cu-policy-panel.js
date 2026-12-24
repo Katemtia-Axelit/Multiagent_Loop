@@ -112,6 +112,10 @@
           ? '输入框字符数 ' + item.composer_diagnostics.composer_value_length : null,
         item.conversation_id ? '会话 ' + item.conversation_id.slice(0, 8) : null,
         item.generation_id ? '代次 ' + item.generation_id.slice(0, 8) : null,
+        item.transport_diagnostics ? '传输 ' + item.transport_diagnostics.stage + ' ' +
+          item.transport_diagnostics.attempts.map(a => a.category +
+            (Number.isInteger(a.exit_code) ? ' exit=' + a.exit_code : '') +
+            (Number.isInteger(a.elapsed_ms) ? ' ' + a.elapsed_ms + 'ms' : '')).join(' → ') : null,
         item.reference ? '记录 ' + item.reference : null].filter(Boolean);
       metadata.textContent = parts.join(' · ');
       entry.append(primary, metadata);

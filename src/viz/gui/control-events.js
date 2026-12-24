@@ -49,6 +49,19 @@ function safeComposerDiagnostics(value) {
   return Object.keys(result).length ? result : null;
 }
 
+function safeTransportDiagnostics(value) {
+  if (!value || !['GET', 'POST'].includes(value.stage)) return null;
+  const categories = new Set(['OK', 'TIMEOUT', 'SERVER_TRANSIENT', 'PROXY_CONNECTION', 'DNS', 'TLS',
+    'NETWORK_CONNECTION', 'CLI_NOT_FOUND', 'RATE_LIMITED', 'AUTHENTICATION', 'PERMISSION',
+    'NOT_FOUND_OR_INACCESSIBLE', 'SPAWN_FAILED', 'API_NONZERO', 'INVALID_JSON', 'RESPONSE_UNVERIFIED']);
+  const attempts = (Array.isArray(value.attempts) ? value.attempts : [value]).slice(0, 2).map(item => ({
+    category: categories.has(item?.category) ? item.category : 'UNKNOWN',
+    exit_code: Number.isInteger(item?.exit_code) ? item.exit_code : null,
+    elapsed_ms: Number.isSafeInteger(item?.elapsed_ms) && item.elapsed_ms >= 0 ? item.elapsed_ms : null
+  }));
+  return { stage: value.stage, attempts };
+}
+
 function safeTime(value) {
   const milliseconds = Date.parse(typeof value === 'string' ? value : '');
   return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString() : null;
@@ -76,7 +89,7 @@ function filesByRecentMtime(directory, limit = MAX_FILES_PER_SOURCE) {
 }
 
 function row({ at, taskId, taskToken, phase, status, errorCode, source, eventType, reference, intervalMs,
-  conversationId, generationId, receiverStage, composerDiagnostics }) {
+  conversationId, generationId, receiverStage, composerDiagnostics, transportDiagnostics }) {
   return {
     at: safeTime(at),
     task_id: safeLabel(taskId),
@@ -92,7 +105,8 @@ function row({ at, taskId, taskToken, phase, status, errorCode, source, eventTyp
     generation_id: safeUuid(generationId),
     receiver_stage: typeof receiverStage === 'string' && /^[A-Za-z0-9_:-]{1,96}$/.test(receiverStage)
       ? receiverStage : null,
-    composer_diagnostics: safeComposerDiagnostics(composerDiagnostics)
+    composer_diagnostics: safeComposerDiagnostics(composerDiagnostics),
+    transport_diagnostics: safeTransportDiagnostics(transportDiagnostics)
   };
 }
 
@@ -153,7 +167,9 @@ function readRecentControlEvents(options = {}) {
     push({ at: value.received_at || value.created_at, taskId: value.task_id, taskToken: value.task_token,
       phase: value.kind, status: value.delivery_state || (value.recipient_received === true ? 'RECIPIENT_RECEIVED' : 'UNKNOWN'),
       errorCode: delivery.error_code || delivery.code,
-      source: 'dispatcher', eventType: value.kind, reference: value.message_id || path.basename(file, '.json') });
+      source: 'dispatcher', eventType: value.kind, reference: value.message_id || path.basename(file, '.json'),
+      transportDiagnostics: delivery.transport_diagnostic || delivery.target_read_diagnostic ||
+        value.transport_observations?.at(-1)?.diagnostic });
   }
 
   for (const { file } of filesByRecentMtime(path.join(dataRoot, 'health'), 32)) {

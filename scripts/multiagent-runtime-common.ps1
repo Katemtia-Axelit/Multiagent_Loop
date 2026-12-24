@@ -146,7 +146,8 @@ function Start-MultiagentService {
         [Parameter(Mandatory = $true)]$Service,
         [Parameter(Mandatory = $true)][string]$EntryPoint,
         [Parameter(Mandatory = $true)][string]$DataRoot,
-        [string[]]$Arguments = @()
+        [string[]]$Arguments = @(),
+        [string]$LogSuffix = ''
     )
     if (!(Test-Path -LiteralPath $EntryPoint)) {
         return [pscustomobject]@{ ok = $false; code = 'SOURCE_MISSING'; service = $Service.id; path = $EntryPoint }
@@ -160,9 +161,10 @@ function Start-MultiagentService {
         return [pscustomobject]@{ ok = $false; code = 'ATTESTATION_PRELOAD_MISSING'; service = $Service.id }
     }
     $argList = @('-r', ('"' + $attestationPreload + '"'), ('"' + $EntryPoint + '"')) + @($Arguments)
+    if ($LogSuffix -and $LogSuffix -notmatch '^[a-zA-Z0-9-]{1,80}$') { throw 'RUNTIME_LOG_SUFFIX_INVALID' }
     $p = Start-Process -FilePath $node -ArgumentList $argList -PassThru -WindowStyle Hidden `
-        -RedirectStandardOutput (Join-Path $logs ($Service.id + '.stdout.log')) `
-        -RedirectStandardError (Join-Path $logs ($Service.id + '.stderr.log'))
+        -RedirectStandardOutput (Join-Path $logs ($Service.id + $LogSuffix + '.stdout.log')) `
+        -RedirectStandardError (Join-Path $logs ($Service.id + $LogSuffix + '.stderr.log'))
     Set-Content -LiteralPath $pidFile -Encoding ASCII -Value ([string]$p.Id)
     return [pscustomobject]@{ ok = $true; code = 'STARTED'; service = $Service.id; pid = $p.Id; path = $EntryPoint }
 }

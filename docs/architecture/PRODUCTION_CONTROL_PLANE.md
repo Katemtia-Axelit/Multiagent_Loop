@@ -117,3 +117,9 @@ Dispatcher 未启用、维护或确认故障时，降级通道记录原因、实
 ### 2026-12-23 20:48：Dispatcher 正式主路径生效
 
 用户已裁决 Dot 与两个专用 Codex 全面采用 Dispatcher 为主要通信路径；原生直连/直接 GitHub 评论仅在未启用、故障维修，或 active 目标暂不支持且必须紧急插入时降级，并记录原因。所有实际新转发的完整原文后显示 `【系统信息】`；确无附加内容显示 `【系统信息】 无`，有适用策略/角色/身份信息时保留实际内容。已持久化正文和哈希不追溯改写。学习项目 #97 反向通知使用自身明确项目/任务身份和已授权仓库/订阅路由，不冒充 #86。源码支持、当前会话工具加载和真实逐跳收件继续分别证明。
+
+## Observer handoff and notification reconciliation
+
+For the supported cooperative observer replacement and bounded GitHub
+reconciliation procedures, see
+[Observer handoff and GitHub reconciliation](OBSERVER_HANDOFF_AND_GITHUB_RECONCILIATION.md).

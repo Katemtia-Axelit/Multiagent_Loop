@@ -230,7 +230,15 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
       return { ok: false, code: 'SYSTEM_EVENT_STATE_CHANGED_NO_SEND' };
     const target = (options.verifyTarget || verifyPullRequestTarget)(repo, issueNumber,
       { ...(options.transportOptions || {}), requiredTitleMarker: route.title_marker || null });
-    if (!target?.ok) return { ok: false, code: target?.code || 'GITHUB_TARGET_READ_FAILED_NO_SEND' };
+    if (!target?.ok) {
+      const observation = { observed_at: new Date().toISOString(), stage: 'TARGET_GET_NO_POST',
+        code: target?.code || 'GITHUB_TARGET_READ_FAILED_NO_SEND', diagnostic: target?.diagnostic || null };
+      const record = { ...latest.record,
+        transport_observations: [...(latest.record.transport_observations || []), observation].slice(-10) };
+      delete record.identity_bound;
+      writeRecord(filePath, record);
+      return { ok: false, code: observation.code, stage: observation.stage, diagnostic: observation.diagnostic };
+    }
     const fingerprint = sha256(JSON.stringify({ message_id: current.message_id, event_type: eventType,
       identity_sha256: current.identity_sha256, original_body_sha256: current.original_body_sha256,
       final_body_sha256: current.final_body_sha256, delivery_state: current.delivery_state,
@@ -246,6 +254,7 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
       event_message_id: eventId, target_repo: repo,
       target_issue: issueNumber, event_id: current.message_id + ':' + eventType,
       source_event_type: eventType, record_sha256: fingerprint,
+      target_read_diagnostic: target.diagnostic || null,
       body_sha256: sha256(body), attempted_at: (options.now || (() => new Date().toISOString()))(),
       recipient_received: false, recipient_processed: false };
     const recordToWrite = { ...latest.record, system_event_delivery: eventDelivery };
@@ -271,6 +280,7 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
     comment_id: Number.isSafeInteger(sent?.comment_id) ? sent.comment_id : null,
     comment_url: typeof sent?.url === 'string' ? sent.url : null,
     error_code: responseMatchesTarget ? null : String(sent?.code || 'GITHUB_COMMENT_RESPONSE_UNVERIFIED').slice(0, 80),
+    transport_diagnostic: sent?.diagnostic || null,
     recipient_received: false, recipient_processed: false };
   try {
     const eventId = delivery.event_message_id;
@@ -296,4 +306,76 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
     recipient_received: false, recipient_processed: false };
 }
 
-module.exports = { publishSystemEvent };
+// Reconcile an existing ambiguous POST by reading the authorized PR only.
+// Absence, pagination overflow, identity mismatch and duplicates remain UNKNOWN.
+function reconcileSystemEvent(messageId, options = {}) {
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const source = loaded.record, delivery = source.system_event_delivery;
+  if (!delivery || !['GITHUB_COMMENT_OUTCOME_UNKNOWN_NO_RETRY', 'SEND_INTENT'].includes(delivery.state))
+    return { ok: false, code: 'SYSTEM_EVENT_RECONCILIATION_NOT_AMBIGUOUS_NO_WRITE' };
+  const { target_repo: repo, target_issue: issue, event_message_id: eventId } = delivery;
+  const route = messageRoute(source, repo, issue);
+  if (!route || ![INFRA, LEARNING].includes(repo) || !Number.isSafeInteger(issue) || issue < 1)
+    return { ok: false, code: 'SYSTEM_EVENT_RECONCILIATION_ROUTE_INVALID_NO_WRITE' };
+  const eventRead = readMessage(eventId, { dataRoot });
+  const event = eventRead.record;
+  if (!eventRead.ok || event.kind !== 'system_event' || event.source?.role !== 'dispatcher' ||
+      event.source?.id !== 'local-system-event-outbox' || event.event_source_message_id !== messageId ||
+      event.target?.role !== 'dot' || event.target?.id !== 'main-controller' ||
+      sha256(event.original_body || '') !== delivery.body_sha256 ||
+      event.original_body_sha256 !== delivery.body_sha256 ||
+      !Number.isFinite(Date.parse(delivery.attempted_at)))
+    return { ok: false, code: 'SYSTEM_EVENT_RECONCILIATION_BINDING_INVALID_NO_WRITE' };
+  const { readApi } = require('../transport/github-issue-comment.js');
+  const read = options.readApi || readApi;
+  const target = (options.verifyTarget || verifyPullRequestTarget)(repo, issue,
+    { ...(options.transportOptions || {}), requiredTitleMarker: route.title_marker || null });
+  if (!target.ok) return { ok: false, code: target.code, diagnostic: target.diagnostic || null };
+  const actor = read('user', options.transportOptions || {});
+  if (!actor.ok || !Number.isSafeInteger(actor.data?.id))
+    return { ok: false, code: 'GITHUB_ACTOR_UNKNOWN_NO_WRITE', diagnostic: actor.diagnostic || null };
+  const matches = [];
+  const since = encodeURIComponent(new Date(Date.parse(delivery.attempted_at) - 1000).toISOString());
+  let complete = false;
+  for (let page = 1; page <= 3; page++) {
+    const result = read(`repos/${repo}/issues/${issue}/comments?since=${since}&per_page=100&page=${page}`,
+      options.transportOptions || {});
+    if (!result.ok || !Array.isArray(result.data))
+      return { ok: false, code: 'GITHUB_COMMENT_READ_UNKNOWN_NO_WRITE', diagnostic: result.diagnostic || null };
+    for (const comment of result.data) {
+      if (comment?.user?.id === actor.data.id && typeof comment.body === 'string' &&
+          sha256(comment.body) === delivery.body_sha256 && Number.isSafeInteger(comment.id) &&
+          comment.html_url === `https://github.com/${repo}/pull/${issue}#issuecomment-${comment.id}`) matches.push(comment);
+    }
+    if (result.data.length < 100) { complete = true; break; }
+  }
+  if (!complete || matches.length !== 1) return { ok: false,
+    code: !complete ? 'GITHUB_COMMENT_SCAN_INCOMPLETE_UNKNOWN_NO_WRITE' :
+      matches.length ? 'GITHUB_COMMENT_MULTIPLE_UNKNOWN_NO_WRITE' : 'GITHUB_COMMENT_NOT_FOUND_UNKNOWN_NO_WRITE' };
+  const file = recordPath(dataRoot, messageId), lock = file + '.system-event.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch { return { ok: false, code: 'SYSTEM_EVENT_RECONCILIATION_LOCKED_NO_WRITE' }; }
+  try {
+    const latest = readMessage(messageId, { dataRoot }), latestEvent = readMessage(eventId, { dataRoot });
+    if (!latest.ok || !latestEvent.ok || latest.record.identity_sha256 !== source.identity_sha256 ||
+        JSON.stringify(latest.record.system_event_delivery) !== JSON.stringify(delivery) ||
+        latestEvent.record.original_body_sha256 !== delivery.body_sha256)
+      return { ok: false, code: 'SYSTEM_EVENT_RECONCILIATION_STATE_CHANGED_NO_WRITE' };
+    const comment = matches[0];
+    const reconciled = { ...delivery, state: 'GITHUB_COMMENT_CREATED_UNREAD', comment_id: comment.id,
+      comment_url: comment.html_url, reconciliation: { source: 'GITHUB_AUTHENTICATED_EXACT_BODY_READ',
+        observed_at: new Date().toISOString(), actor_id: actor.data.id, body_sha256: delivery.body_sha256 } };
+    writeRecord(recordPath(dataRoot, eventId), { ...latestEvent.record, identity_bound: undefined,
+      delivery_state: reconciled.state, system_event_delivery: reconciled });
+    writeRecord(file, { ...latest.record, identity_bound: undefined, system_event_delivery: reconciled });
+    return { ok: true, code: 'GITHUB_COMMENT_RECONCILED_UNREAD', message_id: messageId,
+      event_message_id: eventId, comment_id: comment.id, comment_url: comment.html_url,
+      recipient_received: false, recipient_processed: false };
+  } catch { return { ok: false, code: 'SYSTEM_EVENT_RECONCILIATION_WRITE_INCOMPLETE_NO_SEND' }; }
+  finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+module.exports = { publishSystemEvent, reconcileSystemEvent };
