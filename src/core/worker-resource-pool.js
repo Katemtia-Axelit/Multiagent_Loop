@@ -107,6 +107,10 @@ function validateLease(lease) {
   check(TOKEN.test(lease.task_token || ''), 'POOL_LEASE_TOKEN_INVALID');
   check(bounded(lease.task_id, 110), 'POOL_LEASE_TASK_ID_INVALID');
   check(bounded(lease.controller_id, 120), 'POOL_LEASE_CONTROLLER_INVALID');
+  if (lease.browser_key !== undefined) check(bounded(lease.browser_key, 160), 'POOL_LEASE_BROWSER_KEY_INVALID');
+  if (lease.target_key !== undefined) check(bounded(lease.target_key, 160), 'POOL_LEASE_TARGET_KEY_INVALID');
+  if (lease.window_id !== undefined && lease.window_id !== null) check(bounded(lease.window_id, 80), 'POOL_LEASE_WINDOW_INVALID');
+  if (lease.cdp_page_id !== undefined && lease.cdp_page_id !== null) check(bounded(lease.cdp_page_id, 120), 'POOL_LEASE_PAGE_INVALID');
   check(lease.state !== undefined, 'POOL_LEASE_STATE_INVALID');
   check(SLOT_STATES.has(lease.state), 'POOL_LEASE_STATE_INVALID');
   check(Number.isSafeInteger(lease.lease_epoch) && lease.lease_epoch >= 1, 'POOL_LEASE_EPOCH_INVALID');
@@ -127,6 +131,10 @@ function validateWorkspaceLock(lock) {
   check(normalizeWorkspace(lock.workspace_path) !== null, 'POOL_WORKSPACE_LOCK_PATH_INVALID');
   check(Number.isSafeInteger(lock.lease_epoch) && lock.lease_epoch >= 1, 'POOL_WORKSPACE_LOCK_EPOCH_INVALID');
   check(bounded(lock.owner, 160), 'POOL_WORKSPACE_LOCK_OWNER_INVALID');
+  if (lock.browser_key !== undefined) check(bounded(lock.browser_key, 160), 'POOL_WORKSPACE_LOCK_BROWSER_INVALID');
+  if (lock.target_key !== undefined) check(bounded(lock.target_key, 160), 'POOL_WORKSPACE_LOCK_TARGET_INVALID');
+  if (lock.window_id !== undefined && lock.window_id !== null) check(bounded(lock.window_id, 80), 'POOL_WORKSPACE_LOCK_WINDOW_INVALID');
+  if (lock.cdp_page_id !== undefined && lock.cdp_page_id !== null) check(bounded(lock.cdp_page_id, 120), 'POOL_WORKSPACE_LOCK_PAGE_INVALID');
   return lock;
 }
 
@@ -154,11 +162,26 @@ function poolIdentityKey(identity, resource) {
   return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex').toUpperCase();
 }
 
-function canAdmit(config, leases, workspaceLocks, request) {
-  const validated = validateConfig(config, { registeredWorkspaces: [] });
-  const candidate = validated.resources.find(r => r.worker_id === request?.worker_id &&
-    normalizeWorkspace(r.workspace_path) === normalizeWorkspace(request?.workspace_path));
+function canAdmit(config, leases, workspaceLocks, request, { registeredWorkspaces = [], targets = null } = {}) {
+  const validated = validateConfig(config, { registeredWorkspaces });
+  const requestedWorkspace = normalizeWorkspace(request?.workspace_path) ||
+    normalizeWorkspace(request?.workspace);
+  const candidate = validated.resources.find(r => (request?.worker_id === undefined || r.worker_id === request.worker_id) &&
+    (requestedWorkspace === null || normalizeWorkspace(r.workspace_path) === requestedWorkspace));
   if (!candidate) return { ok: false, code: 'POOL_WORKSPACE_NOT_REGISTERED', no_retry: true };
+  if (targets) {
+    const target = targets.find(t => t.worker_id === candidate.worker_id);
+    if (!target) return { ok: false, code: 'POOL_TARGET_NOT_REGISTERED', no_retry: true };
+    if ((request?.target_key && target.target_key !== request.target_key) ||
+        (request?.browser_key && target.browser_key !== request.browser_key) ||
+        (request?.window_id && target.window_id !== request.window_id) ||
+        (request?.cdp_page_id && target.cdp_page_id !== request.cdp_page_id))
+      return { ok: false, code: 'POOL_TARGET_IDENTITY_MISMATCH', no_retry: true };
+    const activeTargets = new Set(leases.filter(l => ['RESERVED', 'ACTIVE', 'UNKNOWN', 'DRAINING'].includes(l.state))
+      .map(l => l.target_key).filter(Boolean));
+    if (activeTargets.has(target.target_key))
+      return { ok: false, code: 'POOL_SLOT_BUSY_OR_UNKNOWN', no_retry: true };
+  }
   const active = leases.filter(l => l.worker_id === candidate.worker_id &&
     ['RESERVED', 'ACTIVE', 'UNKNOWN', 'DRAINING'].includes(l.state));
   if (active.length) return { ok: false, code: 'POOL_SLOT_BUSY_OR_UNKNOWN', no_retry: true };

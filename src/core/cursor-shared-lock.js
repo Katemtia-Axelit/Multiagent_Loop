@@ -1,10 +1,11 @@
 'use strict';
 const fs=require('fs'),path=require('path'),cp=require('child_process');
 const SCRIPT=path.join(__dirname, './cursor-shared-lock-holder.ps1');
-async function acquireSharedCursorLock(root,token,{waitMs=7000,handshakeMs=11000}={}){
+async function acquireSharedCursorLock(root,token,{waitMs=7000,handshakeMs=11000,browserKey=null}={}){
  if(process.platform!=='win32')throw Error('WINDOWS_FILESHARE_LOCK_REQUIRED');
  if(typeof token!=='string'||!/^[a-zA-Z0-9_.:-]{8,}$/.test(token))throw Error('INVALID_LOCK_TOKEN');
- const file=path.join(root,'dispatch-ui.lock');
+ const safeBrowserKey=/^[A-F0-9]{16,128}$/.test(String(browserKey||''))?browserKey:null;
+ const file=path.join(root,safeBrowserKey?'dispatch-ui.'+safeBrowserKey+'.lock':'dispatch-ui.lock');
  const child=cp.spawn('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
  '-File',SCRIPT,'-LockPath',file,'-TaskToken',token,'-WaitMs',String(waitMs)],
  {stdio:['pipe','pipe','pipe'],windowsHide:true});

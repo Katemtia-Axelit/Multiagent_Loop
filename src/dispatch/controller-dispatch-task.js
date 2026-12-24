@@ -372,8 +372,26 @@ function recordPreflightAttempt(m,{result,code,diagnostic},{root=ROOT,now=()=>ne
   return true;
  }catch{return false}
 }
-function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new Date()}={}){
+function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new Date(),
+  ensureWindowFn=ensurePoolWorkspaceWindow,observeTargetFn=observePoolTargetIdentity}={}){
  const stage=prepareFn(m,e);
+ const poolResource=selectPoolResource(root,e);
+ let observedTarget=null;
+ try{
+  if(poolResource){
+   const ensured=ensureWindowFn(root,e,poolResource);
+   if(ensured&&ensured.code==='WORKSPACE_WINDOW_OPEN_REQUESTED'&&!ensured.window_id){
+    // A newly requested window must be independently observed in a second pass.
+    ensureWindowFn(root,e,poolResource);
+   }
+   observedTarget=observeTargetFn(root,e,poolResource);
+  }
+ }catch(error){
+  const code=/^[A-Z0-9_]{1,80}$/.test(error?.code||error?.message||'')?String(error.code||error.message):'POOL_TARGET_NOT_BOUND_NO_SEND';
+  const diagnostic={code};
+  recordPreflightAttempt(m,{result:'BLOCKED',code,diagnostic},{root,now});
+  throw error;
+ }
  let r;
  try{r=invokeFn('cursor-primary-task-runner.js',['preflight',m.task_token])}
  catch(error){
@@ -393,7 +411,11 @@ function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new 
   throw error;
  }
  recordPreflightAttempt(m,{result:'READY',code:r.code,diagnostic:r},{root,now});
- return {...stage,stage:'PREFLIGHT',report:r.report};
+ return {...stage,stage:'PREFLIGHT',report:r.report,
+  ...(observedTarget?{observed_target:{browser_key:observedTarget.browser_key,
+   target_key:observedTarget.target_key,slot_id:observedTarget.slot_id,
+   window_id:observedTarget.window_id,cdp_page_id:observedTarget.cdp_page_id,
+   identity_sha256:observedTarget.identity_sha256}}:{})};
 }
 function writeRuntime(file,obj){
  const tmp=file+'.'+process.pid+'.'+crypto.randomBytes(5).toString('hex')+'.tmp';
@@ -408,9 +430,56 @@ function selectPoolResource(root,e){
  const requestedId=m=>m?.worker_id;
  return config.resources.find(r=>poolContract.normalizeWorkspace(r.workspace_path)===poolContract.normalizeWorkspace(workspace))||null;
 }
+function ensurePoolWorkspaceWindow(root,e,resource){
+ if(!resource)return null;
+ const script=path.join(CODE_ROOT,'src','driver','cursor-primary-cdp-cutover.ps1');
+ let raw;
+ try{raw=cp.execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
+  '-File',script,'-Stage','EnsureWorkspaceWindow','-Workspace',resource.workspace_path],
+  {encoding:'utf8',timeout:20000,windowsHide:true});}
+ catch(error){
+  const stdout=Buffer.isBuffer(error?.stdout)?error.stdout.toString('utf8'):String(error?.stdout||'');
+  let code='POOL_TARGET_NOT_BOUND_NO_SEND';
+  try{const r=JSON.parse(stdout.trim().split(/\r?\n/).pop()||'');if(/^[A-Z0-9_]{1,80}$/.test(r?.code||''))code=r.code;}catch{}
+  const err=new Error(code);err.code=code;err.no_retry=true;throw err;
+ }
+ const line=String(raw).trim().split(/\r?\n/).pop()||'';
+ let report=null;try{report=JSON.parse(line)}catch{}
+ if(!report||report.ok!==true||!['WORKSPACE_WINDOW_ALREADY_PRESENT','WORKSPACE_WINDOW_OPEN_REQUESTED'].includes(report.code))
+  throw Error(report?.code||'POOL_TARGET_OBSERVATION_UNPROVEN');
+ return {code:report.code,window_id:report.window_id||null,cdp_page_id:report.cdp_page_id||null};
+}
+function observePoolTargetIdentity(root,e,resource,extra={}){
+ if(!resource)return null;
+ const script=path.join(CODE_ROOT,'src','driver','cursor-primary-cdp-cutover.ps1');
+ let raw;
+ try{raw=cp.execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
+  '-File',script,'-Stage','VerifyTarget','-Workspace',resource.workspace_path],
+  {encoding:'utf8',timeout:20000,windowsHide:true});}
+ catch(error){
+  const stdout=Buffer.isBuffer(error?.stdout)?error.stdout.toString('utf8'):String(error?.stdout||'');
+  let code='POOL_TARGET_NOT_BOUND_NO_SEND';
+  try{const r=JSON.parse(stdout.trim().split(/\r?\n/).pop()||'');if(/^[A-Z0-9_]{1,80}$/.test(r?.code||''))code=r.code;}catch{}
+  const err=new Error(code);err.code=code;err.no_retry=true;throw err;
+ }
+ const line=String(raw).trim().split(/\r?\n/).pop()||'';
+ let report=null;try{report=JSON.parse(line)}catch{}
+ if(!report||report.ok!==true||report.code!=='ORIGINAL_PRIMARY_CDP_VERIFIED'||
+    report.identity_evidence!=='EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION')
+  throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
+ const observed={window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
+  workspace_path:resource.workspace_path,evidence:true};
+ if(!observed.window_id||!observed.cdp_page_id)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
+ return targetContract.resolveResourceTarget({...resource,
+  window_id:observed.window_id,cdp_page_id:observed.cdp_page_id},registry, observed);
+}
 function poolIdentityFromManifest(root,e,resource,extra={}){
+ const observed=extra.observedTarget||null;
  return {worker_id:resource.worker_id,project_id:resource.project_id,workspace_id:resource.workspace_id,
   workspace_path:resource.workspace_path,controller_id:resource.controller_id,
+  ...(observed?{browser_key:observed.browser_key,target_key:observed.target_key,
+   slot_id:observed.slot_id,cdp_host:observed.cdp_host,cdp_port:observed.cdp_port,
+   profile_path:observed.profile_path,window_id:observed.window_id,cdp_page_id:observed.cdp_page_id}:{}),
   task_id:e.task_id,task_token:e.task_token,run_id:extra.run_id||null,
   ...extra};
 }
@@ -427,7 +496,8 @@ function assertPoolLease(root,e,{requireActive=false}={}){
  return {resource,lease};
 }
 function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
- workerScript=path.join(CODE_ROOT,'src','dispatch','controller-dispatch-worker.js')}={}){
+ workerScript=path.join(CODE_ROOT,'src','dispatch','controller-dispatch-worker.js'),
+ observeTargetFn=observePoolTargetIdentity}={}){
  const runtimeDir=path.join(root,'state','dispatch-auto-runtime');
  const runtimeFile=path.join(runtimeDir,m.task_token+'.json');
  const logDir=path.join(root,'logs','dispatch-workers');
@@ -441,15 +511,23 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  const logFd=fs.openSync(logFile,'a');fs.closeSync(logFd);
  try{
   const resource=selectPoolResource(root,{workspace:m.workspace});
+  const observedTarget=resource?observeTargetFn(root,{workspace:m.workspace},resource):null;
   const child=spawnFn(process.execPath,[workerScript,m.task_token],
    {cwd:CODE_ROOT,windowsHide:true,detached:true,stdio:'ignore',
     env:{...process.env,CONTROLLER_LOOP_ROOT:root,CONTROLLER_LOOP_CODE_ROOT:CODE_ROOT,
-     ...(resource?{CONTROLLER_LOOP_WORKER_ID:resource.worker_id}:{})}});
+     ...(resource?{CONTROLLER_LOOP_WORKER_ID:resource.worker_id,
+    ...(observedTarget?{CONTROLLER_LOOP_WINDOW_ID:observedTarget.window_id,
+     CONTROLLER_LOOP_CDP_PAGE_ID:observedTarget.cdp_page_id,
+     CONTROLLER_LOOP_TARGET_KEY:observedTarget.target_key,
+     CONTROLLER_LOOP_BROWSER_KEY:observedTarget.browser_key}:{})}:{})}});
   child.once('spawn',()=>{child.unref?.()});
   child.once('error',err=>writeRuntime(runtimeFile,{...initial,status:'SPAWN_FAILED_NO_RETRY',
    error:String(err?.message||err).slice(0,500),failed_at:new Date().toISOString()}));
   return {stage:'SUBMISSION_STARTED',code:'PRIMARY_DISPATCH_STARTED',task_token:m.task_token,
-   supervisor_pid:child.pid||null,runtime_file:runtimeFile,log_file:logFile,receipt_pending:true,no_retry:true};
+   supervisor_pid:child.pid||null,runtime_file:runtimeFile,log_file:logFile,receipt_pending:true,no_retry:true,
+   ...(observedTarget?{observed_target:{browser_key:observedTarget.browser_key,
+    target_key:observedTarget.target_key,window_id:observedTarget.window_id,
+    cdp_page_id:observedTarget.cdp_page_id,identity_sha256:observedTarget.identity_sha256}}:{})};
  }catch(err){
   writeRuntime(runtimeFile,{...initial,status:'SPAWN_FAILED_NO_RETRY',
    error:String(err?.message||err).slice(0,500),failed_at:new Date().toISOString()});
@@ -563,17 +641,31 @@ function recoverConfirmedPlan(m,e,{root=ROOT,inspectOnly=false}={}){
 }
 
 function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWakeBinding,
- startWorkerFn=startSendWorker}={}){
+ startWorkerFn=startSendWorker,observeTargetFn=observePoolTargetIdentity,
+ ensureWindowFn=ensurePoolWorkspaceWindow}={}){
  // The official primary runner takes the same admission lease for preflight.
  // Do that first, then reacquire admission only for the durable intent. Holding
  // the lease around preflight deadlocks by contract: the child sees EEXIST.
  const ready=preflightFn(m,e,{root});
  const resource=selectPoolResource(root,e);
- const executeIntent=()=>{
-  if(resource){
-   const acquired=poolStore.acquireSlotLease(root,poolIdentityFromManifest(root,e,resource,{owner:'dispatch-task-run'}));
-   if(!acquired.ok)throw Error(acquired.code);
+  const observedTarget=resource&&(process.env.CONTROLLER_LOOP_TARGET_OBSERVED==='1'||
+   fs.existsSync(path.join(root,'state','observed-target',resource.worker_id+'.json')))
+   ?observeTargetFn(root,e,resource):null;
+ const identityExtra=observedTarget?{observedTarget}:{};
+  function guardPoolTarget(lease){
+   if(!resource||!lease||!observedTarget)return;
+   const observed=observeTargetFn(root,e,resource);
+   for(const field of ['browser_key','target_key','window_id','cdp_page_id']){
+    if(lease[field]&&observed[field]&&lease[field]!==observed[field])
+     throw Error('POOL_TARGET_IDENTITY_MISMATCH');
+   }
   }
+  const executeIntent=()=>{
+   if(resource){
+    const acquired=poolStore.acquireSlotLease(root,poolIdentityFromManifest(root,e,resource,{owner:'dispatch-task-run',...identityExtra}));
+    if(!acquired.ok)throw Error(acquired.code);
+    guardPoolTarget(acquired.lease);
+   }
   try{
    if(e.mode==='Plan')prepareBindingFn(m,e,{root});
    // Persist intent BEFORE the official primary runner can alter the GUI.
@@ -585,11 +677,14 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
     requested_model_profile:planProfile(m),requested_plan_model_profile:planProfile(m),
     requested_build_model_profile:buildProfile(m),
     ...(resource?{worker_id:resource.worker_id,project_id:resource.project_id,
-     controller_id:resource.controller_id,workspace_id:resource.workspace_id}:{}),
+     controller_id:resource.controller_id,workspace_id:resource.workspace_id,
+     ...(observedTarget?{browser_key:observedTarget.browser_key,target_key:observedTarget.target_key,
+      slot_id:observedTarget.slot_id,window_id:observedTarget.window_id,
+      cdp_page_id:observedTarget.cdp_page_id,identity_sha256:observedTarget.identity_sha256}:{})}:{}),
     status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
-   },null,2)+'\n',{encoding:'utf8',flag:'wx'});
+    },null,2)+'\n',{encoding:'utf8',flag:'wx'});
   }catch(error){
-   if(resource)poolStore.releaseSlotLease(root,poolIdentityFromManifest(root,e,resource));
+   if(resource)poolStore.releaseSlotLease(root,poolIdentityFromManifest(root,e,resource,identityExtra));
    throw error;
   }
  };
@@ -2226,7 +2321,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  }
  assert(binding.build_plan_sha256===planSha256&&path.resolve(binding.build_plan_file||'')===path.resolve(planFiles[0]),
   'BUILD_PLAN_ARTIFACT_CHANGED_NO_RETRY');
- const poolLease=assertPoolLease(root,e,{requireActive:true});
+ const poolLease=poolEnabled(root)?assertPoolLease(root,e,{requireActive:true}):null;
  if(manualConfirmed)assert(manualReceipt.plan_file===planFiles[0]&&manualReceipt.plan_sha256===planSha256,
   'BUILD_MANUAL_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
  if(recipientConfirmed)assert(recipientReceipt.phase==='PlanReady'&&recipientReceipt.plan_token===m.plan_token,
@@ -2291,8 +2386,16 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
    conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
    build_event_pending:true,no_retry:true,intent_file:intentFile};
  }catch(error){
-  if(poolLease)poolStore.markSlotUnknown(root,poolIdentityFromManifest(root,e,poolLease.resource),
-   {reason_code:'BUILD_CLICK_UNCERTAIN'});
+  if(poolLease){
+   if(poolLease.lease.browser_key||poolLease.lease.target_key||poolLease.lease.window_id||poolLease.lease.cdp_page_id){
+    for(const field of ['browser_key','target_key','window_id','cdp_page_id']){
+     if(poolLease.lease[field]&&e[field]&&poolLease.lease[field]!==e[field])
+      throw Error('POOL_TARGET_IDENTITY_MISMATCH');
+    }
+   }
+   poolStore.markSlotUnknown(root,poolIdentityFromManifest(root,e,poolLease.resource),
+    {reason_code:'BUILD_CLICK_UNCERTAIN'});
+  }
   writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_UNCERTAIN_NO_RETRY',failed_at:now().toISOString(),
    error:String(error?.message||error).slice(0,240)});
   throw Error('BUILD_CLICK_UNCERTAIN_NO_RETRY');
