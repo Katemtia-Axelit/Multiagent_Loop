@@ -90,6 +90,11 @@ button:disabled { opacity: .55; }
 .service-list { margin: 0; padding-left: 16px; font-size: 11px; }
 .service-list li { margin: 2px 0; overflow-wrap: anywhere; }
 .event-section { margin-top: 16px; border-top: 1px solid #35434f; padding-top: 8px; }
+.run-section { margin-top: 16px; border-top: 1px solid #35434f; padding-top: 8px; }
+.run-summaries { display: grid; gap: 8px; }
+.run-summaries article { border: 1px solid #35434f; border-radius: 5px; padding: 8px; overflow-wrap: anywhere; }
+.run-summaries h3 { margin: 0 0 4px; font-size: 13px; }
+.run-summaries p { margin: 3px 0; font-size: 11px; color: var(--muted); }
 .event-note { margin: 3px 0 8px; color: var(--muted); font-size: 11px; }
 .event-filters { display: grid; grid-template-columns: repeat(3, minmax(100px, 1fr)); gap: 8px; }
 .event-filters label { display: grid; gap: 3px; color: var(--muted); font-size: 11px; }

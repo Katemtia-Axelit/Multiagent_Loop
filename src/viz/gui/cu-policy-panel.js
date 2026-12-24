@@ -12,6 +12,7 @@
   const serviceList = document.getElementById('runtime-services');
   const eventCount = document.getElementById('event-count');
   const eventList = document.getElementById('event-list');
+  const runSummaries = document.getElementById('run-summaries');
   const filters = {
     task: document.getElementById('filter-task'),
     phase: document.getElementById('filter-phase'),
@@ -66,6 +67,57 @@
 
   function matchesFilter(value, needle) {
     return !needle || String(value || '').toLocaleLowerCase().includes(needle.toLocaleLowerCase());
+  }
+
+  function duration(value) {
+    if (!Number.isFinite(value) || value < 0) return 'UNKNOWN';
+    const seconds = Math.floor(value / 1000);
+    return Math.floor(seconds / 60) + '分' + (seconds % 60) + '秒';
+  }
+
+  function renderRuns(snapshot) {
+    runSummaries.replaceChildren();
+    if (!Array.isArray(snapshot?.projects) || !snapshot.projects.length) {
+      const p = document.createElement('p'); p.textContent = 'UNKNOWN：没有可绑定的项目记录。';
+      runSummaries.appendChild(p); return;
+    }
+    for (const run of snapshot.projects) {
+      const card = document.createElement('article');
+      const title = document.createElement('h3'); title.textContent = run.project;
+      card.appendChild(title);
+      const line = text => { const p = document.createElement('p'); p.textContent = text; card.appendChild(p); };
+      line('任务 ' + (run.task_id || 'UNKNOWN') + '；Run ' + (run.run_id || '未记录') +
+        (run.task_token ? '；token ' + run.task_token : ''));
+      line('阶段 ' + (run.phase || 'UNKNOWN') + '；最近动作 ' + (run.latest_action || 'UNKNOWN') +
+        ' / ' + time(run.observed_at) + '；' + (run.freshness || 'UNKNOWN'));
+      line('Agent 证据：Dot ' + (run.agents?.dot || 'UNKNOWN') + '；Codex ' +
+        (run.agents?.codex || 'UNKNOWN') + '；Worker ' + (run.agents?.worker || 'UNKNOWN') +
+        '。历史回执不证明当前活跃。');
+      if (run.expected_models || run.actual_models) {
+        line('Plan 模型：预期 ' + (run.expected_models?.plan || 'UNKNOWN') +
+          '；实际回调 ' + (run.actual_models?.plan || 'UNKNOWN'));
+        line('Build 模型：预期 ' + (run.expected_models?.build || 'UNKNOWN') +
+          '；提交前选择 ' + (run.actual_models?.build_selected_before_submit || 'UNKNOWN') +
+          '；实际回调 ' + (run.actual_models?.build || 'UNKNOWN'));
+      }
+      if (run.timing) {
+        const t = run.timing;
+        line('采样跨度 ' + duration(t.observed_span_ms) + '；连续活动可证下限 0秒，可能上限 ' +
+          duration(t.possible_activity_upper_ms) + '（仅观测跨度）');
+        line('采样窗口：活动 ' + duration(t.activity_window_ms) + '；问题 ' +
+          duration(t.question_window_ms) + '；网络 ' + duration(t.network_window_ms) +
+          '；未分类 ' + duration(t.unclassified_ms) + '。窗口不代表持续时长。');
+        for (const phase of t.phase_windows || [])
+          line((phase.phase || 'UNKNOWN') + ' 采样：' + duration(phase.observed_span_ms) +
+            '；活动窗口 ' + duration(phase.activity_window_ms) + '；问题窗口 ' +
+            duration(phase.question_window_ms) + '；网络窗口 ' + duration(phase.network_window_ms) +
+            '；未分类 ' + duration(phase.unclassified_ms));
+        for (const h of t.handoff_observations || [])
+          line('交接 ' + (h.phase || 'UNKNOWN') + '：' + duration(h.elapsed_ms) + ' / ' + time(h.at));
+      }
+      line('来源 ' + (run.source || 'UNKNOWN') + '；采样 ' + time(run.sample_observed_at || run.observed_at));
+      runSummaries.appendChild(card);
+    }
   }
 
   function renderEvents(snapshot) {
@@ -189,6 +241,7 @@
       observedAt.textContent = '观测时间：' + time(value.observed_at) +
         '；所有在线状态只代表列出的证据，不会启停后台。';
       renderEvents(value.recent_events);
+      renderRuns(value.run_summaries);
     } catch {
       proxyStatus.textContent = dispatcherStatus.textContent = runnerStatus.textContent = 'UNKNOWN (读取失败)';
       consumptionStatus.textContent = '最近策略消费：UNKNOWN (读取失败)';
@@ -197,6 +250,7 @@
       const unknown = document.createElement('li'); unknown.textContent = 'UNKNOWN (读取失败)';
       serviceList.appendChild(unknown);
       renderEvents({ state: 'UNKNOWN', reason: '读取失败', items: [] });
+      renderRuns(null);
     } finally { refresh.disabled = false; }
   }
 

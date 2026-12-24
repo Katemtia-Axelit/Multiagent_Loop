@@ -117,13 +117,19 @@ test('panel filters structured timeline metadata by phase without rendering priv
   }
   const ids = ['policy', 'status', 'refresh', 'proxy-status', 'dispatcher-status', 'runner-status',
     'consumption-status', 'observed-at', 'runtime-services', 'event-count', 'event-list', 'filter-task',
-    'filter-phase', 'filter-status', 'filter-source', 'filter-time-from', 'filter-time-to'];
+    'filter-phase', 'filter-status', 'filter-source', 'filter-time-from', 'filter-time-to', 'run-summaries'];
   const elements = Object.fromEntries(ids.map((id) => [id, new Element()]));
   elements.policy.value = '0';
   const document = { getElementById: (id) => elements[id], createElement: () => new Element() };
   const preference = { status: 'UNSET', mode: null,
     options: [{ value: 'never', label: '绝不' }, { value: 'on_error', label: '必要时' }, { value: 'free', label: '任意' }] };
   const status = { observed_at: '2026-12-23T10:05:00.000Z', proxy: {}, dispatcher: {}, runner: { runtime_services: [] },
+    run_summaries: { projects: [{ project: 'Learning tool', task_id: 'DOT-LEARN-TEST',
+      phase: 'BUILD_SUBMITTED', latest_action: 'TRACE_ACTIVITY_OBSERVED', freshness: 'STALE',
+      agents: { dot: 'UNKNOWN', codex: 'UNKNOWN', worker: 'UNKNOWN' },
+      expected_models: { plan: 'Plan Model', build: 'Build Model' }, actual_models: { plan: null, build: null },
+      timing: { observed_span_ms: 60000, possible_activity_upper_ms: 60000, activity_window_ms: 0,
+        question_window_ms: 0, network_window_ms: 0, unclassified_ms: 60000 } }] },
     recent_events: { state: 'OBSERVED', count: 2, observed_at: '2026-12-23T10:04:00.000Z', items: [
       { at: '2026-12-23T10:02:00.000Z', task_id: 'TASK-A', phase: 'PlanReady', status: 'WAITING',
         error_code: null, source: 'event-log', event_type: 'TASK_WAITING', reference: 'event-1' },
@@ -136,6 +142,8 @@ test('panel filters structured timeline metadata by phase without rendering priv
     status: async () => status, set: async () => ({ status: 'INVALID_RECORD' }) } }, Date, console });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(elements['event-list'].children.length, 2);
+  assert.equal(elements['run-summaries'].children.length, 1);
+  assert.match(elements['run-summaries'].children[0].children[1].textContent, /DOT-LEARN-TEST/);
   elements['filter-phase'].value = 'BuildComplete';
   elements['filter-phase'].listeners.input();
   assert.equal(elements['event-list'].children.length, 1);
