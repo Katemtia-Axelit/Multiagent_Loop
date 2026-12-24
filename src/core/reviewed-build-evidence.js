@@ -48,7 +48,7 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
   collection.task_token===token&&collection.envelope?.task_id===b.task_id&&
   collection.identity?.conversation_id===b.conversation_id&&collection.identity.generation_id===b.build_armed_from_generation&&
   canonicalWorkspacePath(collection.identity.workspace)===ws&&plan?.token_verified===true&&
-  plan.path===b.build_plan_file&&plan.sha256===b.build_plan_sha256,'PLAN_COLLECTION_INVALID');
+  canonicalWorkspacePath(plan.path)===canonicalWorkspacePath(b.build_plan_file)&&plan.sha256===b.build_plan_sha256,'PLAN_COLLECTION_INVALID');
  check(typeof plan.path==='string','PLAN_CHANGED');
  const planText=read(plan.path),currentPlanSha=sha(planText);
  // Cursor may mark only frontmatter todos completed during Build. Prove the
