@@ -487,6 +487,16 @@ function runClaim(claimFile,options={}){
     receiver_focus_was_changed:typeof receiver?.focus_was_changed==='boolean'?receiver.focus_was_changed:null,
     receiver_composer_empty_after_send:typeof receiver?.composer_empty_after_send==='boolean'?
       receiver.composer_empty_after_send:null,
+    receiver_machine_message_length:Number.isInteger(receiver?.machine_message_length)&&
+      receiver.machine_message_length>=0?receiver.machine_message_length:null,
+    receiver_machine_message_sha256:typeof receiver?.machine_message_sha256==='string'&&
+      /^[a-f0-9]{64}$/i.test(receiver.machine_message_sha256)?receiver.machine_message_sha256.toUpperCase():null,
+    receiver_current_composer_matches_machine_message:
+      typeof receiver?.current_composer_matches_machine_message==='boolean'?
+        receiver.current_composer_matches_machine_message:null,
+    receiver_composer_matched_machine_message_before_cleanup:
+      typeof receiver?.composer_matched_machine_message_before_cleanup==='boolean'?
+        receiver.composer_matched_machine_message_before_cleanup:null,
     receiver_stages:stageSummary.stages,receiver_stage_counts:stageSummary.counts,
      receiver_diagnostics:summarizeReceiverDiagnostics(receiver?.diagnostics),
     receiver_error:result.error?String(result.error.message||result.error).slice(0,250):null,
