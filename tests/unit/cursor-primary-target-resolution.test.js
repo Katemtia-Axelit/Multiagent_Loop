@@ -72,7 +72,8 @@ const win = (handle, title, extra = {}) => ({
 const page = (targetId, title) => ({ target_id: targetId, title, url: 'vscode-file://vscode-app/workspace' });
 
 test('synthetic same-PID multi-window resolution binds exact HWND/targetId and compares expected values',
-  { skip: process.platform !== 'win32' }, () => withRoot(({ wsMain }) => {
+  { skip: process.platform !== 'win32' }, () => withRoot(() => {
+    const wsMain = 'D:\\synthetic\\Multiagent_Loop';
     const inventory = [win('11111', 'Cursor', { uia_exact_workspace_match: false }),
       win('22222', wsMain + ' - Multiagent_Loop - Cursor')];
     const pages = [page('PAGE_OTHER', 'Other - Cursor'),
@@ -89,7 +90,8 @@ test('synthetic same-PID multi-window resolution binds exact HWND/targetId and c
   }));
 
 test('safe EnsureWorkspaceWindow reuses an existing window and never closes or replaces it',
-  { skip: process.platform !== 'win32' }, () => withRoot(({ wsMain }) => {
+  { skip: process.platform !== 'win32' }, () => withRoot(() => {
+    const wsMain = 'D:\\synthetic\\Multiagent_Loop';
     const inventory = [win('11111', 'Cursor'), win('22222', wsMain + ' - Multiagent_Loop - Cursor')];
     const pages = [page('PAGE_22222222', wsMain + ' - Multiagent_Loop - Cursor')];
     const reused = runPs('EnsureWorkspaceWindow', inventory, pages, [], wsMain);
