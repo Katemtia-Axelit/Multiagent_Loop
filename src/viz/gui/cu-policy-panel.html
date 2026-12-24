@@ -35,6 +35,11 @@
       <p class="event-note">状态仅来自已保存的证据。采样窗口不等于连续执行时长；缺失或过期时显示未知。</p>
       <div id="run-summaries" class="run-summaries"><p>UNKNOWN</p></div>
     </section>
+    <section class="queue-section" aria-label="实时队列与下一次触发">
+      <div class="section-heading"><h2>队列与下一次触发</h2><span id="queue-count" class="observed-at">UNKNOWN</span></div>
+      <p class="event-note">仅来自已保存的本机结构化证据；无 NextRun 或无来源时间时显示 UNKNOWN，不推算下一次触发。保存历史与活体活动分开标注；点击队列行可按该任务与 Run 筛选下方事件。</p>
+      <div id="queue-list" class="queue-list"><p>UNKNOWN</p></div>
+    </section>
     <section class="event-section" aria-label="任务事件与运行记录">
       <div class="section-heading"><h2>任务事件与运行记录</h2><span id="event-count" class="observed-at">UNKNOWN</span></div>
       <p class="event-note">只显示结构化状态和每分钟采样；不显示提示词、问题或回复正文。</p>
@@ -45,6 +50,7 @@
         <label>来源<input id="filter-source" type="search" autocomplete="off" placeholder="event-log / minute-trace"></label>
         <label>起始时间<input id="filter-time-from" type="datetime-local"></label>
         <label>结束时间<input id="filter-time-to" type="datetime-local"></label>
+        <label>Run<input id="filter-run" type="search" autocomplete="off" placeholder="Run ID（按队列行联动）"></label>
       </div>
       <ol id="event-list" class="event-list" aria-live="polite"><li>正在读取记录…</li></ol>
     </section>
