@@ -169,6 +169,18 @@ function validateResolutionEvidence(root, batch, row, resolution, note) {
   const hasCollection = fs.existsSync(collectionFile);
   const hasReview = fs.existsSync(reviewFile);
   const noteText = String(note || '').trim();
+  // A verified pre-registration rejection has no task-state record to mark
+  // terminal. Preserve that absence and close only the exact matching batch.
+  if (!state && resolution === 'INTERRUPTED_UNVERIFIED' && noteText && !hasCollection && !hasReview) {
+    const binding = require('../core/cursor-wake-binding-store.js').readActiveBinding(root);
+    if (binding?.task_token !== token || binding.task_id !== row.task_id) throw new Error('PRE_REGISTRATION_BATCH_BINDING_MISMATCH');
+    const evidence = require('../dispatch/controller-dispatch-task.js').preSubmitDispatchFailureEvidence(root, binding);
+    if (evidence.proof.kind !== 'PRE_REGISTRATION_DISPATCH_FAILURE' || evidence.proof.batch_id !== batch.batch_id)
+      throw new Error('PRE_REGISTRATION_BATCH_EVIDENCE_MISMATCH');
+    return { task_token: token, task_id: row.task_id, resolution, resolution_note: noteText,
+      task_state: 'PRE_REGISTRATION_NO_SEND', current_collection_sha256: null, review_decision: null,
+      review_file_sha256: null, review_collection_sha256: null, collection_path: null, review_path: null };
+  }
 
   // A Controller-decision task is normally still recoverable. Permit an
   // explicit INTERRUPTED_UNVERIFIED disposition to close its Batch, but do
@@ -352,6 +364,10 @@ function check(root, id) {
   const rows = snapshot(root, batch);
   const unresolved = rows.filter(row => !row.resolution);
   const active = rows.filter(row => {
+    if (!row.state && row.resolution === 'INTERRUPTED_UNVERIFIED') {
+      try { validateResolutionEvidence(root, batch, row, row.resolution, row.resolution_note); return false; }
+      catch { return true; }
+    }
     if (TERMINAL_STATES.has(row.state)) return false;
     if (row.state === 'NEEDS_CONTROLLER_DECISION' && row.resolution === 'INTERRUPTED_UNVERIFIED') {
       return !hasVerifiedPreSubmitDispatchStop(root, batch, row, maybe(statePath(root, row.task_token)));
