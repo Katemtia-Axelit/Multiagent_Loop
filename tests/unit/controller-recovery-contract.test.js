@@ -406,6 +406,7 @@ test('collect binds a Build Handoff to its exact afterAgentResponse generation a
     const laterText = 'A later successful response without the task token.';
     const promptText = 'TASK_TOKEN: ' + token + '\nTASK_ID: ' + taskId + '\nBuild generation recovery fixture.';
     const workspace = 'D:\\Synthetic\\controller-recovery-build';
+    const traceWorkspace = '/' + workspace.replace(/\\/g, '/');
     const planToken = 'RECOVERY_BUILD_GENERATION_PLAN_20261224';
     const planFile = path.join(f.home, '.cursor', 'plans', 'recovery-build.plan.md');
     fs.mkdirSync(path.dirname(planFile), { recursive: true });
@@ -450,17 +451,17 @@ test('collect binds a Build Handoff to its exact afterAgentResponse generation a
     const responses = [
       { timestamp, conversation_id: conversation, generation_id: generation,
         hook_event_name: 'afterAgentResponse', transcript_path: transcriptPath,
-        model: 'gemini-4-neon-high', text: finalText },
+        workspace_root: traceWorkspace, model: 'gemini-4-neon-high', text: finalText },
       { timestamp: laterTimestamp, conversation_id: conversation, generation_id: laterGeneration,
         hook_event_name: 'afterAgentResponse', transcript_path: transcriptPath,
-        model: 'gemini-4-neon-high', text: laterText }
+        workspace_root: traceWorkspace, model: 'gemini-4-neon-high', text: laterText }
     ];
     fs.writeFileSync(responsePath, responses.map(row => JSON.stringify(row)).join('\n') + '\n');
     function writeHandoff(gen, time, text, fileName) {
       const content = [
         '# CURSOR AGENT HANDOFF', '',
         '| Project | Learning tool |',
-        '| Workspace | ' + workspace + ' |',
+        '| Workspace | ' + traceWorkspace + ' |',
         '| Conversation ID | ' + conversation + ' |',
         '| Generation ID | ' + gen + ' |',
         '| Model | gemini-4-neon-high |',
@@ -473,7 +474,7 @@ test('collect binds a Build Handoff to its exact afterAgentResponse generation a
     writeHandoff(laterGeneration, laterTimestamp, 'Quoted task token: ' + token, 'later-generation.md');
     const binding = {
       task_id: taskId, task_token: token, phase: 'BuildComplete', conversation_id: conversation,
-      generation_id: generation, expected_workspace: workspace, build_expected_model: 'gemini-4-neon-high',
+      expected_workspace: workspace, build_expected_model: 'gemini-4-neon-high',
       build_plan_file: planFile, build_plan_sha256: planSha, plan_token: planToken
     };
     put(f.root, 'state/cursor-wake-event-claims/exact-build-claim.json', {

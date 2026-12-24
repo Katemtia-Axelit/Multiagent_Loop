@@ -577,8 +577,13 @@ function conversationDirectoryForHandoff(handoffPath) {
 }
 function sameWorkspacePath(left, right) {
   if (typeof left !== 'string' || !left || typeof right !== 'string' || !right) return false;
-  return path.resolve(left).replace(/[\\/]+/g, '\\').toLowerCase() ===
-    path.resolve(right).replace(/[\\/]+/g, '\\').toLowerCase();
+  const canonical = value => {
+    const windowsDrivePath = value.trim().replace(/^[/\\](?=[a-z]:[/\\])/i, '');
+    if (!path.win32.isAbsolute(windowsDrivePath)) return null;
+    return path.win32.resolve(windowsDrivePath).replace(/[\\/]+$/g, '').toLowerCase();
+  };
+  const a = canonical(left), b = canonical(right);
+  return !!a && !!b && a === b;
 }
 function transcriptHasExactCompletedResponse(rows, response) {
   if (!response || response.hook_event_name !== 'afterAgentResponse' ||
@@ -641,7 +646,6 @@ function buildHandoffHasExactInvocationProof(token, envelope, match, response, t
     binding_task: binding.task_id === envelope.task_id && binding.task_token === token,
     binding_phase: binding.phase === 'BuildComplete',
     binding_conversation: binding.conversation_id === match.conversation_id,
-    binding_generation: binding.generation_id === match.generation_id,
     binding_workspace: sameWorkspacePath(binding.expected_workspace, envelope.workspace),
     binding_model: binding.build_expected_model === invocation.expected_model,
     binding_plan_file: binding.build_plan_file === invocation.plan_file,
