@@ -1989,8 +1989,10 @@ function derivedPlanEvidence(root,m,e,binding){
   return body.includes(m.task_id)&&body.includes(m.task_token)&&
    body.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token?[file]:[];
  });
- assert(candidates.length===1,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
- const planFile=candidates[0],planSha=shaFile(planFile);
+ const planFile=accepted?candidates.find(f=>path.resolve(f)===path.resolve(accepted.plan_file)):candidates.length===1?candidates[0]:null;
+ assert(planFile,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ const planSha=shaFile(planFile);
+ if(accepted)assert(planSha===accepted.plan_sha256,'REVIEWED_PLAN_ARTIFACT_CHANGED');
  if(reviewed)assert(manual.plan_file===planFile&&manual.plan_sha256===planSha,'MANUAL_PLAN_ACK_ARTIFACT_CHANGED_NO_RETRY');
  return {conversation:claim.conversation_id,generation:claim.generation_id,planFile,planSha};
 }
@@ -2079,8 +2081,10 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   if(text.includes(m.task_id)&&text.includes(m.task_token)&&
    text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)plans.push(file);
  }
- const selectedPlan=selectBoundPlan(plans,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
+ const selectedPlan=accepted?plans.find(f=>path.resolve(f)===path.resolve(accepted.plan_file)):
+  selectBoundPlan(plans,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
   generationId:claim.generation_id,token:m.task_token});
+ if(accepted)assert(selectedPlan&&shaFile(selectedPlan)===accepted.plan_sha256,'REVIEWED_PLAN_ARTIFACT_CHANGED');
  assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
  plans.splice(0,plans.length,selectedPlan);
  const planSha256=shaFile(plans[0]);
@@ -2201,8 +2205,10 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   if(text.includes(m.task_id)&&text.includes(m.task_token)&&
    text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)planFiles.push(file);
  }
- const selectedPlan=selectBoundPlan(planFiles,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
+ const selectedPlan=accepted?planFiles.find(f=>path.resolve(f)===path.resolve(accepted.plan_file)):
+  selectBoundPlan(planFiles,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
   generationId:claim.generation_id,token:m.task_token});
+ if(accepted)assert(selectedPlan&&shaFile(selectedPlan)===accepted.plan_sha256,'REVIEWED_PLAN_ARTIFACT_CHANGED');
  assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
  planFiles.splice(0,planFiles.length,selectedPlan);
  const planSha256=shaFile(planFiles[0]);
