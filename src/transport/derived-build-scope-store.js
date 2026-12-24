@@ -133,8 +133,10 @@ function verifyFrozen(root, token, binding, policy, expected) {
   const originalBase = readBase(root, token, binding);
   verifyCommittedScope(binding.expected_workspace, originalBase.head, record.execution_base_head || originalBase.head,
     record.proposal.files);
-  if(record.execution_base_head)check(baseline(binding.expected_workspace).head===record.execution_base_head,
-    'DERIVED_SCOPE_EXECUTION_BASE_CHANGED');
+  // A reviewed infrastructure fix may land after freezing. Allow only a
+  // descendant with no changes to any frozen write path.
+  if(record.execution_base_head)verifyCommittedScope(binding.expected_workspace,record.execution_base_head,
+    baseline(binding.expected_workspace).head,record.proposal.files);
   const review = path.join(root, 'reviews', token + '.json');
   const collection = path.join(root, 'collections', token + '.json');
   const reviewBytes = fs.readFileSync(review), collectionBytes = fs.readFileSync(collection);
