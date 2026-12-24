@@ -139,3 +139,35 @@ test('model parameter changes can find the submenu by its accessible label',asyn
   if(previous===undefined)delete global.document;else global.document=previous;
  }
 });
+
+test('observed labels do not authorize a profile or select a model during inspection',async()=>{
+ const {OBSERVED_PICKER_LABELS,checkProfile}=require('../../src/core/cursor-model-profile.js');
+ assert.equal(OBSERVED_PICKER_LABELS['Claude Sonnet 5.6'],'Claude Sonnet 5.6 Low');
+ assert.throws(()=>checkProfile({model:'Claude Sonnet 5.6',context:'300K',reasoning:'Low',fast:false}),
+  /MODEL_PROFILE_UNSUPPORTED/,'a visible label cannot establish context');
+ let opened=false,edited=0,selected=0,closed=0;
+ const edit={innerText:'Edit',click(){edited++}};
+ const row={innerText:'Claude Sonnet 5.6 Low',getBoundingClientRect:()=>({width:1}),
+  getAttribute:()=> 'observed-row-id',querySelectorAll:()=>[edit],click(){selected++}};
+ const item={innerText:'Low',getAttribute:k=>k==='role'?'menuitem':null,querySelector:()=>({})};
+ const menu={getBoundingClientRect:()=>({width:1}),getAttribute:()=> 'observed parameters',
+  querySelectorAll:()=>[item]};
+ const previous=global.document;
+ global.document={querySelectorAll(s){
+  if(s==='li[data-testid^="model-item-"]')return opened?[row]:[];
+  if(s==='[role="menu"]')return opened?[menu]:[];
+  return [];
+ }};
+ const page={evaluate:async(fn,...args)=>fn(...args)};
+ try{
+  const controller=new CursorModelProfileController({getPage:async()=>page});
+  controller.safe=async()=>({});
+  controller.menu=async()=>{opened=true};
+  controller.close=async()=>{closed++;opened=false};
+  await assert.rejects(()=>controller.inspectObservedModel('unlisted'),/MODEL_DISCOVERY_TARGET_UNSUPPORTED/);
+  const result=await controller.inspectObservedModel('Claude Sonnet 5.6');
+  assert.equal(result.parameters.items[0].label,'Low');
+  assert.equal(result.row_test_id,'observed-row-id');
+  assert.equal(edited,1);assert.equal(selected,0);assert.equal(closed,1);
+ }finally{if(previous===undefined)delete global.document;else global.document=previous}
+});

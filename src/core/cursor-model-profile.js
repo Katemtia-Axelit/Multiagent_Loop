@@ -52,6 +52,13 @@ const MODELS={
  'Claude Sonnet 5':{contexts:['1M'],efforts:['High'],contextMenu:false,effortHeader:null,
   contextInLabel:true,reasoningInLabel:true,fastControl:false,editable:false}
 };
+// User-observed picker labels are discovery evidence only. They do not establish
+// context options, Hook IDs, or permission to submit a model request.
+const OBSERVED_PICKER_LABELS=Object.freeze({
+ 'GPT-6.2 Astra':'GPT-6.2 Astra Max','Claude Opus 5.6':'Claude Opus 5.6 High',
+ 'GPT-6.2 Sol':'GPT-6.2 Sol High','Claude Sonnet 5.6':'Claude Sonnet 5.6 Low',
+ 'GPT-6.1 Sol':'GPT-6.1 Sol Medium','GPT-6 Luna':'GPT-6 Luna Max'
+});
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 function checkProfile(p){
  if(!p||typeof p!=='object'||Array.isArray(p))throw Error('MODEL_PROFILE_SHAPE_INVALID');
@@ -129,29 +136,60 @@ class CursorModelProfileController{
   }
   if(!await isRow())throw Error('MODEL_MENU_UNAVAILABLE');
  }
+ // Open only the Edit control of an exact, unique model row. Never select the row.
+ async openModelParameters(model){
+  const p=await this.driver.getPage();
+  await this.menu();
+  const result=await p.evaluate(model=>{
+   const rows=[...document.querySelectorAll('li[data-testid^="model-item-"]')]
+    .filter(row=>row.getBoundingClientRect().width>0)
+    .filter(row=>{const text=(row.innerText||'').replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').trim();
+     return text===model||text.startsWith(model+' ')});
+   if(rows.length!==1)throw Error('TARGET_MODEL_ROW_NOT_UNIQUE:'+rows.length);
+   const row=rows[0],edit=[...row.querySelectorAll('button')].filter(x=>x.innerText.trim()==='Edit');
+   if(edit.length>1)throw Error('MODEL_EDIT_NOT_UNIQUE');
+   const id=row.getAttribute?.('data-testid')||null;
+   if(edit.length===1)edit[0].click();
+   return {row_test_id:id,editable:edit.length===1};
+  },model);
+  await wait(300);
+  return result;
+ }
+ // Operator-invoked after the execution slot is released. Opening Edit exposes
+ // parameter metadata only; no model, effort, context, or Fast control is changed.
+ async inspectObservedModel(model){
+  if(!Object.hasOwn(OBSERVED_PICKER_LABELS,model))throw Error('MODEL_DISCOVERY_TARGET_UNSUPPORTED');
+  await this.safe();
+  const p=await this.driver.getPage();
+  const open=await p.evaluate(()=>[...document.querySelectorAll('li[data-testid^="model-item-"]')]
+   .some(x=>x.getBoundingClientRect().width>0));
+  if(open)throw Error('MODEL_DISCOVERY_MENU_ALREADY_OPEN');
+  try{
+   const row=await this.openModelParameters(model);
+   if(!row.editable)return {model,observed_label:OBSERVED_PICKER_LABELS[model],...row,parameters:null};
+   const parameters=await p.evaluate(()=>{
+    const menus=[...document.querySelectorAll('[role="menu"]')].filter(x=>x.getBoundingClientRect().width>0)
+     .filter(x=>/parameters$/i.test(x.getAttribute('aria-label')||''));
+    if(menus.length!==1)throw Error('MODEL_PARAMETER_MENU_NOT_UNIQUE:'+menus.length);
+    const menu=menus[0],allowed=/^(?:\d+K|\d+M|None|Minimal|Low|Medium|High|Extra High|Max|Fast|Thinking)$/;
+    const items=[...menu.querySelectorAll('li[role="menuitem"],li[role="menuitemcheckbox"]')]
+     .map(x=>({label:x.innerText.trim(),role:x.getAttribute('role'),
+      checked:x.getAttribute('aria-checked'),selected:!!x.querySelector('.ui-model-picker__param-check')}))
+     .filter(x=>allowed.test(x.label));
+    return {menu_label:menu.getAttribute('aria-label'),items};
+   });
+   return {model,observed_label:OBSERVED_PICKER_LABELS[model],...row,parameters};
+  }finally{await this.close()}
+ }
  async edit(profile){
   checkProfile(profile);
   if(MODELS[profile.model].editable===false)throw Error('MODEL_HAS_NO_EDIT_CONTROLS');
-  const p=await this.driver.getPage();
   let last;
   for(let attempt=0;attempt<3;attempt++){
-   // Cursor may destroy nested popovers between consecutive clicks.
    await this.close();await wait(160);
    try{
-    await this.menu();
-    await p.evaluate(model=>{
-     const rows=[...document.querySelectorAll('li[data-testid^="model-item-"]')]
-      .filter(row=>row.getBoundingClientRect().width>0)
-      .filter(row=>{const text=(row.innerText||'').replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').trim();
-       return text===model||text.startsWith(model+' ')});
-     if(rows.length!==1)throw Error('TARGET_MODEL_ROW_NOT_UNIQUE:'+rows.length);
-     const row=rows[0];
-     if(!row||row.getBoundingClientRect().width===0)throw Error('TARGET_MODEL_ROW_ABSENT');
-     const edit=[...row.querySelectorAll('button')].filter(x=>x.innerText.trim()==='Edit');
-     if(edit.length!==1)throw Error('MODEL_EDIT_NOT_UNIQUE');
-     edit[0].click();
-    },profile.model);
-    await wait(300);
+    const row=await this.openModelParameters(profile.model);
+    if(!row.editable)throw Error('MODEL_EDIT_NOT_UNIQUE');
     return await this.readMenu(profile);
    }catch(e){last=e;await this.close();}
   }
@@ -281,4 +319,4 @@ class CursorModelProfileController{
   return this.verify(profile);
  }
 }
-module.exports={MODELS,checkProfile,label,CursorModelProfileController};
+module.exports={MODELS,OBSERVED_PICKER_LABELS,checkProfile,label,CursorModelProfileController};
