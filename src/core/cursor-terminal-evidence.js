@@ -132,6 +132,22 @@ function isFenced(root, event) {
       }
     } catch { return true; }
   }
+  // A reviewed model deviation also fences its exact old generation. This
+  // is a deny-only check; it never authorizes delivery or changes evidence.
+  const dir=path.join(root,'state','cursor-wake-failure-settlements');
+  let names;
+  try { names=fs.readdirSync(dir); } catch(error) { return error.code !== 'ENOENT'; }
+  if(names.length>MAX_PROOFS)return true;
+  for(const name of names.filter(n=>n.endsWith('.BuildComplete.json'))){
+    try{
+      const file=path.join(dir,name),stat=fs.lstatSync(file);
+      if(!stat.isFile()||stat.isSymbolicLink()||stat.size>128*1024)return true;
+      const record=JSON.parse(fs.readFileSync(file,'utf8'));
+      if(record.status==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY'&&
+         record.no_retry===true&&record.evidence?.conversation_id===event.conversation_id&&
+         record.evidence?.generation_id===event.generation_id)return true;
+    }catch{return true}
+  }
   return false;
 }
 
@@ -212,6 +228,31 @@ function findBuildCompleteResponseProof(root, binding) {
     observed_at: claim.completed_at, proof_sha256: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
 }
 
+// A reviewed model-deviating Build has no successful BuildComplete claim. Reuse
+// the formal settlement verifier rather than treating a review alone as proof.
+function findReviewedBuildEndProof(root, binding, verify) {
+  if (!binding || binding.phase !== 'BuildComplete' || !TOKEN.test(binding.task_token || ''))
+    return { status: 'NO_STOP_PROOF' };
+  const file = path.join(root, 'state', 'cursor-wake-failure-settlements', binding.task_token + '.BuildComplete.json');
+  let record;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 128 * 1024) return { status: 'STOP_PROOF_RECORD_INVALID' };
+    record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    return { status: error.code === 'ENOENT' ? 'NO_STOP_PROOF' : 'STOP_PROOF_RECORD_INVALID' };
+  }
+  if (record.status !== 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY') return { status: 'NO_STOP_PROOF' };
+  try {
+    const check = verify || ((r, b) => require('./reviewed-build-evidence.js').verifyReviewedBuildSettlement(r, b, record));
+    if (check(root, binding) !== 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED' ||
+        !UUID.test(record.evidence?.generation_id || '') || !Number.isFinite(Date.parse(record.settled_at)))
+      return { status: 'STOP_PROOF_RECORD_INVALID' };
+    return { status: 'REVIEWED_BUILD_RESPONSE_END_PROVEN', generation_id: record.evidence.generation_id,
+      observed_at: record.settled_at, proof_sha256: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
+  } catch { return { status: 'STOP_PROOF_RECORD_INVALID' }; }
+}
+
 function inspectActiveTaskProofs(root, activeTasks) {
   const taskRows = Array.isArray(activeTasks?.tasks) ? activeTasks.tasks : [];
   const completeInventory = Number.isInteger(activeTasks?.count) && activeTasks.count === taskRows.length &&
@@ -229,21 +270,22 @@ function inspectActiveTaskProofs(root, activeTasks) {
       return { task_token: task.task_token, status: 'TASK_BINDING_UNAVAILABLE' };
     }
     const sessionProof = findSessionEndProof(root, binding);
-    const proof = sessionProof.status === 'SESSION_END_PROVEN'
+    let proof = sessionProof.status === 'SESSION_END_PROVEN'
       ? sessionProof : findBuildCompleteResponseProof(root, binding);
+    if (proof.status === 'NO_STOP_PROOF') proof = findReviewedBuildEndProof(root, binding);
     return { task_token: task.task_token, status: proof.status,
-      ...(['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN'].includes(proof.status) ? { generation_id: proof.generation_id,
+      ...(['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN', 'REVIEWED_BUILD_RESPONSE_END_PROVEN'].includes(proof.status) ? { generation_id: proof.generation_id,
         observed_at: proof.observed_at, proof_sha256: proof.proof_sha256 } : {}) };
   });
   const allStopped = completeInventory && tasks.length > 0 && results.length === tasks.length &&
-    results.every(result => ['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN'].includes(result.status));
+    results.every(result => ['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN', 'REVIEWED_BUILD_RESPONSE_END_PROVEN'].includes(result.status));
   const allSessionsEnded = completeInventory && tasks.length > 0 && results.length === tasks.length &&
     results.every(result => result.status === 'SESSION_END_PROVEN');
   return { complete_inventory: completeInventory, active_task_count: activeTasks?.count ?? null,
     stopped_task_count: results.filter(result => result.status === 'SESSION_END_PROVEN').length,
-    generation_quiescent_count: results.filter(result => ['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN'].includes(result.status)).length,
+    generation_quiescent_count: results.filter(result => ['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN', 'REVIEWED_BUILD_RESPONSE_END_PROVEN'].includes(result.status)).length,
     all_active_sessions_ended: allSessionsEnded, all_active_generations_quiescent: allStopped, tasks: results };
 }
 
 module.exports = { validateTerminalEvent, recordTerminal, isFenced, findSessionEndProof, findBuildCompleteResponseProof,
-  inspectActiveTaskProofs, fileFor };
+  inspectActiveTaskProofs, findReviewedBuildEndProof, fileFor };
