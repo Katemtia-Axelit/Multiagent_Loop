@@ -36,6 +36,8 @@ const MODELS={
   efforts:['Low','Medium','High','Extra High','Max'],effortHeader:'Effort',fastControl:true},
  'Claude Fable 5.1':{menuName:'claude-fable-5-1 parameters',contexts:['300K','1M'],
   efforts:['Low','Medium','High','Extra High','Max'],effortHeader:'Effort',fastControl:false,thinkingControl:true},
+ 'Claude Opus 5.6':{contexts:['picker'],efforts:['High'],contextMenu:false,effortHeader:null,
+  fastControl:false,observedOnly:true},
  'Claude Sonnet 5.6':{contexts:['picker'],efforts:['Low'],contextMenu:false,effortHeader:null,
   fastControl:false,observedOnly:true},
  'GPT-6.2 Astra':{menuName:'gpt-6.2-astra parameters',contexts:['272K','1M'],
