@@ -96,12 +96,12 @@ function row({ at, taskId, taskToken, phase, status, errorCode, source, eventTyp
   };
 }
 
-function runnerWakeFailureDetails(value) {
+function runnerPhaseDetails(value) {
   if (value?.kind !== 'system_event' || value?.source?.role !== 'runner' ||
       value?.source?.id !== 'cursor-hook-wake-consumer' || typeof value.original_body !== 'string') return null;
   try {
     const details = JSON.parse(value.original_body);
-    if (details?.event_type !== 'runner-wake-failure') return null;
+    if (!['runner-wake-failure', 'runner-phase-terminal'].includes(details?.event_type)) return null;
     return details;
   } catch { return null; }
 }
@@ -137,15 +137,17 @@ function readRecentControlEvents(options = {}) {
     if (!value || typeof value !== 'object') continue;
     const delivery = value.system_event_delivery && typeof value.system_event_delivery === 'object'
       ? value.system_event_delivery : {};
-    const wakeFailure = runnerWakeFailureDetails(value);
-    if (wakeFailure) {
-      push({ at: value.received_at || value.created_at, taskId: wakeFailure.task_id || value.task_id,
-        taskToken: wakeFailure.task_token || value.task_token, phase: wakeFailure.phase,
-        status: wakeFailure.receiver_status, errorCode: wakeFailure.receiver_status,
-        source: 'runner-wake-failure', eventType: 'RUNNER_WAKE_FAILURE',
-        reference: wakeFailure.claim_id || value.message_id,
-        conversationId: wakeFailure.conversation_id, generationId: wakeFailure.generation_id,
-        receiverStage: wakeFailure.receiver_stage, composerDiagnostics: wakeFailure.composer_diagnostics });
+    const runnerPhase = runnerPhaseDetails(value);
+    if (runnerPhase) {
+      const terminal = runnerPhase.event_type === 'runner-phase-terminal';
+      push({ at: value.received_at || value.created_at, taskId: runnerPhase.task_id || value.task_id,
+        taskToken: runnerPhase.task_token || value.task_token, phase: runnerPhase.phase,
+        status: runnerPhase.receiver_status, errorCode: terminal ? null : runnerPhase.receiver_status,
+        source: terminal ? 'runner-phase-terminal' : 'runner-wake-failure',
+        eventType: terminal ? 'RUNNER_PHASE_TERMINAL' : 'RUNNER_WAKE_FAILURE',
+        reference: runnerPhase.claim_id || value.message_id,
+        conversationId: runnerPhase.conversation_id, generationId: runnerPhase.generation_id,
+        receiverStage: runnerPhase.receiver_stage, composerDiagnostics: runnerPhase.composer_diagnostics });
       continue;
     }
     push({ at: value.received_at || value.created_at, taskId: value.task_id, taskToken: value.task_token,

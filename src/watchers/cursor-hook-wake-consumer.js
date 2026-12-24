@@ -540,6 +540,24 @@ function runClaim(claimFile,options={}){
     }
     updateJson(claimFile,completed);
   }
+  if(['WAKE_CONFIRMED','VALIDATED_NO_SEND'].includes(status)&&options.escalateRunnerPhaseTerminal!==false){
+    try{
+      const escalation=(options.escalateRunnerPhaseTerminal||
+        require('../dispatcher/wake-failure-escalation.js').escalateRunnerPhaseTerminal)(
+        completed,claimFile,{dataRoot:options.dataRoot,...(options.escalationOptions||{})});
+      completed.dispatcher_terminal_event={attempted:true,
+        code:String(escalation?.code||'ESCALATION_RESULT_UNKNOWN').slice(0,100),
+        event_message_id:typeof escalation?.event_message_id==='string'?escalation.event_message_id:null,
+        system_event_message_id:typeof escalation?.system_event_message_id==='string'?escalation.system_event_message_id:null,
+        comment_id:Number.isSafeInteger(escalation?.comment_id)?escalation.comment_id:null,
+        recipient_received:false,recipient_processed:false};
+    }catch(error){
+      completed.dispatcher_terminal_event={attempted:true,code:'ESCALATION_THROWN_NO_RETRY',
+        error_code:String(error?.code||'ESCALATION_FAILED').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,80),
+        recipient_received:false,recipient_processed:false};
+    }
+    updateJson(claimFile,completed);
+  }
   return completed;
 }
 function consumeUnlocked(raw,options={}){

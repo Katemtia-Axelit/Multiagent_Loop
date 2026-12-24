@@ -9,7 +9,8 @@ const {bindingPath,consume,runClaim,reconcileLatePlanClaims,summarizeReceiverSta
   traceRootForWorkspace}=require('../../src/watchers/cursor-hook-wake-consumer.js');
 const consumerPath=require.resolve('../../src/watchers/cursor-hook-wake-consumer.js');
 const runtimeQuiescence=require('../../src/core/runtime-quiescence.js');
-const runClaimWithoutEscalation=(file,options={})=>runClaim(file,{escalateWakeFailure:false,...options});
+const runClaimWithoutEscalation=(file,options={})=>runClaim(file,{
+  escalateWakeFailure:false,escalateRunnerPhaseTerminal:false,...options});
 
 const uuidA='e9f00000-0000-4000-8000-000000000004';
 const uuidB='e9f00000-0000-4000-8000-000000000005';
@@ -248,6 +249,25 @@ function run(){
     assert.equal(completed.dispatcher_escalation.code,'GITHUB_COMMENT_CREATED_UNREAD');
     assert.equal(completed.dispatcher_escalation.recipient_received,false);
     assert.equal(completed.receiver_send_attempted,false);
+  });
+  check('confirmed terminal wake creates one separately identified Dispatcher handoff',()=>{
+    const claimFile=path.join(root,'b'.repeat(64)+'.json');
+    fs.writeFileSync(claimFile,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',no_retry:true,
+      task_id:'DOT-LEARN-117-AR03-BACKEND-20261224-0140',task_token:'DOT_LEARN_117_AR03_BACKEND_20261224_0140',
+      phase:'PlanReady',binding:baseBinding,event:{conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
+    let captured;
+    const completed=runClaim(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:0,
+      stdout:'{"code":"UIA_WAKE_CONFIRMED","ok":true,"send_attempted":true}\n',
+      stderr:'UIA_WAKE_STAGE:uia_send_button_invoke_start\nUIA_WAKE_STAGE:uia_send_button_invoke_returned\nUIA_WAKE_STAGE:message_marker_readback_verified\n'}),
+      escalateRunnerPhaseTerminal:(claim,file)=>{captured={claim,file};return {ok:true,code:'GITHUB_COMMENT_CREATED_UNREAD',
+        event_message_id:uuidB,system_event_message_id:uuidC,comment_id:78};}});
+    assert.equal(completed.status,'WAKE_CONFIRMED');
+    assert.equal(captured.claim.status,'WAKE_CONFIRMED');
+    assert.equal(captured.claim.receiver_send_attempted,true);
+    assert.equal(captured.file,claimFile);
+    assert.equal(completed.dispatcher_terminal_event.code,'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(completed.dispatcher_terminal_event.recipient_received,false);
   });
   check('production CLI validates a matching hook event without launching UIA',()=>{
     const dataRoot=setup();
