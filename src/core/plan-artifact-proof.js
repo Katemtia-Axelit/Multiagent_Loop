@@ -8,6 +8,45 @@ function json(p){try{return JSON.parse(fs.readFileSync(p,'utf8'))}catch{return n
 function rows(p){try{return fs.readFileSync(p,'utf8').split(/\r?\n/).filter(Boolean).map(s=>{try{return JSON.parse(s.replace(/^\uFEFF/,''))}catch{return null}}).filter(Boolean)}catch{return[]}}
 function hash(p){return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex').toUpperCase()}
 function table(md,field){const m=md.match(new RegExp('^\\|\\s*'+field+'\\s*\\|\\s*(.*?)\\s*\\|\\s*$','mi'));return m?.[1]?.trim()||null}
+// A preliminary Write can leave another token-bearing plan in the same window.
+// Only the exact body emitted by the unique CreatePlan call resolves ambiguity.
+function selectPlanArtifact(files,transcriptPath,token){
+  if(files.length===1)return files[0];
+  if(files.length<2||!transcriptPath)return null;
+  const calls=[];
+  for(const row of rows(transcriptPath)){
+    if(row.role!=='assistant'||!Array.isArray(row.message?.content))continue;
+    for(const item of row.message.content){
+      if(item.type==='tool_use'&&item.name==='CreatePlan'&&
+         typeof item.input?.plan==='string'&&item.input.plan.includes(token))calls.push(item);
+    }
+  }
+  if(calls.length!==1||typeof calls[0].input.name!=='string')return null;
+  const {name,plan}=calls[0].input;
+  const matches=files.filter(file=>{
+    try{
+      const st=fs.lstatSync(file);
+      if(!st.isFile()||st.isSymbolicLink()||st.size>200000)return false;
+      const md=fs.readFileSync(file,'utf8');
+      const front=md.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+      return !!front&&front[1].split(/\r?\n/).includes('name: '+name)&&
+        md.slice(front[0].length).trim()===plan.trim();
+    }catch{return false}
+  });
+  return matches.length===1?matches[0]:null;
+}
+function selectBoundPlan(files,{workspace,conversationId,generationId,token}){
+  if(files.length<=1)return files.length===1?files[0]:null;
+  if(!workspace||!conversationId||!generationId)return null;
+  const responseFile=path.join(traceRoot,path.win32.basename(workspace),conversationId,'responses.jsonl');
+  const responses=rows(responseFile).filter(r=>r.conversation_id===conversationId&&
+    r.generation_id===generationId&&r.text===''&&typeof r.transcript_path==='string');
+  if(responses.length!==1)return null;
+  const transcript=responses[0].transcript_path;
+  if(path.win32.basename(transcript).toLowerCase()!==conversationId.toLowerCase()+'.jsonl'||
+     path.win32.basename(path.win32.dirname(transcript)).toLowerCase()!==conversationId.toLowerCase())return null;
+  return selectPlanArtifact(files,transcript,token);
+}
 function probe(token,transcriptPath){
   if(!/^[A-Za-z0-9_.:-]{8,}$/.test(token||'')||!transcriptPath)return null;
   const task=json(path.join(root,'tasks',token+'.json'));
@@ -36,8 +75,7 @@ function probe(token,transcriptPath){
   let handoffs=[];try{handoffs=fs.readdirSync(handoffDir).filter(n=>n.endsWith('.md')).map(n=>path.join(handoffDir,n))}catch{return null}
   const hs=handoffs.filter(p=>{
     try{const md=fs.readFileSync(p,'utf8');return table(md,'Conversation ID')===conv&&
-      table(md,'Generation ID')===response.generation_id &&
-      !md.includes('TASK_TOKEN: '+token)}catch{return false}
+      table(md,'Generation ID')===response.generation_id}catch{return false}
   });
   if(hs.length!==1)return null;
   let plans=[];try{plans=fs.readdirSync(plansDir).filter(n=>n.endsWith('.plan.md')).map(n=>path.join(plansDir,n))}catch{return null}
@@ -49,8 +87,8 @@ function probe(token,transcriptPath){
       return md.includes(token)&&md.includes('isProject: false');
     }catch{return false}
   });
-  if(valid.length!==1)return null;
-  const plan=valid[0];
+  const plan=selectPlanArtifact(valid,transcriptPath,token);
+  if(!plan)return null;
   return {type:'CURSOR_PLAN_ARTIFACT',task_token:token,
     conversation_id:conv,generation_id:response.generation_id,project,
     workspace:task.workspace,transcript_path:transcriptPath,
@@ -60,4 +98,4 @@ function probe(token,transcriptPath){
     plan_path:plan,plan_sha256:hash(plan),plan_bytes:fs.statSync(plan).size,
     verified_mode:'Plan',token_in_plan:true,final_response_empty:true};
 }
-module.exports={probe};
+module.exports={probe,selectPlanArtifact,selectBoundPlan};

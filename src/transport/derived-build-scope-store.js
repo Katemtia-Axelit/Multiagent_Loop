@@ -1,0 +1,231 @@
+'use strict';
+// Filesystem evidence and Git observations for the reviewed Build scope.
+const fs = require('node:fs');
+const path = require('node:path');
+const cp = require('node:child_process');
+const { checkBoundedFile, MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
+const { validatePolicy, parseProposal, hash, check } = require('../core/derived-build-scope.js');
+function fail(code) { throw Error(code); }
+
+function frozenPath(root, token) {
+  check(/^[A-Z0-9_]{12,110}$/.test(token || ''), 'DERIVED_SCOPE_TOKEN_INVALID');
+  return path.join(root, 'state', 'frozen-build-scopes', token + '.json');
+}
+
+function readFrozen(root, token) {
+  const file = frozenPath(root, token);
+  let stat;
+  try { stat = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  check(stat.isFile() && !stat.isSymbolicLink() && stat.size <= 100000, 'DERIVED_SCOPE_RECORD_INVALID');
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function git(workspace, args) {
+  const result = cp.spawnSync('git', args, { cwd: workspace, encoding: 'utf8', windowsHide: true,
+    timeout: 15000, maxBuffer: 8 * 1024 * 1024 });
+  check(!result.error && result.status === 0, 'DERIVED_SCOPE_GIT_UNVERIFIED');
+  return result.stdout;
+}
+function safeFile(workspace, relative) {
+  check(checkBoundedFile(relative) === relative, 'DERIVED_SCOPE_FILE_INVALID');
+  let current = path.resolve(workspace);
+  for (const part of relative.split('/')) {
+    current = path.join(current, part);
+    try { check(!fs.lstatSync(current).isSymbolicLink(), 'DERIVED_SCOPE_SYMLINK'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  return current;
+}
+function dirtySnapshot(workspace) {
+  const tracked = git(workspace, ['diff', '--name-only', '--no-renames', '-z', 'HEAD']);
+  const untracked = git(workspace, ['ls-files', '--others', '--exclude-standard', '-z']);
+  const names = [...new Set((tracked + untracked).split('\0').filter(Boolean))].sort();
+  check(names.length <= 10000, 'DERIVED_SCOPE_DIRTY_LIMIT');
+  return names.map(name => {
+    // Existing user files can have paths outside the permitted write syntax. Preserve them as opaque hashes.
+    const absolute = path.resolve(workspace, name);
+    check(absolute.startsWith(path.resolve(workspace) + path.sep), 'DERIVED_SCOPE_GIT_PATH_INVALID');
+    let digest = 'ABSENT';
+    try {
+      const stat = fs.lstatSync(absolute);
+      digest = stat.isFile() && !stat.isSymbolicLink() && stat.size <= 16 * 1024 * 1024
+        ? hash(fs.readFileSync(absolute)) : 'UNREADABLE';
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    return { path: name, sha256: digest };
+  });
+}
+function baseline(workspace) {
+  const top = git(workspace, ['rev-parse', '--show-toplevel']).trim();
+  // Git can expand Windows short paths differently from Node's temporary directory.
+  // Resolve both through the filesystem before comparing their identities.
+  const physical = value => fs.realpathSync.native(path.resolve(value)).toLowerCase();
+  check(physical(top) === physical(workspace), 'DERIVED_SCOPE_GIT_ROOT_MISMATCH');
+  const head = git(workspace, ['rev-parse', 'HEAD']).trim();
+  check(/^[0-9a-f]{40}$/i.test(head), 'DERIVED_SCOPE_BASE_INVALID');
+  return { head, dirty: dirtySnapshot(workspace) };
+}
+function verifyBase(workspace, base, files) {
+  const current = baseline(workspace);
+  check(base && current.head === base.head, 'DERIVED_SCOPE_BASE_CHANGED');
+  const dirty = new Set([...base.dirty, ...current.dirty].map(x => x.path.toLowerCase()));
+  for (const file of files) {
+    check(!dirty.has(file.path.toLowerCase()), 'DERIVED_SCOPE_EXISTING_CHANGE');
+    const absolute = safeFile(workspace, file.path);
+    let stat = null;
+    try { stat = fs.lstatSync(absolute); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    check(file.intent === 'ADD' ? !stat : stat?.isFile(), 'DERIVED_SCOPE_FILE_INTENT_MISMATCH');
+  }
+}
+function writeFrozen(root, token, record) {
+  const file = frozenPath(root, token);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const fd = fs.openSync(file, 'wx');
+  try { fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n'); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+  return file;
+}
+
+function basePath(root, token) { return frozenPath(root, token).replace(/\.json$/, '.base.json'); }
+function saveBase(root, token, workspace) {
+  const file = basePath(root, token);
+  const value = { schema_version: 1, task_token: token, workspace: path.resolve(workspace), ...baseline(workspace) };
+  const bytes = JSON.stringify(value, null, 2) + '\n';
+  check(Buffer.byteLength(bytes) <= 2 * 1024 * 1024, 'DERIVED_SCOPE_BASE_TOO_LARGE');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    const fd = fs.openSync(file, 'wx');
+    try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    check(fs.readFileSync(file, 'utf8') === bytes, 'DERIVED_SCOPE_BASE_CONFLICT');
+  }
+  return { head: value.head, sha256: hash(bytes) };
+}
+function readBase(root, token, binding) {
+  const file = basePath(root, token), stat = fs.lstatSync(file);
+  check(stat.isFile() && !stat.isSymbolicLink() && stat.size <= 2 * 1024 * 1024, 'DERIVED_SCOPE_BASE_INVALID');
+  const bytes = fs.readFileSync(file), value = JSON.parse(bytes);
+  check(binding?.derived_scope_base?.sha256 === hash(bytes) && binding.derived_scope_base.head === value.head &&
+    value.task_token === token && path.resolve(value.workspace).toLowerCase() ===
+    path.resolve(binding.expected_workspace).toLowerCase(), 'DERIVED_SCOPE_BASE_BINDING_MISMATCH');
+  return value;
+}
+function verifyFrozen(root, token, binding, policy, expected) {
+  const record = readFrozen(root, token);
+  check(record && record.schema_version === 1 && record.task_token === token &&
+    record.task_id === binding.task_id && record.plan_token === binding.plan_token &&
+    record.conversation_id === expected.conversation && record.generation_id === expected.generation &&
+    record.plan_sha256 === expected.planSha && record.plan_file === expected.planFile &&
+    record.base_sha256 === binding.derived_scope_base?.sha256 &&
+    record.policy_sha256 === hash(JSON.stringify(validatePolicy(policy))), 'DERIVED_SCOPE_FROZEN_BINDING_MISMATCH');
+  const review = path.join(root, 'reviews', token + '.json');
+  const collection = path.join(root, 'collections', token + '.json');
+  const reviewBytes = fs.readFileSync(review), collectionBytes = fs.readFileSync(collection);
+  const reviewed = JSON.parse(reviewBytes), collected = JSON.parse(collectionBytes);
+  check(hash(reviewBytes) === record.review_sha256 && hash(collectionBytes) === record.collection_sha256 &&
+    reviewed.task_token === token && reviewed.task_id === binding.task_id && reviewed.decision === 'ACCEPTED' &&
+    reviewed.collection_sha256 === record.collection_sha256 && collected.task_token === token &&
+    collected.identity?.conversation_id === expected.conversation && collected.identity?.generation_id === expected.generation &&
+    collected.plan_artifact?.sha256 === expected.planSha, 'DERIVED_SCOPE_REVIEW_CHANGED');
+  const planBytes = fs.readFileSync(expected.planFile);
+  check(hash(planBytes) === expected.planSha, 'DERIVED_SCOPE_PLAN_CHANGED');
+  const proposal = parseProposal(planBytes.toString('utf8'), policy);
+  check(proposal.files.length <= MAX_WRITE_SCOPE_FILES, 'DERIVED_SCOPE_BUILD_FILE_LIMIT');
+  check(JSON.stringify(proposal) === JSON.stringify(record.proposal), 'DERIVED_SCOPE_PROPOSAL_CHANGED');
+  return record;
+}
+function freeze(root, binding, policy, expected, reviewSha) {
+  check(/^[0-9a-f]{64}$/i.test(reviewSha || ''), 'DERIVED_SCOPE_REVIEW_HASH_REQUIRED');
+  const token = binding.task_token, base = readBase(root, token, binding);
+  const reviewBytes = fs.readFileSync(path.join(root, 'reviews', token + '.json'));
+  const collectionBytes = fs.readFileSync(path.join(root, 'collections', token + '.json'));
+  const review = JSON.parse(reviewBytes), collection = JSON.parse(collectionBytes);
+  const state = JSON.parse(fs.readFileSync(path.join(root, 'state', token + '.json'), 'utf8'));
+  check(state.collection_commit?.status === 'COMMITTED' && state.collection_sha256 === hash(collectionBytes) &&
+    state.collection_commit.collection_sha256 === hash(collectionBytes) &&
+    typeof collection.collection_commit_transaction_id === 'string' &&
+    state.collection_commit.transaction_id === collection.collection_commit_transaction_id,
+  'DERIVED_SCOPE_COLLECTION_NOT_COMMITTED');
+  const memberships = require('../core/batch-token-ownership.js').findCanonicalMembership(root, token);
+  check(memberships.length === 1 && memberships[0].ledger.status === 'OPEN' && !memberships[0].row.resolution &&
+    memberships[0].row.task_id === binding.task_id && review.batch_id === memberships[0].batch_id &&
+    state.collection_commit.task_id === binding.task_id && state.collection_commit.task_token === token &&
+    path.resolve(review.collection_path || '') === path.resolve(root, 'collections', token + '.json'),
+  'DERIVED_SCOPE_REVIEW_BATCH_MISMATCH');
+  check(hash(reviewBytes) === reviewSha.toUpperCase() && review.task_token === token && review.task_id === binding.task_id &&
+    review.decision === 'ACCEPTED' && review.collection_sha256 === hash(collectionBytes) &&
+    collection.task_token === token && collection.envelope?.task_id === binding.task_id &&
+    collection.identity?.conversation_id === expected.conversation && collection.identity?.generation_id === expected.generation &&
+    path.resolve(collection.identity?.workspace || '') === path.resolve(binding.expected_workspace) &&
+    collection.plan_artifact?.sha256 === expected.planSha && collection.plan_artifact?.path === expected.planFile,
+  'DERIVED_SCOPE_REVIEW_NOT_PROVEN');
+  const proposal = parseProposal(fs.readFileSync(expected.planFile, 'utf8'), policy);
+  check(proposal.files.length <= MAX_WRITE_SCOPE_FILES, 'DERIVED_SCOPE_BUILD_FILE_LIMIT');
+  check(collection.derived_scope_proposal_sha256 === hash(JSON.stringify(proposal)),
+    'DERIVED_SCOPE_COLLECTION_PROPOSAL_MISMATCH');
+  verifyBase(binding.expected_workspace, base, proposal.files);
+  const record = { schema_version: 1, task_id: binding.task_id, task_token: token, plan_token: binding.plan_token,
+    conversation_id: expected.conversation, generation_id: expected.generation, plan_file: expected.planFile,
+    plan_sha256: expected.planSha, base_sha256: binding.derived_scope_base.sha256,
+    policy_sha256: hash(JSON.stringify(policy)), review_sha256: hash(reviewBytes), collection_sha256: hash(collectionBytes),
+    proposal, frozen_at: new Date().toISOString(), authorization: 'EXISTING_CONTROLLER_REVIEW_ACCEPTED' };
+  const prior = readFrozen(root, token);
+  if (prior) {
+    check(JSON.stringify({ ...prior, frozen_at: null }) === JSON.stringify({ ...record, frozen_at: null }),
+      'DERIVED_SCOPE_ALREADY_FROZEN_CONFLICT');
+    return prior;
+  }
+  writeFrozen(root, token, record);
+  return record;
+}
+
+function buildPhaseEvidence(root, token, envelope) {
+  if (!envelope?.derived_build_scope) return null;
+  const intentFile = path.join(root, 'state', 'cursor-build-invocations', token + '.json');
+  let intent;
+  try { intent = JSON.parse(fs.readFileSync(intentFile, 'utf8')); } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const binding = require('../core/cursor-wake-binding-store.js').readTaskBinding(root, token);
+  check(binding?.phase === 'BuildComplete' && binding.task_id === envelope.task_id &&
+    ['BUILD_CLICK_SUBMITTED', 'BUILD_CLICK_UNCERTAIN_NO_RETRY'].includes(intent.status) && intent.no_retry === true &&
+    intent.task_token === token && intent.task_id === binding.task_id && intent.conversation_id === binding.conversation_id &&
+    intent.plan_generation_id === binding.build_armed_from_generation && intent.plan_sha256 === binding.build_plan_sha256 &&
+    intent.frozen_build_scope_sha256 === binding.frozen_build_scope_sha256, 'DERIVED_SCOPE_BUILD_INTENT_INVALID');
+  const record = verifyFrozen(root, token, binding, envelope.derived_build_scope, {
+    conversation: binding.conversation_id, generation: binding.build_armed_from_generation,
+    planFile: binding.build_plan_file, planSha: binding.build_plan_sha256 });
+  check(hash(fs.readFileSync(frozenPath(root, token))) === intent.frozen_build_scope_sha256 &&
+    JSON.stringify(intent.build_write_scope) === JSON.stringify(record.proposal.files.map(x => x.path)),
+  'DERIVED_SCOPE_BUILD_INTENT_MISMATCH');
+  return { intent, record, binding };
+}
+function inspectBuildDiff(workspace, base, files) {
+  const current = baseline(workspace);
+  const changedNames = git(workspace, ['diff', '--name-only', '--no-renames', '-z', base.head]).split('\0').filter(Boolean);
+  const currentDirty = new Map(current.dirty.map(x => [x.path, x.sha256]));
+  const initial = new Map(base.dirty.map(x => [x.path, x.sha256]));
+  const names = new Set([...changedNames, ...currentDirty.keys(), ...initial.keys()]);
+  const changed = [...names].filter(name => (currentDirty.get(name) || 'CLEAN') !== (initial.get(name) || 'CLEAN') ||
+    (current.head !== base.head && changedNames.includes(name)));
+  const allowed = new Set(files.map(x => x.path.toLowerCase()));
+  const violations = changed.filter(name => !allowed.has(name.toLowerCase()));
+  const changedSet = new Set(changed.map(x => x.toLowerCase()));
+  const intentViolations = files.filter(file => {
+    if (!changedSet.has(file.path.toLowerCase())) return false;
+    try {
+      const absolute = safeFile(workspace, file.path);
+      let stat = null;
+      try { stat = fs.lstatSync(absolute); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      return file.intent === 'DELETE' ? !!stat : !stat?.isFile();
+    } catch { return true; }
+  }).map(file => file.path);
+  return { status: violations.length || intentViolations.length ? 'SCOPE_VIOLATION' : 'WITHIN_FROZEN_SCOPE',
+    changed_paths: changed.sort(), violations: violations.sort(), intent_violations: intentViolations.sort(),
+    base_head: base.head, current_head: current.head };
+}
+
+module.exports = { validatePolicy, parseProposal, frozenPath, readFrozen, writeFrozen, hash, check,
+  baseline, verifyBase, safeFile, dirtySnapshot, saveBase, readBase, verifyFrozen, freeze,
+  buildPhaseEvidence, inspectBuildDiff };

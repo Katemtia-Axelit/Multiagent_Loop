@@ -1,5 +1,7 @@
 # Multiagent_Loop：可持续个人生产的控制层
 
+两阶段 Plan 与 Build 文件授权的实际入口见 [Two-stage Build scope](TWO_STAGE_BUILD_SCOPE.md)。
+
 > 2026-12-16 · 架构修订。来源：2026-12-15《Multiagent Loop 思想总档案》（对话重建稿，原稿私有留存）。本文是项目级提炼；历史运行事实须另查版本及证据。设计方向不是对实现状态的声明。
 
 ## 项目做什么

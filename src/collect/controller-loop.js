@@ -6,6 +6,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { probe: probePlanArtifact } = require('../core/plan-artifact-proof.js');
+const phasePaths = require('../core/phase-result-paths.js');
 
 const HOME = os.homedir();
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
@@ -175,7 +176,7 @@ function taskPath(token) {
 }
 
 function collectionPath(token) {
-  return path.join(COLLECTIONS_DIR, sanitizeToken(token) + '.json');
+  return phasePaths.resultPath(ROOT, 'collections', sanitizeToken(token));
 }
 
 function dispatchPath(token) {
@@ -183,7 +184,10 @@ function dispatchPath(token) {
 }
 
 function reviewPath(token) {
-  return path.join(REVIEWS_DIR, sanitizeToken(token) + '.json');
+  return phasePaths.resultPath(ROOT, 'reviews', sanitizeToken(token));
+}
+function derivedBuildPhase(token) {
+  return phasePaths.isBuildPhase(ROOT, sanitizeToken(token));
 }
 
 function nowIso() {
@@ -209,6 +213,7 @@ function atomicWriteJsonStrict(target, obj) {
   fs.renameSync(temp, target);
 }
 function transitionAllowed(from, to, context = {}) {
+  if (from === 'CONTROLLER_READY' && to === 'RUNNING' && context.kind === 'DERIVED_BUILD_PHASE') return true;
   if (!from) return to === 'READY';
   if (from === to) return ['READY', 'DISPATCHED', 'RUNNING',
     'NEEDS_CONTROLLER_DECISION', 'HANDOFF_FOUND', 'CONTROLLER_READY',
@@ -259,10 +264,13 @@ function writeStateUnlocked(token, state, detail, context = {}) {
       !['COLLECTION_COMMIT_COMPLETE', 'COLLECTION_RECOVERY_COMPLETE'].includes(context.kind)) {
     throw new Error('COLLECTION_COMMIT_PENDING');
   }
-  if (priorMarker?.status === 'COMMITTED' && state !== 'CONTROLLER_READY') {
+  const derivedTransition = context.kind === 'DERIVED_BUILD_PHASE' && from === 'CONTROLLER_READY' &&
+    state === 'RUNNING' && priorMarker?.status === 'COMMITTED' &&
+    context.verified_plan_collection_sha256 === priorMarker.collection_sha256;
+  if (priorMarker?.status === 'COMMITTED' && state !== 'CONTROLLER_READY' && !derivedTransition) {
     throw new Error('COMMITTED_COLLECTION_STATE_IS_TERMINAL');
   }
-  let marker = context.collection_commit || priorMarker;
+  let marker = derivedTransition ? null : (context.collection_commit || priorMarker);
   if (context.kind === 'COLLECTION_PREPARE') {
     if (priorMarker || state !== 'HANDOFF_FOUND' || marker?.status !== 'PREPARED' ||
         marker.task_token !== token) throw new Error('COLLECTION_PREPARE_MARKER_INVALID');
@@ -895,6 +903,7 @@ function collectPlan(token) {
 
 function collectPlanArtifact(token, proposedProof) {
   sanitizeToken(token);
+  if (derivedBuildPhase(token)) return fail('DERIVED_BUILD_PHASE_ALREADY_STARTED', 'Plan Collection remains preserved');
   const located = findTaskTranscript(token);
   const proofs = located.matches.map(m => probePlanArtifact(token, m.path)).filter(Boolean);
   const proof = proofs.length === 1 ? proofs[0] : null;
@@ -966,6 +975,13 @@ function collectPlanArtifact(token, proposedProof) {
         return { kind: 'FAIL', code: 'POLICY_VIOLATION_INTERNAL_SUBAGENT', state };
       }
       if (prior.state !== 'RUNNING') writeStateUnlocked(token, 'RUNNING', { operation: 'collect-plan' });
+      let derivedProposal = null;
+      if (task.derived_build_scope) {
+        try {
+          const scope = require('../transport/derived-build-scope-store.js');
+          derivedProposal = scope.parseProposal(fs.readFileSync(proof.plan_path, 'utf8'), task.derived_build_scope);
+        } catch (error) { return { kind: 'FAIL', code: error.message }; }
+      }
       const collection = {
         schema_version: 1, task_token: token, collected_at: nowIso(),
         identity: { project: proof.project, workspace: proof.workspace,
@@ -980,6 +996,7 @@ function collectPlanArtifact(token, proposedProof) {
         dispatch: { path: dispatchFile, ...dispatch },
         envelope: { path: taskFile, task_id: task.task_id, mode: task.mode, workspace: task.workspace,
           mutation: task.mutation, subagent_policy: task.subagent_policy },
+        ...(derivedProposal ? { derived_scope_proposal_sha256: require('../transport/derived-build-scope-store.js').hash(JSON.stringify(derivedProposal)) } : {}),
         collection_policy: 'PLAN_ARTIFACT_IDENTIFIED_NOT_ACCEPTED', review_required: true
       };
       try {
@@ -1281,11 +1298,33 @@ function collectLocked(token, matches) {
     return { kind: 'FAIL', code: 'COLLECTOR_ENVELOPE_MISSING_OR_INVALID', message: 'registered task envelope is required' };
   }
   const membership = collectorMembershipLocked(token, envelope);
-  const priorState = readStateIfExists(token);
+  let priorState = readStateIfExists(token);
   if (priorState && priorState.task_token !== token) {
     return { kind: 'FAIL', code: 'COLLECTOR_STATE_TOKEN_MISMATCH' };
   }
   const output = collectionPath(token);
+  let derivedEvidence = null;
+  if (envelope.derived_build_scope && derivedBuildPhase(token)) {
+    try {
+      derivedEvidence = require('../transport/derived-build-scope-store.js').buildPhaseEvidence(ROOT, token, envelope);
+      const candidates = matches.filter(m => m.conversation_id === derivedEvidence.binding.conversation_id &&
+        m.generation_id && m.generation_id !== derivedEvidence.binding.build_armed_from_generation);
+      if (candidates.length !== 1) return { kind: 'FAIL', code: 'DERIVED_BUILD_HANDOFF_NOT_UNIQUE' };
+      matches = candidates;
+      if (priorState?.state === 'CONTROLLER_READY' && priorState.collection_commit?.collection_path &&
+          path.resolve(ROOT, priorState.collection_commit.collection_path) === path.resolve(COLLECTIONS_DIR, token + '.json')) {
+        const proof = resolveResponseAndTranscript(candidates[0], token);
+        if (!proof.response?.token_present || proof.response.generation_id !== candidates[0].generation_id ||
+            !proof.transcript.exists || !transcriptHasExactPrompt(proof.transcript.path, envelope.prompt)) {
+          return { kind: 'FAIL', code: 'DERIVED_BUILD_HANDOFF_UNVERIFIED' };
+        }
+        priorState = writeStateUnlocked(token, 'RUNNING', {
+          operation: 'collect-build', plan_collection_sha256: priorState.collection_commit.collection_sha256,
+          frozen_scope_sha256: derivedEvidence.intent.frozen_build_scope_sha256
+        }, { kind: 'DERIVED_BUILD_PHASE', verified_plan_collection_sha256: priorState.collection_commit.collection_sha256 });
+      }
+    } catch (error) { return { kind: 'FAIL', code: error.message }; }
+  }
   if (priorState?.state === 'CONTROLLER_READY') {
     if (!fs.existsSync(output)) return { kind: 'FAIL', code: 'READY_STATE_COLLECTION_MISSING_NO_OVERWRITE' };
     const existing = readJsonMaybe(output);
@@ -1465,6 +1504,16 @@ function collectLocked(token, matches) {
   if (!fs.existsSync(handoffFile) || sha256File(handoffFile) !== match.sha256) {
     return { kind: 'FAIL', code: 'HANDOFF_CHANGED_DURING_COLLECTION' };
   }
+  let derivedScopeVerdict = null;
+  if (derivedEvidence) {
+    try {
+      const scope = require('../transport/derived-build-scope-store.js');
+      derivedScopeVerdict = scope.inspectBuildDiff(envelope.workspace,
+        scope.readBase(ROOT, token, derivedEvidence.binding), derivedEvidence.record.proposal.files);
+    } catch (error) {
+      derivedScopeVerdict = { status: 'UNKNOWN', code: String(error.message || 'SCOPE_INSPECTION_FAILED').slice(0, 80) };
+    }
+  }
   const collection = {
     schema_version: 1, task_token: token, collected_at: nowIso(),
     identity: {
@@ -1480,6 +1529,8 @@ function collectLocked(token, matches) {
     internal_subagents_detected: evidence.subagents.length,
     internal_subagents: evidence.subagents,
     dispatch: dispatch ? Object.assign({ path: dispatchFile }, dispatch) : null,
+    ...(derivedScopeVerdict ? { derived_scope_verdict: derivedScopeVerdict,
+      frozen_build_scope_sha256: derivedEvidence.intent.frozen_build_scope_sha256 } : {}),
     envelope: {
       path: envelopeFile, task_id: envelope.task_id, mode: envelope.mode,
       workspace: envelope.workspace, mutation: envelope.mutation,
@@ -1702,6 +1753,10 @@ function reviewTaskLocked(token, decision, noteText) {
       (collection.envelope?.task_id && collection.envelope.task_id !== membership.row.task_id)) {
     return fail('REVIEW_COLLECTION_IDENTITY_MISMATCH', 'Collection identity does not match the canonical task',
       { task_token: token, batch_id: membership.batch_id });
+  }
+  if (decision === 'ACCEPTED' && collection.frozen_build_scope_sha256 &&
+      collection.derived_scope_verdict?.status !== 'WITHIN_FROZEN_SCOPE') {
+    return fail('DERIVED_BUILD_SCOPE_NOT_VERIFIED', 'Build changes require scope review', { task_token: token });
   }
   const marker = state.collection_commit || null;
   if (marker?.status === 'PREPARED') return fail('COLLECTION_COMMIT_PENDING', 'Collection commit is not complete', { task_token: token });

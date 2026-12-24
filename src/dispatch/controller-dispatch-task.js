@@ -26,6 +26,9 @@
 const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=require('crypto'),os=require('os');
 const { DATA_ROOT: ROOT, CODE_ROOT } = require('../core/paths.js');
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
+const derivedScope=require('../transport/derived-build-scope-store.js');
+const phasePaths=require('../core/phase-result-paths.js');
+const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
 const {PrimaryCursorCDPDriver}=require('../driver/cursor-primary-cdp-driver.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
@@ -50,7 +53,7 @@ function canonicalWorkspacePath(value){
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
- 'force-archive-stopped-binding']);
+ 'force-archive-stopped-binding','freeze-build-scope']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -63,7 +66,7 @@ const MANIFEST_FIELDS=new Set(['schema_version','task_token','task_id','batch_id
   'create_batch_if_missing','purpose','model_profile','plan_model_profile','build_model_profile',
   'allowed_write_files','deliverables',
   'mutation','max_tool_calls','max_debug_cycles','mode','workspace','plan_token',
-  'build_mutation','build_allowed_write_files',
+  'build_mutation','build_allowed_write_files','build_scope_policy',
  'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only',
  'codex_wake_disposition']);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
@@ -150,6 +153,11 @@ function parseManifest(raw,token){
   assert(Array.isArray(m.build_allowed_write_files)&&m.build_allowed_write_files.length<=MAX_WRITE_SCOPE_FILES,
    'BUILD_WRITE_FILE_LIST_INVALID');
  }
+ if(m.build_scope_policy!==undefined){
+  assert(m.mode==='Plan'&&m.mutation==='READ_ONLY'&&!m.allowed_write_files.length&&!hasBuildMutation,
+   'DERIVED_SCOPE_REQUIRES_READONLY_PLAN');
+  derivedScope.validatePolicy(m.build_scope_policy);
+ }
  assert(Array.isArray(m.deliverables),'DELIVERABLES_REQUIRED');
  assert(Number.isInteger(m.max_tool_calls)&&Number.isInteger(m.max_debug_cycles),
   'BUDGETS_MUST_BE_INTEGERS');
@@ -174,7 +182,10 @@ function contract(m,body){
   '本次 Plan 使用 '+JSON.stringify(profiles.plan)+'；后续 Build 由 Runner 切换并核验 '+
    JSON.stringify(profiles.build)+'，不要自行替换模型。'
  ].join('\n')+'\n':'';
- const phasePermissionNotice=hasBuildMutation
+ const phasePermissionNotice=m.build_scope_policy
+  ?'Plan 只读。仅在以下已授权模块内探索，禁止路径为 '+JSON.stringify(m.build_scope_policy.forbidden_paths)+
+   '。模块 '+JSON.stringify(m.build_scope_policy.modules)+'。Build 最多 32 个精确文件，须由控制器审查并冻结。'
+  :hasBuildMutation
   ?'Plan 阶段为只读。仅当 Codex 审阅并调用 Build 后，Build 阶段才可按独立授权修改以下文件：'+
    JSON.stringify(buildWriteProfile.write_scope)+'；Build mutation='+buildWriteProfile.mutation+'。'
   :'任务执行硬约束：仅允许写入以下文件：'+JSON.stringify(scope)+'。';
@@ -188,6 +199,7 @@ function contract(m,body){
  ].join('\n');
  const prompt='TASK_TOKEN: '+m.task_token+'\nTASK_ID: '+m.task_id+'\n'+
   (m.mode==='Plan'?'PLAN_TOKEN: '+m.plan_token+'\n':'')+'\n'+planDirective+
+  (m.build_scope_policy?'在 Plan 内输出唯一 build-scope-proposal-v1 围栏 JSON，字段 schema_version:1、files（每项 path、intent:ADD|MODIFY|DELETE、owner、reason）、interfaces（行为与依赖说明数组）、invariants（验收不变量数组）。逐项列出精确路径。仅为提议，不授予写权。\n':'')+
   protectedNotice+'\n\n'+body.trim()+'\n\n'+footer;
  const e={
   schema_version:1,contract_version:3,task_id:m.task_id,task_token:m.task_token,
@@ -202,6 +214,7 @@ function contract(m,body){
   e.phase_model_profiles={plan:profiles.plan,build:profiles.build};
   if(hasBuildMutation)e.phase_write_profiles={plan:{mutation:'READ_ONLY',write_scope:[]},build:buildWriteProfile};
  }
+ if(m.build_scope_policy)e.derived_build_scope=m.build_scope_policy;
  const issues=validateTask(e);
  assert(!issues.length,'INVALID_CONTRACT:'+issues.join(','));
  return e;
@@ -513,7 +526,7 @@ function terminalBuildModelMismatchEvidence(root,prior){
  assert(typeof expectedModel==='string'&&expectedModel,'BUILD_FAILURE_EXPECTED_MODEL_MISSING');
  const taskFile=path.join(root,'tasks',prior.task_token+'.json');
  const stateFile=path.join(root,'state',prior.task_token+'.json');
- const collectionFile=path.join(root,'collections',prior.task_token+'.json');
+ const collectionFile=buildResultPath(root,prior.task_token,'collections');
  const invocationFile=path.join(root,'state','cursor-build-invocations',prior.task_token+'.json');
  const task=readMaybe(taskFile),state=readMaybe(stateFile),collection=readMaybe(collectionFile),invocation=readMaybe(invocationFile);
  assert(task?.task_id===prior.task_id&&task.task_token===prior.task_token&&task.mode==='Plan'&&
@@ -1059,7 +1072,9 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
   if(text.includes(m.task_id)&&text.includes(m.task_token)&&
    text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)plans.push(file);
  }
- assert(plans.length===1,'MANUAL_PLAN_ACK_ARTIFACT_NOT_UNIQUE');
+ const selectedPlan=selectBoundPlan(plans,{workspace:normalizedWorkspace,conversationId,generationId,token:m.task_token});
+ assert(selectedPlan,'MANUAL_PLAN_ACK_ARTIFACT_NOT_UNIQUE');
+ plans.splice(0,plans.length,selectedPlan);
  const file=path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json');
  fs.mkdirSync(path.dirname(file),{recursive:true});
  const receipt={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
@@ -1208,10 +1223,13 @@ function reviewedBuildNoSend(root,prior,build,resolvesPriorTaskToken){
  assert(provenBuildNoSend(prior,build),'PRIOR_BUILD_NO_SEND_NOT_PROVEN');
  return reviewedBuildCollection(root,prior,build);
 }
+function buildResultPath(root,token,directory){
+ return phasePaths.resultPath(root,directory,token);
+}
 function reviewedBuildCollection(root,prior,build){
- const token=prior.task_token,collectionFile=path.join(root,'collections',token+'.json');
+ const token=prior.task_token,collectionFile=buildResultPath(root,token,'collections');
  const collection=readMaybe(collectionFile),state=readMaybe(path.join(root,'state',token+'.json')),
-  reviewFile=path.join(root,'reviews',token+'.json'),review=readMaybe(reviewFile),
+  reviewFile=buildResultPath(root,token,'reviews'),review=readMaybe(reviewFile),
   invocation=readMaybe(path.join(root,'state','cursor-build-invocations',token+'.json'));
  const digest=fs.existsSync(collectionFile)?shaFile(collectionFile):null;
  assert(collection?.task_token===token&&collection.envelope?.task_id===prior.task_id&&
@@ -1297,8 +1315,8 @@ function reviewedBuildSenderUncertain(root,prior,build,resolvesPriorTaskToken){
   build.workspace&&canonicalWorkspacePath(build.workspace)===canonicalWorkspacePath(prior.expected_workspace),
   'PRIOR_BUILD_SENDER_UNCERTAIN_IDENTITY_INVALID');
  assert(reviewedBuildCollection(root,prior,build),'PRIOR_BUILD_REVIEWED_COLLECTION_NOT_PROVEN');
- const collection=readMaybe(path.join(root,'collections',prior.task_token+'.json')),
-  review=readMaybe(path.join(root,'reviews',prior.task_token+'.json'));
+ const collection=readMaybe(buildResultPath(root,prior.task_token,'collections')),
+  review=readMaybe(buildResultPath(root,prior.task_token,'reviews'));
  assert(review?.decision==='ACCEPTED','PRIOR_BUILD_REVIEW_NOT_ACCEPTED');
  const message=reviewedBuildL2Evidence(root,prior,collection,review);
  return message.message_id;
@@ -1416,7 +1434,7 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
     'PRIOR_WAKE_PHASE_MODEL_OR_SESSION_MISMATCH');
    let build=buildClaims[0];
    if(buildClaims.length>1){
-    const collection=readMaybe(path.join(root,'collections',prior.task_token+'.json'));
+    const collection=readMaybe(buildResultPath(root,prior.task_token,'collections'));
     const generation=collection?.identity?.generation_id;
     assert(UUID.test(generation||''),'PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE');
     const collectedBuilds=buildClaims.filter(claim=>claim.generation_id===generation&&
@@ -1624,11 +1642,13 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  const priorDisposition=previousBindingSettled(root,prior,m.resolves_prior_task_token);
  assert(claimRows(root,m.task_token).length===0,'WAKE_TASK_ALREADY_CLAIMED_NO_RETRY');
  const expectedModel=hookModelId(planProfile(m));
+ const derivedBase=m.build_scope_policy?derivedScope.saveBase(root,m.task_token,normalizedWorkspace):null;
  const codexThreadId=hasCodexThreadId?m.codex_thread_id:prior.codex_thread_id;
  const codexThreadTitle=hasCodexThreadTitle?m.codex_thread_title:prior.codex_thread_title;
  const next={schema_version:1,state:'ARMED',no_retry:true,task_id:m.task_id,
   task_token:m.task_token,plan_token:m.plan_token,phase:'PlanReady',
   expected_workspace:normalizedWorkspace,expected_model:expectedModel,
+  ...(derivedBase?{derived_scope_base:derivedBase}:{}),
   plan_expected_model:expectedModel,build_expected_model:hookModelId(buildProfile(m)),
   codex_thread_id:codexThreadId,codex_thread_title:codexThreadTitle,
   codex_wake_disposition:wakeDisposition.value,
@@ -1647,6 +1667,75 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  writeActiveBinding(root,next,{expectedActiveSha256:bindingDigest(prior)});
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
+}
+function derivedPlanEvidence(root,m,e,binding){
+ assert(m.build_scope_policy&&e.derived_build_scope&&binding?.state==='ARMED'&&binding.no_retry===true&&
+  ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.task_id===m.task_id&&
+  binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
+  UUID.test(binding.conversation_id||'')&&UUID.test(binding.codex_thread_id||'')&&
+  canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(e.workspace),
+  'DERIVED_SCOPE_BINDING_INVALID');
+ const claims=selectPlanReadyClaims(claimRows(root,m.task_token),binding).claims.filter(c=>c.phase==='PlanReady');
+ assert(claims.length===1,'DERIVED_SCOPE_PLAN_CLAIM_NOT_UNIQUE');
+ const claim=claims[0],model=hookModelId(planProfile(m));
+ assert(claim.task_id===m.task_id&&claim.task_token===m.task_token&&claim.no_retry===true&&
+  claim.conversation_id===binding.conversation_id&&UUID.test(claim.generation_id||'')&&claim.model===model&&
+  canonicalWorkspacePath(claim.workspace)===canonicalWorkspacePath(e.workspace)&&
+  claim.event?.hook_event_name==='afterAgentResponse'&&claim.event.conversation_id===claim.conversation_id&&
+  claim.event.generation_id===claim.generation_id&&claim.event.model===model&&
+  Array.isArray(claim.event.workspace_roots)&&claim.event.workspace_roots.length===1&&
+  canonicalWorkspacePath(claim.event.workspace_roots[0])===canonicalWorkspacePath(e.workspace),
+  'DERIVED_SCOPE_PLAN_CLAIM_MISMATCH');
+ const manual=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
+ const automatic=claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
+  claim.receiver_status==='UIA_WAKE_CONFIRMED'&&claim.receiver_ok===true&&claim.receiver_send_attempted===true&&
+  claim.receiver_send_method==='UIA_INVOKE_NO_FOCUS'&&Array.isArray(claim.receiver_stages)&&
+  ['uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified']
+   .every(stage=>claim.receiver_stages.includes(stage));
+ const reviewed=manual?.status==='MANUAL_PLAN_READY_ACKNOWLEDGED'&&manual.no_retry===true&&
+  manual.task_id===m.task_id&&manual.task_token===m.task_token&&manual.conversation_id===claim.conversation_id&&
+  manual.generation_id===claim.generation_id&&manual.codex_thread_id===binding.codex_thread_id&&
+  manual.workspace===path.resolve(e.workspace)&&manual.model===model&&
+  (((claim.status==='SEND_UNCERTAIN_NO_RETRY'&&claim.receiver_exit_code===5)&&manual.source==='CURRENT_CODEX_USER_MESSAGE')||
+   (manual.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
+    controllerReviewedPlanReadyFailure(claim,manual.codex_thread_id,manual.codex_review_turn_id)&&
+    controllerReviewedComposerDispositionMatches(claim,manual)&&manual.auto_receiver_status===claim.status&&
+    manual.auto_receiver_exit_code===claim.receiver_exit_code));
+ const recipient=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,path.resolve(e.workspace),model);
+ assert(automatic||reviewed||recipient,'DERIVED_SCOPE_PLAN_HANDOFF_UNCONFIRMED');
+ const candidates=fs.readdirSync(binding.plans_directory).filter(n=>n.endsWith('.plan.md')).flatMap(n=>{
+  const file=path.join(binding.plans_directory,n),stat=fs.lstatSync(file);
+  if(!stat.isFile()||stat.isSymbolicLink()||stat.size>200000)return [];
+  const body=fs.readFileSync(file,'utf8');
+  return body.includes(m.task_id)&&body.includes(m.task_token)&&
+   body.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token?[file]:[];
+ });
+ assert(candidates.length===1,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ const planFile=candidates[0],planSha=shaFile(planFile);
+ if(reviewed)assert(manual.plan_file===planFile&&manual.plan_sha256===planSha,'MANUAL_PLAN_ACK_ARTIFACT_CHANGED_NO_RETRY');
+ return {conversation:claim.conversation_id,generation:claim.generation_id,planFile,planSha};
+}
+function freezeBuildScope(m,e,reviewSha,{root=ROOT}={}){
+ return runtimeQuiescence.withAdmission(root,'controller-dispatch-task:freeze-build-scope',()=>{
+  const binding=readActiveBinding(root);
+  assert(binding?.phase==='PlanReady','DERIVED_SCOPE_FREEZE_PHASE_INVALID');
+  assert(!fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json')),
+   'DERIVED_SCOPE_BUILD_ALREADY_CLAIMED');
+  const expected=derivedPlanEvidence(root,m,e,binding);
+  const envelope=path.join(root,'envelopes',m.task_token+'.json');
+  const dispatch=readMaybe(path.join(root,'dispatches',m.task_token+'.json'));
+  assert(fs.existsSync(envelope)&&dispatch?.status==='SUBMITTED'&&dispatch.task_id===m.task_id&&
+   dispatch.envelope_sha256===shaFile(envelope)&&sha(JSON.stringify(e,null,2)+'\n')===shaFile(envelope),
+   'DERIVED_SCOPE_DISPATCH_MISMATCH');
+  return derivedScope.freeze(root,binding,m.build_scope_policy,expected,reviewSha);
+ });
+}
+function frozenBuildProfile(root,m,e,binding,expected,{checkBase=true}={}){
+ if(!m.build_scope_policy)return null;
+ const frozen=derivedScope.verifyFrozen(root,m.task_token,binding,m.build_scope_policy,expected);
+ if(checkBase)derivedScope.verifyBase(e.workspace,derivedScope.readBase(root,m.task_token,binding),frozen.proposal.files);
+ return {mutation:'ALLOW',write_scope:frozen.proposal.files.map(x=>x.path),
+  frozen_sha256:shaFile(derivedScope.frozenPath(root,m.task_token))};
 }
 function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
  assert(e.mode==='Plan','BUILD_WAKE_PLAN_MODE_REQUIRED');
@@ -1706,8 +1795,15 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   if(text.includes(m.task_id)&&text.includes(m.task_token)&&
    text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)plans.push(file);
  }
- assert(plans.length===1,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ const selectedPlan=selectBoundPlan(plans,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
+  generationId:claim.generation_id,token:m.task_token});
+ assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ plans.splice(0,plans.length,selectedPlan);
  const planSha256=shaFile(plans[0]);
+ const derived= m.build_scope_policy?frozenBuildProfile(root,m,e,binding,{
+  conversation:claim.conversation_id,generation:claim.generation_id,planFile:plans[0],planSha:planSha256}):null;
+ if(derived&&binding.phase==='BuildComplete')assert(binding.frozen_build_scope_sha256===derived.frozen_sha256,
+  'DERIVED_SCOPE_ARMED_HASH_MISMATCH');
  if(manualConfirmed)assert(manualReceipt.plan_file===plans[0]&&manualReceipt.plan_sha256===planSha256,
   'MANUAL_PLAN_ACK_ARTIFACT_CHANGED_NO_RETRY');
  if(recipientConfirmed)assert(recipientReceipt.phase==='PlanReady'&&recipientReceipt.plan_token===m.plan_token,
@@ -1727,6 +1823,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
  assert(claims.length===1,'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
  const armedAt=now().toISOString();
  const next={...binding,phase:'BuildComplete',conversation_id:claim.conversation_id,
+  ...(derived?{frozen_build_scope_sha256:derived.frozen_sha256}:{}),
   ...(selection.proof?{plan_ready_claim_selection:selection.proof}:{}),
   expected_model:buildExpectedModel,plan_expected_model:planExpectedModel,
   build_expected_model:buildExpectedModel,
@@ -1760,7 +1857,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  assert(envelopeDigest&&dispatchReceipt?.task_id===m.task_id&&dispatchReceipt.task_token===m.task_token&&
   dispatchReceipt.status==='SUBMITTED'&&dispatchReceipt.envelope_sha256===envelopeDigest&&
   sha(JSON.stringify(e,null,2)+'\n')===envelopeDigest,'BUILD_ENVELOPE_BINDING_MISMATCH_NO_RETRY');
- const writeProfiles=e.phase_write_profiles||{
+ let writeProfiles=e.phase_write_profiles||{
   plan:{mutation:'READ_ONLY',write_scope:[]},build:{mutation:'READ_ONLY',write_scope:[]}};
  assert(writeProfiles.plan?.mutation==='READ_ONLY'&&Array.isArray(writeProfiles.plan.write_scope)&&
   !writeProfiles.plan.write_scope.length&&['ALLOW','READ_ONLY'].includes(writeProfiles.build?.mutation)&&
@@ -1815,8 +1912,17 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   if(text.includes(m.task_id)&&text.includes(m.task_token)&&
    text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)planFiles.push(file);
  }
- assert(planFiles.length===1,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ const selectedPlan=selectBoundPlan(planFiles,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
+  generationId:claim.generation_id,token:m.task_token});
+ assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+ planFiles.splice(0,planFiles.length,selectedPlan);
  const planSha256=shaFile(planFiles[0]);
+ if(m.build_scope_policy){
+  const derived=frozenBuildProfile(root,m,e,binding,{conversation:claim.conversation_id,
+   generation:claim.generation_id,planFile:planFiles[0],planSha:planSha256});
+  assert(binding.frozen_build_scope_sha256===derived.frozen_sha256,'DERIVED_SCOPE_ARMED_HASH_MISMATCH');
+  writeProfiles={plan:{mutation:'READ_ONLY',write_scope:[]},build:derived};
+ }
  assert(binding.build_plan_sha256===planSha256&&path.resolve(binding.build_plan_file||'')===path.resolve(planFiles[0]),
   'BUILD_PLAN_ARTIFACT_CHANGED_NO_RETRY');
  if(manualConfirmed)assert(manualReceipt.plan_file===planFiles[0]&&manualReceipt.plan_sha256===planSha256,
@@ -1856,6 +1962,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
   plan_expected_model:planExpectedModel,expected_model:expectedModel,
   build_mutation:writeProfiles.build.mutation,build_write_scope:writeProfiles.build.write_scope,
+  ...(writeProfiles.build.frozen_sha256?{frozen_build_scope_sha256:writeProfiles.build.frozen_sha256}:{}),
   plan_file:planFiles[0],plan_sha256:planSha256,
   plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
@@ -1909,6 +2016,14 @@ async function main(argv){
    actions:['plan <TOKEN>','prepare <TOKEN>','preflight <TOKEN>','run <TOKEN>'],
    distinction:'task_id is the human-readable hyphenated ID; Runner commands use the exact registered task_token.'},
   dispatch:'Use mode in manifest only for a task needing formal Batch/Token; omit mode for legacy Agent. Do not submit example tokens.'};
+ if(action==='freeze-build-scope'){
+  assert(TOKEN.test(token||'')&&argv.length===3&&/^[0-9a-f]{64}$/i.test(argv[2]||''),
+   'USAGE: freeze-build-scope TOKEN ACCEPTED_REVIEW_SHA256');
+  const {m,e}=load(token);
+  const frozen=freezeBuildScope(m,e,argv[2]);
+  return {ok:true,stage:'BUILD_SCOPE_FROZEN',token,plan_sha256:frozen.plan_sha256,
+   file_count:frozen.proposal.files.length,record_sha256:shaFile(derivedScope.frozenPath(ROOT,token))};
+ }
  if(action==='ack-manual-plan-ready'){
   assert(TOKEN.test(token||'')&&(argv.length===4||argv.length===6||argv.length===7),
    'USAGE: ack-manual-plan-ready TOKEN CONVERSATION_UUID GENERATION_UUID [CODEX_REVIEW_TURN_UUID CONTROLLER_CONFIRMED [PRESERVE_UNINSPECTED]]');
@@ -1980,7 +2095,7 @@ if(require.main===module){
 module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,
- preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,
+ preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
  invokeBuildOnce,hookModelId,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
  inspectBindingScope,

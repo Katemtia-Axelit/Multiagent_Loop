@@ -4,7 +4,8 @@ const fs=require('node:fs');
 const path=require('node:path');
 const os=require('node:os');
 const crypto=require('node:crypto');
-const {invokeBuildOnce,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding}=require('../../src/dispatch/controller-dispatch-task.js');
+const {invokeBuildOnce,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope}=require('../../src/dispatch/controller-dispatch-task.js');
+const scopeStore=require('../../src/transport/derived-build-scope-store.js');
 
 const profile={model:'Claude Opus 5.5',context:'1M',reasoning:'Extra High',fast:true};
 const task={task_id:'DOT-INFRA-36-BUILD-INVOKE-TEST-20261219-01',
@@ -65,6 +66,56 @@ function makeDriver(f,behavior={}){
 async function run(){
  let passed=0;
  const test=async(name,fn)=>{const f=fixture();try{await fn(f);passed++;console.log('PASS '+name)}finally{fs.rmSync(f.root,{recursive:true,force:true})}};
+ await test('reviewed derived scope arms and invokes once without changing the Plan evidence',async f=>{
+  const {spawnSync}=require('node:child_process');
+  fs.mkdirSync(path.join(f.workspace,'src','timer'),{recursive:true});
+  fs.writeFileSync(path.join(f.workspace,'src','timer','start.js'),'old');
+  const git=(...args)=>{const r=spawnSync('git',args,{cwd:f.workspace,encoding:'utf8',windowsHide:true});
+   assert.equal(r.status,0,r.stderr);return r.stdout};
+  git('init');git('add','.');git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-m','base');
+  const policy={kind:'DERIVED_PLAN_V1',modules:['src/timer'],forbidden_paths:[]};
+  f.m.build_scope_policy=policy;f.e.derived_build_scope=policy;
+  const text=JSON.stringify(f.e,null,2)+'\n';fs.writeFileSync(f.envelopeFile,text);
+  const dispatch=JSON.parse(fs.readFileSync(f.receiptFile));dispatch.envelope_sha256=scopeStore.hash(text);
+  fs.writeFileSync(f.receiptFile,JSON.stringify(dispatch));
+  const proposal={schema_version:1,files:[{path:'src/timer/start.js',intent:'MODIFY',owner:'timer',reason:'shared guard'}],
+   interfaces:['start delegates to timer'],invariants:['one active timer']};
+  fs.writeFileSync(f.planFile,'TASK_ID: '+task.task_id+'\nTASK_TOKEN: '+task.task_token+
+   '\n```build-scope-proposal-v1\n'+JSON.stringify(proposal)+'\n```\nPLAN_TOKEN: '+task.plan_token+'\n');
+  const planSha=scopeStore.hash(fs.readFileSync(f.planFile));
+  const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');
+  const binding=JSON.parse(fs.readFileSync(bindingFile));binding.phase='PlanReady';
+  binding.derived_scope_base=scopeStore.saveBase(f.root,task.task_token,f.workspace);
+  fs.writeFileSync(bindingFile,JSON.stringify(binding));
+  const claimFile=path.join(f.root,'state','cursor-wake-event-claims','plan.json');
+  const claim=JSON.parse(fs.readFileSync(claimFile));
+  Object.assign(claim,{receiver_ok:true,receiver_send_attempted:true,receiver_send_method:'UIA_INVOKE_NO_FOCUS',
+   receiver_stages:['uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified']});
+  fs.writeFileSync(claimFile,JSON.stringify(claim));
+  const batch='TEST_DERIVED_BATCH_20261224';
+  const write=(file,obj)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(obj))};
+  const collection={task_token:task.task_token,collection_commit_transaction_id:'tx',envelope:{task_id:task.task_id},
+   identity:{workspace:f.workspace,conversation_id:conversation,generation_id:generation},
+   plan_artifact:{path:f.planFile,sha256:planSha},derived_scope_proposal_sha256:scopeStore.hash(JSON.stringify(proposal))};
+  const collectionFile=path.join(f.root,'collections',task.task_token+'.json');write(collectionFile,collection);
+  const digest=scopeStore.hash(fs.readFileSync(collectionFile));
+  write(path.join(f.root,'state',task.task_token+'.json'),{collection_sha256:digest,collection_commit:{status:'COMMITTED',
+   task_id:task.task_id,task_token:task.task_token,transaction_id:'tx',collection_sha256:digest}});
+  write(path.join(f.root,'batch-ledgers',batch+'.json'),{batch_id:batch,status:'OPEN',tasks:[{task_id:task.task_id,task_token:task.task_token}]});
+  const reviewFile=path.join(f.root,'reviews',task.task_token+'.json');
+  write(reviewFile,{task_id:task.task_id,task_token:task.task_token,batch_id:batch,decision:'ACCEPTED',
+   collection_path:collectionFile,collection_sha256:digest});
+  const reviewSha=scopeStore.hash(fs.readFileSync(reviewFile));
+  assert.throws(()=>armBuildWakeBinding(f.m,f.e,{root:f.root,workspace:f.workspace}),/ENOENT|FROZEN/);
+  freezeBuildScope(f.m,f.e,reviewSha,{root:f.root});
+  assert.equal(armBuildWakeBinding(f.m,f.e,{root:f.root,workspace:f.workspace}).stage,'BUILD_WAKE_ARMED');
+  const behavior={};const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,driverFactory:makeDriver(f,behavior)});
+  assert.equal(behavior.calls.length,1);
+  const intent=JSON.parse(fs.readFileSync(out.intent_file));
+  assert.deepEqual(intent.build_write_scope,['src/timer/start.js']);
+  assert.equal(intent.frozen_build_scope_sha256,scopeStore.hash(fs.readFileSync(scopeStore.frozenPath(f.root,task.task_token))));
+  assert.equal(scopeStore.hash(fs.readFileSync(collectionFile)),digest);
+ });
  await test('invokes one Build only after exact PlanReady binding and writes durable intent',async f=>{
   const behavior={};const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
    driverFactory:makeDriver(f,behavior),now:()=>new Date('2026-12-19T12:00:00.000Z')});
