@@ -4,6 +4,7 @@ const {CursorIsolatedCDPDriver}=require('./cursor-cdp-isolated-driver.js');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const EXPECTED_MODEL='Muse Wonder High'; // Cursor 3.27 active picker baseline; formal tasks override via model_profile
 const {label,CursorModelProfileController}=require('../core/cursor-model-profile.js');
+const firstHook=require('../core/first-hook-profile.js');
 function classifyPlanBuildTabs(tabs,{conversationId,planName}){
  const all=Array.isArray(tabs)?tabs:[];
  const chats=all.filter(x=>x?.resourceName===conversationId);
@@ -58,11 +59,22 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  }
  async configureModelProfile(){
   if(!this.modelProfile)return null;
-  return new CursorModelProfileController(this).ensure(this.modelProfile);
+  const result=await new CursorModelProfileController(this).ensure(this.modelProfile);
+  if(firstHook.approvedModel(this.root,this.modelProfile))return firstHook.verifyApprovedPicker(this.root,
+   this.modelProfile,firstHook.pickerProof(this.modelProfile,await this.verifyTaskModel()));
+  return result;
+ }
+ async verifyTaskModel(scope='composer'){
+  if(!this.modelProfile)throw Error('MODEL_PROFILE_REQUIRED');
+  this.osGuard();
+  return new CursorModelProfileController(this,{scope}).verify(this.modelProfile);
  }
  async configurePlanBuildModelProfile(){
   if(!this.modelProfile)return null;
-  return new CursorModelProfileController(this,{scope:'plan-build'}).ensure(this.modelProfile);
+  const result=await new CursorModelProfileController(this,{scope:'plan-build'}).ensure(this.modelProfile);
+  if(firstHook.approvedModel(this.root,this.modelProfile))return firstHook.verifyApprovedPicker(this.root,
+   this.modelProfile,firstHook.pickerProof(this.modelProfile,await this.verifyTaskModel('plan-build')));
+  return result;
  }
  osGuard(){
   const script=path.join(__dirname, './cursor-primary-cdp-cutover.ps1');

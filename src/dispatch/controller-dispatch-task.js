@@ -27,6 +27,7 @@ const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=r
 const { DATA_ROOT: ROOT, CODE_ROOT } = require('../core/paths.js');
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
+const firstHook=require('../core/first-hook-profile.js');
 const phasePaths=require('../core/phase-result-paths.js');
 const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
@@ -53,7 +54,7 @@ function canonicalWorkspacePath(value){
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
- 'force-archive-stopped-binding','freeze-build-scope']);
+ 'force-archive-stopped-binding','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -66,7 +67,7 @@ const MANIFEST_FIELDS=new Set(['schema_version','task_token','task_id','batch_id
   'create_batch_if_missing','purpose','model_profile','plan_model_profile','build_model_profile',
   'allowed_write_files','deliverables',
   'mutation','max_tool_calls','max_debug_cycles','mode','workspace','plan_token',
-  'build_mutation','build_allowed_write_files','build_scope_policy',
+  'build_mutation','build_allowed_write_files','build_scope_policy','first_hook_observation',
  'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only',
  'codex_wake_disposition']);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
@@ -97,7 +98,11 @@ function phaseProfiles(m){
  assert(plan&&build,'MODEL_PROFILE_REQUIRED');
  checkProfile(plan);checkProfile(build);
  // Plan needs its own Hook identity. Build is checked before it is armed.
- if(m.mode==='Plan')hookModelId(plan)
+ if(m.first_hook_observation!==undefined)assert(m.mode==='Plan'&&Array.isArray(m.first_hook_observation)&&
+  m.first_hook_observation.length>0&&m.first_hook_observation.length<=2&&
+  new Set(m.first_hook_observation).size===m.first_hook_observation.length&&
+  m.first_hook_observation.every(x=>['PlanReady','BuildComplete'].includes(x)),'FIRST_HOOK_OPT_IN_INVALID');
+ if(m.mode==='Plan')hookFor(m,'PlanReady',ROOT,true)
  if(m.mode!=='Plan')assert(!m.plan_model_profile&&!m.build_model_profile,
   'PHASE_MODEL_PROFILES_REQUIRE_PLAN_MODE');
  return {plan,build};
@@ -217,6 +222,7 @@ function contract(m,body){
   if(hasBuildMutation)e.phase_write_profiles={plan:{mutation:'READ_ONLY',write_scope:[]},build:buildWriteProfile};
  }
  if(m.build_scope_policy)e.derived_build_scope=m.build_scope_policy;
+ if(m.first_hook_observation)e.first_hook_observation=m.first_hook_observation;
  const issues=validateTask(e);
  assert(!issues.length,'INVALID_CONTRACT:'+issues.join(','));
  return e;
@@ -455,6 +461,15 @@ function hookModelId(profile){
  const effort={'Extra High':'xhigh'}[profile.reasoning]||profile.reasoning.toLowerCase().replace(/[^a-z0-9]+/g,'-');
  return prefix+(profile.model==='Auto'?'':'-'+effort)+(profile.fast?'-fast':'');
 }
+function hookFor(m,phase,root=ROOT,allowPending=false){
+ const profile=phase==='PlanReady'?(m.plan_model_profile||m.model_profile||m.build_model_profile):
+  (m.build_model_profile||m.model_profile||m.plan_model_profile);
+ if(Object.hasOwn(HOOK_MODEL_PREFIX,profile.model))return hookModelId(profile);
+ const approved=firstHook.approvedModel(root,profile);
+ if(approved)return approved;
+ if(allowPending&&m.first_hook_observation?.includes(phase))return firstHook.PENDING;
+ return hookModelId(profile);
+}
 function modelProfileDigest(profile){
  checkProfile(profile);
  return sha(JSON.stringify([profile.model,profile.context,profile.reasoning,profile.fast,profile.thinking??null]));
@@ -620,7 +635,7 @@ function terminalBuildModelMismatchEvidence(root,prior){
  assert(invocation?.schema_version===1&&invocation.no_retry===true&&
   invocation.status==='BUILD_CLICK_SUBMITTED'&&invocation.task_id===prior.task_id&&
   invocation.task_token===prior.task_token&&invocation.plan_token===prior.plan_token&&
-  invocation.expected_model===expectedModel&&invocation.conversation_id===prior.conversation_id&&
+  firstHook.matchesInvocationModel(invocation,expectedModel,root)&&invocation.conversation_id===prior.conversation_id&&
   workspaceMatches(invocation.workspace)&&invocation.plan_sha256===prior.build_plan_sha256&&
   path.resolve(invocation.plan_file||'')===path.resolve(prior.build_plan_file||'')&&
   (manualPlanReady?invocation.plan_ready_confirmation==='MANUAL_USER_MESSAGE':
@@ -671,8 +686,8 @@ function inspectFailedBuild(m,e,{root=ROOT,workspace=e.workspace}={}){
  assert(binding?.task_token===m.task_token&&binding.task_id===m.task_id&&
   binding.plan_token===m.plan_token&&
   path.resolve(binding.expected_workspace||'').toLowerCase()===path.resolve(workspace).toLowerCase()&&
-  hookModelId(planProfile(m))===(binding.plan_expected_model||binding.expected_model)&&
-  hookModelId(buildProfile(m))===(binding.build_expected_model||binding.expected_model),
+  hookFor(m,'PlanReady',root)===(binding.plan_expected_model||binding.expected_model)&&
+  hookFor(m,'BuildComplete',root)===(binding.build_expected_model||binding.expected_model),
   'BUILD_FAILURE_BINDING_MISMATCH');
  const evidence=terminalBuildModelMismatchEvidence(root,binding);
  const settlementFile=path.join(root,'state','cursor-wake-failure-settlements',m.task_token+'.BuildComplete.json');
@@ -773,7 +788,7 @@ function inspectPreSubmitFailure(m,e,{root=ROOT,workspace=e.workspace}={}){
  const binding=readActiveBinding(root);
  assert(binding?.task_token===m.task_token&&binding.task_id===m.task_id&&
   binding.plan_token===m.plan_token&&path.resolve(binding.expected_workspace||'').toLowerCase()===
-  path.resolve(workspace).toLowerCase()&&hookModelId(planProfile(m))===
+  path.resolve(workspace).toLowerCase()&&hookFor(m,'PlanReady',root)===
   (binding.plan_expected_model||binding.expected_model),'PRE_SUBMIT_FAILURE_BINDING_MISMATCH');
  const evidence=preSubmitDispatchFailureEvidence(root,binding);
  const file=path.join(root,'state','dispatch-failure-settlements',m.task_token+'.PreSubmit.json');
@@ -1057,7 +1072,7 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
  now=()=>new Date()}={}){
  assert(e.mode==='Plan','MANUAL_PLAN_ACK_MODE_REQUIRED');
  assert(UUID.test(conversationId||'')&&UUID.test(generationId||''),'MANUAL_PLAN_ACK_EVENT_ID_REQUIRED');
- const normalizedWorkspace=path.resolve(workspace),expectedModel=hookModelId(planProfile(m));
+ const normalizedWorkspace=path.resolve(workspace),expectedModel=hookFor(m,'PlanReady',root);
  const binding=readActiveBinding(root);
  assert(binding&&binding.state==='ARMED'&&binding.no_retry===true&&binding.phase==='PlanReady'&&
   binding.task_id===m.task_id&&binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
@@ -1123,7 +1138,7 @@ function recordRecipientWakeReceipt(m,e,{root=ROOT,workspace=e.workspace,phase,c
  const started=Date.parse(turnStartedAt||'');
  assert(Number.isFinite(started)&&new Date(started).toISOString()===turnStartedAt,
   'RECIPIENT_WAKE_TIMESTAMP_INVALID');
- const normalizedWorkspace=path.resolve(workspace),expectedModel=hookModelId(phase==='PlanReady'?planProfile(m):buildProfile(m));
+ const normalizedWorkspace=path.resolve(workspace),expectedModel=hookFor(m,phase,root);
  const binding=readActiveBinding(root);
  assert(binding&&binding.state==='ARMED'&&binding.no_retry===true&&binding.phase===phase&&
   binding.task_id===m.task_id&&binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
@@ -1262,7 +1277,7 @@ function reviewedBuildCollection(root,prior,build){
   ['ACCEPTED','NEEDS_FOLLOWUP'].includes(review.decision)&&
   invocation?.status==='BUILD_CLICK_SUBMITTED'&&invocation.no_retry===true&&invocation.task_token===token&&
   invocation.task_id===prior.task_id&&invocation.conversation_id===prior.conversation_id&&
-  invocation.expected_model===build.model&&invocation.plan_sha256===prior.build_plan_sha256,
+  firstHook.matchesInvocationModel(invocation,build.model,root)&&invocation.plan_sha256===prior.build_plan_sha256,
   'PRIOR_BUILD_REVIEWED_COLLECTION_NOT_PROVEN');
  const memberships=findCanonicalMembership(root,token);
  assert(memberships.length===1,'PRIOR_BUILD_REVIEWED_BATCH_NOT_UNIQUE');
@@ -1658,7 +1673,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  }
  const priorDisposition=previousBindingSettled(root,prior,m.resolves_prior_task_token);
  assert(claimRows(root,m.task_token).length===0,'WAKE_TASK_ALREADY_CLAIMED_NO_RETRY');
- const expectedModel=hookModelId(planProfile(m));
+ const expectedModel=hookFor(m,'PlanReady',root,true);
  const derivedBase=m.build_scope_policy?derivedScope.saveBase(root,m.task_token,normalizedWorkspace):null;
  const codexThreadId=hasCodexThreadId?m.codex_thread_id:prior.codex_thread_id;
  const codexThreadTitle=hasCodexThreadTitle?m.codex_thread_title:prior.codex_thread_title;
@@ -1667,6 +1682,8 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   expected_workspace:normalizedWorkspace,expected_model:expectedModel,
   ...(derivedBase?{derived_scope_base:derivedBase}:{}),
   plan_expected_model:expectedModel,build_expected_model:knownHookModelId(buildProfile(m)),
+  ...(expectedModel===firstHook.PENDING?{first_hook_pending:true,
+   first_hook_profile_sha256:firstHook.profileHash(planProfile(m))}:{}),
   ...(!knownHookModelId(buildProfile(m))?{build_hook_pending:true,
    build_model_profile_sha256:modelProfileDigest(buildProfile(m))}:{}),
   codex_thread_id:codexThreadId,codex_thread_title:codexThreadTitle,
@@ -1696,7 +1713,7 @@ function derivedPlanEvidence(root,m,e,binding){
   'DERIVED_SCOPE_BINDING_INVALID');
  const claims=selectPlanReadyClaims(claimRows(root,m.task_token),binding).claims.filter(c=>c.phase==='PlanReady');
  assert(claims.length===1,'DERIVED_SCOPE_PLAN_CLAIM_NOT_UNIQUE');
- const claim=claims[0],model=hookModelId(planProfile(m));
+ const claim=claims[0],model=hookFor(m,'PlanReady',root);
  assert(claim.task_id===m.task_id&&claim.task_token===m.task_token&&claim.no_retry===true&&
   claim.conversation_id===binding.conversation_id&&UUID.test(claim.generation_id||'')&&claim.model===model&&
   canonicalWorkspacePath(claim.workspace)===canonicalWorkspacePath(e.workspace)&&
@@ -1760,7 +1777,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
  assert(e.mode==='Plan','BUILD_WAKE_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const normalizedWorkspace=path.resolve(workspace);
- const planExpectedModel=hookModelId(planProfile(m)),buildExpectedModel=hookModelId(buildProfile(m));
+ const planExpectedModel=hookFor(m,'PlanReady',root),buildExpectedModel=hookFor(m,'BuildComplete',root,true);
  const bindingFile=activeBindingPath(root);
  const binding=readActiveBinding(root);
  assert(binding&&binding.schema_version===1&&binding.state==='ARMED'&&binding.no_retry===true&&
@@ -1847,6 +1864,8 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   ...(selection.proof?{plan_ready_claim_selection:selection.proof}:{}),
   expected_model:buildExpectedModel,plan_expected_model:planExpectedModel,
   build_expected_model:buildExpectedModel,build_hook_pending:false,
+  first_hook_pending:buildExpectedModel===firstHook.PENDING,
+  first_hook_profile_sha256:buildExpectedModel===firstHook.PENDING?firstHook.profileHash(buildProfile(m)):null,
   task_started_utc:armedAt,build_armed_from_generation:claim.generation_id,build_armed_at:armedAt,
   build_plan_file:plans[0],build_plan_sha256:planSha256,
   plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
@@ -1882,8 +1901,8 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  assert(writeProfiles.plan?.mutation==='READ_ONLY'&&Array.isArray(writeProfiles.plan.write_scope)&&
   !writeProfiles.plan.write_scope.length&&['ALLOW','READ_ONLY'].includes(writeProfiles.build?.mutation)&&
   Array.isArray(writeProfiles.build.write_scope),'BUILD_WRITE_PROFILE_MISSING_NO_RETRY');
- const normalizedWorkspace=path.resolve(workspace),planExpectedModel=hookModelId(planProfile(m)),
-  expectedModel=hookModelId(buildProfile(m));
+ const normalizedWorkspace=path.resolve(workspace),planExpectedModel=hookFor(m,'PlanReady',root),
+  expectedModel=hookFor(m,'BuildComplete',root,true);
  const bindingFile=activeBindingPath(root),binding=readActiveBinding(root);
  const armedGeneration=binding?.build_armed_from_generation||binding?.preflight?.build_armed_from_generation;
  assert(binding&&binding.schema_version===1&&binding.state==='ARMED'&&binding.no_retry===true&&
@@ -1950,7 +1969,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  if(recipientConfirmed)assert(recipientReceipt.phase==='PlanReady'&&recipientReceipt.plan_token===m.plan_token,
   'BUILD_RECIPIENT_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
  const driver=driverFactory({workspace:normalizedWorkspace,root,modelProfile:buildProfile(m)});
- let targetCheck;
+ let targetCheck,firstPickerProof=null;
  try{
   if(typeof driver.configurePlanBuildModelProfile==='function')await driver.configurePlanBuildModelProfile();
   else if(typeof driver.configureModelProfile==='function'){
@@ -1959,6 +1978,11 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
    await driver.configureModelProfile();
   }else assert(JSON.stringify(buildProfile(m))===JSON.stringify(planProfile(m)),
    'BUILD_MODEL_SWITCH_UNSUPPORTED');
+  if(m.first_hook_observation?.includes('BuildComplete')){
+   assert(typeof driver.verifyTaskModel==='function','FIRST_HOOK_PICKER_UNSUPPORTED');
+   firstPickerProof=firstHook.verifyApprovedPicker(root,buildProfile(m),
+    firstHook.pickerProof(buildProfile(m),await driver.verifyTaskModel('plan-build')));
+  }
   targetCheck=await driver.inspectPlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
    planSha256,taskId:m.task_id});
   assert(targetCheck?.ready===true&&targetCheck.clicked===false,'BUILD_TARGET_NOT_READY');
@@ -1979,6 +2003,8 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  fs.mkdirSync(path.dirname(intentFile),{recursive:true});
  const intent={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
   status:'BUILD_CLICK_INTENT_NO_RETRY',no_retry:true,workspace:normalizedWorkspace,
+  ...(firstPickerProof?{first_hook_picker_proof:firstPickerProof,
+   first_hook_profile_sha256:firstHook.profileHash(buildProfile(m))}:{}),
   conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
   plan_expected_model:planExpectedModel,expected_model:expectedModel,
   build_mutation:writeProfiles.build.mutation,build_write_scope:writeProfiles.build.write_scope,
@@ -2008,6 +2034,84 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
 async function invokeBuildOnce(m,e,options={}){
  const lease=runtimeQuiescence.acquireAdmission(options.root||ROOT,'controller-dispatch-task:invoke-build');
  try{return await invokeBuildOnceUnlocked(m,e,options)}finally{lease.release()}
+}
+// Invoke the existing receiver through its supported stdin interface. Never retry
+// an uncertain child result or expose the event in process arguments.
+function consumeReviewedHook(event,{dataRoot,traceRoot}){
+ const env={...process.env,CONTROLLER_LOOP_ROOT:dataRoot};
+ if(traceRoot)env.CONTROLLER_LOOP_TRACE_ROOT=traceRoot;
+ const result=cp.spawnSync(process.execPath,[path.join(CODE_ROOT,'src','watchers','cursor-hook-wake-consumer.js')],{
+  input:JSON.stringify(event),encoding:'utf8',windowsHide:true,timeout:800000,maxBuffer:1024*1024,env,cwd:CODE_ROOT});
+ if(result.error||result.status!==0)return {status:'FIRST_HOOK_RECEIVER_OUTCOME_UNKNOWN_NO_RETRY'};
+ try{return JSON.parse(result.stdout)}catch{return {status:'FIRST_HOOK_RECEIVER_OUTCOME_UNKNOWN_NO_RETRY'}}
+}
+function reviewFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generationId,threadId,turnId,candidateSha,controllerConfirmed,
+ consumeFn=consumeReviewedHook}){
+ const prepared=runtimeQuiescence.withAdmission(root,'controller-dispatch-task:review-first-hook',()=>{
+  const b=readActiveBinding(root);
+  assert(b?.codex_thread_id===threadId&&m.first_hook_observation?.includes(phase),'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
+  assert(claimRows(root,m.task_token).filter(c=>c.phase===phase).length===0,'FIRST_HOOK_CLAIM_EXISTS_NO_RETRY');
+  const proof=firstHook.reviewEvidence({root,traceRoot,m,e,b,phase,conversationId,generationId,
+   reviewTurnId:turnId,controllerConfirmed});
+  assert(firstHook.sha(JSON.stringify(proof.candidate))===candidateSha,'FIRST_HOOK_CANDIDATE_REVIEW_MISMATCH');
+  const mapping={schema_version:1,status:'CONTROLLER_REVIEWED_FIRST_HOOK',profile_sha256:firstHook.profileHash(proof.profile),
+   model:proof.model,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,phase,
+   conversation_id:conversationId,generation_id:generationId,codex_thread_id:threadId,
+   review_turn_id:turnId,evidence_sha256:proof.evidence_sha256,
+   observed_context:proof.candidate&&proof.picker?.observed_context||null,reviewed_at:new Date().toISOString()};
+  const mf=firstHook.mappingFile(root,proof.profile);
+  try{firstHook.once(mf,mapping)}catch(error){
+   if(error.code!=='EEXIST')throw error;
+   const existing=readMaybe(mf);
+   assert(firstHook.approvedModel(root,proof.profile)===proof.model&&existing.task_id===m.task_id&&
+    existing.task_token===m.task_token&&existing.phase===phase&&existing.conversation_id===conversationId&&
+    existing.generation_id===generationId&&existing.codex_thread_id===threadId&&
+    existing.review_turn_id===turnId&&existing.evidence_sha256===proof.evidence_sha256,'FIRST_HOOK_MAPPING_CONFLICT');
+  }
+  const expected={...b,expected_model:proof.model,first_hook_pending:false,first_hook_profile_sha256:null,
+   ...(phase==='PlanReady'?{plan_expected_model:proof.model}:{build_expected_model:proof.model})};
+  writeActiveBinding(root,expected,{expectedActiveSha256:bindingDigest(b)});
+  const intentFile=firstHook.file(root,'replay-intents',m.task_token,phase);
+  try{firstHook.once(intentFile,{status:'SAME_EVENT_REVIEW_REPLAY_INTENT_NO_RETRY',
+   evidence_sha256:proof.evidence_sha256,conversation_id:conversationId,generation_id:generationId});}
+  catch(error){if(error.code==='EEXIST')throw Error('FIRST_HOOK_REPLAY_ALREADY_CLAIMED_NO_RETRY');throw error}
+  return {event:proof.candidate.event,model:proof.model,evidence_sha256:proof.evidence_sha256};
+ });
+ const result=consumeFn(prepared.event,{dataRoot:root,traceRoot});
+ return {stage:'FIRST_HOOK_REVIEW_RECORDED',model:prepared.model,evidence_sha256:prepared.evidence_sha256,
+  replay_status:result.status,no_retry:true};
+}
+function continueFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generationId,threadId,turnId,
+ controllerConfirmed,consumeFn=consumeReviewedHook}){
+ const prepared=runtimeQuiescence.withAdmission(root,'controller-dispatch-task:continue-first-hook',()=>{
+  const b=readActiveBinding(root),profile=phase==='PlanReady'?planProfile(m):buildProfile(m);
+  assert(controllerConfirmed===true&&UUID.test(turnId||'')&&b?.codex_thread_id===threadId&&
+   m.first_hook_observation?.includes(phase)&&b.phase===phase&&b.task_token===m.task_token,
+   'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
+  const model=firstHook.approvedModel(root,profile),mapping=readMaybe(firstHook.mappingFile(root,profile));
+  assert(model&&mapping.task_id===m.task_id&&mapping.task_token===m.task_token&&mapping.plan_token===m.plan_token&&
+   mapping.phase===phase&&mapping.conversation_id===conversationId&&mapping.generation_id===generationId&&
+   mapping.codex_thread_id===threadId&&mapping.review_turn_id===turnId,'FIRST_HOOK_APPROVAL_MISMATCH');
+  assert(claimRows(root,m.task_token).filter(c=>c.phase===phase).length===0,'FIRST_HOOK_CLAIM_EXISTS_NO_RETRY');
+  assert(b.expected_model===model||(b.expected_model===firstHook.PENDING&&b.first_hook_pending===true),
+   'FIRST_HOOK_BINDING_CHANGED_NO_RETRY');
+  const pending={...b,expected_model:firstHook.PENDING,first_hook_pending:true,
+   first_hook_profile_sha256:firstHook.profileHash(profile)};
+  const proof=firstHook.reviewEvidence({root,traceRoot,m,e,b:pending,phase,conversationId,generationId,
+   reviewTurnId:turnId,controllerConfirmed:true});
+  assert(proof.evidence_sha256===mapping.evidence_sha256&&proof.model===model,'FIRST_HOOK_REVIEW_EVIDENCE_CHANGED');
+  try{firstHook.once(firstHook.file(root,'recovery-intents',m.task_token,phase),{
+   status:'NO_CLAIM_VERIFIED_CONTINUATION_INTENT_NO_RETRY',evidence_sha256:proof.evidence_sha256,
+   conversation_id:conversationId,generation_id:generationId,review_turn_id:turnId});}
+  catch(error){if(error.code==='EEXIST')throw Error('FIRST_HOOK_RECOVERY_ALREADY_CLAIMED_NO_RETRY');throw error}
+  if(b.expected_model===firstHook.PENDING){
+   writeActiveBinding(root,{...b,expected_model:model,first_hook_pending:false,first_hook_profile_sha256:null,
+    ...(phase==='PlanReady'?{plan_expected_model:model}:{build_expected_model:model})},{expectedActiveSha256:bindingDigest(b)});
+  }
+  return proof.candidate.event;
+ });
+ const result=consumeFn(prepared,{dataRoot:root,traceRoot});
+ return {stage:'FIRST_HOOK_CONTINUATION_ATTEMPTED',replay_status:result.status,no_retry:true};
 }
 function safePlanToken(value){return typeof value==='string'&&TOKEN.test(value)}
 function routingAdvice(m,e){
@@ -2043,6 +2147,37 @@ async function main(argv){
   const frozen=freezeBuildScope(m,e,argv[2]);
   return {ok:true,stage:'BUILD_SCOPE_FROZEN',token,plan_sha256:frozen.plan_sha256,
    file_count:frozen.proposal.files.length,record_sha256:shaFile(derivedScope.frozenPath(ROOT,token))};
+ }
+ if(action==='continue-first-hook'){
+  assert(argv.length===8&&TOKEN.test(token||'')&&['PlanReady','BuildComplete'].includes(argv[2])&&
+   argv[7]==='CONTROLLER_CONFIRMED','USAGE: continue-first-hook TOKEN PHASE CONVERSATION GENERATION THREAD REVIEW_TURN CONTROLLER_CONFIRMED');
+  const {m,e}=load(token);
+  return {ok:true,token,...continueFirstHook(m,e,{phase:argv[2],conversationId:argv[3],generationId:argv[4],
+   threadId:argv[5],turnId:argv[6],controllerConfirmed:true})};
+ }
+ if(action==='notify-first-hook'){
+  assert(argv.length===5&&TOKEN.test(token||'')&&['PlanReady','BuildComplete'].includes(argv[2]),
+   'USAGE: notify-first-hook TOKEN PHASE CONVERSATION GENERATION');
+  const {m}=load(token),b=readActiveBinding(ROOT);
+  assert(b?.task_token===token&&b.task_id===m.task_id&&b.phase===argv[2]&&
+   m.first_hook_observation?.includes(argv[2]),'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
+  return {ok:true,...require('../dispatcher/first-hook-notice.js').notifyFirstHook(ROOT,b,argv[2],argv[3],argv[4])};
+ }
+ if(action==='inspect-first-hook'){
+  assert(argv.length===5&&TOKEN.test(token||'')&&['PlanReady','BuildComplete'].includes(argv[2]),
+   'USAGE: inspect-first-hook TOKEN PHASE CONVERSATION GENERATION');
+  const {m,e}=load(token),b=readActiveBinding(ROOT);
+  assert(m.first_hook_observation?.includes(argv[2]),'FIRST_HOOK_OPT_IN_REQUIRED');
+  const p=firstHook.reviewEvidence({root:ROOT,m,e,b,phase:argv[2],conversationId:argv[3],generationId:argv[4],inspectOnly:true});
+  return {ok:true,stage:'FIRST_HOOK_REVIEW_REQUIRED_NO_SEND',model:p.model,profile:p.profile,
+   picker:p.picker,model_family_matches:p.familyMatches,candidate_sha256:firstHook.sha(JSON.stringify(p.candidate)),evidence_sha256:p.evidence_sha256,no_retry:true};
+ }
+ if(action==='review-first-hook'){
+  assert(argv.length===9&&TOKEN.test(token||'')&&['PlanReady','BuildComplete'].includes(argv[2])&&
+   argv[8]==='CONTROLLER_CONFIRMED','USAGE: review-first-hook TOKEN PHASE CONVERSATION GENERATION THREAD TURN CANDIDATE_SHA256 CONTROLLER_CONFIRMED');
+  const {m,e}=load(token);
+  return {ok:true,token,...reviewFirstHook(m,e,{phase:argv[2],conversationId:argv[3],generationId:argv[4],
+   threadId:argv[5],turnId:argv[6],candidateSha:argv[7],controllerConfirmed:true})};
  }
  if(action==='ack-manual-plan-ready'){
   assert(TOKEN.test(token||'')&&(argv.length===4||argv.length===6||argv.length===7),
@@ -2116,7 +2251,7 @@ module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startS
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
- invokeBuildOnce,hookModelId,matchesBuildHookBinding,modelProfileDigest,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
+ invokeBuildOnce,reviewFirstHook,continueFirstHook,hookModelId,matchesBuildHookBinding,modelProfileDigest,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
  inspectBindingScope,
  resolveTaskToken,

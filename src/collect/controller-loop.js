@@ -618,7 +618,7 @@ function buildHandoffHasExactInvocationProof(token, envelope, match, response, t
       !sameWorkspacePath(match.workspace, envelope?.workspace) ||
       response?.conversation_id !== match.conversation_id || response?.generation_id !== match.generation_id ||
       (response?.workspace_root && !sameWorkspacePath(response.workspace_root, envelope?.workspace)) ||
-      invocation.expected_model !== response?.model ||
+      !require('../core/first-hook-profile.js').matchesInvocationModel(invocation,response?.model,ROOT) ||
       typeof invocation.plan_sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(invocation.plan_sha256) ||
       !invocation.plan_file || !transcriptHasExactCompletedResponse(transcriptRows, response)) {
     return false;
@@ -655,7 +655,7 @@ function buildHandoffHasExactInvocationProof(token, envelope, match, response, t
     binding_phase: binding.phase === 'BuildComplete',
     binding_conversation: binding.conversation_id === match.conversation_id,
     binding_workspace: sameWorkspacePath(binding.expected_workspace, envelope.workspace),
-    binding_model: binding.build_expected_model === invocation.expected_model,
+    binding_model: require('../core/first-hook-profile.js').matchesInvocationModel(invocation,binding.build_expected_model,ROOT),
     binding_plan_file: binding.build_plan_file === invocation.plan_file,
     binding_plan_sha: binding.build_plan_sha256 === invocation.plan_sha256,
     binding_plan_token: binding.plan_token === invocation.plan_token,

@@ -36,6 +36,8 @@ const MODELS={
   efforts:['Low','Medium','High','Extra High','Max'],effortHeader:'Effort',fastControl:true},
  'Claude Fable 5.1':{menuName:'claude-fable-5-1 parameters',contexts:['300K','1M'],
   efforts:['Low','Medium','High','Extra High','Max'],effortHeader:'Effort',fastControl:false,thinkingControl:true},
+ 'Claude Sonnet 5.6':{contexts:['picker'],efforts:['Low'],contextMenu:false,effortHeader:null,
+  fastControl:false,observedOnly:true},
  'GPT-6.2 Astra':{menuName:'gpt-6.2-astra parameters',contexts:['272K','1M'],
   efforts:['None','Low','Medium','High','Extra High','Max'],effortHeader:'Reasoning',fastControl:true},
  'GPT-6.1 Sol':{menuName:'gpt-6.1-sol parameters',contexts:['272K','1M'],
@@ -74,6 +76,7 @@ function label(p){
  checkProfile(p);
  const m=MODELS[p.model];
  if(p.model==='Auto')return 'Auto';
+ if(m.observedOnly)return p.model+' '+p.reasoning;
  return p.model+(m.contextInLabel||m.contexts.length>1&&p.context!==m.contexts[0]?' '+p.context:'')+
   (m.reasoningInLabel||m.effortHeader?' '+p.reasoning:'')+(p.fast?' Fast':'');
 }
@@ -246,8 +249,33 @@ class CursorModelProfileController{
   }
   await this.close();
  }
+ async verifyObserved(profile){
+  const state=await this.state();
+  if(state.model.length!==1||state.model[0]!==label(profile))throw Error('MODEL_PROFILE_ACTIVE_LABEL_MISMATCH');
+  try{
+   const row=await this.openModelParameters(profile.model);
+   if(!row.editable)throw Error('MODEL_OBSERVED_PARAMETERS_UNAVAILABLE');
+   const page=await this.driver.getPage();
+   const data=await page.evaluate(()=>{
+    const menus=[...document.querySelectorAll('[role="menu"]')].filter(x=>x.getBoundingClientRect().width>0&&
+      /parameters$/i.test(x.getAttribute('aria-label')||''));
+    if(menus.length!==1)throw Error('MODEL_PARAMETER_MENU_NOT_UNIQUE');
+    const menu=menus[0];
+    const selected=[...menu.querySelectorAll('li[role="menuitem"]')]
+     .filter(x=>x.querySelector('.ui-model-picker__param-check')).map(x=>x.innerText.trim());
+    const fast=[...menu.querySelectorAll('li[role="menuitemcheckbox"]')].filter(x=>x.innerText.trim()==='Fast');
+    return {selected,fast_count:fast.length,fast_checked:fast.some(x=>x.getAttribute('aria-checked')==='true')};
+   });
+   const contexts=data.selected.filter(x=>/^\d+[KM]$/i.test(x));
+   if(contexts.length!==1||!data.selected.includes(profile.reasoning)||data.fast_count>1||data.fast_checked||profile.fast)
+    throw Error('MODEL_OBSERVED_PARAMETER_MISMATCH');
+   return {label:state.model[0],context:'picker',observed_context:contexts[0],reasoning:profile.reasoning,
+    fast:false,verified:true,fast_evidence:data.fast_count?'FAST_UNCHECKED':'NO_FAST_CONTROL_IN_MENU'};
+  }finally{await this.close()}
+ }
  async verify(profile){
   const model=MODELS[profile.model];
+  if(model.observedOnly)return this.verifyObserved(profile);
   if(model.editable===false){
    const fixed=await this.state();
    if(fixed.model.length!==1||fixed.model[0]!==label(profile))throw Error('MODEL_PROFILE_ACTIVE_LABEL_MISMATCH:'+JSON.stringify(fixed.model));
@@ -278,7 +306,8 @@ class CursorModelProfileController{
   // non-default context, reasoning effort and Fast flag. Avoid touching
   // the picker if the exact requested profile is already selected.
   // This is label verification, not an assertion about a hidden menu.
-  if(initial.model[0]===label(profile)&&!MODELS[profile.model].thinkingControl)
+  if(MODELS[profile.model].observedOnly&&initial.model[0]===label(profile))return this.verify(profile);
+  if(initial.model[0]===label(profile)&&!MODELS[profile.model].thinkingControl&&!MODELS[profile.model].observedOnly)
    return {label:initial.model[0],context:profile.context,
     reasoning:profile.reasoning,fast:profile.fast,verified:true,
     evidence:this.scope==='plan-build'?'EXACT_ACTIVE_PLAN_BUILD_LABEL':'EXACT_ACTIVE_COMPOSER_LABEL'};
@@ -296,7 +325,7 @@ class CursorModelProfileController{
   // Never inherit an open model popover from another CDP inspection.
   await this.close();
   const model=MODELS[profile.model];
-  if(model.editable!==false){
+  if(model.editable!==false&&!model.observedOnly){
    await this.setParameter(profile,'context',profile.context);
    await this.setParameter(profile,'reasoning',profile.reasoning);
    if(model.fastControl)await this.setParameter(profile,'fast',profile.fast);

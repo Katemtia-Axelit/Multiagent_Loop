@@ -10,6 +10,7 @@
  */
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const {acquireSharedCursorLock}=require('../core/cursor-shared-lock.js');
+const firstHook=require('../core/first-hook-profile.js');
 const normalize=s=>String(s||'').replace(/\s+/g,'');
 const sha=s=>crypto.createHash('sha256').update(s).digest('hex');
 const tokenRe=/^[A-Za-z0-9_.:-]{8,}$/;
@@ -214,6 +215,12 @@ class OneShotDispatcher{
    await this.driver.selectMode(e.mode);
    if(await this.driver.readMode()!==e.mode)throw Error('MODE_VERIFY_FAILED');
    persist('MODE_VERIFIED',{verified_mode:e.mode});
+   if(e.first_hook_observation?.includes('PlanReady')){
+    if(typeof this.driver.verifyTaskModel!=='function')throw Error('FIRST_HOOK_PICKER_UNSUPPORTED');
+    const picker=firstHook.verifyApprovedPicker(this.root,e.model_profile,
+     firstHook.pickerProof(e.model_profile,await this.driver.verifyTaskModel()));
+    persist('MODE_VERIFIED',{first_hook_picker_proof:picker});
+   }
    persist('COMPOSER_WRITE_INTENT');
    await this.driver.writePrompt(e.prompt);
    const actual=await this.driver.readPrompt();
