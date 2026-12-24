@@ -1179,12 +1179,11 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
  }
  return {hooks_file:hooksFile,consumer,hook_adapter:hookAdapter,receiver};
 }
-function reviewedBuildNoSend(root,prior,build,resolvesPriorTaskToken){
+function provenBuildNoSend(prior,build){
  if(!['SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND','COMPOSER_NOT_EMPTY'].includes(build.status))return false;
- assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_REVIEWED_BUILD_EXACT_TOKEN_REQUIRED');
  const stages=build.receiver_stages;
- assert(build.receiver_status===build.status&&build.receiver_exit_code===4&&build.receiver_ok===false&&
-  build.receiver_send_attempted!==true&&build.receiver_send_method==null&&build.no_retry===true&&
+ return build.receiver_status===build.status&&build.receiver_exit_code===4&&build.receiver_ok===false&&
+  build.receiver_send_attempted===false&&build.receiver_send_method==null&&build.no_retry===true&&
   build.task_token===prior.task_token&&UUID.test(build.generation_id||'')&&
   build.event?.hook_event_name==='afterAgentResponse'&&build.event.conversation_id===prior.conversation_id&&
   build.event.generation_id===build.generation_id&&build.event.model===build.model&&
@@ -1194,8 +1193,12 @@ function reviewedBuildNoSend(root,prior,build,resolvesPriorTaskToken){
   (build.status==='COMPOSER_NOT_EMPTY'?
    ['target_thread_idle_readback_complete','post_idle_composer_pattern_verified'].every(x=>stages.includes(x)):
    stages.includes('draft_readback_verified'))&&
-  !stages.some(x=>/(?:uia_)?send_button_invoke_(?:start|returned)|enter_sent|message_marker_readback_verified|send_attempted/i.test(x)),
-  'PRIOR_BUILD_NO_SEND_NOT_PROVEN');
+  !stages.some(x=>/(?:uia_)?send_button_invoke_(?:start|returned)|enter_sent|message_marker_readback_verified|send_attempted/i.test(x));
+}
+function reviewedBuildNoSend(root,prior,build,resolvesPriorTaskToken){
+ if(!['SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND','COMPOSER_NOT_EMPTY'].includes(build.status))return false;
+ assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_REVIEWED_BUILD_EXACT_TOKEN_REQUIRED');
+ assert(provenBuildNoSend(prior,build),'PRIOR_BUILD_NO_SEND_NOT_PROVEN');
  return reviewedBuildCollection(root,prior,build);
 }
 function reviewedBuildCollection(root,prior,build){
@@ -1342,15 +1345,27 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
     return verifyFailedBuildSettlement(root,prior,resolvesPriorTaskToken);
    }
    const planClaims=claims.filter(x=>x.phase==='PlanReady'),buildClaims=claims.filter(x=>x.phase==='BuildComplete');
-   assert(planClaims.length===1&&buildClaims.length===1,'PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE');
-   const plan=planClaims[0],build=buildClaims[0];
-   assert(plan.task_id===prior.task_id&&build.task_id===prior.task_id&&
-    path.resolve(plan.workspace||'').toLowerCase()===path.resolve(prior.expected_workspace||'').toLowerCase()&&
-    path.resolve(build.workspace||'').toLowerCase()===path.resolve(prior.expected_workspace||'').toLowerCase()&&
+   assert(planClaims.length===1&&buildClaims.length>=1,'PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE');
+   const plan=planClaims[0];
+   assert(plan.task_id===prior.task_id&&
+    canonicalWorkspacePath(plan.workspace||'')===canonicalWorkspacePath(prior.expected_workspace||'')&&
     plan.model===(prior.plan_expected_model||prior.expected_model)&&
-    build.model===(prior.build_expected_model||prior.expected_model)&&
-    plan.conversation_id===build.conversation_id&&plan.conversation_id===prior.conversation_id,
+    plan.conversation_id===prior.conversation_id&&buildClaims.every(build=>build.task_id===prior.task_id&&
+     canonicalWorkspacePath(build.workspace||'')===canonicalWorkspacePath(prior.expected_workspace||'')&&
+     build.model===(prior.build_expected_model||prior.expected_model)&&build.conversation_id===plan.conversation_id),
     'PRIOR_WAKE_PHASE_MODEL_OR_SESSION_MISMATCH');
+   let build=buildClaims[0];
+   if(buildClaims.length>1){
+    const collection=readMaybe(path.join(root,'collections',prior.task_token+'.json'));
+    const generation=collection?.identity?.generation_id;
+    assert(UUID.test(generation||''),'PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE');
+    const collectedBuilds=buildClaims.filter(claim=>claim.generation_id===generation&&
+     claim.event?.generation_id===generation);
+    assert(collectedBuilds.length===1,'PRIOR_WAKE_PHASE_CLAIMS_NOT_UNIQUE');
+    build=collectedBuilds[0];
+    assert(buildClaims.filter(claim=>claim!==build).every(claim=>provenBuildNoSend(prior,claim)),
+     'PRIOR_BUILD_EXTRA_CLAIM_NOT_PROVEN_NO_SEND');
+   }
    const manualPlan=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',prior.task_token+'.json'));
    const planFile=manualPlan?.plan_file;
    const controllerReviewedRecovery=manualPlan?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
