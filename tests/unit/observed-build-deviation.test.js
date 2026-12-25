@@ -94,3 +94,32 @@ test('reviewed settlement with a retained claim still requires valid evidence',(
   assert.throws(()=>previousBindingSettled(f.root,f.b,f.b.task_token),/OBSERVED_BUILD_REVIEW_INVALID/);
  }finally{f.close()}
 });
+
+test('reviewed settlement with retained no-send claim never triggers a duplicate continuation',()=>{
+ const f=fixture();try{
+  const {settleObservedBuild,continuationDecision}=require('../../src/dispatch/controller-dispatch-task.js');
+  const c=require('../../src/core/wake-continuation-contract.js');
+  const binding=path.join(f.root,'state','cursor-wake-binding.json');f.put(binding,f.b);
+  const opts={root:f.root,traceRoot:f.traceRoot,projectsRoot:f.root,threadId:f.b.codex_thread_id,
+   turnId:'55555555-5555-4555-8555-555555555555',decision:'ACCEPTED',controllerConfirmed:true};
+  const settled=settleObservedBuild({task_id:f.b.task_id,task_token:f.b.task_token},opts);
+  const settlement=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-failure-settlements',
+   f.b.task_token+'.BuildComplete.json')));
+  assert.equal(settled.stage,'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY');
+  const registered={...f.b,codex_wake_target_source:'REGISTERED_TASK_BINDING'};
+  const claim={schema_version:1,status:'COMPOSER_NOT_EMPTY',no_retry:true,
+   task_id:settlement.evidence.task_id,task_token:registered.task_token,phase:registered.phase,
+   receiver_status:'COMPOSER_NOT_EMPTY',receiver_exit_code:4,receiver_send_attempted:false,
+   receiver_stages:['post_idle_composer_pattern_verified'],binding:{...registered,task_id:settlement.evidence.task_id},
+   event:{hook_event_name:'afterAgentResponse',conversation_id:f.b.conversation_id,
+    generation_id:f.response.generation_id,model:'other-high'}};
+  const cid=c.claimIdFor(claim);
+  assert.ok(cid);
+  const file=path.join(f.root,'state','cursor-wake-event-claims',cid+'.json');
+  f.put(file,claim);
+  const decision=continuationDecision({claim,claimFile:file,binding:{...registered,task_id:settlement.evidence.task_id},
+   settlements:[settlement],responses:[],transcript:[]});
+  assert.equal(decision.status,'CONTINUATION_SETTLED_NO_SEND');
+  assert.equal(decision.settlement_excluded,true);
+ }finally{f.close()}
+});

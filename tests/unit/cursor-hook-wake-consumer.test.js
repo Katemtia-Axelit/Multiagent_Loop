@@ -287,6 +287,56 @@ function run(){
     assert.equal(result.status,0);assert.equal(JSON.parse(result.stdout).status,'EVENT_CONVERSATION_MISMATCH');
     assert.equal(countClaims(dataRoot),0);
   });
+  check('real runClaim trigger emits one bounded continuation only for proven pre-send refusal',()=>{
+    const key=require('node:crypto').createHash('sha256').update(['DOT_INFRA_HOOK_TEST_20261218','PlanReady',uuidA,uuidC].join('\n')).digest('hex');
+    const claimFile=path.join(root,key+'.json');
+    const claim={schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',no_retry:true,
+      task_id:baseBinding.task_id,task_token:baseBinding.task_token,phase:'PlanReady',
+      receiver_status:'COMPOSER_NOT_EMPTY',receiver_exit_code:4,
+      receiver_stages:['post_idle_composer_pattern_verified'],receiver_send_attempted:false,
+      binding:{...baseBinding,phase:'PlanReady',codex_wake_target_source:'REGISTERED_TASK_BINDING'},
+      event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}};
+    fs.writeFileSync(claimFile,JSON.stringify(claim));
+    let calls=0,captured;
+    const completed=runClaim(claimFile,{wakerPath:waker,dataRoot:root,
+      escalateWakeFailure:false,escalateRunnerPhaseTerminal:false,
+      spawnSyncFn:()=>({status:4,stdout:'{"code":"COMPOSER_NOT_EMPTY","ok":false,"send_attempted":false}\n',
+        stderr:'UIA_WAKE_STAGE:post_idle_composer_pattern_verified\n'}),
+      escalateContinuationRequired:(c,f)=>{calls++;captured={c,f};return {ok:true,code:'GITHUB_COMMENT_CREATED_UNREAD',
+        event_message_id:uuidB,system_event_message_id:uuidC,comment_id:91};}});
+    assert.equal(completed.status,'COMPOSER_NOT_EMPTY');
+    assert.equal(calls,1);
+    assert.equal(captured.f,claimFile);
+    assert.equal(captured.c.receiver_send_attempted,false);
+    assert.equal(completed.dispatcher_continuation.code,'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(completed.dispatcher_continuation.recipient_received,false);
+  });
+  check('real runClaim trigger never emits continuation on UNKNOWN or confirmed wake',()=>{
+    const unknownFile=path.join(root,require('node:crypto').createHash('sha256').update(['DOT_INFRA_HOOK_TEST_20261218','PlanReady',uuidA,uuidC].join('\n')).digest('hex')+'.d.json');
+    fs.writeFileSync(unknownFile,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',
+      no_retry:true,task_id:baseBinding.task_id,task_token:baseBinding.task_token,phase:'PlanReady',
+      binding:{...baseBinding,phase:'PlanReady',codex_wake_target_source:'REGISTERED_TASK_BINDING'},
+      event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
+    let calls=0;
+    runClaim(unknownFile,{wakerPath:waker,dataRoot:root,
+      escalateWakeFailure:false,escalateRunnerPhaseTerminal:false,
+      spawnSyncFn:()=>({status:4,stdout:'{"code":"SEND_UNCERTAIN_NO_RETRY","ok":false}\n',stderr:''}),
+      escalateContinuationRequired:()=>{calls++;}});
+    const confirmedFile=path.join(root,require('node:crypto').createHash('sha256').update(['DOT_INFRA_HOOK_TEST_20261218','PlanReady',uuidA,uuidC].join('\n')).digest('hex')+'.e.json');
+    fs.writeFileSync(confirmedFile,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',
+      no_retry:true,task_id:baseBinding.task_id,task_token:baseBinding.task_token,phase:'PlanReady',
+      binding:{...baseBinding,phase:'PlanReady',codex_wake_target_source:'REGISTERED_TASK_BINDING'},
+      event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
+    runClaim(confirmedFile,{wakerPath:waker,dataRoot:root,
+      escalateWakeFailure:false,escalateRunnerPhaseTerminal:false,
+      spawnSyncFn:()=>({status:0,stdout:'{"code":"UIA_WAKE_CONFIRMED","ok":true,"send_attempted":true}\n',
+        stderr:'UIA_WAKE_STAGE:uia_send_button_invoke_start\nUIA_WAKE_STAGE:message_marker_readback_verified\n'}),
+      escalateContinuationRequired:()=>{calls++;}});
+    assert.equal(calls,0);
+  });
   console.log('RESULT: '+passed+' passed, 0 failed');
 }
 try{run()}finally{fs.rmSync(root,{recursive:true,force:true})}

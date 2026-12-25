@@ -79,7 +79,22 @@ const SERVICES = [
         covers: 'ALL',
         legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
         current_sha256: 'F801E85C23987001656F3B02FA05BCFD120161AA2767C63214C38AB5C9B755B0',
-        handoff_evidence: 'Subsequent activity accounting and cooperative cycle ownership are covered by tests/unit/runtime-observer-ownership.test.js.',
+        },
+        {
+          id: 'WATCHDOG_BOUNDED_WAKE_CONTINUATION_ASSESSMENT',
+          covers: 'ALL',
+          legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
+          current_sha256: '1D084372C5253EB2D3FF18EFBC25CF8D2203E82B5442577908DBB0C4FDC18A0D',
+          handoff_evidence: 'DOT-INFRA-32-WAKE-SCOPE-CORRECTIVE-20261225-0853; tests/unit/controller-activity-watchdog.test.js; tests/unit/wake-continuation-contract.test.js',
+          reason: 'The repository watchdog adds a bounded persisted-claim continuation assessment for the exact active task binding under existing runtimeQuiescence, and one identity-bound runner-continuation-required escalation for proven PRE_SEND_REFUSAL only. It never invents a claim, performs a native handoff, or retries uncertain or settled tasks.',
+          evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/integration/wake-continuation-outbox.test.js; TASK_TOKEN: DOT_INFRA_32_WAKE_SCOPE_CORRECTIVE_20261225_0853'
+        },
+        {
+          id: 'WATCHDOG_PINNED_TRACE_SAMPLING_LATE_PLAN_AND_NATIVE_INTERACTION',
+          covers: 'ALL',
+          legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
+          current_sha256: 'F801E85C23987001656F3B02FA05BCFD120161AA2767C63214C38AB5C9B755B0',
+          handoff_evidence: 'Subsequent activity accounting and cooperative cycle ownership are covered by tests/unit/runtime-observer-ownership.test.js.',
         reason:
           'The repository watchdog preserves legacy task/ledger behavior and adds receipt-pinned trace sampling, exact late transcript binding, bounded Plan reconciliation, and incremental structured error observations. It now launches a bounded read-only CDP observer only for the exact submitted task, registered workspace, and selected conversation, without requiring generation binding for Plan-stage interaction detection. The observer records only question/network/stopped-retrying categories and control counts, never question or message text. A matching interaction event is finite-deduplicated and revalidated against the current task binding by the bridge and inbox. One-shot network Resume is an explicit task-scoped command with a durable no-retry intent and follow-up trace sample; no watchdog path clicks Resume or resends a task. Source/legacy copy equivalence remains pinned to these exact hashes.',
         evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/unit/cursor-hook-late-plan-evidence.test.js; tests/unit/cursor-primary-task-runner.test.js; #32 ML32-E2E-1219-2116'

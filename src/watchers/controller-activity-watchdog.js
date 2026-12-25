@@ -4,7 +4,8 @@
 // It never sends Cursor prompts, mutates formal task state, or retries a dispatch.
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),cp=require('child_process');
 const { DATA_ROOT: ROOT, TRACE_ROOT } = require('../core/paths.js');
-const { reconcileLatePlanClaims } = require('./cursor-hook-wake-consumer.js');
+const { reconcileLatePlanClaims, continuationContract } = require('./cursor-hook-wake-consumer.js');
+const poolStore=require('../core/worker-pool-store.js');
 const { detectPendingAskQuestion } = require('../collect/controller-loop.js');
 const { userTranscript } = require('../driver/cursor-primary-task-runner.js');
 const { readActiveBinding, writeActiveBinding, bindingDigest } = require('../core/cursor-wake-binding-store.js');
@@ -593,6 +594,56 @@ function emit(root,event,now=Date.now()){
  atomic(file,{...event,event_id:id,emitted_at:stamp(now)});
  return file;
 }
+function assessContinuationRequired(root=ROOT,options={}){
+ let binding;
+ try{binding=readActiveBinding(root)}catch{return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'BINDING_INVALID'}}
+ if(!binding||binding.state!=='ARMED'||binding.no_retry!==true||!['PlanReady','BuildComplete'].includes(binding.phase))
+  return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'NO_ACTIVE_BINDING'};
+ const lease=poolStore.configPath(root)&&poolStore.readLeases(root)
+  .find(l=>l.task_token===binding.task_token&&['ACTIVE','RESERVED'].includes(l.state))||null;
+ if(poolStore.configPath(root)&&poolStore.readLeases(root).length>1)
+  return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'POOL_TARGET_AMBIGUOUS_NO_SEND'};
+ const claimDir=path.join(root,'state','cursor-wake-event-claims');
+ let names=[];try{names=fs.readdirSync(claimDir).filter(n=>n.endsWith('.json')).sort()}catch{}
+ const claims=[];
+ for(const name of names){
+  const claim=read(path.join(claimDir,name));
+  if(claim&&claim.task_token===binding.task_token&&claim.phase===binding.phase)claims.push({claim,file:path.join(claimDir,name)});
+ }
+ if(claims.length>1)return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'MULTIPLE_CLAIMS_NO_SEND'};
+ const settlements=[];
+ try{for(const n of fs.readdirSync(path.join(root,'state','cursor-wake-failure-settlements')).filter(x=>x.endsWith('.json'))){
+  const s=read(path.join(root,'state','cursor-wake-failure-settlements',n));if(s)settlements.push(s);
+ }}catch{}
+ const traceDir=path.join(options.traceRoot||TRACE_ROOT,path.win32.basename(binding.expected_workspace),binding.conversation_id||'');
+ const responses=[];let transcript=[];
+ try{responses.push(...fs.readFileSync(path.join(traceDir,'responses.jsonl'),'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse))}catch{}
+ if(binding.conversation_id&&claims.length===0){
+  try{transcript=fs.readFileSync(path.join(path.dirname(traceDir),binding.conversation_id,binding.conversation_id+'.jsonl'),
+   'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse)}catch{}
+  const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const matching=responses.filter(r=>r.conversation_id===binding.conversation_id&&
+    r.hook_event_name==='afterAgentResponse'&&UUID.test(r.generation_id||''));
+  const generationId=matching.length===1?matching[0].generation_id:null;
+  const observed=continuationContract.observedRealTerminal({binding,conversationId:binding.conversation_id,
+   generationId,responses,transcript,claimPresent:false});
+  return {...observed,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
+   escalation_attempted:false,reason_code:'UNCLAIMED_REAL_TERMINAL_OBSERVED_NO_CLAIM'};
+ }
+ if(claims.length!==1)return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'NO_MATCHING_CLAIM'};
+ const {claim,file}=claims[0];
+ const decision=continuationContract.classifyContinuation({claim,claimFile:file,binding,lease,settlements,responses,transcript});
+ if(!['CONTINUATION_PRE_SEND_REFUSAL','CONTINUATION_UNCLAIMED_REAL_TERMINAL'].includes(decision.status))
+  return {...decision,escalation_attempted:false};
+ if(options.escalateContinuationRequired===false||options.dryRun)
+  return {...decision,escalation_attempted:false,reason_code:'CONTINUATION_ELIGIBLE_NO_SEND'};
+ const escalator=options.escalateContinuationRequired||((c,f)=>require('../dispatcher/wake-failure-escalation.js')
+  .escalateContinuationRequired(c,f,{dataRoot:root}));
+ const result=escalator(claim,file,{dataRoot:root});
+ return {...decision,escalation_attempted:true,code:String(result?.code||'ESCALATION_RESULT_UNKNOWN').slice(0,100),
+   event_message_id:typeof result?.event_message_id==='string'?result.event_message_id:null,
+   recipient_received:false,recipient_processed:false};
+}
 function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
  const conversationBindingReconciliation=reconcilePendingConversationBindings(root,{...opts,dryRun:dry});
  const result=inspect(root,now,opts);
@@ -611,13 +662,16 @@ function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
  catch(e){quotaObservation={observed:0,published:0,code:'QUOTA_OBSERVATION_FAILED_NO_RETRY',
   error_code:String(e.code||'OBSERVATION_FAILED').replace(/[^A-Z0-9_]/gi,'').slice(0,40)};}
  const latePlanReconciliation=reconcileLatePlanClaims(root,{traceRoot:opts.traceRoot});
+ const continuationAssessment=assessContinuationRequired(root,{...opts,traceRoot:opts.traceRoot,
+   escalateContinuationRequired:opts.escalateContinuationRequired});
  const outcome={...result.status,dry_run:false,events_emitted:files.length,event_files:files,
    trace_samples_written:sampleWrites.written,trace_sample_write_failures:sampleWrites.failed,
-  transcript_error_records_written:transcriptErrorWrites.written,
+   transcript_error_records_written:transcriptErrorWrites.written,
    transcript_error_duplicate_records:transcriptErrorWrites.duplicates,
    transcript_error_write_failures:transcriptErrorWrites.failed,
    conversation_binding_reconciliation:conversationBindingReconciliation,
-   quota_observation:quotaObservation,late_plan_reconciliation:latePlanReconciliation};
+   quota_observation:quotaObservation,late_plan_reconciliation:latePlanReconciliation,
+   continuation_assessment:continuationAssessment};
  atomic(lastFile(root),outcome);
  return outcome;
 }
@@ -653,4 +707,4 @@ if(require.main===module){
 }
 module.exports={EVENT_TYPE,STALE_MS,REPEAT_MS,LEASE_MS,safeOutput,traceProgressSample,resolveTraceIdentity,
  sampleTranscriptErrors,appendTranscriptErrorEvents,classifyTranscriptError,
- nativeInteractionObservation,reconcilePendingConversationBindings,inspect,cycle,command};
+ nativeInteractionObservation,reconcilePendingConversationBindings,assessContinuationRequired,inspect,cycle,command};

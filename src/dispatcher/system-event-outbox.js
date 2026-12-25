@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { INFRA, LEARNING, messageRoute } = require('../core/dispatcher-notification-route.js');
 const { DATA_ROOT } = require('../core/paths.js');
+const continuationContract = require('../core/wake-continuation-contract.js');
 const { readMessage, recordPath } = require('./message-store.js');
 const { verifyPullRequestTarget, postIssueComment } = require('../transport/github-issue-comment.js');
 
@@ -18,6 +19,7 @@ function runnerClaimEvidenceMatches(details, dataRoot) {
     if (key !== details.claim_id) return false;
     const file = path.join(dataRoot, 'state', 'cursor-wake-event-claims', key + '.json');
     const claim = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const check = (value, expected) => value === expected;
     if (claim.no_retry !== true || claim.task_id !== details.task_id || claim.task_token !== details.task_token ||
         claim.phase !== details.phase || claim.status !== details.claim_status ||
         claim.event?.conversation_id !== details.conversation_id || claim.event?.generation_id !== details.generation_id ||
@@ -38,6 +40,12 @@ function runnerClaimEvidenceMatches(details, dataRoot) {
     if (details.event_type === 'runner-wake-failure')
       return details.send_state === (claim.receiver_send_attempted === false ? 'NOT_SENT' :
         claim.receiver_send_attempted === true ? 'SEND_ATTEMPTED' : 'UNKNOWN');
+    if (details.event_type === 'runner-continuation-required') {
+      return details.continuation_class === 'PRE_SEND_REFUSAL' &&
+        details.send_state === 'NOT_SENT' &&
+        details.receiver_status === (claim.receiver_status || claim.status) &&
+        continuationContract.provenPreSendRefusal(claim) === true;
+    }
     return false;
   } catch { return false; }
 }
@@ -70,7 +78,8 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
     `outcome: ${record.delivery_state}`,
     `notification_target: ${repo}#${issueNumber}`
   ];
-  if (eventType === 'runner-wake-failure' || eventType === 'runner-phase-terminal') {
+  if (eventType === 'runner-wake-failure' || eventType === 'runner-phase-terminal' ||
+      eventType === 'runner-continuation-required') {
     let details;
     try { details = JSON.parse(record.original_body); } catch {}
     if (details?.schema_version === 1 && details?.event_type === eventType) {
@@ -83,7 +92,8 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
         ['receiver_stage', 'receiver_stage'], ['plan_token', 'plan_token'],
         ['plan_sha256', 'plan_sha256'], ['recommended_action', 'recommended_action'],
         ['workspace_sha256', 'workspace_sha256'], ['review_turn_id', 'review_turn_id'],
-        ['review_turn_source', 'review_turn_source']
+        ['review_turn_source', 'review_turn_source'],
+        ['continuation_class', 'continuation_class'], ['evidence_sha256', 'evidence_sha256']
       ]) {
         const value = details[key];
         if (typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value)) lines.push(`${label}: ${value}`);
@@ -202,6 +212,12 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
       return { ok: false, code: 'RUNNER_EVENT_CLAIM_NOT_VERIFIED_NO_SEND' };
     if (identityValid && details.event_type === 'runner-wake-failure' &&
         ['NOT_SENT', 'SEND_ATTEMPTED', 'UNKNOWN'].includes(details.send_state)) eventType = 'runner-wake-failure';
+    else if (identityValid && details.event_type === 'runner-continuation-required' &&
+        details.continuation_class === 'PRE_SEND_REFUSAL' && details.send_state === 'NOT_SENT' &&
+        details.review_turn_id === null && details.review_turn_source === 'NATIVE_TARGET_READ_REQUIRED' &&
+        /^[A-Za-z0-9_.:-]{1,160}$/.test(details.evidence_sha256 || '') &&
+        /^[A-Za-z0-9_.:;,()\/+ -]{1,500}$/.test(details.continuation_instruction || ''))
+      eventType = 'runner-continuation-required';
     else if (identityValid && details.event_type === 'runner-phase-terminal' &&
         ((details.claim_status === 'WAKE_CONFIRMED' && details.receiver_status === 'UIA_WAKE_CONFIRMED' &&
           details.send_state === 'CONFIRMED') ||

@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DATA_ROOT } = require('../core/paths.js');
+const continuationContract = require('../core/wake-continuation-contract.js');
 const { ingestEnvelope } = require('./message-store.js');
 const { publishSystemEvent } = require('./system-event-outbox.js');
 
@@ -139,4 +140,51 @@ function escalateRunnerPhaseTerminal(claim, claimFile, options = {}) {
   return publishRunnerPhaseEvent(claim, claimFile, 'runner-phase-terminal', options);
 }
 
-module.exports = { escalateRunnerPhaseTerminal, escalateWakeFailure };
+function escalateContinuationRequired(claim, claimFile, options = {}) {
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const binding = options.binding || claim?.binding;
+  const decision = continuationContract.classifyContinuation({
+    claim, claimFile, binding, lease: options.lease || null,
+    settlements: options.settlements || [],
+    responses: options.responses || [], transcript: options.transcript || []
+  });
+  if (!['CONTINUATION_PRE_SEND_REFUSAL', 'CONTINUATION_UNCLAIMED_REAL_TERMINAL'].includes(decision.status))
+    return { ok: false, code: decision.status || 'CONTINUATION_NOT_ELIGIBLE_NO_SEND', no_retry: true };
+  const claimId = continuationContract.claimIdFor(claim);
+  const details = continuationContract.buildContinuationDetails({
+    claim, claimId, evidence: {
+      continuation_class: decision.continuation_class,
+      receiver_status: options.receiverStatus || (decision.continuation_class === continuationContract.UNCLAIMED_REAL_TERMINAL
+        ? 'OBSERVED_REAL_TERMINAL_NO_CLAIM' : claim.receiver_status),
+      send_state: decision.send_state,
+      evidence_sha256: options.evidenceSha256
+    }
+  });
+  if (!details || !details.task_id || !details.conversation_id || !details.generation_id ||
+      !details.target_thread_id || !details.receiver_status)
+    return { ok: false, code: 'CONTINUATION_IDENTITY_INCOMPLETE_NO_SEND', no_retry: true };
+  const messageId = uuidFrom(`${details.event_type}:${details.task_id}:${details.phase}:${claimId}`);
+  const envelope = { schema_version: 1, message_id: messageId, kind: 'system_event',
+    source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+    target: { role: 'dot', id: 'main-controller' }, project_id: 'Multiagent_Loop',
+    task_id: details.task_id, ...(details.run_id ? { run_id: details.run_id } : {}),
+    body: JSON.stringify(details) };
+  const accepted = ingestEnvelope(envelope, { dataRoot, now: options.now });
+  if (!accepted.ok) return { ok: false, code: 'CONTINUATION_EVENT_PERSIST_FAILED',
+    event_message_id: messageId, error_code: accepted.code, no_retry: true };
+  const sent = (options.publishSystemEvent || publishSystemEvent)(messageId,
+    'Katemtia-Axelit/Multiagent_Loop', options.issueNumber || 125, {
+      dataRoot, ...(options.transportOptions ? { transportOptions: options.transportOptions } : {}),
+      ...(options.verifyTarget ? { verifyTarget: options.verifyTarget } : {}),
+      ...(options.postComment ? { postComment: options.postComment } : {}),
+      ...(options.now ? { now: options.now } : {})
+    });
+  return { ok: sent.ok === true, code: sent.code, event_message_id: messageId,
+    system_event_message_id: sent.system_event_message_id || null,
+    comment_id: sent.comment_id || null, comment_url: sent.comment_url || null,
+    task_id: details.task_id, claim_id: claimId, phase: details.phase,
+    send_state: details.send_state, continuation_class: details.continuation_class,
+    recipient_received: false, recipient_processed: false };
+}
+
+module.exports = { escalateRunnerPhaseTerminal, escalateWakeFailure, escalateContinuationRequired };

@@ -186,3 +186,22 @@ test('two task-bound generations remain ambiguous',()=>{
    generationId:gen,inspectOnly:true}),/MULTIPLE_TASK_EVENTS/);
  }finally{f.cleanup()}
 });
+
+test('approvedModel requires controller-reviewed identity and target, unapproved E3 stays pending',()=>{
+ const f=fixture();try{
+  const reviewed={status:'CONTROLLER_REVIEWED_FIRST_HOOK',model:f.event.model,
+   profile_sha256:first.profileHash(profile),review_turn_id:turn,codex_thread_id:thread,
+   conversation_id:conv,generation_id:gen,evidence_sha256:'A'.repeat(64),observed_context:'272K'};
+  f.put(first.mappingFile(f.root,profile),reviewed);
+  const e3={model:'Claude Sonnet 5.6',context:'picker',reasoning:'Low',fast:false};
+  assert.equal(first.approvedModel(f.root,profile,{codexThreadId:thread}),f.event.model);
+  assert.throws(()=>first.approvedModel(f.root,profile,{codexThreadId:conv}),/MAPPING_TARGET_MISMATCH/);
+  assert.equal(first.approvedModel(f.root,e3),null);
+  assert.equal(first.verifyApprovedPicker(f.root,e3,{observed_context:'300K'}).observed_context,'300K');
+  f.put(first.mappingFile(f.root,e3),{...reviewed,model:'claude-sonnet-5-6-low',
+   profile_sha256:first.profileHash(e3),status:'CONTROLLER_REVIEWED_FIRST_HOOK',observed_context:'300K'});
+  assert.equal(first.approvedModel(f.root,e3,{codexThreadId:thread}),'claude-sonnet-5-6-low');
+  f.put(first.mappingFile(f.root,profile),{...reviewed,status:'UNREVIEWED_OBSERVATION'});
+  assert.throws(()=>first.approvedModel(f.root,profile),/FIRST_HOOK_MAPPING_INVALID/);
+ }finally{f.cleanup()}
+});
