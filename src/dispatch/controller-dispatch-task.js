@@ -1736,13 +1736,13 @@ function reviewedPlanOnlyFollowup(root,prior,claim,resolvesPriorTaskToken){
   snap[0].review_file_sha256===shaFile(reviewFile),'PRIOR_PLAN_BATCH_NOT_CLOSED');
  return 'PLAN_ONLY_REVIEWED_NEEDS_FOLLOWUP_NO_SEND';
 }
-function previousBindingSettled(root,prior,resolvesPriorTaskToken){
+function previousBindingSettled(root,prior,resolvesPriorTaskToken,successorToken=null){
  const operatorArchive=verifyOperatorArchive(root,prior,resolvesPriorTaskToken);
  if(operatorArchive)return operatorArchive;
  const claims=bindingClaimRows(root,prior);
  if(prior.phase==='PlanReady'&&claims.length===0&&resolvesPriorTaskToken===prior.task_token){
   const closed=require('../core/reviewed-plan-evidence.js').closedPlanFollowup({
-   root,token:prior.task_token,expectedWorkspace:prior.expected_workspace,binding:prior});
+   root,token:prior.task_token,expectedWorkspace:prior.expected_workspace,binding:prior,successorToken});
   if(closed)return 'PLAN_ONLY_REVIEWED_NEEDS_FOLLOWUP_NO_CLAIM';
  }
  const preSubmitSettlement=path.join(root,'state','dispatch-failure-settlements',prior.task_token+'.PreSubmit.json');
@@ -2016,7 +2016,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   assert(planStat.isDirectory()&&!planStat.isSymbolicLink(),'CROSS_WORKSPACE_PLAN_DIRECTORY_UNVERIFIED');
   plansDirectory=expectedPlans;
  }
- const priorDisposition=previousBindingSettled(root,prior,m.resolves_prior_task_token);
+ const priorDisposition=previousBindingSettled(root,prior,m.resolves_prior_task_token,m.task_token);
  assert(claimRows(root,m.task_token).length===0,'WAKE_TASK_ALREADY_CLAIMED_NO_RETRY');
  const expectedModel=hookFor(m,'PlanReady',root,true);
  const derivedBase=m.build_scope_policy?derivedScope.saveBase(root,m.task_token,normalizedWorkspace):null;
