@@ -9,50 +9,78 @@
   <link rel="stylesheet" href="cu-policy-panel.css">
 </head>
 <body>
-  <main>
-    <h1>MAL 本机控制面</h1>
-    <p class="event-note">用户配置与运行证据集中在本地；状态读取不会启动、停止或重启后台。</p>
-    <label class="sr-only" for="policy">屏幕焦点策略</label>
-    <input id="policy" type="range" min="0" max="2" step="1" value="0"
-           aria-label="屏幕焦点策略" aria-valuetext="未选择，按绝不处理" disabled>
-    <div class="labels" aria-hidden="true">
-      <span>绝不</span><span>必要时</span><span>任意</span>
+  <header class="app-header">
+    <div class="app-title">
+      <h1>MAL 本机控制面</h1>
+      <p class="event-note">用户配置与运行证据集中在本地；状态读取不会启动、停止或重启后台。</p>
     </div>
-    <p id="status" role="status" aria-live="polite">正在读取本机策略…</p>
-    <section aria-label="运行状态">
-      <div class="section-heading"><h2>本机状态</h2><button id="refresh" type="button">刷新</button></div>
-      <div class="status-grid">
-        <article><h3>代理</h3><p id="proxy-status">未知</p></article>
-        <article><h3>Dispatcher</h3><p id="dispatcher-status">未知</p></article>
-        <article><h3>Runner</h3><p id="runner-status">未知</p></article>
-        <article><h3>服务版本</h3><ul id="runtime-services" class="service-list"><li>UNKNOWN</li></ul></article>
-      </div>
-      <p id="consumption-status" class="consumption">最近策略消费：未知</p>
-      <p id="observed-at" class="observed-at">观测时间：未知</p>
-    </section>
-    <section class="run-section" aria-label="双项目运行摘要">
-      <h2>双项目运行摘要</h2>
-      <p class="event-note">状态仅来自已保存的证据。采样窗口不等于连续执行时长；缺失或过期时显示未知。</p>
+    <nav class="page-tabs" aria-label="控制面页面">
+      <button class="page-tab active" type="button" data-page="overview">总览</button>
+      <button class="page-tab" type="button" data-page="task-log">任务日志</button>
+      <button class="page-tab" type="button" data-page="settings">设置</button>
+      <button class="page-tab" type="button" data-page="system">系统监测</button>
+    </nav>
+  </header>
+  <main>
+    <section class="page active" data-page="overview" aria-label="总览">
+      <div class="section-heading"><h2>项目与运行卡片</h2><button id="refresh" type="button">刷新</button></div>
+      <p class="event-note">卡片随真实结构化记录动态生成；缺失或过期证据显式标注 UNKNOWN。采样窗口不等于连续执行时长。</p>
       <div id="run-summaries" class="run-summaries"><p>UNKNOWN</p></div>
-    </section>
-    <section class="queue-section" aria-label="实时队列与下一次触发">
-      <div class="section-heading"><h2>队列与下一次触发</h2><span id="queue-count" class="observed-at">UNKNOWN</span></div>
-      <p class="event-note">仅来自已保存的本机结构化证据；无 NextRun 或无来源时间时显示 UNKNOWN，不推算下一次触发。保存历史与活体活动分开标注；点击队列行可按该任务与 Run 筛选下方事件。</p>
-      <div id="queue-list" class="queue-list"><p>UNKNOWN</p></div>
-    </section>
-    <section class="event-section" aria-label="任务事件与运行记录">
-      <div class="section-heading"><h2>任务事件与运行记录</h2><span id="event-count" class="observed-at">UNKNOWN</span></div>
-      <p class="event-note">只显示结构化状态和每分钟采样；不显示提示词、问题或回复正文。</p>
-      <div class="event-filters" role="search" aria-label="筛选运行记录">
-        <label>任务<input id="filter-task" type="search" autocomplete="off" placeholder="任务 ID 或 token"></label>
-        <label>阶段<input id="filter-phase" type="search" autocomplete="off" placeholder="PlanReady / BuildComplete"></label>
-        <label>状态<input id="filter-status" type="search" autocomplete="off" placeholder="状态或错误码"></label>
-        <label>来源<input id="filter-source" type="search" autocomplete="off" placeholder="event-log / minute-trace"></label>
-        <label>起始时间<input id="filter-time-from" type="datetime-local"></label>
-        <label>结束时间<input id="filter-time-to" type="datetime-local"></label>
-        <label>Run<input id="filter-run" type="search" autocomplete="off" placeholder="Run ID（按队列行联动）"></label>
+      <div class="overview-grid">
+        <section class="panel" aria-label="实时队列与下一次触发">
+          <div class="section-heading"><h3>队列与下一次触发</h3><span id="queue-count" class="observed-at">UNKNOWN</span></div>
+          <p class="event-note">仅来自已保存的本机结构化证据；无 NextRun 或无来源时间时显示 UNKNOWN，不推算下一次触发。点击队列行可跳转任务日志并按该任务与 Run 筛选。</p>
+          <div id="queue-list" class="queue-list"><p>UNKNOWN</p></div>
+        </section>
+        <section class="panel" aria-label="最新事件与全局日志">
+          <div class="section-heading"><h3>最新事件</h3><span id="event-count" class="observed-at">UNKNOWN</span></div>
+          <p class="event-note">只显示结构化状态和每分钟采样；不显示提示词、问题或回复正文。</p>
+          <ol id="event-list" class="event-list" aria-live="polite"><li>正在读取记录…</li></ol>
+          <p class="event-note"><button id="open-task-log" type="button">进入任务日志与全局筛选</button></p>
+        </section>
       </div>
-      <ol id="event-list" class="event-list" aria-live="polite"><li>正在读取记录…</li></ol>
+    </section>
+
+    <section class="page" data-page="task-log" aria-label="任务日志">
+      <div class="section-heading"><h2>独立任务流</h2><span id="task-count" class="observed-at">UNKNOWN</span></div>
+      <p class="event-note">按任务/Run 独立分组：任务阶段流、该任务脱敏事件与每分钟最后采样的安全 activity label。仅采样证据，不推连续时长。</p>
+      <div id="task-log-list" class="task-log-list"><p>UNKNOWN</p></div>
+      <section class="event-section" aria-label="全局事件筛选">
+        <div class="section-heading"><h3>全局日志与筛选</h3><span id="global-event-count" class="observed-at">UNKNOWN</span></div>
+        <div class="event-filters" role="search" aria-label="筛选运行记录">
+          <label>任务<input id="filter-task" type="search" autocomplete="off" placeholder="任务 ID 或 token"></label>
+          <label>阶段<input id="filter-phase" type="search" autocomplete="off" placeholder="PlanReady / BuildComplete"></label>
+          <label>状态<input id="filter-status" type="search" autocomplete="off" placeholder="状态或错误码"></label>
+          <label>来源<input id="filter-source" type="search" autocomplete="off" placeholder="event-log / minute-trace"></label>
+          <label>起始时间<input id="filter-time-from" type="datetime-local"></label>
+          <label>结束时间<input id="filter-time-to" type="datetime-local"></label>
+          <label>Run<input id="filter-run" type="search" autocomplete="off" placeholder="Run ID（按队列行联动）"></label>
+        </div>
+        <ol id="global-event-list" class="event-list" aria-live="polite"><li>正在读取记录…</li></ol>
+      </section>
+    </section>
+
+    <section class="page" data-page="settings" aria-label="设置">
+      <h2>CU 屏幕占用权限</h2>
+      <p class="event-note">三档仅为屏幕占用意图，不授予文件、网络或操作权限；修改仅在 Dispatcher 下一次交接消息读入时生效，不中断正在运行的 Agent。</p>
+      <label class="sr-only" for="policy">屏幕焦点策略</label>
+      <input id="policy" type="range" min="0" max="2" step="1" value="0"
+             aria-label="屏幕焦点策略" aria-valuetext="未选择，按绝不处理" disabled>
+      <div class="labels" aria-hidden="true">
+        <span>绝不</span><span>必要时</span><span>任意</span>
+      </div>
+      <p id="status" role="status" aria-live="polite">正在读取本机策略…</p>
+      <section aria-label="策略消费证据">
+        <h3>交接消费证据</h3>
+        <p id="consumption-status" class="consumption">最近策略消费：未知</p>
+        <p id="observed-at" class="observed-at">观测时间：未知</p>
+      </section>
+    </section>
+
+    <section class="page" data-page="system" aria-label="系统监测">
+      <div class="section-heading"><h2>系统监测</h2><span id="system-observed" class="observed-at">观测时间：未知</span></div>
+      <p class="event-note">网络/代理、Runner/Dispatcher/Codex/Dot 连通性与本机资源用量均为只读证据。入口可用与启动证明不代表当前进程存活；无证据即 UNKNOWN。</p>
+      <div id="system-view" class="system-view"><p>UNKNOWN</p></div>
     </section>
   </main>
   <script src="cu-policy-panel.js"></script>

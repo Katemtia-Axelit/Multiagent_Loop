@@ -17,7 +17,8 @@ function harness() {
   class FakeWindow {
     constructor(options) {
       this.options = options;
-      this.webContents = {};
+      this.webContents = { on: (name, fn) => { this.webContents[name] = fn; },
+        setWindowOpenHandler: (fn) => { this.webContents.openHandler = fn; } };
       this.listeners = new Map();
       this.loadedFile = null;
       this.visible = false;
@@ -84,7 +85,20 @@ test('control panel can open independently without taking screen focus', async (
   assert.equal(window.focused, false);
 });
 
-test('panel presents the three-position slider and source-backed status rows', () => {
+test('issue links open externally without navigating the privileged control window', () => {
+  const h = harness(), opened = [];
+  const window = createController({ BrowserWindow: h.FakeWindow, ipcMain: h.ipcMain,
+    store: h.store, openExternal: (url) => opened.push(url) }).open({ focus: false });
+  let prevented = 0;
+  const event = { preventDefault: () => prevented++ };
+  window.webContents['will-navigate'](event, 'https://github.com/example/repo/issues/38');
+  window.webContents['will-navigate'](event, 'https://example.org/');
+  assert.equal(prevented, 2);
+  assert.deepEqual(opened, ['https://github.com/example/repo/issues/38']);
+  assert.deepEqual(window.webContents.openHandler(), { action: 'deny' });
+});
+
+test('panel presents the four pages, three-position slider and source-backed controls', () => {
   const file = path.join(__dirname, '..', '..', 'src', 'viz', 'gui', 'cu-policy-panel.html');
   const html = fs.readFileSync(file, 'utf8');
   assert.match(html, /type="range"/);
@@ -94,36 +108,62 @@ test('panel presents the three-position slider and source-backed status rows', (
   assert.match(html, /必要时/);
   assert.match(html, /任意/);
   assert.match(html, /id="status"/);
-  for (const id of ['refresh', 'proxy-status', 'dispatcher-status', 'runner-status', 'runtime-services',
-    'consumption-status', 'event-count', 'event-list', 'filter-task', 'filter-phase', 'filter-status', 'filter-source',
-    'filter-time-from', 'filter-time-to'])
+  for (const page of ['overview', 'task-log', 'settings', 'system'])
+    assert.match(html, new RegExp('data-page="' + page + '"'));
+  for (const id of ['refresh', 'consumption-status', 'observed-at', 'run-summaries', 'queue-list', 'queue-count',
+    'event-count', 'event-list', 'task-log-list', 'global-event-list', 'system-view',
+    'filter-task', 'filter-phase', 'filter-status', 'filter-source',
+    'filter-time-from', 'filter-time-to', 'filter-run'])
     assert.match(html, new RegExp('id="' + id + '"'));
   assert.match(html, /default-src 'none'/);
   assert.doesNotMatch(html, /https?:\/\//);
   const renderer = fs.readFileSync(path.join(path.dirname(file), 'cu-policy-panel.js'), 'utf8');
   assert.match(renderer, /renderEvents/);
-  assert.match(renderer, /eventList\.appendChild/);
+  assert.match(renderer, /appendEvent/);
+  assert.match(renderer, /targetList\.appendChild/);
   assert.doesNotMatch(renderer, /\.innerHTML\s*=/);
 });
 
 test('panel filters structured timeline metadata by phase without rendering private bodies', async () => {
   class Element {
-    constructor() { this.children = []; this.listeners = {}; this.dataset = {}; this.value = ''; this.textContent = ''; }
+    constructor() { this.children = []; this.listeners = {}; this.dataset = {}; this.value = ''; this.textContent = ''; this.className = ''; this.attrs = {}; this.href = null; }
     addEventListener(name, callback) { this.listeners[name] = callback; }
-    setAttribute() {}
+    setAttribute(name, value) { this.attrs[name] = value; }
+    getAttribute(name) { return this.attrs[name]; }
+    classList = { toggle: (name, on) => {
+      const parts = this.className.split(/\s+/).filter(Boolean).filter((p) => p !== name);
+      if (on) parts.push(name);
+      this.className = parts.join(' ');
+    } };
     replaceChildren(...children) { this.children = children; }
     appendChild(child) { this.children.push(child); return child; }
     append(...children) { this.children.push(...children); }
   }
-  const ids = ['policy', 'status', 'refresh', 'proxy-status', 'dispatcher-status', 'runner-status',
-    'consumption-status', 'observed-at', 'runtime-services', 'event-count', 'event-list', 'filter-task',
-    'filter-phase', 'filter-status', 'filter-source', 'filter-time-from', 'filter-time-to', 'run-summaries'];
+  const ids = ['policy', 'status', 'refresh', 'consumption-status', 'observed-at', 'run-summaries',
+    'queue-list', 'queue-count', 'event-count', 'event-list', 'task-log-list', 'task-count',
+    'global-event-count', 'global-event-list', 'system-view', 'system-observed', 'open-task-log',
+    'filter-task', 'filter-phase', 'filter-status', 'filter-source', 'filter-time-from',
+    'filter-time-to', 'filter-run'];
   const elements = Object.fromEntries(ids.map((id) => [id, new Element()]));
   elements.policy.value = '0';
-  const document = { getElementById: (id) => elements[id], createElement: () => new Element() };
+  const tabs = ['overview', 'task-log', 'settings', 'system'].map((page) => {
+    const node = new Element();
+    node.attrs['data-page'] = page;
+    return node;
+  });
+  const pages = ['overview', 'task-log', 'settings', 'system'].map((page) => {
+    const node = new Element();
+    node.attrs['data-page'] = page;
+    return node;
+  });
+  const document = {
+    getElementById: (id) => elements[id],
+    createElement: () => new Element(),
+    querySelectorAll: (selector) => selector === '.page-tab' ? tabs : pages
+  };
   const preference = { status: 'UNSET', mode: null,
     options: [{ value: 'never', label: '绝不' }, { value: 'on_error', label: '必要时' }, { value: 'free', label: '任意' }] };
-  const status = { observed_at: '2026-12-23T10:05:00.000Z', proxy: {}, dispatcher: {}, runner: { runtime_services: [] },
+  const status = { observed_at: '2026-12-23T10:05:00.000Z', proxy: {}, dispatcher: {}, runner: {},
     run_summaries: { projects: [{ project: 'Learning tool', task_id: 'DOT-LEARN-TEST',
       phase: 'BUILD_SUBMITTED', latest_action: 'TRACE_ACTIVITY_OBSERVED', freshness: 'STALE',
       agents: { dot: 'UNKNOWN', codex: 'UNKNOWN', worker: 'UNKNOWN' },
@@ -136,17 +176,18 @@ test('panel filters structured timeline metadata by phase without rendering priv
       { at: '2026-12-23T10:04:00.000Z', task_id: 'TASK-A', phase: 'BuildComplete', status: 'ERROR',
         error_code: 'CONNECTION_FAILED', source: 'minute-trace', event_type: 'NETWORK_ERROR',
         sample_interval_ms: 60000, reference: 'trace-2' }
-    ] } };
+    ] },
+    system: { observed_at: '2026-12-23T10:05:00.000Z' } };
   const source = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'viz', 'gui', 'cu-policy-panel.js'), 'utf8');
   vm.runInNewContext(source, { document, window: { cuPolicy: { read: async () => preference,
     status: async () => status, set: async () => ({ status: 'INVALID_RECORD' }) } }, Date, console });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(elements['event-list'].children.length, 2);
+  assert.equal(elements['global-event-list'].children.length, 2);
   assert.equal(elements['run-summaries'].children.length, 1);
-  assert.match(elements['run-summaries'].children[0].children[1].textContent, /DOT-LEARN-TEST/);
+  assert.match(elements['run-summaries'].children[0].children.map((c) => c.textContent).join(' '), /DOT-LEARN-TEST/);
   elements['filter-phase'].value = 'BuildComplete';
   elements['filter-phase'].listeners.input();
-  assert.equal(elements['event-list'].children.length, 1);
+  assert.equal(elements['global-event-list'].children.length, 1);
   assert.match(elements['event-list'].children[0].children[1].textContent, /CONNECTION_FAILED/);
   assert.match(elements['event-count'].textContent, /显示 1 \/ 2 条/);
   assert.doesNotMatch(JSON.stringify(elements), /original_body|final_body|question text|prompt text/);

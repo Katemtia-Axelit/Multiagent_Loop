@@ -59,7 +59,14 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
  check(planText.includes(b.task_id)&&planText.includes(token)&&
   planText.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+b.plan_token,'PLAN_IDENTITY_INVALID');
  const claims=claimRows(root,token),pc=claims.filter(c=>c.phase==='PlanReady');
- const acceptedNoWake=claims.length===0&&b.plan_ready_confirmation==='REVIEWED_COMMITTED_PLAN_NO_WAKE'?
+ const manualNoSend=claims.length===1&&pc.length===1&&b.plan_ready_confirmation==='MANUAL_USER_MESSAGE'&&
+  pc[0].status==='TARGET_THREAD_OR_MODE_MISMATCH'&&pc[0].receiver_exit_code===4&&
+  pc[0].receiver_send_attempted!==true&&Array.isArray(pc[0].receiver_stages)&&
+  !pc[0].receiver_stages.some(s=>/draft_written|invoke_start|send_attempt/i.test(s))&&
+  pc[0].task_id===b.task_id&&pc[0].conversation_id===b.conversation_id&&
+  pc[0].generation_id===b.build_armed_from_generation&&canonicalWorkspacePath(pc[0].workspace)===ws&&
+  pc[0].model===b.plan_expected_model&&pc[0].no_retry===true;
+ const acceptedNoWake=(manualNoSend||claims.length===0&&b.plan_ready_confirmation==='REVIEWED_COMMITTED_PLAN_NO_WAKE')?
   require('./reviewed-plan-evidence.js').reviewedPlan({root,m:{task_id:b.task_id,task_token:token,plan_token:b.plan_token},
    e:{workspace:b.expected_workspace},binding:b,expectedModel:b.plan_expected_model,completedBuild:true}):null;
  check((acceptedNoWake&&acceptedNoWake.generation_id===b.build_armed_from_generation&&

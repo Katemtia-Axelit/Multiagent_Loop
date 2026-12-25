@@ -1,37 +1,74 @@
 'use strict';
 
 (function () {
-  const slider = document.getElementById('policy');
-  const status = document.getElementById('status');
-  const refresh = document.getElementById('refresh');
-  const proxyStatus = document.getElementById('proxy-status');
-  const dispatcherStatus = document.getElementById('dispatcher-status');
-  const runnerStatus = document.getElementById('runner-status');
-  const consumptionStatus = document.getElementById('consumption-status');
-  const observedAt = document.getElementById('observed-at');
-  const serviceList = document.getElementById('runtime-services');
-  const eventCount = document.getElementById('event-count');
-  const eventList = document.getElementById('event-list');
-  const runSummaries = document.getElementById('run-summaries');
-  const queueList = document.getElementById('queue-list');
-  const queueCount = document.getElementById('queue-count');
+  const byId = (id) => document.getElementById(id);
+  const slider = byId('policy');
+  const statusEl = byId('status');
+  const refresh = byId('refresh');
+  const consumptionStatus = byId('consumption-status');
+  const observedAt = byId('observed-at');
+  const eventCount = byId('event-count');
+  const eventList = byId('event-list');
+  const runSummaries = byId('run-summaries');
+  const queueList = byId('queue-list');
+  const queueCount = byId('queue-count');
+  const taskLogList = byId('task-log-list');
+  const taskCount = byId('task-count');
+  const globalEventCount = byId('global-event-count');
+  const globalEventList = byId('global-event-list');
+  const systemView = byId('system-view');
+  const systemObserved = byId('system-observed');
+  const openTaskLog = byId('open-task-log');
   const filters = {
-    task: document.getElementById('filter-task'),
-    phase: document.getElementById('filter-phase'),
-    status: document.getElementById('filter-status'),
-    source: document.getElementById('filter-source'),
-    timeFrom: document.getElementById('filter-time-from'),
-    timeTo: document.getElementById('filter-time-to'),
-    run: document.getElementById('filter-run')
+    task: byId('filter-task'),
+    phase: byId('filter-phase'),
+    status: byId('filter-status'),
+    source: byId('filter-source'),
+    timeFrom: byId('filter-time-from'),
+    timeTo: byId('filter-time-to'),
+    run: byId('filter-run')
   };
+
   let recentEvents = [];
   let selectedRunId = '';
   let preference = null;
   let busy = false;
+  let currentPage = 'overview';
+  const ISSUE_LINK = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/\d+$/;
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function line(parent, text, className) {
+    const p = el('p', className || null, text);
+    parent.appendChild(p);
+    return p;
+  }
+
+  function badge(text, kind) {
+    return el('span', 'badge' + (kind ? ' ' + kind : ''), text);
+  }
+
+  function issueLink(url) {
+    const p = el('p', 'queue-link');
+    if (typeof url === 'string' && ISSUE_LINK.test(url)) {
+      const anchor = el('a', null, url);
+      anchor.href = url;
+      anchor.setAttribute('rel', 'noopener noreferrer');
+      p.appendChild(anchor);
+    } else {
+      p.textContent = 'Issue 链接：UNKNOWN（没有结构化证据）';
+    }
+    return p;
+  }
 
   function show(message, kind) {
-    status.textContent = message;
-    status.dataset.kind = kind || 'normal';
+    statusEl.textContent = message;
+    statusEl.dataset.kind = kind || 'normal';
   }
 
   function indexFor(mode) {
@@ -79,60 +116,48 @@
     return Math.floor(seconds / 60) + '分' + (seconds % 60) + '秒';
   }
 
-  function renderRuns(snapshot) {
-    runSummaries.replaceChildren();
-    if (!Array.isArray(snapshot?.projects) || !snapshot.projects.length) {
-      const p = document.createElement('p'); p.textContent = 'UNKNOWN：没有可绑定的项目记录。';
-      runSummaries.appendChild(p); return;
-    }
-    for (const run of snapshot.projects) {
-      const card = document.createElement('article');
-      const title = document.createElement('h3'); title.textContent = run.project;
-      card.appendChild(title);
-      const line = text => { const p = document.createElement('p'); p.textContent = text; card.appendChild(p); };
-      line('任务 ' + (run.task_id || 'UNKNOWN') + '；Run ' + (run.run_id || '未记录') +
-        (run.task_token ? '；token ' + run.task_token : ''));
-      line('Worker ' + (run.worker_id || 'UNKNOWN') + '；租约 ' + (run.lease_state || 'UNKNOWN'));
-      line('阶段 ' + (run.phase || 'UNKNOWN') + '；最近动作 ' + (run.latest_action || 'UNKNOWN') +
-        ' / ' + time(run.observed_at) + '；' + (run.freshness || 'UNKNOWN'));
-      line('Agent 证据：Dot ' + (run.agents?.dot || 'UNKNOWN') + '；Codex ' +
-        (run.agents?.codex || 'UNKNOWN') + '；Worker ' + (run.agents?.worker || 'UNKNOWN') +
-        '。历史回执不证明当前活跃。');
-      if (run.expected_models || run.actual_models) {
-        line('Plan 模型：预期 ' + (run.expected_models?.plan || 'UNKNOWN') +
-          '；实际回调 ' + (run.actual_models?.plan || 'UNKNOWN'));
-        line('Build 模型：预期 ' + (run.expected_models?.build || 'UNKNOWN') +
-          '；提交前选择 ' + (run.actual_models?.build_selected_before_submit || 'UNKNOWN') +
-          '；实际回调 ' + (run.actual_models?.build || 'UNKNOWN'));
-      }
-      if (run.timing) {
-        const t = run.timing;
-        line('采样跨度 ' + duration(t.observed_span_ms) + '；连续活动可证下限 0秒，可能上限 ' +
-          duration(t.possible_activity_upper_ms) + '（仅观测跨度）');
-        line('采样窗口：活动 ' + duration(t.activity_window_ms) + '；问题 ' +
-          duration(t.question_window_ms) + '；网络 ' + duration(t.network_window_ms) +
-          '；未分类 ' + duration(t.unclassified_ms) + '。窗口不代表持续时长。');
-        for (const phase of t.phase_windows || [])
-          line((phase.phase || 'UNKNOWN') + ' 采样：' + duration(phase.observed_span_ms) +
-            '；活动窗口 ' + duration(phase.activity_window_ms) + '；问题窗口 ' +
-            duration(phase.question_window_ms) + '；网络窗口 ' + duration(phase.network_window_ms) +
-            '；未分类 ' + duration(phase.unclassified_ms));
-        for (const h of t.handoff_observations || [])
-          line('交接 ' + (h.phase || 'UNKNOWN') + '：' + duration(h.elapsed_ms) + ' / ' + time(h.at));
-      }
-      line('来源 ' + (run.source || 'UNKNOWN') + '；采样 ' + time(run.sample_observed_at || run.observed_at));
-      runSummaries.appendChild(card);
-    }
+  function stateText(value, reason) {
+    return (value || 'UNKNOWN') + (reason ? '（' + reason + '）' : '');
   }
 
-  function renderEvents(snapshot) {
+  function appendEvent(parent, item) {
+    const entry = el('li');
+    const primary = el('div', 'event-primary');
+    primary.append(el('span', null, time(item.at)), el('strong', null,
+      item.task_id || item.task_token || '无任务标识'), el('span', null, item.status || 'UNKNOWN'));
+    const metadata = el('div', 'event-meta');
+    const parts = [item.phase || 'UNKNOWN', item.source || 'UNKNOWN', item.event_type || null,
+      item.error_code ? '错误码 ' + item.error_code : null,
+      item.sample_interval_ms ? '采样间隔 ' + Math.round(item.sample_interval_ms / 1000) + ' 秒' : null,
+      item.receiver_stage ? '接收阶段 ' + item.receiver_stage : null,
+      item.composer_diagnostics?.composer_value_state
+        ? '输入框状态 ' + item.composer_diagnostics.composer_value_state : null,
+      Number.isInteger(item.composer_diagnostics?.composer_value_length)
+        ? '输入框字符数 ' + item.composer_diagnostics.composer_value_length : null,
+      item.conversation_id ? '会话 ' + item.conversation_id.slice(0, 8) : null,
+      item.generation_id ? '代次 ' + item.generation_id.slice(0, 8) : null,
+      item.transport_diagnostics ? '传输 ' + item.transport_diagnostics.stage + ' ' +
+        item.transport_diagnostics.attempts.map(a => a.category +
+          (Number.isInteger(a.exit_code) ? ' exit=' + a.exit_code : '') +
+          (Number.isInteger(a.elapsed_ms) ? ' ' + a.elapsed_ms + 'ms' : '')).join(' → ') : null,
+      item.run_id ? 'Run ' + item.run_id : null,
+      item.freshness ? '时效 ' + item.freshness : null,
+      item.evidence_kind ? '证据 ' + item.evidence_kind : null,
+      item.issue_ref?.url ? 'Issue ' + item.issue_ref.url : null,
+      item.reference ? '记录 ' + item.reference : null].filter(Boolean);
+    metadata.textContent = parts.join(' · ');
+    entry.append(primary, metadata);
+    parent.appendChild(entry);
+  }
+
+  function renderEvents(snapshot, targetList, countEl, limited, emptyText) {
     const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
-    recentEvents = items;
+    if (targetList === eventList) recentEvents = items;
     const task = filters.task.value.trim();
     const phase = filters.phase.value.trim();
     const state = filters.status.value.trim();
     const source = filters.source.value.trim();
-    const run = selectedRunId;
+    const run = selectedRunId || filters.run.value.trim();
     const timeFrom = filters.timeFrom.value ? Date.parse(filters.timeFrom.value) : null;
     const timeTo = filters.timeTo.value ? Date.parse(filters.timeTo.value) : null;
     const shown = items.filter((item) =>
@@ -143,46 +168,90 @@
       matchesFilter(item.source, source) &&
       (timeFrom === null || (Number.isFinite(Date.parse(item.at || '')) && Date.parse(item.at) >= timeFrom)) &&
       (timeTo === null || (Number.isFinite(Date.parse(item.at || '')) && Date.parse(item.at) <= timeTo)));
-    eventCount.textContent = snapshot?.state === 'OBSERVED'
-      ? '显示 ' + shown.length + ' / ' + snapshot.count + ' 条；读取 ' + time(snapshot.observed_at)
+    const display = limited ? shown.slice(0, 8) : shown;
+    countEl.textContent = snapshot?.state === 'OBSERVED'
+      ? (limited && shown.length > display.length ? '最新 ' + display.length + ' / ' + snapshot.count + ' 条'
+        : '显示 ' + shown.length + ' / ' + snapshot.count + ' 条') + '；读取 ' + time(snapshot.observed_at)
       : 'UNKNOWN (' + (snapshot?.reason || '没有可用结构化记录') + ')';
-    eventList.replaceChildren();
-    if (!shown.length) {
-      const empty = document.createElement('li');
-      empty.textContent = items.length ? '没有符合筛选条件的记录。' : 'UNKNOWN：没有可用结构化记录。';
-      eventList.appendChild(empty);
+    targetList.replaceChildren();
+    if (!display.length) {
+      const empty = el('li', null, items.length ? '没有符合筛选条件的记录。' : (emptyText || 'UNKNOWN：没有可用结构化记录。'));
+      targetList.appendChild(empty);
       return;
     }
-    for (const item of shown) {
-      const entry = document.createElement('li');
-      const primary = document.createElement('div'); primary.className = 'event-primary';
-      const stamp = document.createElement('span'); stamp.textContent = time(item.at);
-      const taskId = document.createElement('strong'); taskId.textContent = item.task_id || item.task_token || '无任务标识';
-      const stateText = document.createElement('span'); stateText.textContent = item.status || 'UNKNOWN';
-      primary.append(stamp, taskId, stateText);
-      const metadata = document.createElement('div'); metadata.className = 'event-meta';
-      const parts = [item.phase || 'UNKNOWN', item.source || 'UNKNOWN', item.event_type || null,
-        item.error_code ? '错误码 ' + item.error_code : null,
-        item.sample_interval_ms ? '采样间隔 ' + Math.round(item.sample_interval_ms / 1000) + ' 秒' : null,
-        item.receiver_stage ? '接收阶段 ' + item.receiver_stage : null,
-        item.composer_diagnostics?.composer_value_state
-          ? '输入框状态 ' + item.composer_diagnostics.composer_value_state : null,
-        Number.isInteger(item.composer_diagnostics?.composer_value_length)
-          ? '输入框字符数 ' + item.composer_diagnostics.composer_value_length : null,
-        item.conversation_id ? '会话 ' + item.conversation_id.slice(0, 8) : null,
-        item.generation_id ? '代次 ' + item.generation_id.slice(0, 8) : null,
-        item.transport_diagnostics ? '传输 ' + item.transport_diagnostics.stage + ' ' +
-          item.transport_diagnostics.attempts.map(a => a.category +
-            (Number.isInteger(a.exit_code) ? ' exit=' + a.exit_code : '') +
-            (Number.isInteger(a.elapsed_ms) ? ' ' + a.elapsed_ms + 'ms' : '')).join(' → ') : null,
-        item.run_id ? 'Run ' + item.run_id : null,
-        item.freshness ? '时效 ' + item.freshness : null,
-        item.evidence_kind ? '证据 ' + item.evidence_kind : null,
-        item.issue_ref?.url ? 'Issue ' + item.issue_ref.url : null,
-        item.reference ? '记录 ' + item.reference : null].filter(Boolean);
-      metadata.textContent = parts.join(' · ');
-      entry.append(primary, metadata);
-      eventList.appendChild(entry);
+    for (const item of display) appendEvent(targetList, item);
+  }
+
+  function renderRuns(snapshot) {
+    runSummaries.replaceChildren();
+    if (!Array.isArray(snapshot?.projects) || !snapshot.projects.length) {
+      line(runSummaries, 'UNKNOWN：没有可绑定的项目记录。');
+      return;
+    }
+    for (const run of snapshot.projects) {
+      const card = el('article');
+      const head = el('div', 'run-card-head');
+      const title = el('h3', null, run.project || 'UNKNOWN');
+      const badges = el('div');
+      badges.append(badge(run.freshness || 'UNKNOWN',
+        run.freshness === 'FRESH' ? 'fresh' : run.freshness === 'STALE' ? 'warning' : null),
+        badge(run.phase || 'UNKNOWN', 'fresh'));
+      head.append(title, badges);
+      card.appendChild(head);
+      card.appendChild(issueLink(run.issue_ref?.url));
+      line(card, '任务 ' + (run.task_id || 'UNKNOWN') + '；Run ' + (run.run_id || '未记录') +
+        (run.task_token ? '；token ' + run.task_token : ''));
+      line(card, 'Worker ' + (run.worker_id || 'UNKNOWN') + '；租约 ' + (run.lease_state || 'UNKNOWN'));
+      line(card, '阶段 ' + (run.phase || 'UNKNOWN') + '；最近动作 ' + (run.latest_action || 'UNKNOWN') +
+        ' / ' + time(run.observed_at) + '；' + (run.freshness || 'UNKNOWN'));
+      line(card, 'Agent 证据：Dot ' + (run.agents?.dot || 'UNKNOWN') + '；Codex ' +
+        (run.agents?.codex || 'UNKNOWN') + '；Worker ' + (run.agents?.worker || 'UNKNOWN') +
+        '。历史回执不证明当前活跃。');
+      if (run.expected_models || run.actual_models) {
+        const metrics = el('div', 'run-metrics');
+        const plan = el('div');
+        plan.append(el('strong', null, 'Plan 模型'), el('span', null,
+          '预期 ' + (run.expected_models?.plan || 'UNKNOWN') + '；实际回调 ' + (run.actual_models?.plan || 'UNKNOWN')));
+        const build = el('div');
+        build.append(el('strong', null, 'Build 模型'), el('span', null,
+          '预期 ' + (run.expected_models?.build || 'UNKNOWN') + '；提交前选择 ' +
+          (run.actual_models?.build_selected_before_submit || 'UNKNOWN') +
+          '；实际回调 ' + (run.actual_models?.build || 'UNKNOWN')));
+        metrics.append(plan, build);
+        card.appendChild(metrics);
+      }
+      if (run.timing) {
+        const t = run.timing;
+        line(card, '证据型耗时：采样跨度 ' + duration(t.observed_span_ms) +
+          '；连续活动可证下限 0秒，可能上限 ' + duration(t.possible_activity_upper_ms) +
+          '（仅观测跨度，采样窗口不等于连续执行时长）');
+        line(card, '采样窗口：活动 ' + duration(t.activity_window_ms) + '；问题 ' +
+          duration(t.question_window_ms) + '；网络 ' + duration(t.network_window_ms) +
+          '；未分类 ' + duration(t.unclassified_ms) + '。窗口不代表持续时长。');
+        for (const phase of t.phase_windows || [])
+          line(card, (phase.phase || 'UNKNOWN') + ' 采样：' + duration(phase.observed_span_ms) +
+            '；活动窗口 ' + duration(phase.activity_window_ms) + '；问题窗口 ' +
+            duration(phase.question_window_ms) + '；网络窗口 ' + duration(phase.network_window_ms) +
+            '；未分类 ' + duration(phase.unclassified_ms));
+        for (const h of t.handoff_observations || [])
+          line(card, '交接 ' + (h.phase || 'UNKNOWN') + '：' + duration(h.elapsed_ms) + ' / ' + time(h.at));
+      }
+      line(card, '来源 ' + (run.source || 'UNKNOWN') + '；采样 ' + time(run.sample_observed_at || run.observed_at));
+      runSummaries.appendChild(card);
+    }
+  }
+
+  function showPage(page) {
+    currentPage = page;
+    const tabs = document.querySelectorAll ? document.querySelectorAll('.page-tab') : [];
+    for (const tab of tabs) {
+      const active = tab.getAttribute('data-page') === page;
+      if (tab.classList) tab.classList.toggle('active', active);
+    }
+    const pages = document.querySelectorAll ? document.querySelectorAll('.page') : [];
+    for (const section of pages) {
+      const active = section.getAttribute('data-page') === page;
+      if (section.classList) section.classList.toggle('active', active);
     }
   }
 
@@ -191,8 +260,13 @@
     selectedRunId = item.run_id || '';
     filters.task.value = task;
     if (filters.run) filters.run.value = selectedRunId;
-    renderEvents({ state: recentEvents.length ? 'OBSERVED' : 'UNKNOWN', count: recentEvents.length,
-      observed_at: null, items: recentEvents });
+    showPage('task-log');
+    const snapshot = {
+      state: recentEvents.length ? 'OBSERVED' : 'UNKNOWN', count: recentEvents.length,
+      observed_at: null, items: recentEvents
+    };
+    renderEvents(snapshot, eventList, eventCount, true);
+    renderEvents(snapshot, globalEventList, globalEventCount, false);
   }
 
   function renderQueue(snapshot) {
@@ -203,109 +277,157 @@
       ? '显示 ' + items.length + ' 条；读取 ' + time(snapshot.observed_at)
       : 'UNKNOWN (' + (snapshot?.reason || '没有可用结构化记录') + ')';
     if (!items.length) {
-      const p = document.createElement('p');
-      p.textContent = 'UNKNOWN：没有可用队列记录。';
-      queueList.appendChild(p);
+      line(queueList, 'UNKNOWN：没有可用队列记录。');
       return;
     }
     for (const item of items) {
-      const card = document.createElement('article');
-      const button = document.createElement('button');
+      const card = el('article');
+      const button = el('button', 'queue-row');
       button.type = 'button';
-      button.className = 'queue-row';
       button.addEventListener('click', () => filterToQueueRow(item));
-      const title = document.createElement('h3');
-      title.textContent = (item.task_id || item.task_token || '任务 UNKNOWN') +
-        ' · ' + (item.queue_bucket || 'UNKNOWN') + ' · ' + (item.evidence_kind || 'UNKNOWN');
+      const title = el('h3', null, (item.task_id || item.task_token || '任务 UNKNOWN') +
+        ' · ' + (item.queue_bucket || 'UNKNOWN') + ' · ' + (item.evidence_kind || 'UNKNOWN'));
       button.appendChild(title);
-      const line = text => { const p = document.createElement('p'); p.textContent = text; button.appendChild(p); };
-      line('项目 ' + (item.project || 'UNKNOWN') + '；token ' + (item.task_token || 'UNKNOWN') +
+      line(button, '项目 ' + (item.project || 'UNKNOWN') + '；token ' + (item.task_token || 'UNKNOWN') +
         '；Run ' + (item.run_id || 'UNKNOWN') + '；Worker ' + (item.worker_id || 'UNKNOWN'));
-      line('状态 ' + (item.status || 'UNKNOWN') + '（阶段 ' + (item.phase || 'UNKNOWN') + '）' +
+      line(button, '状态 ' + (item.status || 'UNKNOWN') + '（阶段 ' + (item.phase || 'UNKNOWN') + '）' +
         '；来源时间 ' + time(item.source_at) + '；时效 ' + (item.freshness || 'UNKNOWN') +
         '；来源 ' + (item.source || 'UNKNOWN'));
-      line('下一次触发 ' + (item.next_run?.state === 'EVIDENCED'
+      line(button, '下一次触发 ' + (item.next_run?.state === 'EVIDENCED'
         ? time(item.next_run.at) + '（' + item.next_run.source + '）'
         : 'UNKNOWN (' + (item.next_run?.reason || '无证据') + ')'));
-      line('最近协作事件 ' + (item.latest_event_ref
+      line(button, '最近协作事件 ' + (item.latest_event_ref
         ? time(item.latest_event_ref.at) + ' · ' + item.latest_event_ref.status +
           ' · ' + item.latest_event_ref.reference
         : 'UNKNOWN（没有可关联事件）'));
       card.appendChild(button);
-      if (item.issue_ref?.url) {
-        const link = document.createElement('p');
-        link.className = 'queue-link';
-        const anchor = document.createElement('a');
-        anchor.href = item.issue_ref.url;
-        anchor.textContent = item.issue_ref.url;
-        link.appendChild(anchor);
-        card.appendChild(link);
-      } else {
-        const none = document.createElement('p');
-        none.textContent = 'Issue 链接：UNKNOWN（没有结构化证据）';
-        card.appendChild(none);
-      }
+      card.appendChild(issueLink(item.issue_ref?.url));
       queueList.appendChild(card);
     }
   }
 
+  function renderTaskLogs(snapshot) {
+    if (!taskLogList || !taskCount) return;
+    taskLogList.replaceChildren();
+    const tasks = Array.isArray(snapshot?.tasks) ? snapshot.tasks : [];
+    taskCount.textContent = snapshot?.state === 'OBSERVED'
+      ? '显示 ' + tasks.length + ' 条任务流；读取 ' + time(snapshot.observed_at)
+      : 'UNKNOWN (' + (snapshot?.reason || '没有可用任务记录') + ')';
+    if (!tasks.length) {
+      line(taskLogList, 'UNKNOWN：没有可用任务流记录。');
+      return;
+    }
+    for (const task of tasks) {
+      const card = el('article', 'task-card');
+      const head = el('div', 'run-card-head');
+      head.append(el('h3', null, (task.task_id || task.task_token || '任务 UNKNOWN') +
+        ' · ' + (task.run_id || 'Run UNKNOWN')),
+        badge(task.freshness || 'UNKNOWN', task.freshness === 'FRESH' ? 'fresh' : null));
+      card.appendChild(head);
+      card.appendChild(issueLink(task.issue_ref?.url));
+      line(card, '项目 ' + (task.project || 'UNKNOWN') + '；token ' + (task.task_token || 'UNKNOWN') +
+        '；Worker ' + (task.worker_id || 'UNKNOWN') + '；证据 ' + (task.evidence_kind || 'UNKNOWN') +
+        '；最近观测 ' + time(task.observed_at));
+      line(card, '任务流（按来源时间排序）');
+      const flow = el('ol', 'flow-list');
+      for (const step of task.flow || [])
+        line(flow, (step.stage || 'UNKNOWN') + ' · ' + (step.status || 'UNKNOWN') +
+          ' · ' + time(step.at) + ' · ' + (step.source || 'UNKNOWN') + ' · ' + (step.freshness || 'UNKNOWN'));
+      card.appendChild(flow);
+      line(card, '该任务事件（' + (task.events || []).length + ' 条）');
+      const events = el('ol', 'event-list');
+      for (const item of task.events || []) appendEvent(events, item);
+      card.appendChild(events);
+      line(card, '每分钟最后 trace 摘要（安全 activity label，不代表连续执行时长）');
+      const minutes = el('div', 'minute-list');
+      for (const m of task.minute_summaries || []) {
+        const row = el('div', 'minute-row');
+        row.textContent = '分钟 ' + (m.minute || 'UNKNOWN') + ' · activity ' + (m.activity_label || 'UNKNOWN') +
+          ' · 阶段 ' + (m.phase || 'UNKNOWN') + ' · 最后采样 ' + time(m.last_sample_at) +
+          (m.sample_interval_ms ? ' · 间隔 ' + Math.round(m.sample_interval_ms / 1000) + '秒' : '') +
+          (m.reason_code ? ' · 原因码 ' + m.reason_code : '') +
+          ' · 来源 ' + (m.source || 'UNKNOWN') + ' · ' + (m.freshness || 'UNKNOWN') +
+          ' · ' + (m.evidence_kind || 'UNKNOWN');
+        minutes.appendChild(row);
+      }
+      card.appendChild(minutes);
+      taskLogList.appendChild(card);
+    }
+  }
+
+  function systemRow(label, value, observed, source, reason) {
+    const li = el('li');
+    li.textContent = label + '：' + stateText(value, reason) +
+      '；来源 ' + (source || 'UNKNOWN') + '；观测 ' + time(observed);
+    return li;
+  }
+
+  function renderSystem(system) {
+    if (!systemView) return;
+    systemView.replaceChildren();
+    if (systemObserved) systemObserved.textContent = '观测时间：' + time(system?.observed_at);
+    const net = system?.network || {};
+    const conn = system?.connectivity || {};
+    const res = system?.resources || {};
+
+    const networkCard = el('article', 'system-card');
+    networkCard.appendChild(el('h3', null, '网络与代理'));
+    const netList = el('ul');
+    netList.append(
+      systemRow('代理配置', net.proxy_configuration?.state, net.observed_at,
+        net.proxy_configuration?.source, net.proxy_configuration?.reason),
+      systemRow('本机监听', net.local_listener?.state, net.local_listener?.observed_at,
+        net.local_listener?.source, net.local_listener?.reason),
+      systemRow('Mihomo', net.mihomo?.state, net.mihomo?.observed_at, net.mihomo?.source, net.mihomo?.reason),
+      systemRow('外网连通', net.external_connectivity?.state, net.external_connectivity?.observed_at,
+        net.external_connectivity?.source, net.external_connectivity?.reason));
+    networkCard.appendChild(netList);
+    systemView.appendChild(networkCard);
+
+    const connCard = el('article', 'system-card');
+    connCard.appendChild(el('h3', null, 'Runner / Dispatcher / Codex / Dot 连通性'));
+    const connList = el('ul');
+    connList.append(
+      systemRow('Runner', conn.runner?.state, conn.runner?.observed_at,
+        conn.runner?.source, conn.runner?.reason || '当前执行 ' + (conn.runner?.current_execution || 'UNKNOWN')),
+      systemRow('Watchdog', conn.runner?.watchdog_health?.state, conn.runner?.watchdog_health?.observed_at,
+        conn.runner?.watchdog_health?.source, conn.runner?.watchdog_health?.reason),
+      systemRow('Dispatcher', conn.dispatcher?.state, conn.dispatcher?.observed_at,
+        conn.dispatcher?.source, conn.dispatcher?.reason || '模式 ' + (conn.dispatcher?.mode || 'UNKNOWN')),
+      systemRow('Codex', conn.codex?.state, conn.codex?.observed_at, conn.codex?.source, conn.codex?.reason),
+      systemRow('Dot', conn.dot?.state, conn.dot?.observed_at, conn.dot?.source, conn.dot?.reason));
+    connCard.appendChild(connList);
+    systemView.appendChild(connCard);
+
+    const bytes = (v) => Number.isSafeInteger(v) && v >= 0 ? Math.round(v / (1024 * 1024)) + ' MiB' : 'UNKNOWN';
+    const resourceCard = el('article', 'system-card');
+    resourceCard.appendChild(el('h3', null, '本机资源用量（只读计数）'));
+    const resList = el('ul');
+    resList.append(
+      systemRow('内存总量 / 可用', res.memory?.state === 'OBSERVED'
+        ? bytes(res.memory.total_bytes) + ' / ' + bytes(res.memory.available_bytes) : 'UNKNOWN',
+        res.memory?.observed_at, res.memory?.source, res.memory?.reason),
+      systemRow('CPU 逻辑核', res.cpu?.logical_count?.state === 'OBSERVED'
+        ? res.cpu.logical_count.count : 'UNKNOWN',
+        res.cpu?.logical_count?.observed_at, res.cpu?.logical_count?.source, res.cpu?.logical_count?.reason),
+      systemRow('1 分钟负载', res.cpu?.load_average_1m?.state === 'OBSERVED'
+        ? res.cpu.load_average_1m.value : 'UNKNOWN',
+        res.cpu?.load_average_1m?.observed_at, res.cpu?.load_average_1m?.source,
+        res.cpu?.load_average_1m?.reason),
+      systemRow('系统运行时间', res.uptime?.state === 'OBSERVED'
+        ? duration(res.uptime.seconds * 1000) : 'UNKNOWN',
+        res.uptime?.observed_at, res.uptime?.source, res.uptime?.reason),
+      systemRow('数据卷空间总量 / 可用', res.data_volume?.state === 'OBSERVED'
+        ? bytes(res.data_volume.total_bytes) + ' / ' + bytes(res.data_volume.available_bytes) : 'UNKNOWN',
+        res.data_volume?.observed_at, res.data_volume?.source, res.data_volume?.reason));
+    resourceCard.appendChild(resList);
+    systemView.appendChild(resourceCard);
+  }
+
   async function loadStatus() {
-    refresh.disabled = true;
+    if (refresh) refresh.disabled = true;
     try {
       const value = await window.cuPolicy.status();
-      const proxy = value.proxy || {};
-      const config = proxy.configuration || {};
-      const listener = proxy.local_listener || {};
-      const mihomo = proxy.mihomo || {};
-      const devListener = mihomo.development_listener || {};
-      proxyStatus.textContent = '配置：' + (config.state === 'CONFIGURED'
-        ? config.source + '，端口 ' + config.port + (config.endpoint ? ' (' + config.endpoint + ')' : '')
-        : 'UNKNOWN (' + (config.reason || '未公开') + ')') +
-        '；本机监听：' + (listener.state || 'UNKNOWN') +
-        '；进程身份：' + (listener.process_identity || 'UNKNOWN') +
-        '；外网连通：' + (proxy.external_connectivity?.state || 'UNKNOWN') +
-        ' (' + (proxy.external_connectivity?.reason || '无新鲜代理专项观测') + ')' +
-        '；Mihomo：' + (mihomo.state || 'UNKNOWN') + ' / ' + (mihomo.version || 'UNKNOWN') +
-        '，开发组：' + (mihomo.development_group_state || 'UNKNOWN') +
-        '，127.0.0.1:' + (devListener.port || 17897) + '：配置 ' + (devListener.config_state || 'UNKNOWN') +
-        ' / 监听 ' + (devListener.state || 'UNKNOWN') +
-        '，出口：' + (mihomo.external_connectivity?.state || 'UNKNOWN') +
-        ' (' + time(mihomo.external_connectivity?.observed_at) + ')' +
-        '；来源/观测：' + (mihomo.source || config.source || 'UNKNOWN') + ' / ' + time(mihomo.observed_at || listener.observed_at || value.observed_at);
-
-      const dispatcher = value.dispatcher || {};
-      dispatcherStatus.textContent = (dispatcher.state === 'ENTRY_AVAILABLE'
-        ? '按需入口可用（不是常驻服务）' : '入口状态 UNKNOWN') +
-        '；最近本地记录文件变动：' + time(dispatcher.latest_local_record_mtime) +
-        '；收件处理：' + (dispatcher.recipient_processing || 'UNKNOWN') +
-        '；来源/观测：' + (dispatcher.source || 'UNKNOWN') + ' / ' + time(dispatcher.observed_at);
-
-      const runner = value.runner || {};
-      const dispatch = runner.latest_dispatch || {};
-      const health = runner.watchdog_health || {};
-      runnerStatus.textContent = '正式入口：' + (runner.entry_state || 'UNKNOWN') +
-        '；最近派发记录：' + (dispatch.status || 'UNKNOWN') + ' / ' + time(dispatch.updated_at) +
-        '；当前执行：' + (runner.current_execution || 'UNKNOWN') +
-        '；Watchdog：' + (health.state || 'UNKNOWN') + ' / ' + time(health.observed_at) +
-        (health.reason ? ' (' + health.reason + ')' : '') +
-        '；入口来源/观测：' + (runner.entry_source || 'UNKNOWN') + ' / ' + time(runner.entry_observed_at);
-
-      serviceList.replaceChildren();
-      const services = Array.isArray(runner.runtime_services) ? runner.runtime_services : [];
-      if (!services.length) {
-        const missing = document.createElement('li'); missing.textContent = 'UNKNOWN (没有服务启动证明)';
-        serviceList.appendChild(missing);
-      }
-      for (const service of services) {
-        const item = document.createElement('li');
-        item.textContent = (service.service_id || 'UNKNOWN') + '：' +
-          (service.loaded_source || 'UNKNOWN') + '；进程 ' + (service.process_state || 'UNKNOWN') +
-          '；启动证明 ' + time(service.observed_at) +
-          (service.source_hash_prefix ? '；源码摘要 ' + service.source_hash_prefix : '') +
-          (service.reason ? '；' + service.reason : '');
-        serviceList.appendChild(item);
-      }
-
       const consumed = value.policy_consumption || {};
       consumptionStatus.textContent = consumed.state === 'EXACT_READBACK_CONFIRMED'
         ? '最近策略消费：精确正文读回 v' + consumed.policy_revision + ' (' +
@@ -315,29 +437,37 @@
       observedAt.textContent = '观测时间：' + time(value.observed_at) +
         '；所有在线状态只代表列出的证据，不会启停后台。';
       renderQueue(value.queue);
-      renderEvents(value.recent_events);
+      renderEvents(value.recent_events, eventList, eventCount, true, 'UNKNOWN：没有可用结构化记录。');
+      renderEvents(value.recent_events, globalEventList, globalEventCount, false);
       renderRuns(value.run_summaries);
+      renderTaskLogs(value.task_log);
+      renderSystem(value.system);
     } catch {
-      proxyStatus.textContent = dispatcherStatus.textContent = runnerStatus.textContent = 'UNKNOWN (读取失败)';
       consumptionStatus.textContent = '最近策略消费：UNKNOWN (读取失败)';
       observedAt.textContent = '观测时间：UNKNOWN';
-      serviceList.replaceChildren();
-      const unknown = document.createElement('li'); unknown.textContent = 'UNKNOWN (读取失败)';
-      serviceList.appendChild(unknown);
       renderQueue({ state: 'UNKNOWN', reason: '读取失败', items: [] });
-      renderEvents({ state: 'UNKNOWN', reason: '读取失败', items: [] });
+      renderEvents({ state: 'UNKNOWN', reason: '读取失败', items: [] }, eventList, eventCount, false);
+      renderEvents({ state: 'UNKNOWN', reason: '读取失败', items: [] }, globalEventList, globalEventCount, false);
       renderRuns(null);
-    } finally { refresh.disabled = false; }
+      renderTaskLogs(null);
+      renderSystem(null);
+    } finally { if (refresh) refresh.disabled = false; }
   }
 
-  refresh.addEventListener('click', loadStatus);
+  if (refresh) refresh.addEventListener('click', loadStatus);
+  if (openTaskLog) openTaskLog.addEventListener('click', () => showPage('task-log'));
+  for (const button of (document.querySelectorAll ? document.querySelectorAll('.page-tab') : [])) {
+    button.addEventListener('click', () => showPage(button.getAttribute('data-page')));
+  }
   for (const input of Object.values(filters)) if (input) input.addEventListener('input', () => {
     if (input !== filters.task && input !== filters.run) selectedRunId = '';
     if (input === filters.run) selectedRunId = filters.run.value.trim();
-    renderEvents({
+    const snapshot = {
       state: recentEvents.length ? 'OBSERVED' : 'UNKNOWN', count: recentEvents.length,
       observed_at: null, items: recentEvents
-    });
+    };
+    renderEvents(snapshot, eventList, eventCount, currentPage === 'overview');
+    renderEvents(snapshot, globalEventList, globalEventCount, false);
   });
 
   slider.addEventListener('change', async () => {
@@ -372,6 +502,7 @@
     }
   });
 
+  showPage('overview');
   load();
   loadStatus();
 })();

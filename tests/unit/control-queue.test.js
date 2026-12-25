@@ -166,22 +166,37 @@ test('panel queue rows link to same task/run event filtering without rendering p
   assert.doesNotMatch(html, /https?:\/\//);
 
   class Element {
-    constructor() { this.children = []; this.listeners = {}; this.dataset = {}; this.value = ''; this.textContent = ''; }
+    constructor() { this.children = []; this.listeners = {}; this.dataset = {}; this.value = ''; this.textContent = ''; this.className = ''; this.attrs = {}; this.href = null; }
     addEventListener(name, callback) { this.listeners[name] = callback; }
-    setAttribute() {}
+    setAttribute(name, value) { this.attrs[name] = value; }
+    getAttribute(name) { return this.attrs[name]; }
+    classList = { toggle: (name, on) => {
+      const parts = this.className.split(/\s+/).filter(Boolean).filter((p) => p !== name);
+      if (on) parts.push(name);
+      this.className = parts.join(' ');
+    } };
     replaceChildren(...children) { this.children = children; }
     appendChild(child) { this.children.push(child); return child; }
     append(...children) { this.children.push(...children); }
   }
-  const ids = ['policy', 'status', 'refresh', 'proxy-status', 'dispatcher-status', 'runner-status',
-    'consumption-status', 'observed-at', 'runtime-services', 'event-count', 'event-list', 'filter-task',
-    'filter-phase', 'filter-status', 'filter-source', 'filter-time-from', 'filter-time-to', 'filter-run',
-    'run-summaries', 'queue-list', 'queue-count'];
+  const ids = ['policy', 'status', 'refresh', 'consumption-status', 'observed-at',
+    'event-count', 'event-list', 'filter-task', 'filter-phase', 'filter-status', 'filter-source',
+    'filter-time-from', 'filter-time-to', 'filter-run', 'run-summaries', 'queue-list', 'queue-count',
+    'global-event-count', 'global-event-list', 'task-log-list', 'task-count', 'system-view',
+    'system-observed', 'open-task-log'];
   const elements = Object.fromEntries(ids.map((id) => [id, new Element()]));
   elements.policy.value = '0';
-  const document = { getElementById: (id) => elements[id], createElement: () => new Element() };
-  const status = { observed_at: time(0), proxy: {}, dispatcher: {}, runner: { runtime_services: [] },
-    run_summaries: { projects: [] },
+  const tabs = ['overview', 'task-log', 'settings', 'system'].map((page) => {
+    const node = new Element(); node.attrs['data-page'] = page; return node;
+  });
+  const pages = ['overview', 'task-log', 'settings', 'system'].map((page) => {
+    const node = new Element(); node.attrs['data-page'] = page; return node;
+  });
+  const document = { getElementById: (id) => elements[id], createElement: () => new Element(),
+    querySelectorAll: (selector) => selector === '.page-tab' ? tabs : pages };
+  const status = { observed_at: time(0), proxy: {}, dispatcher: {}, runner: {},
+    run_summaries: { projects: [] }, task_log: { state: 'UNKNOWN', tasks: [] },
+    system: { observed_at: time(0) },
     queue: { state: 'OBSERVED', observed_at: time(0), count: 1, items: [
       { project: 'Multiagent_Loop', task_id: TASK_A, task_token: TOKEN_A, run_id: 'RUN_A',
         worker_id: 'infra-worker', queue_bucket: 'RUNNING', phase: 'PlanReady', status: 'ACTIVE',
@@ -212,7 +227,7 @@ test('panel queue rows link to same task/run event filtering without rendering p
   button();
   assert.equal(elements['filter-task'].value, TOKEN_A);
   assert.equal(elements['filter-run'].value, 'RUN_A');
-  assert.equal(elements['event-list'].children.length, 1);
-  assert.match(elements['event-list'].children[0].children[1].textContent, /Run RUN_A/);
+  assert.equal(elements['global-event-list'].children.length, 1);
+  assert.match(elements['global-event-list'].children[0].children[1].textContent, /Run RUN_A/);
   assert.doesNotMatch(JSON.stringify(elements), /PRIVATE_/);
 });
