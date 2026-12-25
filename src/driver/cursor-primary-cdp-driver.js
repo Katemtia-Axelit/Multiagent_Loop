@@ -158,6 +158,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   this.boundInstance=id;this.pid=d.pid;
   return d;
  }
+
  async selectTargetPage(pages,workspace){
   if(this.cdpPageId){
    const exact=[];
@@ -172,7 +173,8 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   return selectTargetPage(pages,workspace);
  }
  async getPage(){
-  if(!this.browser)this.browser=await findPuppeteer().connect(cdpConnectionOptions(this.port));
+  // Keep the live window geometry for Plan toolbar hit testing.
+  if(!this.browser)this.browser=await findPuppeteer().connect({...cdpConnectionOptions(this.port),defaultViewport:null});
   if(!this.page){
    const pages=await this.browser.pages();
    this.page=await this.selectTargetPage(pages,this.workspace);
@@ -558,7 +560,9 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    const modelNames=modelControls.map(x=>(x.querySelector('.vscode-model-picker__trigger-text')?.innerText||'')
     .replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').trim());
    if(modelControls.length!==1||modelNames[0]!==expectedModel)throw Error('BUILD_PLAN_MODEL_MISMATCH');
-   const controls=[...document.querySelectorAll('button')].filter(x=>{
+   // Current Cursor renders the Plan Build control as a span inside its toolbar.
+   const native=[...document.querySelectorAll('.plan-breadcrumb-controls .plan-build-button')];
+   const controls=(native.length?native:[...document.querySelectorAll('button')]).filter(x=>{
     const firstLine=(x.innerText||'').trim().split(/\r?\n/)[0].trim();
     const r=x.getBoundingClientRect();
     const hit=r.width>0&&r.height>0&&r.x+r.width/2>=0&&r.y+r.height/2>=0&&
