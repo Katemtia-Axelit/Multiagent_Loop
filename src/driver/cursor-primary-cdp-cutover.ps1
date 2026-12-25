@@ -9,6 +9,7 @@
  [string]$BoundPageId='',
  [int]$BoundPid=0,
  [string]$BoundStartedAt='',
+ [string]$SuccessorToken='',
  # Layer B: expected native HWND and CDP targetId, compared against independently observed identity.
  [string]$ExpectedWindowId='',
  [string]$ExpectedCdpPageId='',
@@ -171,7 +172,9 @@ function Observe-Target([int]$ownerPid,[string]$expectedPath,[string]$workspaceL
   if($pairs.Count -gt 1){return @{ok=$false;code='TARGET_WORKSPACE_WINDOW_NOT_UNIQUE';window_count=$windows.Count;cdp_page_count=$cdp.Count}}
   if($pairs.Count -eq 1){
    $pair=$pairs[0]
-   $proofText=& node (Join-Path $PSScriptRoot 'cursor-primary-existing-window-proof.js') $expectedPath $pair.win.title $Port
+   $proofArgs=@($expectedPath,$pair.win.title,[string]$Port)
+   if($SuccessorToken){$proofArgs+=@('-',$SuccessorToken)}
+   $proofText=& node (Join-Path $PSScriptRoot 'cursor-primary-existing-window-proof.js') @proofArgs
    if($LASTEXITCODE -eq 0){
     $proof=($proofText -join "`n")|ConvertFrom-Json
     if($proof.ok -and $proof.code -eq 'EXISTING_SETTLED_WINDOW_BOUND' -and

@@ -456,7 +456,7 @@ function observePoolTargetIdentity(root,e,resource,extra={}){
  const script=path.join(CODE_ROOT,'src','driver','cursor-primary-cdp-cutover.ps1');
  let raw;
  try{raw=cp.execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
-  '-File',script,'-Stage','VerifyTarget','-Workspace',resource.workspace_path],
+  '-File',script,'-Stage','VerifyTarget','-Workspace',resource.workspace_path,'-SuccessorToken',e.task_token],
   {encoding:'utf8',timeout:20000,windowsHide:true});}
  catch(error){
   const stdout=Buffer.isBuffer(error?.stdout)?error.stdout.toString('utf8'):String(error?.stdout||'');
@@ -1740,6 +1740,11 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
  const operatorArchive=verifyOperatorArchive(root,prior,resolvesPriorTaskToken);
  if(operatorArchive)return operatorArchive;
  const claims=bindingClaimRows(root,prior);
+ if(prior.phase==='PlanReady'&&claims.length===0&&resolvesPriorTaskToken===prior.task_token){
+  const closed=require('../core/reviewed-plan-evidence.js').closedPlanFollowup({
+   root,token:prior.task_token,expectedWorkspace:prior.expected_workspace,binding:prior});
+  if(closed)return 'PLAN_ONLY_REVIEWED_NEEDS_FOLLOWUP_NO_CLAIM';
+ }
  const preSubmitSettlement=path.join(root,'state','dispatch-failure-settlements',prior.task_token+'.PreSubmit.json');
  if(fs.existsSync(preSubmitSettlement)){
   assert(claims.length===0,'PRIOR_PRE_SUBMIT_FAILURE_EVENT_CLAIM_CONFLICT');

@@ -39,3 +39,43 @@ test('completed Build tolerates only hash-proven Plan todo status changes',()=>{
  assert.equal(verifiedPlanBytes(completed.replace('Plan body','changed'),digest,true),null);
  assert.equal(verifiedPlanBytes(original,digest,false).toString(),original);
 });
+
+test('closed read-only Plan follow-up requires native terminal, exact review and released resources',t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'closed-plan-'));
+ t.mock.method(os,'homedir',()=>root);
+ try{
+  const {closedPlanFollowup}=require('../../src/core/reviewed-plan-evidence.js');
+  const token='TEST_CLOSED_PLAN_1234',id='DOT-INFRA-TEST-1234',batch='TEST_BATCH_1234',
+   cid='11111111-1111-4111-8111-111111111111',gen='22222222-2222-4222-8222-222222222222',
+   workspace=path.join(root,'workspace'),plans=path.join(root,'.cursor','plans'),plan=path.join(plans,'test.plan.md'),
+   tx=path.join(root,'transcript.jsonl'),model='gpt-6.2-astra-max',now=new Date(Date.now()+10000).toISOString();
+  const put=(f,v)=>{fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,typeof v==='string'?v:JSON.stringify(v))};
+  const f=(dir,name=token+'.json')=>path.join(root,dir,name),digest=x=>sha(fs.readFileSync(x));
+  put(plan,id+'\n'+token+'\nPLAN_TOKEN: PLAN_TEST_1234\n');
+  const prompt='original prompt',response='[Plan]('+plan.replace(/\\/g,'/')+')';
+  put(tx,JSON.stringify({role:'user',message:{content:[{type:'text',text:prompt}]}})+'\n'+
+   JSON.stringify({type:'turn_ended',status:'success'})+'\n');
+  const profile={model:'GPT-6.2 Astra',reasoning:'Max',fast:false,context:'272K'};
+  put(f('tasks'),{task_token:token,task_id:id,batch_id:batch,mode:'Plan',mutation:'READ_ONLY',workspace,prompt,phase_model_profiles:{plan:profile}});
+  put(f('dispatch-plans'),{task_token:token,task_id:id,plan_token:'PLAN_TEST_1234'});
+  const dispatch={task_token:token,task_id:id,status:'SUBMITTED',no_retry:true,requested_mode:'Plan',verified_mode:'Plan',envelope_sha256:digest(f('tasks'))};
+  put(f('dispatches'),dispatch);
+  const identity={workspace,conversation_id:cid,generation_id:gen},r={...identity,model,timestamp:now,final_response_text:response};
+  const trace=path.join(root,'.cursor','agent-traces','workspace',cid,'responses.jsonl');
+  put(trace,JSON.stringify({...identity,workspace_root:workspace,transcript_path:tx,model,timestamp:now,hook_event_name:'afterAgentResponse',text:response})+'\n');
+  const cf=f('collections');put(cf,{task_token:token,identity,response_evidence:r,dispatch,
+   envelope:{task_id:id,mode:'Plan',mutation:'READ_ONLY',workspace},transcript:{path:tx,sha256:digest(tx)},collection_commit_transaction_id:'txn'});
+  const ch=digest(cf);put(f('state'),{task_token:token,state:'CONTROLLER_READY',collection_sha256:ch,
+   collection_commit:{status:'COMMITTED',task_id:id,task_token:token,collection_sha256:ch,transaction_id:'txn',conversation_id:cid,generation_id:gen}});
+  put(f('reviews'),{task_id:id,task_token:token,batch_id:batch,decision:'NEEDS_FOLLOWUP',collection_path:cf,collection_sha256:ch});
+  const snap=[{task_id:id,task_token:token,resolution:'COMPLETED_WITH_FOLLOWUP',current_collection_sha256:ch,
+   review_decision:'NEEDS_FOLLOWUP',review_file_sha256:digest(f('reviews'))}];
+  put(f('batch-ledgers',batch+'.json'),{batch_id:batch,status:'CLOSED',
+   tasks:[{task_token:token,task_id:id,resolution:'COMPLETED_WITH_FOLLOWUP'}],closure_snapshot:snap,closure_digest:sha(JSON.stringify(snap))});
+  const args={root,token,expectedWorkspace:workspace};
+  assert.equal(closedPlanFollowup(args)?.generation_id,gen);
+  assert.equal(closedPlanFollowup({...args,expectedWorkspace:path.join(root,'other')}),null);
+  put(tx,JSON.stringify({type:'turn_ended',status:'success'}));
+  assert.equal(closedPlanFollowup(args),null);
+ }finally{fs.rmSync(root,{recursive:true,force:true})}
+});
