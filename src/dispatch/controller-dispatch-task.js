@@ -787,8 +787,7 @@ function hookFor(m,phase,root=ROOT,allowPending=false){
  const profile=phase==='PlanReady'?(m.plan_model_profile||m.model_profile||m.build_model_profile):
   (m.build_model_profile||m.model_profile||m.plan_model_profile);
  if(Object.hasOwn(HOOK_MODEL_PREFIX,profile.model))return hookModelId(profile);
- const approved=firstHook.approvedModel(root,profile,{
-  codexThreadId:m.codex_thread_id||null});
+ const approved=firstHook.approvedModel(root,profile);
  if(approved)return approved;
  if(allowPending&&m.first_hook_observation?.includes(phase))return firstHook.PENDING;
  return hookModelId(profile);
@@ -2755,7 +2754,7 @@ module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startS
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
  invokeBuildOnce,reviewFirstHook,continueFirstHook,observedBuildDeviationEvidence,settleObservedBuild,hookModelId,matchesBuildHookBinding,modelProfileDigest,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
- inspectBindingScope,
+ inspectBindingScope,hookFor,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
  probeOperatorArchiveOccupancy,verifyOperatorArchive,continuationDecision};
