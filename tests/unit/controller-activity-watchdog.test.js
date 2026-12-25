@@ -642,3 +642,65 @@ test('native interaction observer is not called for a conversation or binding mi
   assert.equal(result.events_emitted,0);
  }finally{f.cleanup()}
 });
+
+test('cycle assesses real terminal evidence without inventing a claim or native handoff',()=>{
+ const f=fixture(1);
+ try{
+  const conv='11111111-1111-4111-8111-111111111111',gen='22222222-2222-4222-8222-222222222222';
+  const thread='33333333-3333-4333-8333-333333333333';
+  const b={schema_version:1,state:'ARMED',no_retry:true,task_id:'DOT-INFRA-32-WATCHDOG-TEST-20261225',
+   task_token:TOKEN,phase:'PlanReady',expected_model:'claude-opus-5-6-high',
+   expected_workspace:f.workspace,codex_thread_id:thread,codex_thread_title:'test',
+   plan_token:'PLAN_WATCHDOG_TEST_20261225',plans_directory:f.root,conversation_id:conv};
+  bindingStore.writeActiveBinding(f.root,b);
+  const traceDir=path.join(f.root,'traces',path.win32.basename(f.workspace),conv);
+  const tx=path.join(traceDir,conv+'.jsonl');
+  write(tx,[{role:'user',message:{content:[{type:'text',text:'TASK_TOKEN: '+TOKEN}]}},
+   {type:'turn_ended',status:'success'}].map(x=>JSON.stringify(x)).join('\n')+'\n');
+  write(path.join(traceDir,'responses.jsonl'),JSON.stringify({hook_event_name:'afterAgentResponse',
+   conversation_id:conv,generation_id:gen,transcript_path:tx})+'\n');
+  let escalations=0;
+  const result=w.cycle(f.root,now,false,{traceRoot:path.join(f.root,'traces'),
+   escalateContinuationRequired:()=>{escalations++;return {ok:true,code:'TEST_NO_SEND'}}});
+  assert.equal(result.continuation_assessment.status,'UNCLAIMED_REAL_TERMINAL_OBSERVED');
+  assert.equal(result.continuation_assessment.claim_id,null);
+  assert.equal(result.continuation_assessment.claim_file,null);
+  assert.equal(result.continuation_assessment.receipt_claimed,false);
+  assert.equal(result.continuation_assessment.send_state,'UNKNOWN');
+  assert.equal(result.continuation_assessment.escalation_attempted,false);
+  assert.equal(escalations,0);
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-event-claims')),false);
+ }finally{f.cleanup()}
+});
+
+test('cycle emits at most one identity-bound continuation for persisted proven refusal',()=>{
+ const f=fixture(1);
+ try{
+  const conv='11111111-1111-4111-8111-111111111111',gen='22222222-2222-4222-8222-222222222222';
+  const thread='33333333-3333-4333-8333-333333333333';
+  const b={schema_version:1,state:'ARMED',no_retry:true,task_id:'DOT-INFRA-32-WATCHDOG-TEST-20261225',
+   task_token:TOKEN,phase:'PlanReady',expected_model:'claude-opus-5-6-high',
+   expected_workspace:f.workspace,codex_thread_id:thread,codex_thread_title:'test',
+   plan_token:'PLAN_WATCHDOG_TEST_20261225',plans_directory:f.root,conversation_id:conv};
+  bindingStore.writeActiveBinding(f.root,b);
+  const claim={schema_version:1,status:'COMPOSER_NOT_EMPTY',no_retry:true,task_id:b.task_id,
+   task_token:TOKEN,phase:'PlanReady',receiver_status:'COMPOSER_NOT_EMPTY',receiver_exit_code:4,
+   receiver_send_attempted:false,receiver_stages:['post_idle_composer_pattern_verified'],
+   binding:{...b,codex_wake_target_source:'REGISTERED_TASK_BINDING'},
+   event:{hook_event_name:'afterAgentResponse',conversation_id:conv,generation_id:gen,model:b.expected_model}};
+  const cid=require('node:crypto').createHash('sha256')
+   .update([TOKEN,'PlanReady',conv,gen].join('\n')).digest('hex');
+  write(path.join(f.root,'state','cursor-wake-event-claims',cid+'.json'),claim);
+  let escalations=0;
+  const opts={traceRoot:path.join(f.root,'traces'),
+   escalateContinuationRequired:(c,file)=>{escalations++;assert.equal(path.basename(file),cid+'.json');
+     return {ok:true,code:'TEST_NO_NETWORK'}}};
+  const first=w.cycle(f.root,now,false,opts);
+  assert.equal(first.continuation_assessment.status,'CONTINUATION_PRE_SEND_REFUSAL');
+  assert.equal(first.continuation_assessment.escalation_attempted,true);
+  assert.equal(escalations,1);
+  const second=w.cycle(f.root,now+60000,false,opts);
+  assert.equal(escalations,2,'one bounded assessment per cycle; no second pipeline');
+  assert.equal(second.continuation_assessment.claim_id,cid);
+ }finally{f.cleanup()}
+});

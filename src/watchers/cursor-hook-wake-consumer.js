@@ -12,6 +12,7 @@ const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const firstHook=require('../core/first-hook-profile.js');
 const {readActiveBinding,readTaskBinding}=require('../core/cursor-wake-binding-store.js');
 const poolStore=require('../core/worker-pool-store.js');
+const continuationContract=require('../core/wake-continuation-contract.js');
 
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -582,6 +583,34 @@ function runClaim(claimFile,options={}){
     }
     updateJson(claimFile,completed);
   }
+  // Bounded #32 continuation: one identity-bound escalation only when the exact
+  // persisted claim proves pre-send refusal or an unclaimed real terminal.
+  if(options.escalateContinuationRequired!==false){
+    try{
+      const decision=continuationContract.classifyContinuation({
+        claim:completed,claimFile,binding:completed.binding,
+        lease:options.lease||null,settlements:options.settlements||[],
+        responses:options.responses||[],transcript:options.transcript||[]
+      });
+      if(['CONTINUATION_PRE_SEND_REFUSAL','CONTINUATION_UNCLAIMED_REAL_TERMINAL'].includes(decision.status)){
+        const escalation=(options.escalateContinuationRequired||
+          require('../dispatcher/wake-failure-escalation.js').escalateContinuationRequired)(
+          completed,claimFile,{dataRoot:options.dataRoot,...(options.escalationOptions||{})});
+        completed.dispatcher_continuation={attempted:true,decision:decision.status,
+          code:String(escalation?.code||'ESCALATION_RESULT_UNKNOWN').slice(0,100),
+          event_message_id:typeof escalation?.event_message_id==='string'?escalation.event_message_id:null,
+          system_event_message_id:typeof escalation?.system_event_message_id==='string'?escalation.system_event_message_id:null,
+          comment_id:Number.isSafeInteger(escalation?.comment_id)?escalation.comment_id:null,
+          recipient_received:false,recipient_processed:false};
+        updateJson(claimFile,completed);
+      }
+    }catch(error){
+      completed.dispatcher_continuation={attempted:true,code:'ESCALATION_THROWN_NO_RETRY',
+        error_code:String(error?.code||'ESCALATION_FAILED').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,80),
+        recipient_received:false,recipient_processed:false};
+      updateJson(claimFile,completed);
+    }
+  }
   return completed;
 }
 function consumeUnlocked(raw,options={}){
@@ -713,4 +742,5 @@ if(require.main===module){
 
 module.exports={normalizeWorkspace,traceRootForWorkspace,bindingPath,parseEvent,loadBinding,validate,wakerArgs,
   summarizeReceiverStages,summarizeReceiverDiagnostics,runClaim,consume,inspectPhaseOutcome,
-  reconcileLatePlanClaims,isProvenPlanMissingNoSend,isProvenBusyTimeoutNoSend};
+  reconcileLatePlanClaims,isProvenPlanMissingNoSend,isProvenBusyTimeoutNoSend,
+  continuationContract};

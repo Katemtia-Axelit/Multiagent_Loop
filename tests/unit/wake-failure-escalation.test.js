@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { escalateRunnerPhaseTerminal, escalateWakeFailure } = require('../../src/dispatcher/wake-failure-escalation.js');
+const { escalateRunnerPhaseTerminal, escalateWakeFailure, escalateContinuationRequired } = require('../../src/dispatcher/wake-failure-escalation.js');
 const { readMessage } = require('../../src/dispatcher/message-store.js');
 
 function writeClaim(root, claim) {
@@ -205,5 +205,93 @@ test('an isolated runtime root cannot use the default authenticated GitHub trans
     assert.equal(source.ok, true);
     assert.equal(source.record.delivery_state, 'ACCEPTED_LOCAL_NOT_SENT');
     assert.equal(source.record.system_event_delivery, undefined);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('runner-continuation-required is emitted once for proven pre-send refusal on the authorized route', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'continuation-escalation-'));
+  try {
+    const claim = { schema_version: 1, status: 'TARGET_THREAD_OR_MODE_MISMATCH', no_retry: true,
+      task_id: 'DOT-INFRA-32-TEST-ESCALATION-20261225', task_token: 'DOT_INFRA_32_TEST_ESCALATION_20261225',
+      phase: 'PlanReady', model: 'claude-opus-5-6-high',
+      receiver_status: 'TARGET_THREAD_OR_MODE_MISMATCH', receiver_exit_code: 4,
+      receiver_send_attempted: false, receiver_ok: false,
+      receiver_stages: ['script_started', 'initial_control_tree_read'],
+      receiver_diagnostics: { title_matches: false, observed_title: 'dot' },
+      binding: { task_id: 'DOT-INFRA-32-TEST-ESCALATION-20261225',
+        task_token: 'DOT_INFRA_32_TEST_ESCALATION_20261225', phase: 'PlanReady', no_retry: true,
+        codex_thread_id: '01a2785c-625d-79a1-b728-68899efd09e7',
+        codex_wake_target_source: 'REGISTERED_TASK_BINDING',
+        plan_token: 'DOT_INFRA_32_TEST_ESCALATION_PLAN', expected_workspace: 'D:\\workspace\\repo' },
+      event: { conversation_id: '971a311e-f7aa-47d1-a3fb-39a9f1377734',
+        generation_id: '8ad66825-99a4-432f-ba37-ec4761b92085' } };
+    const claimFile = writeClaim(root, claim);
+    let comments = 0, body;
+    const options = { dataRoot: root, issueNumber: 125, verifyTarget: () => ({ ok: true }),
+      postComment: (repo, issue, text) => {
+        comments++; body = text;
+        assert.equal(repo, 'Katemtia-Axelit/Multiagent_Loop');
+        assert.equal(issue, 125);
+        return { ok: true, comment_id: 9001,
+          url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/125#issuecomment-9001' };
+      } };
+    const first = escalateContinuationRequired(claim, claimFile, options);
+    assert.equal(first.ok, true);
+    assert.equal(first.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(first.continuation_class, 'PRE_SEND_REFUSAL');
+    assert.equal(first.send_state, 'NOT_SENT');
+    assert.equal(first.recipient_received, false);
+    assert.match(body, /^\[DOT-WAKE\] #86 DOT-INFRA-86-DISPATCHER-20261222 SYSTEM_EVENT/);
+    assert.match(body, /source: dispatcher\.runner-continuation-required/);
+    assert.match(body, /continuation_class: PRE_SEND_REFUSAL/);
+    assert.match(body, /evidence_sha256: [A-F0-9]{64}/);
+    assert.match(body, /receiver_stage: initial_control_tree_read/);
+    assert.match(body, /send_state: NOT_SENT/);
+    assert.match(body, /review_turn_id: UNKNOWN/);
+    assert.match(body, /recipient_received: UNVERIFIED/);
+    assert.doesNotMatch(body, /observed_title/);
+    const source = readMessage(first.event_message_id, { dataRoot: root });
+    assert.equal(source.ok, true);
+    assert.equal(source.record.delivery_state, 'ACCEPTED_LOCAL_NOT_SENT');
+    assert.equal(source.record.no_auto_send, true);
+    assert.equal(source.record.recipient_received, false);
+    assert.equal(source.record.system_event_delivery.state, 'GITHUB_COMMENT_CREATED_UNREAD');
+    const second = escalateContinuationRequired(claim, claimFile, options);
+    assert.equal(second.ok, false);
+    assert.equal(comments, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('unknown send and settled claims never produce a continuation event', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'continuation-no-send-'));
+  try {
+    const base = { schema_version: 1, status: 'SEND_UNCERTAIN_NO_RETRY', no_retry: true,
+      task_id: 'DOT-INFRA-32-TEST-ESCALATION-20261225', task_token: 'DOT_INFRA_32_TEST_ESCALATION_20261225',
+      phase: 'PlanReady', receiver_status: 'SEND_UNCERTAIN_NO_RETRY', receiver_send_attempted: null,
+      receiver_stages: ['uia_send_button_invoke_start'],
+      binding: { task_id: 'DOT-INFRA-32-TEST-ESCALATION-20261225',
+        task_token: 'DOT_INFRA_32_TEST_ESCALATION_20261225', phase: 'PlanReady', no_retry: true,
+        codex_thread_id: '01a2785c-625d-79a1-b728-68899efd09e7',
+        plan_token: 'DOT_INFRA_32_TEST_ESCALATION_PLAN', expected_workspace: 'D:\\workspace\\repo' },
+      event: { conversation_id: '971a311e-f7aa-47d1-a3fb-39a9f1377734',
+        generation_id: '8ad66825-99a4-432f-ba37-ec4761b92085' } };
+    const unknownFile = writeClaim(root, base);
+    let sends = 0;
+    const options = { dataRoot: root, verifyTarget: () => ({ ok: true }),
+      postComment: () => { sends++; return { ok: true }; } };
+    const first = escalateContinuationRequired(base, unknownFile, options);
+    assert.equal(first.ok, false);
+    assert.equal(first.code, 'CONTINUATION_UNCERTAIN_NO_RETRY');
+    const settled = { ...base, status: 'TARGET_THREAD_OR_MODE_MISMATCH',
+      receiver_status: 'TARGET_THREAD_OR_MODE_MISMATCH', receiver_exit_code: 4,
+      receiver_send_attempted: false, receiver_ok: false,
+      receiver_stages: ['initial_control_tree_read'], receiver_diagnostics: { title_matches: false } };
+    const settledFile = writeClaim(root, settled);
+    const second = escalateContinuationRequired(settled, settledFile, { ...options,
+      settlements: [{ no_retry: true, task_token: settled.task_token,
+        status: 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY', review: { decision: 'ACCEPTED' } }] });
+    assert.equal(second.ok, false);
+    assert.equal(second.code, 'CONTINUATION_SETTLED_NO_SEND');
+    assert.equal(sends, 0);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

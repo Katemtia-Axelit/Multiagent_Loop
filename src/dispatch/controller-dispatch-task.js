@@ -29,6 +29,7 @@ const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
 const firstHook=require('../core/first-hook-profile.js');
 const {reviewedPlan}=require('../core/reviewed-plan-evidence.js');
+const continuationContract=require('../core/wake-continuation-contract.js');
 const phasePaths=require('../core/phase-result-paths.js');
 const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
@@ -770,11 +771,24 @@ function hookModelId(profile){
  const effort={'Extra High':'xhigh'}[profile.reasoning]||profile.reasoning.toLowerCase().replace(/[^a-z0-9]+/g,'-');
  return prefix+(profile.model==='Auto'?'':'-'+effort)+(profile.fast?'-fast':'');
 }
+function continuationDecision({claim,claimFile,binding,lease,settlements,responses,transcript}){
+ const decision=continuationContract.classifyContinuation({claim,claimFile,binding,lease,settlements,responses,transcript});
+ const registered=binding&&TOKEN.test(binding.task_token||'')&&UUID.test(binding.codex_thread_id||'')&&
+  binding.no_retry===true&&(!lease||lease.task_token===binding.task_token);
+ if(!registered)return {status:'CONTINUATION_REGISTERED_BINDING_MISMATCH_NO_SEND',no_retry:true};
+ if(['CONTINUATION_PRE_SEND_REFUSAL','CONTINUATION_UNCLAIMED_REAL_TERMINAL'].includes(decision.status)){
+  const details=continuationContract.buildContinuationDetails({claim,claimId:decision.claim_id,
+   evidence:{continuation_class:decision.continuation_class,send_state:decision.send_state}});
+  return {...decision,details,settlement_excluded:false};
+ }
+ return {...decision,settlement_excluded:decision.status==='CONTINUATION_SETTLED_NO_SEND'};
+}
 function hookFor(m,phase,root=ROOT,allowPending=false){
  const profile=phase==='PlanReady'?(m.plan_model_profile||m.model_profile||m.build_model_profile):
   (m.build_model_profile||m.model_profile||m.plan_model_profile);
  if(Object.hasOwn(HOOK_MODEL_PREFIX,profile.model))return hookModelId(profile);
- const approved=firstHook.approvedModel(root,profile);
+ const approved=firstHook.approvedModel(root,profile,{
+  codexThreadId:m.codex_thread_id||null});
  if(approved)return approved;
  if(allowPending&&m.first_hook_observation?.includes(phase))return firstHook.PENDING;
  return hookModelId(profile);
@@ -2744,4 +2758,4 @@ module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startS
  inspectBindingScope,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
- probeOperatorArchiveOccupancy,verifyOperatorArchive};
+ probeOperatorArchiveOccupancy,verifyOperatorArchive,continuationDecision};

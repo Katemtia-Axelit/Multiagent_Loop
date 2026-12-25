@@ -8,6 +8,27 @@ const read = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').toUpperCase();
 const data = (...p) => path.join(root, ...p);
 
+// A settled conversation may remain selected after the editor changes files.
+// The dispatch can predate conversation binding; use the persisted scoped
+// binding, reviewed settlement and exact Plan identity together.
+function settledWindowIdentity(c, d, scoped, s, workspace) {
+  const b = scoped?.binding, e = s?.evidence, token = c?.task_token;
+  const conversation = c?.identity?.conversation_id;
+  return !!(token && conversation && c?.envelope?.task_id && d?.task_token === token &&
+    d.task_id === c.envelope.task_id && norm(d.workspace) === norm(workspace) &&
+    (!d.conversation_id || d.conversation_id === conversation) &&
+    scoped?.task_token === token && scoped.task_id === d.task_id && scoped.phase === 'BuildComplete' &&
+    scoped.conversation_id === conversation && norm(scoped.workspace) === norm(workspace) &&
+    b?.task_token === token && b.task_id === d.task_id && b.conversation_id === conversation &&
+    norm(b.expected_workspace) === norm(workspace) && b.build_plan_sha256 === c.plan_artifact?.sha256 &&
+    s?.no_retry === true && s.status === 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY' &&
+    s.review?.source === 'CONTROLLER_VERIFIED_CODEX_REVIEW' &&
+    s.review.codex_thread_id === b.codex_thread_id &&
+    ['ACCEPTED', 'NEEDS_FOLLOWUP'].includes(s.review.decision) &&
+    e?.task_token === token && e.task_id === d.task_id && e.conversation_id === conversation &&
+    norm(e.workspace) === norm(workspace) && e.plan_sha256 === c.plan_artifact?.sha256);
+}
+
 // This is a read-only initial proof. A stopped pre-submit chat may leave an
 // empty selected tab; the original settled tab must still exist in this page.
 function stoppedBeforeWrite(workspace) {
@@ -82,19 +103,16 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
         matches.push({ token, conversation_id: conversation, plan_sha256: closed.plan_sha256 });
         continue;
       }
-      if (!c.plan_artifact?.path || !title.includes(path.basename(c.plan_artifact.path))) continue;
+      if (!c.plan_artifact?.path) continue;
       const d = read(data('dispatches', token + '.json'));
+      const scoped = read(data('state', 'cursor-wake-bindings', token + '.json'));
       const s = read(data('state', 'cursor-wake-failure-settlements', token + '.BuildComplete.json'));
-      if (!d || d.conversation_id !== conversation || norm(d.workspace) !== norm(workspace) ||
-          !s?.no_retry || s.status !== 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY' ||
-          s.review?.source !== 'CONTROLLER_VERIFIED_CODEX_REVIEW' ||
-          s.evidence?.task_token !== token || s.evidence?.conversation_id !== conversation ||
-          norm(s.evidence?.workspace) !== norm(workspace) ||
-          s.evidence?.plan_sha256 !== c.plan_artifact.sha256 ||
+      if (!settledWindowIdentity(c, d, scoped, s, workspace) ||
           !fs.existsSync(c.plan_artifact.path) || !require('../core/reviewed-plan-evidence').verifiedPlanBytes(
             fs.readFileSync(c.plan_artifact.path), c.plan_artifact.sha256, true)) continue;
+      if (!view.empty || view.busy) continue;
       if (view.selected[0] !== conversation &&
-          !(view.empty && !view.busy && stoppedBeforeWrite(workspace))) continue;
+          !(title.includes(path.basename(c.plan_artifact.path)) && stoppedBeforeWrite(workspace))) continue;
       matches.push({ token, conversation_id: conversation, plan_sha256: c.plan_artifact.sha256 });
     }
     if (matches.length !== 1) throw Error('SETTLED_BINDING_NOT_UNIQUE');
@@ -105,4 +123,4 @@ if (require.main === module) prove(process.argv[2], process.argv[3], Number(proc
   .then(x => console.log(JSON.stringify(x)), e => {
     console.log(JSON.stringify({ ok: false, code: e.message })); process.exitCode = 1;
   });
-module.exports = { prove };
+module.exports = { prove, settledWindowIdentity };

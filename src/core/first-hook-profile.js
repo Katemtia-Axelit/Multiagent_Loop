@@ -32,18 +32,21 @@ function candidateFile(root,token,phase,conversation,generation){
  return file(root,'candidates',token,phase).replace(/\.json$/,'.'+conversation+'.'+generation+'.json');
 }
 function mappingFile(root,profile){return path.join(root,'state','cursor-first-hook','profiles',profileHash(profile)+'.json')}
-function approvedModel(root,profile){
+function approvedModel(root,profile,options={}){
  const r=optional(mappingFile(root,profile));
  if(!r)return null;
  if(r.status!=='CONTROLLER_REVIEWED_FIRST_HOOK'||r.profile_sha256!==profileHash(profile)||
     !UUID.test(r.review_turn_id||'')||!UUID.test(r.codex_thread_id||'')||
     !UUID.test(r.conversation_id||'')||!UUID.test(r.generation_id||'')||
     !matchesProfileFamily(profile,r.model)||!r.evidence_sha256)fail('FIRST_HOOK_MAPPING_INVALID');
+ if(options.codexThreadId&&r.codex_thread_id!==options.codexThreadId)fail('FIRST_HOOK_MAPPING_TARGET_MISMATCH');
+ if(options.taskId&&r.task_id&&r.task_id!==options.taskId)fail('FIRST_HOOK_MAPPING_TASK_MISMATCH');
  return r.model;
 }
 function verifyApprovedPicker(root,profile,proof){
  const a=optional(mappingFile(root,profile));
- if(a&&profile.context==='picker'&&a.observed_context!==proof.observed_context)fail('FIRST_HOOK_PICKER_CONTEXT_CHANGED');
+ if(a&&a.status==='CONTROLLER_REVIEWED_FIRST_HOOK'&&profile.context==='picker'&&
+    a.observed_context!==proof.observed_context)fail('FIRST_HOOK_PICKER_CONTEXT_CHANGED');
  return proof;
 }
 function matchesInvocationModel(inv,model,root){
