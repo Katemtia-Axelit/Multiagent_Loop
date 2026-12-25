@@ -44,7 +44,10 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false}){
   review.task_id===m.task_id&&review.task_token===m.task_token&&review.decision==='ACCEPTED'&&
   review.collection_sha256===digest&&path.resolve(review.collection_path)===path.resolve(file)&&
   dispatch.status==='SUBMITTED'&&dispatch.task_id===m.task_id&&dispatch.task_token===m.task_token&&
-  dispatch.conversation_id===id.conversation_id&&dispatch.verified_mode==='Plan'&&
+  (dispatch.conversation_id===id.conversation_id||
+   (dispatch.conversation_id==null&&dispatch.conversation_binding_pending===true&&
+    c.dispatch?.conversation_id==null&&c.dispatch?.conversation_binding_pending===true&&
+    c.dispatch?.status==='SUBMITTED'))&&dispatch.verified_mode==='Plan'&&
   c.dispatch?.envelope_sha256===dispatch.envelope_sha256&&
   dispatch.envelope_sha256===sha(bytes(path.join(root,'envelopes',m.task_token+'.json'))),
   'REVIEWED_PLAN_COLLECTION_NOT_PROVEN');
