@@ -16,7 +16,7 @@ test('accepted collection is independent of wake telemetry and remains bound to 
   const envHash=sha(fs.readFileSync(envelope)),model='gpt-6.2-astra-max';
   const c={task_token:token,envelope:{task_id:id,mode:'Plan'},identity:{workspace,conversation_id:cid,generation_id:gen},
    response_evidence:{conversation_id:cid,generation_id:gen,model},plan_artifact:{path:plan,sha256:sha(fs.readFileSync(plan)),token_verified:true,mode:'Plan'},
-   transcript:{path:tx,sha256:sha(fs.readFileSync(tx))},dispatch:{envelope_sha256:envHash},collection_commit_transaction_id:'tx'};
+   transcript:{path:tx,sha256:sha(fs.readFileSync(tx))},dispatch:{envelope_sha256:envHash,status:'SUBMITTED',conversation_id:null,conversation_binding_pending:true},collection_commit_transaction_id:'tx'};
   const cf=path.join(root,'collections',token+'.json');put(cf,c);const digest=sha(fs.readFileSync(cf));
   put(path.join(root,'state',token+'.json'),{state:'CONTROLLER_READY',task_token:token,collection_sha256:digest,
    collection_commit:{status:'COMMITTED',task_id:id,task_token:token,collection_sha256:digest,transaction_id:'tx',conversation_id:cid,generation_id:gen}});
@@ -25,6 +25,12 @@ test('accepted collection is independent of wake telemetry and remains bound to 
   const args={root,m:{task_id:id,task_token:token,plan_token:'PLAN_REVIEWED_1234'},e:{workspace},
    binding:{task_id:id,task_token:token,plan_token:'PLAN_REVIEWED_1234',codex_thread_id:thread,expected_workspace:workspace,plans_directory:plans},expectedModel:model};
   assert.equal(reviewedPlan(args).generation_id,gen);
+  const dispatchFile=path.join(root,'dispatches',token+'.json'),dispatch=JSON.parse(fs.readFileSync(dispatchFile));
+  put(dispatchFile,{...dispatch,conversation_id:null,conversation_binding_pending:true});
+  assert.equal(reviewedPlan(args).generation_id,gen);
+  put(dispatchFile,{...dispatch,conversation_id:'conflicting',conversation_binding_pending:true});
+  assert.throws(()=>reviewedPlan(args),/COLLECTION_NOT_PROVEN/);
+  put(dispatchFile,dispatch);
   assert.throws(()=>reviewedPlan({...args,expectedModel:'other'}),/COLLECTION_NOT_PROVEN/);
   put(plan,'changed');assert.throws(()=>reviewedPlan(args),/ARTIFACT_CHANGED/);
  }finally{fs.rmSync(root,{recursive:true,force:true})}
