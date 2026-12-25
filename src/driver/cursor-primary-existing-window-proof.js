@@ -29,6 +29,37 @@ function settledWindowIdentity(c, d, scoped, s, workspace) {
     norm(e.workspace) === norm(workspace) && e.plan_sha256 === c.plan_artifact?.sha256);
 }
 
+ // An explicitly archived, observed completed Build can prove reuse of its
+ // exact idle tab, not delivery success. Only the declared successor may use it.
+ function archivedWindowIdentity(c, d, scoped, workspace, successorToken) {
+   try {
+     const b = scoped?.binding, token = c?.task_token, conversation = c?.identity?.conversation_id;
+     if (!/^[A-Z0-9_]{12,110}$/.test(successorToken || '') || !token || !conversation ||
+         b?.state !== 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY' || b.task_token !== token ||
+         b.no_retry !== true || b.conversation_id !== conversation ||
+         norm(b.expected_workspace) !== norm(workspace) || d?.task_token !== token ||
+         d.task_id !== c.envelope?.task_id || b.task_id !== d.task_id ||
+         norm(d.workspace) !== norm(workspace)) return false;
+     const bindingStore = require('../core/cursor-wake-binding-store');
+     const archive = read(bindingStore.forceArchivePath(root, token));
+     const next = read(data('dispatch-plans', successorToken + '.json'));
+     const proof = archive?.observed_build?.proof;
+     if (archive?.authorization?.source !== 'USER_DIRECT' ||
+         archive.delivery_outcome !== 'UNKNOWN' || archive.no_retry !== true ||
+         bindingStore.bindingDigest(archive) !== b.operator_archive_sha256 ||
+         proof?.task_token !== token || proof.task_id !== d.task_id ||
+         proof.conversation_id !== conversation || norm(proof.workspace) !== norm(workspace) ||
+         proof.plan_sha256 !== c.plan_artifact?.sha256 || b.build_plan_sha256 !== proof.plan_sha256 ||
+         next?.resolves_prior_task_token !== token || next.task_token !== successorToken ||
+         norm(next.workspace) !== norm(workspace)) return false;
+     const pool = require('../core/worker-pool-store');
+     const leases = pool.readLeases(root).filter(l => norm(l.workspace_path) === norm(workspace));
+     const locks = pool.readWorkspaceLocks(root).filter(l => norm(l.workspace_path) === norm(workspace));
+     return leases.every(l => l.task_token === successorToken && l.task_id === next.task_id &&
+       ['RESERVED','ACTIVE'].includes(l.state)) &&
+       locks.every(l => l.task_token === successorToken);
+   } catch { return false; }
+ }
 // This is a read-only initial proof. A stopped pre-submit chat may leave an
 // empty selected tab; the original settled tab must still exist in this page.
 function stoppedBeforeWrite(workspace) {
@@ -107,10 +138,12 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
       const d = read(data('dispatches', token + '.json'));
       const scoped = read(data('state', 'cursor-wake-bindings', token + '.json'));
       const s = read(data('state', 'cursor-wake-failure-settlements', token + '.BuildComplete.json'));
-      if (!settledWindowIdentity(c, d, scoped, s, workspace) ||
+      const archived = archivedWindowIdentity(c,d,scoped,workspace,successorToken);
+      if ((!archived && !settledWindowIdentity(c, d, scoped, s, workspace)) ||
           !fs.existsSync(c.plan_artifact.path) || !require('../core/reviewed-plan-evidence').verifiedPlanBytes(
             fs.readFileSync(c.plan_artifact.path), c.plan_artifact.sha256, true)) continue;
       if (!view.empty || view.busy) continue;
+      if (archived && view.selected[0] !== conversation) continue;
       if (view.selected[0] !== conversation &&
           !(title.includes(path.basename(c.plan_artifact.path)) && stoppedBeforeWrite(workspace))) continue;
       matches.push({ token, conversation_id: conversation, plan_sha256: c.plan_artifact.sha256 });
