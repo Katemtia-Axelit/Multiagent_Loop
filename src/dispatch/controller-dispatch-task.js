@@ -499,21 +499,25 @@ function assertPoolLease(root,e,{requireActive=false}={}){
 }
 function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  workerScript=path.join(CODE_ROOT,'src','dispatch','controller-dispatch-worker.js'),
- observeTargetFn=observePoolTargetIdentity}={}){
+ observeTargetFn=observePoolTargetIdentity,unstartedRuntimeSha=null}={}){
  const runtimeDir=path.join(root,'state','dispatch-auto-runtime');
  const runtimeFile=path.join(runtimeDir,m.task_token+'.json');
  const logDir=path.join(root,'logs','dispatch-workers');
  const logFile=path.join(logDir,m.task_token+'.log');
- assert(!fs.existsSync(runtimeFile),'AUTOMATOR_SEND_RUNTIME_EXISTS_NO_RETRY');
+ if(unstartedRuntimeSha){
+  assert(/^[A-F0-9]{64}$/.test(unstartedRuntimeSha)&&shaFile(runtimeFile)===unstartedRuntimeSha,
+   'UNSTARTED_RUNTIME_CHANGED_NO_RETRY');
+ }else assert(!fs.existsSync(runtimeFile),'AUTOMATOR_SEND_RUNTIME_EXISTS_NO_RETRY');
  fs.mkdirSync(runtimeDir,{recursive:true});fs.mkdirSync(logDir,{recursive:true});
  const initial={schema_version:1,task_token:m.task_token,task_id:m.task_id,
   status:'STARTING',envelope_sha256:ready.sha256,requested_mode:m.mode||'Agent',
   started_at:new Date().toISOString(),supervisor_pid:null,log_file:logFile,no_retry:true};
- fs.writeFileSync(runtimeFile,JSON.stringify(initial,null,2)+'\n',{encoding:'utf8',flag:'wx'});
+ if(unstartedRuntimeSha)writeRuntime(runtimeFile,{...initial,prior_unstarted_runtime_sha256:unstartedRuntimeSha});
+ else fs.writeFileSync(runtimeFile,JSON.stringify(initial,null,2)+'\n',{encoding:'utf8',flag:'wx'});
  const logFd=fs.openSync(logFile,'a');fs.closeSync(logFd);
  try{
   const resource=selectPoolResource(root,{workspace:m.workspace});
-  const observedTarget=resource?observeTargetFn(root,{workspace:m.workspace},resource):null;
+  const observedTarget=resource?observeTargetFn(root,{workspace:m.workspace,task_token:m.task_token},resource):null;
   const child=spawnFn(process.execPath,[workerScript,m.task_token],
    {cwd:CODE_ROOT,windowsHide:true,detached:true,stdio:'ignore',
     env:{...process.env,CONTROLLER_LOOP_ROOT:root,CONTROLLER_LOOP_CODE_ROOT:CODE_ROOT,
@@ -536,6 +540,42 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
   return {stage:'SUBMISSION_NOT_STARTED',code:'SPAWN_FAILED_NO_RETRY',task_token:m.task_token,
    runtime_file:runtimeFile,log_file:logFile,no_retry:true,error:String(err?.message||err).slice(0,500)};
  }
+}
+// Explicit recovery of a synchronous target-observation refusal before spawn.
+// Preserve the failed runtime; never use this for an uncertain or started send.
+function resumeUnstartedPlan(m,e,expectedSha,{root=ROOT}={}){
+ return runtimeQuiescence.withAdmission(root,'resume-unstarted-plan',()=>{
+  const token=m.task_token,b=readActiveBinding(root),resource=selectPoolResource(root,e);
+  const file=(dir)=>path.join(root,'state',dir,token+'.json');
+  const runtimeFile=file('dispatch-auto-runtime'),runtime=readMaybe(runtimeFile),intent=readMaybe(file('dispatch-auto'));
+  const envelopeFile=path.join(root,'envelopes',token+'.json'),lease=resource&&poolStore.readLease(root,resource.worker_id);
+  const lock=lease&&poolStore.readWorkspaceLock(root,lease.workspace_path);
+  assert(e.mode==='Plan'&&b?.task_token===token&&b.task_id===m.task_id&&b.phase==='PlanReady'&&
+   b.state==='ARMED'&&b.no_retry===true&&b.conversation_id==null&&
+   path.resolve(b.expected_workspace).toLowerCase()===path.resolve(e.workspace).toLowerCase()&&
+   /^[A-F0-9]{64}$/.test(expectedSha||'')&&shaFile(runtimeFile)===expectedSha&&
+   runtime?.task_token===token&&runtime.task_id===m.task_id&&runtime.status==='SPAWN_FAILED_NO_RETRY'&&
+   runtime.supervisor_pid===null&&runtime.error==='POOL_TARGET_OBSERVATION_UNPROVEN'&&runtime.no_retry===true&&
+   intent?.task_token===token&&intent.task_id===m.task_id&&intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&
+   intent.envelope_sha256===shaFile(envelopeFile)&&runtime.envelope_sha256===intent.envelope_sha256&&
+   lease?.task_token===token&&lease.task_id===m.task_id&&lease.state==='ACTIVE'&&
+   lock?.task_token===token&&lock.worker_id===lease.worker_id&&lock.lease_epoch===lease.lease_epoch&&
+   lock.owner==='dispatch-task-run'&&claimRows(root,token).length===0&&
+   ![path.join(root,'tasks',token+'.json'),path.join(root,'dispatches',token+'.json'),
+    file('cursor-focus-free')].some(f=>fs.existsSync(f))&&
+   fs.statSync(path.join(root,'logs','dispatch-workers',token+'.log')).size===0,
+   'UNSTARTED_PLAN_RECOVERY_NOT_PROVEN_NO_RETRY');
+  const observed=observePoolTargetIdentity(root,e,resource);
+  assert(observed.window_id===intent.window_id&&observed.cdp_page_id===intent.cdp_page_id&&
+   observed.identity_sha256===intent.identity_sha256,'UNSTARTED_PLAN_TARGET_CHANGED_NO_RETRY');
+  const history=path.join(root,'state','dispatch-unstarted-recoveries',token+'.json');
+  fs.mkdirSync(path.dirname(history),{recursive:true});
+  const record={schema_version:1,task_token:token,task_id:m.task_id,prior_runtime_sha256:expectedSha,
+   prior_runtime:runtime,intent_sha256:shaFile(file('dispatch-auto')),confirmed_at:new Date().toISOString(),
+   source:'CONTROLLER_CONFIRMED_SYNCHRONOUS_PRE_SPAWN_REFUSAL',no_auto_retry:true};
+  fs.writeFileSync(history,JSON.stringify(record,null,2)+'\n',{encoding:'utf8',flag:'wx'});
+  return startSendWorker(m,{sha256:intent.envelope_sha256},{root,unstartedRuntimeSha:expectedSha});
+ });
 }
 // Recover only an already-confirmed UI submission whose detached receipt writer
 // lost its lease. This never sends or replays the task.
@@ -2523,6 +2563,13 @@ function routingAdvice(m,e){
 }
 async function main(argv){
  const [action,token]=argv;
+ if(action==='resume-unstarted-plan'){
+  assert(argv.length===4&&TOKEN.test(token||'')&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
+   argv[3]==='CONTROLLER_CONFIRMED','USAGE: resume-unstarted-plan TOKEN RUNTIME_SHA256 CONTROLLER_CONFIRMED');
+  const {m,e}=load(token);
+  const result=resumeUnstartedPlan(m,e,argv[2]);
+  return {ok:result.stage==='SUBMISSION_STARTED',token,...result};
+ }
  if(action==='guide'&&argv.length===1)return {ok:true,stage:'READ_ONLY_MODE_GUIDE',modes:GUIDE,
   effort:'None/Low for small specified edits; Medium for genuine mid-level uncertainty; High for deep bounded research; Extra High/Max for consequential high-uncertainty decisions.',
   dimensions:'Cursor mode, model, reasoning effort, context (e.g. 300K vs 1M), and Fast are independent.',
