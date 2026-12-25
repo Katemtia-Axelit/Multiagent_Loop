@@ -3,7 +3,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { findPuppeteer } = require('../transport/focus-free-transport');
 const { DATA_ROOT: root } = require('../core/paths');
-const norm = x => typeof x === 'string' ? path.resolve(x).toLowerCase() : '';
+const norm = x => typeof x === 'string' ? path.resolve(x.replace(/^\/(?=[A-Za-z]:)/, '')).toLowerCase() : '';
 const read = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').toUpperCase();
 const data = (...p) => path.join(root, ...p);
@@ -38,7 +38,7 @@ function stoppedBeforeWrite(workspace) {
     j.no_retry === true && !j.submit_intent_at && !j.prepared_at && !j.verified_mode &&
     !fs.existsSync(data('dispatches', token + '.json'));
 }
-async function prove(workspace, title, port, boundPageId = null) {
+async function prove(workspace, title, port, boundPageId = null, successorToken = null) {
   const browser = await findPuppeteer().connect({
     browserURL: 'http://127.0.0.1:' + port, protocolTimeout: 10000
   });
@@ -71,10 +71,18 @@ async function prove(workspace, title, port, boundPageId = null) {
       if (!/^[A-Z0-9_]+\.json$/.test(file)) continue;
       const c = read(data('collections', file));
       if (!c || norm(c.identity?.workspace) !== norm(workspace) ||
-          view.tabs.filter(x => x === c.identity?.conversation_id).length !== 1 ||
-          !c.plan_artifact?.path || !title.includes(path.basename(c.plan_artifact.path))) continue;
+          view.tabs.filter(x => x === c.identity?.conversation_id).length !== 1) continue;
       const token = c.task_token, conversation = c.identity.conversation_id;
       if (!/^[A-Z0-9_]{12,110}$/.test(token || '')) continue;
+      const closed = require('../core/reviewed-plan-evidence').closedPlanFollowup({
+        root, token, expectedWorkspace: workspace, successorToken
+      });
+      if (closed && view.selected[0] === conversation && view.empty && !view.busy &&
+          title.includes(path.basename(closed.plan_path))) {
+        matches.push({ token, conversation_id: conversation, plan_sha256: closed.plan_sha256 });
+        continue;
+      }
+      if (!c.plan_artifact?.path || !title.includes(path.basename(c.plan_artifact.path))) continue;
       const d = read(data('dispatches', token + '.json'));
       const s = read(data('state', 'cursor-wake-failure-settlements', token + '.BuildComplete.json'));
       if (!d || d.conversation_id !== conversation || norm(d.workspace) !== norm(workspace) ||
@@ -93,7 +101,7 @@ async function prove(workspace, title, port, boundPageId = null) {
     return { ok: true, code: 'EXISTING_SETTLED_WINDOW_BOUND', page_id: target, ...matches[0] };
   } finally { browser.disconnect(); }
 }
-if (require.main === module) prove(process.argv[2], process.argv[3], Number(process.argv[4]), process.argv[5] || null)
+if (require.main === module) prove(process.argv[2], process.argv[3], Number(process.argv[4]), process.argv[5] === '-' ? null : process.argv[5] || null, process.argv[6] || null)
   .then(x => console.log(JSON.stringify(x)), e => {
     console.log(JSON.stringify({ ok: false, code: e.message })); process.exitCode = 1;
   });

@@ -61,4 +61,92 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false}){
   plan_file:p.path,plan_sha256:p.sha256,collection_sha256:digest,
   source:'COMMITTED_ACCEPTED_PLAN_COLLECTION_NO_WAKE'};
 }
-module.exports={reviewedPlan,verifiedPlanBytes};
+// A generic committed collection can retain a real Plan response without a
+// plan_artifact or a wake claim. Prove that narrower case from its native
+// response and exact linked file, and from the closed review and released slot.
+function closedPlanFollowup({root,token,expectedWorkspace,binding=null,successorToken=null,diagnostic=false}) {
+ try {
+  check(/^[A-Z0-9_]{12,110}$/.test(token||''),'CLOSED_PLAN_TOKEN_INVALID');
+  const os=require('node:os'),pool=require('./worker-pool-store.js');
+  const norm=x=>path.win32.resolve(String(x||'').replace(/^\/(?=[A-Za-z]:)/,'')).toLowerCase();
+  const file=(dir,name=token+'.json')=>path.join(root,dir,name);
+  const taskBytes=bytes(file('tasks')),task=JSON.parse(taskBytes),manifest=json(file('dispatch-plans')),dispatch=json(file('dispatches'));
+  const cb=bytes(file('collections'),4*1024*1024),c=JSON.parse(cb),digest=sha(cb);
+  const state=json(file('state')),review=json(file('reviews')),id=c.identity,r=c.response_evidence;
+  const commit=state.collection_commit;
+  check(task.task_token===token&&task.mode==='Plan'&&task.mutation==='READ_ONLY'&&
+   manifest.task_token===token&&manifest.task_id===task.task_id&&typeof manifest.plan_token==='string'&&
+   norm(task.workspace)===norm(expectedWorkspace)&&(!binding||
+    binding.task_token===token&&binding.task_id===task.task_id&&binding.phase==='PlanReady'&&
+    binding.plan_token===manifest.plan_token&&norm(binding.expected_workspace)===norm(task.workspace))&&
+   c.task_token===token&&c.envelope?.task_id===task.task_id&&c.envelope.mode==='Plan'&&
+   c.envelope.mutation==='READ_ONLY'&&norm(c.envelope.workspace)===norm(task.workspace)&&
+   norm(id?.workspace)===norm(task.workspace)&&UUID.test(id?.conversation_id||'')&&UUID.test(id?.generation_id||'')&&
+   (!binding?.conversation_id||binding.conversation_id===id.conversation_id)&&
+   dispatch.status==='SUBMITTED'&&dispatch.task_token===token&&dispatch.task_id===task.task_id&&
+   dispatch.requested_mode==='Plan'&&dispatch.verified_mode==='Plan'&&dispatch.no_retry===true&&
+   dispatch.envelope_sha256===sha(taskBytes)&&c.dispatch?.envelope_sha256===dispatch.envelope_sha256&&
+   r?.conversation_id===id.conversation_id&&r.generation_id===id.generation_id&&
+   state.task_token===token&&state.state==='CONTROLLER_READY'&&state.collection_sha256===digest&&
+   commit?.status==='COMMITTED'&&commit.task_id===task.task_id&&commit.task_token===token&&
+   commit.collection_sha256===digest&&commit.transaction_id===c.collection_commit_transaction_id&&
+   commit.conversation_id===id.conversation_id&&commit.generation_id===id.generation_id&&
+   review.task_id===task.task_id&&review.task_token===token&&review.decision==='NEEDS_FOLLOWUP'&&
+   review.collection_sha256===digest&&path.resolve(review.collection_path)===path.resolve(file('collections'))&&
+   !fs.existsSync(path.join(root,'state','cursor-build-invocations',token+'.json')),
+   'CLOSED_PLAN_IDENTITY_INVALID');
+  const members=require('./batch-token-ownership.js').findCanonicalMembership(root,token);
+  check(members.length===1,'CLOSED_PLAN_BATCH_AMBIGUOUS');
+  const {ledger,row}=members[0],snap=ledger.closure_snapshot?.filter(x=>(x.task_token||x.token)===token)||[];
+  check(ledger.status==='CLOSED'&&ledger.batch_id===task.batch_id&&review.batch_id===ledger.batch_id&&
+   row.task_id===task.task_id&&row.resolution==='COMPLETED_WITH_FOLLOWUP'&&snap.length===1&&
+   ledger.closure_digest===sha(JSON.stringify(ledger.closure_snapshot))&&
+   snap[0].current_collection_sha256===digest&&snap[0].review_decision==='NEEDS_FOLLOWUP'&&
+   snap[0].review_file_sha256===sha(bytes(file('reviews'))),'CLOSED_PLAN_BATCH_NOT_CLOSED');
+  const leases=pool.readLeases(root).filter(l=>l.task_token===token||norm(l.workspace_path)===norm(task.workspace));
+  const locks=pool.readWorkspaceLocks(root).filter(l=>l.task_token===token||norm(l.workspace_path)===norm(task.workspace));
+  // A dispatch may re-observe the target after reserving its own slot, before
+  // any send intent. No other holder, or any prior holder, is acceptable.
+  let reserved=false;
+  if(successorToken&&/^[A-Z0-9_]{12,110}$/.test(successorToken)&&successorToken!==token&&leases.length===1&&locks.length===1){
+   const next=json(file('dispatch-plans',successorToken+'.json')),l=leases[0],w=locks[0];
+   reserved=next.task_token===successorToken&&next.resolves_prior_task_token===token&&
+    norm(next.workspace)===norm(task.workspace)&&l.task_token===successorToken&&l.task_id===next.task_id&&
+    l.state==='ACTIVE'&&w.task_token===successorToken&&w.worker_id===l.worker_id&&
+    w.lease_epoch===l.lease_epoch&&w.owner==='dispatch-task-run'&&
+    !fs.existsSync(path.join(root,'state','dispatch-auto',successorToken+'.json'))&&
+    !fs.existsSync(path.join(root,'dispatches',successorToken+'.json'))&&
+    !fs.existsSync(path.join(root,'state','cursor-focus-free',successorToken+'.json'));
+  }
+  check((leases.length===0&&locks.length===0)||reserved,'CLOSED_PLAN_RESOURCE_STILL_HELD');
+  const txBytes=bytes(c.transcript.path),tx=txBytes.toString('utf8').trim().split(/\r?\n/).map(JSON.parse);
+  const text=x=>(x?.message?.content||[]).filter(i=>i.type==='text').map(i=>i.text||'').join('');
+  const unwrap=x=>x.match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/)?.[1]||x;
+  check(sha(txBytes)===c.transcript.sha256&&tx.at(-1)?.type==='turn_ended'&&tx.at(-1).status==='success'&&
+   unwrap(text(tx.find(x=>x.role==='user'))).replace(/\s/g,'')===task.prompt.replace(/\s/g,''),
+   'CLOSED_PLAN_TERMINAL_NOT_PROVEN');
+  const trace=path.join(os.homedir(),'.cursor','agent-traces',path.win32.basename(task.workspace),id.conversation_id,'responses.jsonl');
+  const responses=bytes(trace).toString('utf8').trim().split(/\r?\n/).map(JSON.parse);
+  const native=responses.filter(x=>x.conversation_id===id.conversation_id&&x.generation_id===id.generation_id);
+  check(native.length===1&&native[0].hook_event_name==='afterAgentResponse'&&
+   native[0].model===r.model&&native[0].timestamp===r.timestamp&&native[0].text===r.final_response_text&&
+   require('./first-hook-profile.js').matchesProfileFamily(task.phase_model_profiles?.plan||task.model_profile,r.model)&&
+   path.resolve(native[0].transcript_path||'')===path.resolve(c.transcript.path)&&
+   norm(native[0].workspace_root)===norm(task.workspace)&&
+   !responses.some(x=>Date.parse(x.timestamp)>Date.parse(r.timestamp)),
+   'CLOSED_PLAN_NATIVE_RESPONSE_NOT_PROVEN');
+  const plansDir=path.join(os.homedir(),'.cursor','plans');
+  const links=[...String(r.final_response_text||'').matchAll(/\]\(([^)]+\.plan\.md)\)/g)]
+   .map(m=>path.resolve(m[1].replace(/\//g,path.sep)))
+   .filter(f=>norm(path.dirname(f))===norm(plansDir));
+  const plans=[...new Set(links)].filter(f=>{
+   try{const body=bytes(f,200000).toString('utf8');return body.includes(task.task_id)&&body.includes(token)&&
+    body.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+manifest.plan_token&&
+    fs.statSync(f).mtimeMs<=Date.parse(r.timestamp);}catch{return false}
+  });
+  check(plans.length===1,'CLOSED_PLAN_ARTIFACT_NOT_PROVEN');
+  return {conversation_id:id.conversation_id,generation_id:id.generation_id,plan_path:plans[0],
+   plan_sha256:sha(bytes(plans[0],200000)),collection_sha256:digest,source:'CLOSED_REVIEWED_PLAN_NO_CLAIM'};
+ } catch(error) {if(diagnostic)throw error;return null;}
+}
+module.exports={reviewedPlan,verifiedPlanBytes,closedPlanFollowup};
