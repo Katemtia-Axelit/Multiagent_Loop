@@ -11,7 +11,36 @@ const { verifyPullRequestTarget, postIssueComment } = require('../transport/gith
 
 function sha256(text) { return crypto.createHash('sha256').update(text).digest('hex').toUpperCase(); }
 
+function observedEvidenceMatches(details, dataRoot) {
+  if (details?.claim_id !== null || details.send_state !== 'UNKNOWN' ||
+      details.continuation_class !== continuationContract.UNCLAIMED_REAL_TERMINAL ||
+      !(details.running_claim_exists === false || details.running_claim_exists === undefined) ||
+      !/^[a-f0-9]{64}$/i.test(details.evidence_sha256 || '') ||
+      !details.registered_target ||
+      details.registered_target.codex_thread_id !== details.target_thread_id ||
+      details.registered_target.task_id !== details.task_id ||
+      details.registered_target.conversation_id !== details.conversation_id ||
+      details.registered_target.workspace_sha256 !== details.workspace_sha256 ||
+      details.registered_target.project_id !== details.project_id ||
+      continuationContract.observedEventMessageId(details) !== details.observed_event_message_id) return false;
+  try {
+    const claimDir = path.join(dataRoot, 'state', 'cursor-wake-event-claims');
+    const claims = fs.readdirSync(claimDir).filter(n => n.endsWith('.json'));
+    for (const name of claims) {
+      const claim = JSON.parse(fs.readFileSync(path.join(claimDir, name), 'utf8'));
+      if (claim.task_token === details.task_token && claim.phase === details.phase &&
+          claim.no_retry === true) return false;
+    }
+    return true;
+  } catch (error) {
+    return error?.code === 'ENOENT';
+  }
+}
+
 function runnerClaimEvidenceMatches(details, dataRoot) {
+  if (details?.claim_id === null && details.send_state === 'UNKNOWN' &&
+      details.continuation_class === continuationContract.UNCLAIMED_REAL_TERMINAL)
+    return observedEvidenceMatches(details, dataRoot);
   try {
     const key = crypto.createHash('sha256').update([
       details.task_token, details.phase, details.conversation_id, details.generation_id
@@ -86,6 +115,7 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
       for (const [label, key] of [
         ['phase', 'phase'], ['task_token', 'task_token'], ['run_id', 'run_id'], ['conversation_id', 'conversation_id'],
         ['generation_id', 'generation_id'], ['claim_id', 'claim_id'],
+        ['observed_event_message_id', 'observed_event_message_id'],
         ['target_thread_id', 'target_thread_id'], ['claim_status', 'claim_status'],
         ['receiver_status', 'receiver_status'],
         ['receiver_exit_code', 'receiver_exit_code'], ['send_state', 'send_state'],
@@ -93,12 +123,16 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
         ['plan_sha256', 'plan_sha256'], ['recommended_action', 'recommended_action'],
         ['workspace_sha256', 'workspace_sha256'], ['review_turn_id', 'review_turn_id'],
         ['review_turn_source', 'review_turn_source'],
-        ['continuation_class', 'continuation_class'], ['evidence_sha256', 'evidence_sha256']
+        ['continuation_class', 'continuation_class'], ['evidence_sha256', 'evidence_sha256'],
+        ['continuation_instruction', 'continuation_instruction']
       ]) {
         const value = details[key];
-        if (typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value)) lines.push(`${label}: ${value}`);
+        if (typeof value === 'string' && (key === 'continuation_instruction'
+          ? /^[A-Za-z0-9_.:;,()\/+ -]{1,500}$/.test(value)
+          : /^[A-Za-z0-9_.:-]{1,160}$/.test(value))) lines.push(`${label}: ${value}`);
         else if (label === 'receiver_exit_code' && Number.isInteger(value)) lines.push(`${label}: ${value}`);
-        else if (label === 'review_turn_id' && value === null) lines.push('review_turn_id: UNKNOWN');
+        else if ((label === 'review_turn_id' || label === 'claim_id') && value === null)
+          lines.push(`${label}: UNKNOWN`);
       }
       const source = details.composer_diagnostics;
       if (source && typeof source === 'object' && !Array.isArray(source)) {
@@ -195,27 +229,49 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
     eventType='runner-quota-exhausted';
   }
   else if (current.kind === 'system_event' && current.source?.role === 'runner' &&
-      current.source?.id === 'cursor-hook-wake-consumer' && current.project_id === 'Multiagent_Loop' &&
-      current.system_information?.kind === 'DISPATCHER_ROLE_POLICY' &&
-      current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT') {
+      current.source?.id === 'cursor-hook-wake-consumer' && current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&
+      (current.system_information?.kind === 'DISPATCHER_ROLE_POLICY' ||
+        current.system_information?.kind === 'CU_SCREEN_PREFERENCE')) {
     let details;
     try { details = JSON.parse(current.original_body); } catch {}
     const identityValid = details?.schema_version === 1 && details.task_id === current.task_id &&
       /^[A-Z0-9_]{12,110}$/.test(details.task_token || '') &&
       ['PlanReady', 'BuildComplete'].includes(details.phase) &&
-      /^[a-f0-9]{64}$/i.test(details.claim_id || '') &&
+      (details.claim_id === null
+        ? details.continuation_class === 'UNCLAIMED_REAL_TERMINAL' &&
+          details.send_state === 'UNKNOWN' &&
+          details.claim_status === null &&
+          details.receiver_exit_code === null &&
+          details.receiver_stage === null
+        : /^[a-f0-9]{64}$/i.test(details.claim_id || '')) &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.conversation_id || '') &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.generation_id || '') &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.target_thread_id || '');
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.target_thread_id || '') &&
+      (details.claim_id !== null || details.observed_event_message_id === current.message_id);
     if (!identityValid) return { ok: false, code: 'RUNNER_EVENT_IDENTITY_INVALID_NO_SEND' };
     if (!runnerClaimEvidenceMatches(details, dataRoot))
       return { ok: false, code: 'RUNNER_EVENT_CLAIM_NOT_VERIFIED_NO_SEND' };
-    if (identityValid && details.event_type === 'runner-wake-failure' &&
+    const route = messageRoute(current, repo, issueNumber, { details });
+    if (!route || (details.claim_id === null &&
+        (route.target_thread_id !== details.target_thread_id ||
+         route.project_id !== details.project_id || route.task_id !== details.task_id ||
+         route.conversation_id !== details.conversation_id ||
+         route.workspace_sha256 !== details.workspace_sha256 ||
+         details.target_thread_source !== route.target_thread_source)))
+      return { ok: false, code: 'RUNNER_EVENT_ROUTE_NOT_VERIFIED_NO_SEND' };
+    if (details.event_type === 'runner-wake-failure' &&
         ['NOT_SENT', 'SEND_ATTEMPTED', 'UNKNOWN'].includes(details.send_state)) eventType = 'runner-wake-failure';
-    else if (identityValid && details.event_type === 'runner-continuation-required' &&
+    else if (details.event_type === 'runner-continuation-required' &&
         details.continuation_class === 'PRE_SEND_REFUSAL' && details.send_state === 'NOT_SENT' &&
         details.review_turn_id === null && details.review_turn_source === 'NATIVE_TARGET_READ_REQUIRED' &&
         /^[A-Za-z0-9_.:-]{1,160}$/.test(details.evidence_sha256 || '') &&
+        /^[A-Za-z0-9_.:;,()\/+ -]{1,500}$/.test(details.continuation_instruction || ''))
+      eventType = 'runner-continuation-required';
+    else if (details.event_type === 'runner-continuation-required' &&
+        details.claim_id === null && details.continuation_class === 'UNCLAIMED_REAL_TERMINAL' &&
+        details.send_state === 'UNKNOWN' && details.review_turn_id === null &&
+        details.review_turn_source === 'NATIVE_TARGET_READ_REQUIRED' &&
+        /^[A-F0-9]{64}$/.test(details.evidence_sha256 || '') &&
         /^[A-Za-z0-9_.:;,()\/+ -]{1,500}$/.test(details.continuation_instruction || ''))
       eventType = 'runner-continuation-required';
     else if (identityValid && details.event_type === 'runner-phase-terminal' &&
@@ -304,8 +360,10 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
       updated.record.system_event_delivery?.state !== 'SEND_INTENT')
     return { ok: false, code: 'SYSTEM_EVENT_OUTCOME_UNKNOWN_NO_RETRY', message_id: messageId };
   const responseMatchesTarget = sent?.ok === true && Number.isSafeInteger(sent.comment_id) &&
-    typeof sent.url === 'string' && sent.url.startsWith(
-      `https://github.com/${repo}/pull/${issueNumber}#issuecomment-`);
+    typeof sent.url === 'string' && (sent.url.startsWith(
+      `https://github.com/${repo}/pull/${issueNumber}#issuecomment-`) ||
+      (issueNumber === 32 && repo === INFRA &&
+        sent.url.startsWith(`https://github.com/${repo}/issues/32#issuecomment-`)));
   const delivery = { ...updated.record.system_event_delivery,
     state: responseMatchesTarget ? 'GITHUB_COMMENT_CREATED_UNREAD' : 'GITHUB_COMMENT_OUTCOME_UNKNOWN_NO_RETRY',
     finished_at: (options.now || (() => new Date().toISOString()))(),

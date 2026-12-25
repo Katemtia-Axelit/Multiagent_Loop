@@ -84,9 +84,9 @@ const SERVICES = [
           id: 'WATCHDOG_BOUNDED_WAKE_CONTINUATION_ASSESSMENT',
           covers: 'ALL',
           legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
-          current_sha256: '1D084372C5253EB2D3FF18EFBC25CF8D2203E82B5442577908DBB0C4FDC18A0D',
+          current_sha256: '6D192ABA5AAE94D7915216B00DBCD78C1AE2F962816FB9EA9A03C81F8696F0DB',
           handoff_evidence: 'DOT-INFRA-32-WAKE-SCOPE-CORRECTIVE-20261225-0853; tests/unit/controller-activity-watchdog.test.js; tests/unit/wake-continuation-contract.test.js',
-          reason: 'The repository watchdog adds a bounded persisted-claim continuation assessment for the exact active task binding under existing runtimeQuiescence, and one identity-bound runner-continuation-required escalation for proven PRE_SEND_REFUSAL only. It never invents a claim, performs a native handoff, or retries uncertain or settled tasks.',
+          reason: 'The repository watchdog adds a bounded persisted-claim continuation assessment for the exact active task binding under existing runtimeQuiescence, and an identity-bound runner-continuation-required event for proven pre-send refusal or observed real terminal evidence. It never invents a claim, performs a native handoff, or retries uncertain or settled tasks.',
           evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/integration/wake-continuation-outbox.test.js; TASK_TOKEN: DOT_INFRA_32_WAKE_SCOPE_CORRECTIVE_20261225_0853'
         },
         {

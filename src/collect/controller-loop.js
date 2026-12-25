@@ -1571,9 +1571,14 @@ function writeLateCompletionReport(token, report) {
   }
   return target;
 }
-function collect(token) {
-  sanitizeToken(token);
-  const matches = findHandoffMatches(token);
+function assessObservedContinuation(root=ROOT,options={}){
+ return typeof options.assessContinuationRequired==='function'
+  ? options.assessContinuationRequired(root,options)
+  : null;
+}
+function collect(token,options={}){
+ sanitizeToken(token);
+ const matches = findHandoffMatches(token);
   let result;
   try {
     result = withLedgerMutationLock(ROOT, {
@@ -1681,6 +1686,8 @@ function collect(token) {
     recovered_collection_commit: result.recovered === true,
     late_completion_report: lateCompletionReport,
     late_completion_report_error: lateCompletionReportError,
+    continuation_assessment: matches.length === 0 && options.assessContinuationRequired !== false
+      ? assessObservedContinuation(ROOT, options) : null,
     evidence: result.collection
   });
 }

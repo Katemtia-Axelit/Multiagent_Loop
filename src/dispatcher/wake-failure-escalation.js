@@ -142,6 +142,59 @@ function escalateRunnerPhaseTerminal(claim, claimFile, options = {}) {
 
 function escalateContinuationRequired(claim, claimFile, options = {}) {
   const dataRoot = options.dataRoot || DATA_ROOT;
+  const repo = 'Katemtia-Axelit/Multiagent_Loop';
+  const issueNumber = 32;
+  const observed = options.observedContinuation;
+  if (observed && observed.claim_id === null && observed.send_state === 'UNKNOWN') {
+    const details = observed.observed_event_message_id && observed.continuation_class === 'UNCLAIMED_REAL_TERMINAL'
+    && /^[A-Fa-f0-9]{64}$/.test(observed.evidence_sha256 || '') && observed.target_thread_id
+    ? observed
+    : continuationContract.buildObservedContinuationDetails({
+      binding: observed.binding || options.binding,
+      decision: observed,
+      registeredTarget: options.registeredTarget || observed.registered_target || null
+    });
+    const messageId = continuationContract.observedEventMessageId(details);
+    if (!details || !messageId) return { ok: false, code: 'CONTINUATION_IDENTITY_INCOMPLETE_NO_SEND', no_retry: true };
+    const bodyDetails = {...details, project_id: details.registered_target?.project_id || 'Multiagent_Loop',
+      registered_target: details.registered_target,
+      _registered_route: details.registered_target ? {
+        repo: 'Katemtia-Axelit/Multiagent_Loop', issue: 32,
+        marker: 'DOT-INFRA-32-CONTINUATION-EVIDENCE-20261225-1148',
+        title_marker: null, fallback_prs: [],
+        target_thread_id: details.target_thread_id,
+        target_thread_source: details.target_thread_source,
+        project_id: details.project_id, task_id: details.task_id,
+        task_token: details.task_token, conversation_id: details.conversation_id,
+        workspace_sha256: details.workspace_sha256
+      } : null};
+    const envelope = { schema_version: 1, message_id: messageId, kind: 'system_event',
+      source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+      target: { role: 'sub_controller', id: details.target_thread_id },
+      project_id: details.registered_target?.project_id || 'Multiagent_Loop',
+      task_id: details.task_id, ...(details.run_id ? { run_id: details.run_id } : {}),
+      registered_target: details.registered_target,
+      body: JSON.stringify(bodyDetails) };
+    const accepted = ingestEnvelope(envelope, { dataRoot, now: options.now });
+    if (!accepted.ok) return { ok: false, code: 'CONTINUATION_EVENT_PERSIST_FAILED',
+      event_message_id: messageId, error_code: accepted.code, no_retry: true };
+    const route = require('../core/dispatcher-notification-route.js')
+      .messageRoute(envelope, repo, issueNumber, { details });
+    const routedRepo = route?.repo || repo;
+    const routedIssue = route?.issue || issueNumber;
+    const sent = (options.publishSystemEvent || publishSystemEvent)(messageId, routedRepo, routedIssue, {
+      dataRoot, ...(options.transportOptions ? { transportOptions: options.transportOptions } : {}),
+      ...(options.verifyTarget ? { verifyTarget: options.verifyTarget } : {}),
+      ...(options.postComment ? { postComment: options.postComment } : {}),
+      ...(options.now ? { now: options.now } : {})
+    });
+    return { ok: sent.ok === true, no_retry: true, code: sent.code,
+      event_message_id: messageId, system_event_message_id: sent.system_event_message_id || null,
+      comment_id: sent.comment_id || null, comment_url: sent.comment_url || null,
+      task_id: details.task_id, claim_id: null, phase: details.phase,
+      send_state: details.send_state, continuation_class: details.continuation_class,
+      recipient_received: false, recipient_processed: false };
+  }
   const binding = options.binding || claim?.binding;
   const decision = continuationContract.classifyContinuation({
     claim, claimFile, binding, lease: options.lease || null,

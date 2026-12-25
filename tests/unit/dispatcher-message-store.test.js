@@ -931,3 +931,40 @@ test('MAL #84 task receipts use the subscribed infrastructure PR marker, not the
     assert.equal(allowed.code, 'GITHUB_TARGET_VERIFIED');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+test('registered original controller route resolves any bound project while preserving INFRA and LEARNING routes', () => {
+  const { messageRoute, taskHandoffRoute, INFRA, LEARNING } = require('../../src/core/dispatcher-notification-route.js');
+  const thread='01a2785c-625d-79a1-b728-68899efd09e7';
+  const conv='971a311e-f7aa-47d1-a3fb-39a9f1377734';
+  const registered={codex_thread_id:thread,task_id:'DOT-LEARN-118-AR03-BACKEND-20261224-2300',
+    task_token:'DOT_LEARN_118_AR03_BACKEND_20261224_2300',project_id:'super-automation-learning-tool',
+    conversation_id:conv,workspace_sha256:'A'.repeat(64)};
+  const record={schema_version:1,kind:'system_event',
+    source:{role:'runner',id:'cursor-hook-wake-consumer'},
+    target:{role:'sub_controller',id:thread},
+    project_id:'super-automation-learning-tool',task_id:registered.task_id,
+    registered_target:registered};
+  const route=messageRoute(record,INFRA,32,{details:{registered_target:registered}});
+  assert.equal(route.repo,INFRA);
+  assert.equal(route.issue,32);
+  assert.equal(route.marker,'DOT-INFRA-32-CONTINUATION-EVIDENCE-20261225-1148');
+  assert.equal(route.target_thread_id,thread);
+  assert.equal(route.project_id,'super-automation-learning-tool');
+  assert.equal(route.conversation_id,conv);
+  assert.equal(route.workspace_sha256,registered.workspace_sha256);
+  assert.equal(messageRoute({...record,registered_target:{...registered,codex_thread_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}},INFRA,32),null);
+  assert.equal(messageRoute({...record,source:{role:'runner',id:'other-runner'}},INFRA,32),null);
+  assert.equal(messageRoute({...record},LEARNING,97),null);
+  const handoff=taskHandoffRoute({kind:'task_handoff',source:{role:'dot',id:'main-controller'},
+    target:{role:'sub_controller',id:thread},project_id:'super-automation-learning-tool',
+    task_id:registered.task_id,registered_target:registered});
+  assert.equal(handoff.issue,32);
+  assert.equal(handoff.target_thread_id,thread);
+  const infra=messageRoute({kind:'task_receipt',project_id:'Multiagent_Loop',
+    source:{role:'sub_controller',id:'infrastructure-controller'},
+    target:{role:'dot',id:'main-controller'},task_id:'DOT-INFRA-84-CU-POLICY-20261222'},INFRA,103);
+  assert.equal(infra.issue,84);
+  const learning=messageRoute({kind:'task_receipt',project_id:'super-automation-learning-tool',
+    source:{role:'sub_controller',id:'01a2a25e-3161-7a01-8e1e-49986b27bed8'},
+    target:{role:'dot',id:'main-controller'},task_id:'DOT_LEARN_117_AR03_BACKEND_20261224_0140'},LEARNING,136);
+  assert.equal(learning.issue,117);
+});
