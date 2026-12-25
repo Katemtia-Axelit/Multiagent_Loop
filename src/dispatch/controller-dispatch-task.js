@@ -438,7 +438,7 @@ function ensurePoolWorkspaceWindow(root,e,resource){
  const script=path.join(CODE_ROOT,'src','driver','cursor-primary-cdp-cutover.ps1');
  let raw;
  try{raw=cp.execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
-  '-File',script,'-Stage','EnsureWorkspaceWindow','-Workspace',resource.workspace_path],
+  '-File',script,'-Stage','EnsureWorkspaceWindow','-Workspace',resource.workspace_path,'-SuccessorToken',e.task_token],
   {encoding:'utf8',timeout:20000,windowsHide:true});}
  catch(error){
   const stdout=Buffer.isBuffer(error?.stdout)?error.stdout.toString('utf8'):String(error?.stdout||'');
