@@ -85,3 +85,12 @@ test('prior gate accepts only verified reviewed settlement when wake claims are 
   assert.throws(()=>previousBindingSettled(f.root,f.b,f.b.task_token),/OBSERVED_BUILD_REVIEW_INVALID/);
  }finally{f.close()}
 });
+
+test('reviewed settlement with a retained claim still requires valid evidence',()=>{
+ const f=fixture();try{
+  const {previousBindingSettled}=require('../../src/dispatch/controller-dispatch-task.js');
+  f.put(path.join(f.root,'state','cursor-wake-failure-settlements',f.b.task_token+'.BuildComplete.json'),
+   {schema_version:1,status:'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY',no_retry:true});
+  assert.throws(()=>previousBindingSettled(f.root,f.b,f.b.task_token),/OBSERVED_BUILD_REVIEW_INVALID/);
+ }finally{f.close()}
+});
