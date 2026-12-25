@@ -384,7 +384,7 @@ function resolveObservedTarget(root,e,{ensureWindow=false}={}){
 }
 function driverOptionsFor(root,e,extra={}){
  const target=resolveObservedTarget(root,e);
- return {root,workspace:e.workspace,modelProfile:null,...(target?{target,
+ return {root,workspace:e.workspace,successorToken:e.task_token,modelProfile:null,...(target?{target,
   browserKey:target.browser_key,targetKey:target.target_key,
   windowId:target.window_id,cdpPageId:target.cdp_page_id,
   port:target.cdp_port,profilePath:target.profile_path}:{}),...extra};

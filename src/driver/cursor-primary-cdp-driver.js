@@ -53,10 +53,11 @@ function classifyPendingQuestionMetadata(value,{taskToken,processId,now=Date.now
 }
 class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  constructor({workspace,root,modelProfile=null,target=null,port=null,profilePath=null,
-  browserKey=null,targetKey=null,windowId=null,cdpPageId=null}={}){
+  browserKey=null,targetKey=null,windowId=null,cdpPageId=null,successorToken=null}={}){
   super({workspace,root,port:port??target?.cdp_port??41383,
    profilePath:profilePath??target?.profile_path??path.join(process.env.APPDATA||'', 'Cursor')});
   this.primary=true;
+  this.successorToken=successorToken;
   this.boundPhysical=null;
   this.modelProfile=modelProfile;
   this.target=target||null;
@@ -90,6 +91,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,
    '-Stage',stage,'-Workspace',this.workspace,'-Port',String(this.port),
    '-ProfilePath',this.profilePath];
+  if(/^[A-Z0-9_]{12,110}$/.test(this.successorToken||''))args.push('-SuccessorToken',this.successorToken);
   if(this.windowId)args.push('-ExpectedWindowId',String(this.windowId));
   if(this.cdpPageId)args.push('-ExpectedCdpPageId',String(this.cdpPageId));
   let s;

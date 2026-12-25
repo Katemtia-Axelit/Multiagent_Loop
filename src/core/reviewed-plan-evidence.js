@@ -126,7 +126,11 @@ function closedPlanFollowup({root,token,expectedWorkspace,binding=null,successor
       runtime.runner_signal===null&&runtime.runner_received_task_token===successorToken&&
       runtime.runner_receive_result==='ACCEPTED'&&typeof runtime.runner_exited_at==='string'&&
       fs.readFileSync(path.join(root,'logs','dispatch-workers',successorToken+'.log'),'utf8').trim()===
-       '{"ok":false,"error":"POOL_TARGET_OBSERVATION_UNPROVEN","no_retry":true}'));
+       '{"ok":false,"error":"POOL_TARGET_OBSERVATION_UNPROVEN","no_retry":true}' ||
+       (runtime.status==='CHILD_EXITED_WITHOUT_RECEIPT'&&runtime.runner_exit_code===1&&
+        runtime.runner_signal===null&&runtime.runner_received_task_token===successorToken&&
+        /^\{"ok":false,"error":"PRIMARY_CDP_VERIFY_FAILED:POOL_TARGET_OBSERVATION_UNPROVEN:exit=6:win=\d+:listeners=1","no_retry":true\}$/.test(
+         fs.readFileSync(path.join(root,'logs','dispatch-workers',successorToken+'.log'),'utf8').trim().split(/\r?\n/).at(-1)||''))));
    reserved=next.task_token===successorToken&&next.resolves_prior_task_token===token&&
     norm(next.workspace)===norm(task.workspace)&&l.task_token===successorToken&&l.task_id===next.task_id&&
     l.state==='ACTIVE'&&w.task_token===successorToken&&w.worker_id===l.worker_id&&

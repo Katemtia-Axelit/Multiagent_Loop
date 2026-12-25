@@ -563,8 +563,10 @@ function resumeUnstartedPlan(m,e,expectedSha,{root=ROOT}={}){
     (runtime.status==='CHILD_EXITED_WITHOUT_RECEIPT'&&runtime.runner_exit_code===1&&
      runtime.runner_signal===null&&runtime.runner_receive_result==='ACCEPTED'&&
      runtime.runner_received_task_token===token&&typeof runtime.runner_exited_at==='string'&&
-     fs.readFileSync(path.join(root,'logs','dispatch-workers',token+'.log'),'utf8').trim()===
-      '{"ok":false,"error":"POOL_TARGET_OBSERVATION_UNPROVEN","no_retry":true}'))&&
+     (fs.readFileSync(path.join(root,'logs','dispatch-workers',token+'.log'),'utf8').trim()===
+      '{"ok":false,"error":"POOL_TARGET_OBSERVATION_UNPROVEN","no_retry":true}'||
+      /^\{"ok":false,"error":"PRIMARY_CDP_VERIFY_FAILED:POOL_TARGET_OBSERVATION_UNPROVEN:exit=6:win=\d+:listeners=1","no_retry":true\}$/.test(
+       fs.readFileSync(path.join(root,'logs','dispatch-workers',token+'.log'),'utf8').trim().split(/\r?\n/).at(-1)||''))))&&
    intent?.task_token===token&&intent.task_id===m.task_id&&intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&
    intent.envelope_sha256===shaFile(envelopeFile)&&runtime.envelope_sha256===intent.envelope_sha256&&
    lease?.task_token===token&&lease.task_id===m.task_id&&lease.state==='ACTIVE'&&
