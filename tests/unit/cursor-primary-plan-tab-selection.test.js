@@ -18,7 +18,7 @@ function tabs(planSelected=false,duplicatePlan=false){
  if(duplicatePlan)result.push(make(planName,false));
  return result;
 }
-function pageFor(tabRows,actions){
+function pageFor(tabRows,actions,native=false){
  const model={innerText:'Gemini 4 Neon High'};
  const build={innerText:'Build',disabled:false,getAttribute:()=>null,getClientRects:()=>[{}],
   getBoundingClientRect:()=>({x:10,y:10,width:20,height:20}),
@@ -32,7 +32,8 @@ function pageFor(tabRows,actions){
    if(selector==='.composer-rendered-message')return [card];
    if(selector==='.plan-breadcrumb-controls button')return [{
     querySelector:()=>model,getBoundingClientRect:()=>({width:1,height:1})}];
-   if(selector==='button')return [build];
+   if(selector==='.plan-breadcrumb-controls .plan-build-button')return native?[build]:[];
+   if(selector==='button')return native?[]:[build];
    return [];
   },querySelector:()=>null};
   try{return await fn(arg)}finally{global.document=prior;}
@@ -83,6 +84,7 @@ async function run(){
   const selection=await driver.selectPlanBuildTab({conversationId,planFile,planSha256});
   equal(selection.selected,true);equal(selection.conversation_id,conversationId);
   equal(tabRows[1].selected,true);equal(actions.build,0);
+  driver.getPage=async()=>pageFor(tabRows,actions,true);
   const reinspected=await driver.inspectPlanBuild({conversationId,planFile,planSha256,taskId});
   equal(reinspected.ready,true);equal(reinspected.clicked,false);equal(reinspected.plan_tab_selected,true);
   const invoked=await driver.invokePlanBuild({conversationId,planFile,planSha256,taskId});
