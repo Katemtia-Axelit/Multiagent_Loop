@@ -2197,9 +2197,10 @@ function frozenBuildProfile(root,m,e,binding,expected,{checkBase=true}={}){
  const frozen=derivedScope.verifyFrozen(root,m.task_token,binding,m.build_scope_policy,expected);
  if(checkBase){
   const base=derivedScope.readBase(root,m.task_token,binding);
-  if(frozen.execution_base_head!==frozen.reviewed_bootstrap_head&&derivedScope.readDriverBootstrap(root,m.task_token,
-    derivedScope.readFrozen(root,m.task_token),e.workspace)){
-   derivedScope.verifyBase(e.workspace,{...base,head:frozen.execution_base_head},frozen.proposal.files);
+  const driverHead=derivedScope.readDriverBootstrap(root,m.task_token,
+   derivedScope.readFrozen(root,m.task_token),e.workspace);
+  if(driverHead){
+   derivedScope.verifyBase(e.workspace,{...base,head:frozen.execution_base_head},frozen.proposal.files,driverHead);
   }else derivedScope.verifyBase(e.workspace,base,frozen.proposal.files,frozen.reviewed_bootstrap_head||null);
  }
  return {mutation:'ALLOW',write_scope:frozen.proposal.files.map(x=>x.path),
