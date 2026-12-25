@@ -179,7 +179,7 @@ function escalateContinuationRequired(claim, claimFile, options = {}) {
       ...(options.postComment ? { postComment: options.postComment } : {}),
       ...(options.now ? { now: options.now } : {})
     });
-  return { ok: sent.ok === true, code: sent.code, event_message_id: messageId,
+  return { ok: sent.ok === true, no_retry: true, code: sent.code, event_message_id: messageId,
     system_event_message_id: sent.system_event_message_id || null,
     comment_id: sent.comment_id || null, comment_url: sent.comment_url || null,
     task_id: details.task_id, claim_id: claimId, phase: details.phase,
