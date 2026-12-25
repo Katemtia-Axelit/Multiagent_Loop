@@ -771,7 +771,18 @@ function hookModelId(profile){
  const effort={'Extra High':'xhigh'}[profile.reasoning]||profile.reasoning.toLowerCase().replace(/[^a-z0-9]+/g,'-');
  return prefix+(profile.model==='Auto'?'':'-'+effort)+(profile.fast?'-fast':'');
 }
-function continuationDecision({claim,claimFile,binding,lease,settlements,responses,transcript}){
+function continuationDecision({claim,claimFile,binding,lease,settlements,responses,transcript,
+ handoffs=[],dispatch=null,task=null,planArtifact=null,observed=false}){
+ if(observed&&!claim&&!claimFile){
+  const decision=continuationContract.classifyObservedContinuation({binding,lease,settlements,responses,
+   transcript,handoffs,dispatch,task,planArtifact,claimPresent:false});
+  if(decision.status!=='CONTINUATION_UNCLAIMED_REAL_TERMINAL')
+   return {...decision,settlement_excluded:false};
+  const details=continuationContract.buildObservedContinuationDetails({binding,decision});
+  if(!details||!continuationContract.observedEventMessageId(details))
+   return {status:'CONTINUATION_IDENTITY_INCOMPLETE_NO_SEND',no_retry:true,settlement_excluded:false};
+  return {...decision,details,settlement_excluded:false};
+ }
  const decision=continuationContract.classifyContinuation({claim,claimFile,binding,lease,settlements,responses,transcript});
  const registered=binding&&TOKEN.test(binding.task_token||'')&&UUID.test(binding.codex_thread_id||'')&&
   binding.no_retry===true&&(!lease||lease.task_token===binding.task_token);
@@ -1348,8 +1359,12 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
  const runtime=readMaybe(path.join(root,'state','dispatch-auto-runtime',m.task_token+'.json'));
  const receipt=readMaybe(path.join(root,'dispatches',m.task_token+'.json'));
  const intent=readMaybe(path.join(root,'state','dispatch-auto',m.task_token+'.json'));
+ const completedBuild=state?.state==='CONTROLLER_READY'&&binding.phase==='BuildComplete'
+   ? observedBuildDeviationEvidence(root,binding) : null;
  assert(state?.task_token===m.task_token&&
-  (state.task_id===undefined||state.task_id===m.task_id)&&state.state==='DISPATCHED',
+  (state.task_id===undefined||state.task_id===m.task_id)&&
+  (state.state==='DISPATCHED'||completedBuild?.proof?.task_id===m.task_id&&
+   completedBuild?.proof?.task_token===m.task_token),
   'OPERATOR_ARCHIVE_LIFECYCLE_IDENTITY_MISMATCH');
  assert(intent?.task_token===m.task_token&&intent.task_id===m.task_id&&
   intent.status==='SEND_INTENT_NO_AUTO_RETRY','OPERATOR_ARCHIVE_INTENT_MISMATCH');
@@ -1374,7 +1389,8 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
   operator_observation:{status:'USER_CONFIRMED_STOPPED',conversation_bound:UUID.test(binding.conversation_id||''),
    generation_bound:UUID.test(binding.generation_id||'')},
   binding_sha256:bindingDigest(binding),archived_at:archivedAt,
-  source_snapshot:operatorArchiveSourceSnapshot(root,m.task_token,binding,occupancy,now)};
+  source_snapshot:operatorArchiveSourceSnapshot(root,m.task_token,binding,occupancy,now),
+  ...(completedBuild?{observed_build:completedBuild}:{})};
  const result=archiveActiveBinding(root,{taskId:m.task_id,taskToken:m.task_token,
   expectedWorkspace:requestedWorkspace,expectedActiveSha256:bindingDigest(binding),archiveRecord:record});
  return {...result,task_id:m.task_id,task_token:m.task_token,delivery_outcome:'UNKNOWN',no_retry:true,

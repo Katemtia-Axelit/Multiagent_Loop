@@ -673,7 +673,7 @@ test('cycle assesses real terminal evidence without inventing a claim or native 
  }finally{f.cleanup()}
 });
 
-test('cycle emits at most one identity-bound continuation for persisted proven refusal',()=>{
+test('cycle deduplicates identity-bound continuation across cycles for persisted proven refusal',()=>{
  const f=fixture(1);
  try{
   const conv='11111111-1111-4111-8111-111111111111',gen='22222222-2222-4222-8222-222222222222';
@@ -700,7 +700,118 @@ test('cycle emits at most one identity-bound continuation for persisted proven r
   assert.equal(first.continuation_assessment.escalation_attempted,true);
   assert.equal(escalations,1);
   const second=w.cycle(f.root,now+60000,false,opts);
-  assert.equal(escalations,2,'one bounded assessment per cycle; no second pipeline');
+  assert.equal(escalations,1,'one authenticated event per identity marker across cycles; no resend');
+  assert.equal(second.continuation_assessment.escalation_attempted,false);
+  assert.equal(second.continuation_assessment.already_attempted,true);
+  assert.equal(second.continuation_assessment.reason_code,'CONTINUATION_EVENT_ALREADY_ATTEMPTED_NO_RESEND');
   assert.equal(second.continuation_assessment.claim_id,cid);
+ }finally{f.cleanup()}
+});test('cross-project cycle posts one authenticated continuation event with zero claims and deduplicates across cycles',()=>{
+ const f=fixture(1);
+ try{
+  const crypto=require('node:crypto');
+  const taskId='DOT-LEARN-32-TEST-CONT-20261225',token='DOT_LEARN_32_TEST_CONT_20261225';
+  const conv='971a311e-f7aa-47d1-a3fb-39a9f1377734',gen='8ad66825-99a4-432f-ba37-ec4761b92085';
+  const thread='01a2785c-625d-79a1-b728-68899efd09e7',planToken='DOT_LEARN_32_TEST_PLAN_20261225';
+  const projectId='super-automation-learning-tool';
+  const workspace=path.join(f.root,projectId);fs.mkdirSync(workspace,{recursive:true});
+  const plansDir=path.join(f.root,'plans');fs.mkdirSync(plansDir,{recursive:true});
+  const planContent='# Plan\nTASK_ID: '+taskId+'\nTASK_TOKEN: '+token+'\nPLAN_TOKEN: '+planToken+'\n';
+  const planFile=path.join(plansDir,'plan.plan.md');fs.writeFileSync(planFile,planContent);
+  const planSha=crypto.createHash('sha256').update(planContent).digest('hex').toUpperCase();
+  const b={schema_version:1,state:'ARMED',no_retry:true,task_id:taskId,task_token:token,
+   phase:'PlanReady',expected_model:'claude-opus-5-6-high',expected_workspace:workspace,
+   codex_thread_id:thread,codex_wake_target_source:'REGISTERED_TASK_BINDING',
+   plan_token:planToken,plans_directory:plansDir,conversation_id:conv};
+  bindingStore.writeActiveBinding(f.root,b);
+  write(path.join(f.root,'dispatches',token+'.json'),{task_token:token,task_id:taskId,
+   status:'SUBMITTED',conversation_id:conv,plan_token:planToken,plan_sha256:planSha,workspace});
+  write(path.join(f.root,'tasks',token+'.json'),{task_token:token,task_id:taskId,workspace});
+  const traceDir=path.join(f.root,'traces',projectId,conv);
+  const tx=path.join(traceDir,conv+'.jsonl');
+  write(tx,'{"role":"user","message":{"content":[]}}\n{"type":"turn_ended","status":"success"}\n');
+  write(path.join(traceDir,'responses.jsonl'),JSON.stringify({hook_event_name:'afterAgentResponse',
+   conversation_id:conv,generation_id:gen,transcript_path:tx,text:'',
+   timestamp:'2026-12-25T03:11:12.000Z'})+'\n');
+  write(path.join(traceDir,'handoffs','2026-12-25T03-11-12_'+gen+'.md'),
+   '| Final Response | 2026-12-25T03:11:12.000Z |\n## 4. Final Response\n\n');
+  const escalator=require('../../src/dispatcher/wake-failure-escalation.js');
+  let comments=0,bodies=[];
+  const options={traceRoot:path.join(f.root,'traces'),
+   escalationOptions:{verifyTarget:()=>({ok:true}),postComment:(repo,issue,text)=>{
+    comments++;bodies.push(text);
+    assert.equal(repo,'Katemtia-Axelit/Multiagent_Loop');
+    assert.equal(issue,32);
+    return {ok:true,comment_id:5551,
+     url:'https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/32#issuecomment-5551'};
+   }}};
+  const first=w.cycle(f.root,now,false,options);
+  assert.equal(first.continuation_assessment.status,'CONTINUATION_UNCLAIMED_REAL_TERMINAL');
+  assert.equal(first.continuation_assessment.claim_id,null);
+  assert.equal(first.continuation_assessment.claim_file,null);
+  assert.equal(first.continuation_assessment.send_state,'UNKNOWN');
+  assert.equal(first.continuation_assessment.escalation_attempted,true);
+  assert.equal(first.continuation_assessment.code,'GITHUB_COMMENT_CREATED_UNREAD');
+  assert.equal(comments,1);
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-wake-event-claims')),false);
+  assert.match(bodies[0],/^\[DOT-WAKE\] #32 DOT-INFRA-32-CONTINUATION-EVIDENCE-20261225-1148 SYSTEM_EVENT/);
+  assert.match(bodies[0],/claim_id: UNKNOWN/);
+  assert.match(bodies[0],/send_state: UNKNOWN/);
+  assert.match(bodies[0],/continuation_class: UNCLAIMED_REAL_TERMINAL/);
+  assert.match(bodies[0],/evidence_sha256: [A-F0-9]{64}/);
+  const second=w.cycle(f.root,now+60000,false,options);
+  assert.equal(comments,1,'one event per identity marker across cycles; no resend on UNKNOWN');
+  assert.equal(second.continuation_assessment.escalation_attempted,false);
+  assert.equal(second.continuation_assessment.already_attempted,true);
+  assert.equal(second.continuation_assessment.reason_code,'CONTINUATION_EVENT_ALREADY_ATTEMPTED_NO_RESEND');
+ }finally{f.cleanup()}
+});
+
+test('multi-slot active leases never escalate observed continuation',()=>{
+ const f=fixture(1);
+ try{
+  const socket=require('node:net');
+  const conv='971a311e-f7aa-47d1-a3fb-39a9f1377734',gen='8ad66825-99a4-432f-ba37-ec4761b92085';
+  const thread='01a2785c-625d-79a1-b728-68899efd09e7';
+  const b={schema_version:1,state:'ARMED',no_retry:true,task_id:'DOT-INFRA-32-WATCHDOG-TEST-20261225',
+   task_token:TOKEN,phase:'PlanReady',expected_model:'claude-opus-5-6-high',
+   expected_workspace:f.workspace,codex_thread_id:thread,codex_wake_target_source:'REGISTERED_TASK_BINDING',
+   plan_token:'PLAN_WATCHDOG_TEST_20261225',plans_directory:f.root,conversation_id:conv};
+  bindingStore.writeActiveBinding(f.root,b);
+  const poolStore=require('../../src/core/worker-pool-store.js');
+  const savedWsMain=process.env.CONTROLLER_LOOP_WS_MAIN,savedWsTraining=process.env.CONTROLLER_LOOP_WS_TRAINING;
+  const savedRoot=process.env.CONTROLLER_LOOP_ROOT;
+  const dirA=fs.mkdtempSync(path.join(os.tmpdir(),'pool-a-')),dirB=fs.mkdtempSync(path.join(os.tmpdir(),'pool-b-'));
+  process.env.CONTROLLER_LOOP_WS_MAIN=dirA;
+  process.env.CONTROLLER_LOOP_WS_TRAINING=dirB;
+  process.env.CONTROLLER_LOOP_ROOT=f.root;
+  try{
+   poolStore.writeConfig(f.root,{schema_version:1,capacity:2,resources:[
+    {worker_id:'worker-1',project_id:'project-1',workspace_id:'main',workspace_path:dirA,
+     controller_id:'sub-1',source_controller_id:'main-controller',target_controller_id:'sub-1',
+     session_scope:'isolated',status:'REGISTERED'},
+    {worker_id:'worker-2',project_id:'project-2',workspace_id:'training',workspace_path:dirB,
+     controller_id:'sub-2',source_controller_id:'main-controller',target_controller_id:'sub-2',
+     session_scope:'isolated',status:'REGISTERED'}]});
+   poolStore.withPoolLock(f.root,{operation:'TEST_MULTI_LEASE'},()=>{
+    for(const [i,token] of [TOKEN,'DOT_INFRA_32_OTHER_SLOT_0001'].entries()){
+     const file=path.join(f.root,'state','worker-pool','leases','worker-'+(i+1)+'.json');
+     fs.mkdirSync(path.dirname(file),{recursive:true});
+     write(file,{schema_version:1,worker_id:'worker-'+(i+1),project_id:'project-'+(i+1),
+      workspace_id:i?'training':'main',workspace_path:i?dirB:dirA,controller_id:'sub-'+(i+1),
+      task_id:b.task_id,task_token:token,state:'ACTIVE',lease_epoch:1,no_retry:true,
+      acquired_at:new Date(now).toISOString(),renewed_at:new Date(now).toISOString()});
+    }
+   });
+   const result=w.cycle(f.root,now,false,{traceRoot:path.join(f.root,'traces'),
+    escalateContinuationRequired:()=>{throw Error('MUST_NOT_ESCALATE_MULTI_SLOT')}});
+   assert.equal(result.continuation_assessment.status,'NO_CONTINUATION_ELIGIBLE');
+   assert.equal(result.continuation_assessment.reason_code,'POOL_TARGET_AMBIGUOUS_NO_SEND');
+  }finally{
+   if(savedWsMain===undefined)delete process.env.CONTROLLER_LOOP_WS_MAIN;else process.env.CONTROLLER_LOOP_WS_MAIN=savedWsMain;
+   if(savedWsTraining===undefined)delete process.env.CONTROLLER_LOOP_WS_TRAINING;else process.env.CONTROLLER_LOOP_WS_TRAINING=savedWsTraining;
+   if(savedRoot===undefined)delete process.env.CONTROLLER_LOOP_ROOT;else process.env.CONTROLLER_LOOP_ROOT=savedRoot;
+   fs.rmSync(dirA,{recursive:true,force:true});fs.rmSync(dirB,{recursive:true,force:true});
+  }
  }finally{f.cleanup()}
 });

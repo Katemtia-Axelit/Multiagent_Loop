@@ -592,6 +592,37 @@ function runClaim(claimFile,options={}){
         lease:options.lease||null,settlements:options.settlements||[],
         responses:options.responses||[],transcript:options.transcript||[]
       });
+      if((decision.status==='CONTINUATION_NO_MATCHING_CLAIM'||
+          decision.status==='CONTINUATION_UNCERTAIN_NO_RETRY')&&completed.binding){
+        const claimed=false;
+        const observed=continuationContract.classifyObservedContinuation({
+          binding:completed.binding,lease:options.lease||null,
+          settlements:options.settlements||[],responses:options.responses||[],
+          transcript:options.transcript||[],handoffs:options.handoffs||[],
+          dispatch:options.dispatch||null,task:options.task||null,
+          planArtifact:options.planArtifact||null,claimPresent:claimed
+        });
+        const details=observed.status==='CONTINUATION_UNCLAIMED_REAL_TERMINAL'
+          ?continuationContract.buildObservedContinuationDetails({binding:completed.binding,decision:observed,
+            registeredTarget:options.registeredTarget||null})
+          :null;
+        if(details&&continuationContract.observedEventMessageId(details)){
+          const escalation=(options.escalateContinuationRequired||(()=>require('../dispatcher/wake-failure-escalation.js')
+            .escalateContinuationRequired(null,null,{dataRoot:(options.dataRoot||DATA_ROOT),
+              ...(options.escalationOptions||{}),observedContinuation:details,
+              registeredTarget:options.registeredTarget||null})))(null,null,
+            {dataRoot:options.dataRoot||DATA_ROOT,...(options.escalationOptions||{}),
+              observedContinuation:details,registeredTarget:options.registeredTarget||null});
+          completed.dispatcher_continuation={attempted:true,decision:observed.status,
+            code:String(escalation?.code||'ESCALATION_RESULT_UNKNOWN').slice(0,100),
+            event_message_id:typeof escalation?.event_message_id==='string'?escalation.event_message_id:null,
+            system_event_message_id:typeof escalation?.system_event_message_id==='string'?escalation.system_event_message_id:null,
+            comment_id:Number.isSafeInteger(escalation?.comment_id)?escalation.comment_id:null,
+            recipient_received:false,recipient_processed:false};
+          updateJson(claimFile,completed);
+          return completed;
+        }
+      }
       if(['CONTINUATION_PRE_SEND_REFUSAL','CONTINUATION_UNCLAIMED_REAL_TERMINAL'].includes(decision.status)){
         const escalation=(options.escalateContinuationRequired||
           require('../dispatcher/wake-failure-escalation.js').escalateContinuationRequired)(

@@ -1,6 +1,7 @@
 'use strict';
 
 // Explicitly authorized notification destinations. This is not a general cross-repository sender.
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const INFRA = 'Katemtia-Axelit/Multiagent_Loop';
 const LEARNING = 'Katemtia-Axelit/super-automation-learning-tool';
 const LEARNING_ROUTE_REGISTRY = Object.freeze([Object.freeze({
@@ -26,12 +27,51 @@ function targetAllowed(repo, number, pull, requiredTitleMarker = null) {
       pull.title.includes(requiredTitleMarker));
 }
 
+function registeredOriginalControllerRoute(record, details = null) {
+  if (!record || typeof record !== 'object') return null;
+  let parsedDetails = null;
+  if (details && typeof details === 'string') { try { parsedDetails = JSON.parse(details); } catch {} }
+  else if (details && typeof details === 'object') parsedDetails = details;
+  if (!parsedDetails) { try { parsedDetails = JSON.parse(record.original_body || '{}'); } catch {} }
+  const registration = record.registered_target || parsedDetails?.registered_target;
+  const detailsRegistration = parsedDetails?.registered_target;
+  if (!registration || typeof registration !== 'object') return null;
+  const threadId = registration.codex_thread_id;
+  const taskId = registration.task_id;
+  const taskToken = registration.task_token;
+  const projectId = registration.project_id;
+  const conversationId = registration.conversation_id;
+  const workspaceSha256 = registration.workspace_sha256;
+  if (!UUID.test(threadId || '') ||
+      typeof taskId !== 'string' || !/^[A-Z0-9][A-Z0-9_-]{3,110}$/i.test(taskId) ||
+      typeof taskToken !== 'string' || !/^[A-Z0-9_]{12,110}$/.test(taskToken) ||
+      taskToken.replace(/_/g, '-') !== taskId ||
+      typeof projectId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/.test(projectId) ||
+      !UUID.test(conversationId || '') ||
+      typeof workspaceSha256 !== 'string' || !/^[A-F0-9]{64}$/.test(workspaceSha256) ||
+      (detailsRegistration && (detailsRegistration.codex_thread_id !== threadId ||
+        detailsRegistration.task_id !== taskId || detailsRegistration.project_id !== projectId ||
+        detailsRegistration.conversation_id !== conversationId ||
+        detailsRegistration.workspace_sha256 !== workspaceSha256)) ||
+      record.target?.role !== 'sub_controller' || record.target.id !== threadId ||
+      record.project_id !== projectId || record.task_id !== taskId ||
+      (record.kind === 'system_event' && record.source?.role === 'runner' &&
+        record.source.id !== 'cursor-hook-wake-consumer')) return null;
+  return { repo: INFRA, issue: 32, marker: 'DOT-INFRA-32-CONTINUATION-EVIDENCE-20261225-1148',
+    title_marker: null, fallback_prs: Object.freeze([]),
+    target_thread_id: threadId, target_thread_source: registration.target_thread_source || 'REGISTERED_TASK_BINDING',
+    project_id: projectId, task_id: taskId, task_token: taskToken,
+    conversation_id: conversationId, workspace_sha256: workspaceSha256 };
+}
+
 function taskHandoffRoute(record) {
   const sourceAllowed = (record?.source?.role === 'dot' && record.source.id === 'main-controller') ||
     (record?.source?.role === 'main_controller' &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(record.source.id || ''));
   if (!record || record.kind !== 'task_handoff' || !sourceAllowed || record.target?.role !== 'sub_controller' ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(record.target?.id || '')) return null;
+  if (record?.kind === 'task_handoff' && registeredOriginalControllerRoute(record))
+    return registeredOriginalControllerRoute(record);
   const taskId = record.task_id || '';
   if (record.project_id === 'Multiagent_Loop') {
     if (/^DOT[-_]INFRA[-_]84[-_]/i.test(taskId))
@@ -72,7 +112,18 @@ function preflightTaskHandoffRoute(record, options = {}) {
     { ok: false, code: result?.code || 'TASK_HANDOFF_ROUTE_TARGET_NOT_VERIFIED_NO_SEND', route,
       target_repo: route.repo, target_issue: number, diagnostic: result?.diagnostic || null };
 }
-function messageRoute(record, repo, number) {
+function messageRoute(record, repo, number, options = {}) {
+  const registered = registeredOriginalControllerRoute(record, options.details);
+  if (registered) {
+    if (repo !== registered.repo || (Number.isSafeInteger(number) && number !== registered.issue)) return null;
+    return { repo: registered.repo, issue: registered.issue, marker: registered.marker,
+      title_marker: null, fallback_prs: registered.fallback_prs,
+      target_thread_id: registered.target_thread_id,
+      target_thread_source: registered.target_thread_source,
+      project_id: registered.project_id, task_id: registered.task_id,
+      task_token: registered.task_token, conversation_id: registered.conversation_id,
+      workspace_sha256: registered.workspace_sha256 };
+  }
   if (repo === INFRA) {
     if ((record.project_id && record.project_id !== 'Multiagent_Loop') ||
         (record.kind === 'task_receipt' && record.project_id !== 'Multiagent_Loop')) return null;
@@ -109,4 +160,4 @@ function messageRoute(record, repo, number) {
   return null;
 }
 module.exports = { INFRA, LEARNING, LEARNING_ROUTE_REGISTRY, targetAllowed, messageRoute,
-  taskHandoffRoute, preflightTaskHandoffRoute };
+  registeredOriginalControllerRoute, taskHandoffRoute, preflightTaskHandoffRoute };

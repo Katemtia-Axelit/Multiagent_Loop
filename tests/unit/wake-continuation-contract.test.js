@@ -4,6 +4,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const continuation = require('../../src/core/wake-continuation-contract.js');
 const { continuationDecision } = require('../../src/dispatch/controller-dispatch-task.js');
 const { escalateContinuationRequired } = require('../../src/dispatcher/wake-failure-escalation.js');
@@ -127,4 +129,115 @@ test('real terminal evidence without a claim is never converted into an invented
     { dataRoot: require('node:os').tmpdir(), binding, lease });
   assert.equal(escalated.ok, false);
   assert.equal(escalated.no_retry, true);
+});
+function observedFixture(overrides={}) {
+  const os=require('node:os');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'wake-contract-'));
+  const projectId='super-automation-learning-tool';
+  const ws=path.join(root,projectId);fs.mkdirSync(ws,{recursive:true});
+  const planDir=path.join(root,'plans');fs.mkdirSync(planDir,{recursive:true});
+  const token='DOT_LEARN_32_TEST_CONT_20261225';
+  const taskId='DOT-LEARN-32-TEST-CONT-20261225';
+  const planToken='DOT_LEARN_32_TEST_PLAN_20261225';
+  const conv='971a311e-f7aa-47d1-a3fb-39a9f1377734';
+  const gen='8ad66825-99a4-432f-ba37-ec4761b92085';
+  const altGen='11111111-1111-4111-8111-111111111111';
+  const planContent='# Plan\nTASK_ID: '+taskId+'\nTASK_TOKEN: '+token+'\nPLAN_TOKEN: '+planToken+'\n';
+  const planFile=path.join(planDir,'wake_continuation_evidence_34737b8b.plan.md');
+  fs.writeFileSync(planFile,planContent);
+  const planSha=crypto.createHash('sha256').update(planContent).digest('hex').toUpperCase();
+  const b={schema_version:1,state:'ARMED',no_retry:true,task_id:taskId,task_token:token,
+    phase:'PlanReady',codex_thread_id:THREAD,codex_wake_target_source:'REGISTERED_TASK_BINDING',
+    plan_token:planToken,expected_workspace:ws,plans_directory:planDir,conversation_id:conv};
+  const tx=path.join(root,'transcript.jsonl');fs.writeFileSync(tx,'{}\n');
+  const row=(generationId,text,timestamp)=>({hook_event_name:'afterAgentResponse',conversation_id:conv,
+    generation_id:generationId,transcript_path:tx,text,timestamp});
+  const base={binding:b,lease:{state:'ACTIVE',task_token:token},settlements:[],claimPresent:false,
+    poolBindings:[],
+    responses:[row(gen,'','2026-12-25T03:11:12.000Z')],
+    handoffs:[{generation_id:gen,conversation_id:conv,timestamp:'2026-12-25T03:11:12.000Z',
+      final_response_text:''}],
+    dispatch:{task_token:token,task_id:taskId,status:'SUBMITTED',conversation_id:conv,
+      plan_token:planToken,plan_sha256:planSha},
+    task:{task_token:token,task_id:taskId,workspace:ws},
+    planArtifact:{content:planContent,path:planFile,sha256:planSha},
+    transcript:[{type:'turn_ended',status:'success'}]};
+  Object.assign(base,overrides);
+  return {...base,root,projectId,planSha,token,taskId,planToken,conv,gen,altGen,
+    cleanup:()=>fs.rmSync(root,{recursive:true,force:true})};
+}
+
+test('observed zero-claim cross-project real terminal with trailing empty Plan response authenticates one registered route',()=>{
+  const f=observedFixture();
+  try{
+    const decision=continuation.classifyObservedContinuation(f);
+    assert.equal(decision.status,'CONTINUATION_UNCLAIMED_REAL_TERMINAL');
+    assert.equal(decision.generation_id,f.gen);
+    assert.equal(decision.claim_id,null);
+    assert.equal(decision.claim_file,null);
+    assert.equal(decision.receipt_claimed,false);
+    assert.equal(decision.send_state,'UNKNOWN');
+    assert.equal(decision.plan_sha256,f.planSha);
+    assert.equal(decision.evidence_sha256.length,64);
+    const registeredTarget=continuation.registeredTargetFromBinding(f.binding,f.projectId,
+      {lease:f.lease,generation_id:decision.generation_id,plan_sha256:decision.plan_sha256});
+    assert.equal(registeredTarget.codex_thread_id,THREAD);
+    assert.equal(registeredTarget.project_id,f.projectId);
+    assert.equal(registeredTarget.task_id,f.taskId);
+    assert.equal(registeredTarget.conversation_id,f.conv);
+    const details=continuation.buildObservedContinuationDetails({binding:f.binding,decision,registeredTarget});
+    assert.equal(details.claim_id,null);
+    assert.equal(details.send_state,'UNKNOWN');
+    assert.equal(details.continuation_class,continuation.UNCLAIMED_REAL_TERMINAL);
+    assert.equal(details.evidence_sha256,decision.evidence_sha256);
+    assert.equal(details.observed_event_message_id,continuation.observedEventMessageId(details));
+    assert.equal(details.registered_target.project_id,f.projectId);
+    assert.match(details.continuation_instruction,/do not invent a claim/);
+    assert.equal(continuationDecision({observed:true,binding:f.binding,lease:f.lease,settlements:f.settlements,
+      responses:f.responses,transcript:f.transcript,handoffs:f.handoffs,dispatch:f.dispatch,
+      task:f.task,planArtifact:f.planArtifact}).status,'CONTINUATION_UNCLAIMED_REAL_TERMINAL');
+  }finally{f.cleanup()}
+});
+
+test('observed classification refuses claims, settlements, multi-slot ambiguity and unverified terminals',()=>{
+  const f=observedFixture();
+  try{
+    assert.equal(continuation.classifyObservedContinuation({...f,claimPresent:true}).status,
+      'NO_CONTINUATION_ELIGIBLE');
+    assert.equal(continuation.classifyObservedContinuation({...f,poolBindings:[{},{}]}).status,
+      'CONTINUATION_REGISTERED_BINDING_MISMATCH_NO_SEND');
+    assert.equal(continuation.classifyObservedContinuation({...f,
+      settlements:[{no_retry:true,task_token:f.token,status:'REVIEWED_TERMINAL',
+        review:{decision:'ACCEPTED'},evidence:{conversation_id:f.conv}}]}).status,
+      'CONTINUATION_IDENTITY_AMBIGUOUS_NO_SEND');
+    assert.equal(continuation.classifyObservedContinuation({...f,
+      transcript:[{type:'turn_ended',status:'error'}]}).status,'CONTINUATION_UNCERTAIN_NO_RETRY');
+    assert.equal(continuation.classifyObservedContinuation({...f,planArtifact:null,
+      dispatch:null,task:null,handoffs:[]}).status,'UNCLAIMED_REAL_TERMINAL_OBSERVED');
+    assert.equal(continuation.classifyObservedContinuation({...f,responses:[],handoffs:[],
+      dispatch:null,task:null,planArtifact:null}).status,'CONTINUATION_IDENTITY_AMBIGUOUS_NO_SEND');
+  }finally{f.cleanup()}
+});
+
+test('observed classification rejects ambiguous identity, multiple genuine work candidates and later writing',()=>{
+  const f=observedFixture();
+  try{
+    const row=(generationId,text,timestamp)=>({hook_event_name:'afterAgentResponse',
+      conversation_id:f.conv,generation_id:generationId,transcript_path:'synthetic',text,timestamp});
+    assert.equal(continuation.classifyObservedContinuation({...f,responses:[
+      row(f.gen,f.token,'2026-12-25T03:11:12.000Z'),
+      row(f.altGen,f.token,'2026-12-25T03:20:00.000Z')]}).status,
+      'CONTINUATION_IDENTITY_AMBIGUOUS_NO_SEND');
+    assert.equal(continuation.classifyObservedContinuation({...f,responses:[
+      row(f.gen,'','2026-12-25T03:11:12.000Z'),
+      row(f.altGen,'later note','2026-12-25T03:20:00.000Z')]}).status,
+      'CONTINUATION_IDENTITY_AMBIGUOUS_NO_SEND');
+    assert.equal(continuation.classifyObservedContinuation({...f,responses:[
+      row(f.gen,'','2026-12-25T03:11:12.000Z'),
+      row(f.altGen,'tokenless summary','2026-12-25T03:20:00.000Z')]}).status,
+      'CONTINUATION_IDENTITY_AMBIGUOUS_NO_SEND');
+    const badPlan={...f.planArtifact,content:'# Plan without terminal token'};
+    assert.notEqual(continuation.classifyObservedContinuation({...f,planArtifact:badPlan}).status,
+      'CONTINUATION_UNCLAIMED_REAL_TERMINAL');
+  }finally{f.cleanup()}
 });

@@ -594,14 +594,75 @@ function emit(root,event,now=Date.now()){
  atomic(file,{...event,event_id:id,emitted_at:stamp(now)});
  return file;
 }
+function planArtifactForBinding(root,binding,options={}){
+ const dir=binding.plans_directory||path.join(os.homedir(),'.cursor','plans');
+ if(typeof dir!=='string'||!path.isAbsolute(dir))return null;
+ const planToken=binding.plan_token||binding.preflight?.manual_receipt?.plan_token||null;
+ if(!planToken||!/^[A-Z0-9_]{12,110}$/.test(planToken))return null;
+ let names=[];try{names=fs.readdirSync(dir).filter(n=>n.endsWith('.plan.md'))}catch{return null}
+ const candidates=[];
+ for(const name of names.sort().reverse()){
+  const file=path.join(dir,name);
+  let content,st;
+  try{content=fs.readFileSync(file,'utf8');st=fs.statSync(file)}catch{continue}
+  const generationId=options.generation_id||(Array.isArray(options.responses)?options.responses:[]).find(r=>r.conversation_id===binding.conversation_id&&r.hook_event_name==="afterAgentResponse")?.generation_id||null;
+  const match=continuationContract.planArtifactIdentity({content,path:file,sha256:options.plan_sha256,
+    mtime_ms:st.mtimeMs},binding,{conversationId:binding.conversation_id,
+    generationId,dispatch:options.dispatch});
+  if(match)candidates.push({content,path:file,sha256:match.plan_sha256,mtime_ms:st.mtimeMs,
+    response_time:match.response_time});
+ }
+ if(candidates.length!==1)return null;
+ return candidates[0];
+}
+function handoffRowsForConversation(root,conversationId,traceRoot=TRACE_ROOT){
+ const project=path.win32.basename(path.win32.normalize(root));
+ const dir=path.join(traceRoot,project,conversationId||'','handoffs');
+ const rows=[];
+ try{for(const name of fs.readdirSync(dir).filter(n=>n.endsWith('.md')).sort()){
+  const full=path.join(dir,name);
+  const content=fs.readFileSync(full,'utf8');
+  const gen=name.match(/([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/i)?.[1]||null;
+  if(!gen)continue;
+  const finalMatch=content.match(/##\s*4\.\s*Final Response[\s\S]*?(?=\n##\s|\s*$)/);
+  rows.push({generation_id:gen,conversation_id:conversationId,
+    timestamp:content.match(/\| Final Response \| (\d{4}-\d\d-\d\dT[^\s|]+) \|/)?.[1]||null,
+    final_response_text:finalMatch?.[1]||''});
+ }}catch{}
+ return rows;
+}
+function dispatchEvidenceForBinding(root,binding){
+ const file=path.join(root,'dispatches',binding.task_token+'.json');
+ const dispatch=read(file);
+ const plan=path.join(root,'dispatch-plans',binding.task_token+'.json');
+ const planRecord=read(plan);
+ const receipt=read(path.join(root,'state','dispatch-auto-runtime',binding.task_token+'.json'));
+ if(!dispatch||dispatch.task_token!==binding.task_token)return null;
+ const manifest=dispatch.manifest||planRecord||{};
+ return {...dispatch,
+   plan_token:dispatch.plan_token||manifest.plan_token||binding.plan_token||null,
+   plan_sha256:dispatch.plan_sha256||manifest.plan_sha256||binding.preflight?.manual_receipt?.plan_sha256||null,
+   plan_ready_generation:dispatch.plan_ready_generation||binding.preflight?.plan_ready_generation||null,
+   runner_receive_result:receipt?.runner_receive_result||null};
+}
+function continuationDedupeFile(root,key){
+ return path.join(root,'state','controller-watchdog','continuation-attempts',
+   String(key).replace(/[^a-f0-9]/gi,'').slice(0,64)+'.json');
+}
+function projectIdForWorkspace(workspace) {
+  if (typeof workspace !== 'string' || !path.win32.isAbsolute(workspace)) return null;
+  const project = path.win32.basename(path.win32.normalize(workspace));
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/.test(project || '') ? project : null;
+}
 function assessContinuationRequired(root=ROOT,options={}){
  let binding;
  try{binding=readActiveBinding(root)}catch{return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'BINDING_INVALID'}}
  if(!binding||binding.state!=='ARMED'||binding.no_retry!==true||!['PlanReady','BuildComplete'].includes(binding.phase))
   return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'NO_ACTIVE_BINDING'};
- const lease=poolStore.configPath(root)&&poolStore.readLeases(root)
-  .find(l=>l.task_token===binding.task_token&&['ACTIVE','RESERVED'].includes(l.state))||null;
- if(poolStore.configPath(root)&&poolStore.readLeases(root).length>1)
+ const leases=poolStore.configPath(root)?poolStore.readLeases(root):[];
+ const activeLeases=leases.filter(l=>['ACTIVE','RESERVED'].includes(l.state));
+ const lease=activeLeases.find(l=>l.task_token===binding.task_token)||null;
+ if(activeLeases.length>1)
   return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'POOL_TARGET_AMBIGUOUS_NO_SEND'};
  const claimDir=path.join(root,'state','cursor-wake-event-claims');
  let names=[];try{names=fs.readdirSync(claimDir).filter(n=>n.endsWith('.json')).sort()}catch{}
@@ -616,33 +677,88 @@ function assessContinuationRequired(root=ROOT,options={}){
   const s=read(path.join(root,'state','cursor-wake-failure-settlements',n));if(s)settlements.push(s);
  }}catch{}
  const traceDir=path.join(options.traceRoot||TRACE_ROOT,path.win32.basename(binding.expected_workspace),binding.conversation_id||'');
- const responses=[];let transcript=[];
- try{responses.push(...fs.readFileSync(path.join(traceDir,'responses.jsonl'),'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse))}catch{}
- if(binding.conversation_id&&claims.length===0){
+ const responses=Array.isArray(options.responses)?options.responses:[];
+ let transcript=Array.isArray(options.transcript)?options.transcript:[];
+ if(responses.length===0){try{responses.push(...fs.readFileSync(path.join(traceDir,'responses.jsonl'),'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse))}catch{}}
+ if(transcript.length===0){
   try{transcript=fs.readFileSync(path.join(path.dirname(traceDir),binding.conversation_id,binding.conversation_id+'.jsonl'),
    'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse)}catch{}
-  const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  const matching=responses.filter(r=>r.conversation_id===binding.conversation_id&&
-    r.hook_event_name==='afterAgentResponse'&&UUID.test(r.generation_id||''));
-  const generationId=matching.length===1?matching[0].generation_id:null;
-  const observed=continuationContract.observedRealTerminal({binding,conversationId:binding.conversation_id,
-   generationId,responses,transcript,claimPresent:false});
-  return {...observed,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
-   escalation_attempted:false,reason_code:'UNCLAIMED_REAL_TERMINAL_OBSERVED_NO_CLAIM'};
+  if(transcript.length===0){try{transcript=fs.readFileSync(path.join(traceDir,binding.conversation_id+'.jsonl'),
+   'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse)}catch{}}
  }
- if(claims.length!==1)return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'NO_MATCHING_CLAIM'};
+ const handoffs=options.handoffs||handoffRowsForConversation(root,binding.conversation_id,options.traceRoot||TRACE_ROOT);
+ const dispatch=options.dispatch===null?null:(options.dispatch||dispatchEvidenceForBinding(root,binding));
+ const task=options.task===null?null:(options.task||read(path.join(root,'tasks',binding.task_token+'.json')));
+ let dedupeKey=continuationContract.claimIdFor(claims[0]?.claim||{},'');
+ if(!dedupeKey){
+  const evidenceSha='a'.repeat(64);
+  const probe=continuationContract.buildObservedContinuationDetails({binding,decision:{
+   status:'CONTINUATION_UNCLAIMED_REAL_TERMINAL',claim_id:null,send_state:'UNKNOWN',
+   evidence_sha256:evidenceSha,conversation_id:binding.conversation_id,
+   generation_id:responses.find(r=>r.conversation_id===binding.conversation_id&&r.hook_event_name==='afterAgentResponse')?.generation_id||null,
+   model:null,plan_sha256:null}});
+  dedupeKey=continuationContract.observedEventMessageId(probe)||'no-claim';
+ }
+ const dedupeFile=continuationDedupeFile(root,dedupeKey);
+ const alreadyAttempted=fs.existsSync(dedupeFile);
+ const escalateContinuation=(decision,details,claimFile=null,registeredTarget=null)=>{
+  if(options.escalateContinuationRequired===false||options.dryRun)
+   return {...decision,escalation_attempted:false,reason_code:'CONTINUATION_ELIGIBLE_NO_SEND'};
+  if(alreadyAttempted)return {...decision,escalation_attempted:false,
+   reason_code:'CONTINUATION_EVENT_ALREADY_ATTEMPTED_NO_RESEND',event_message_id:details?.observed_event_message_id||null};
+  try{
+   const escalator=options.escalateContinuationRequired||((c,f,o)=>require('../dispatcher/wake-failure-escalation.js')
+     .escalateContinuationRequired(c,f,o));
+   const result=details
+     ? escalator(null,null,{dataRoot:root,...(options.escalationOptions||{}),
+       observedContinuation:details,registeredTarget})
+     : escalator(claims[0].claim,claimFile,{dataRoot:root,...(options.escalationOptions||{})});
+   if(result?.code!=='CONTINUATION_IDENTITY_MISMATCH_NO_SEND'){
+    try{fs.mkdirSync(path.dirname(dedupeFile),{recursive:true});
+     fs.writeFileSync(dedupeFile,JSON.stringify({event_message_id:result?.event_message_id||null,
+       observed_event_message_id:details?.observed_event_message_id||null,
+       task_token:binding.task_token,phase:binding.phase,
+       continuation_class:decision.continuation_class,no_retry:true,
+       recorded_at:new Date().toISOString()})+'\n',{flag:'wx'});
+    }catch(error){if(error.code!=='EEXIST')throw error}
+   }
+   return {...decision,escalation_attempted:true,code:String(result?.code||'ESCALATION_RESULT_UNKNOWN').slice(0,100),
+     event_message_id:typeof result?.event_message_id==='string'?result.event_message_id:null,
+     observed_event_message_id:details?.observed_event_message_id||null,
+     recipient_received:false,recipient_processed:false};
+  }catch(error){
+   return {...decision,escalation_attempted:true,code:'ESCALATION_THROWN_NO_RETRY',
+     error_code:String(error?.code||'ESCALATION_FAILED').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,80),
+     recipient_received:false,recipient_processed:false};
+  }
+ };
+ if(claims.length===0){
+ const planArtifact=options.planArtifact===null?null:(options.planArtifact||planArtifactForBinding(root,binding,{dispatch,responses,plan_sha256:dispatch?.plan_sha256||binding?.preflight?.manual_receipt?.plan_sha256||null}));
+ const decision=continuationContract.classifyObservedContinuation({binding,lease,settlements,responses,
+   transcript,handoffs,dispatch,task,planArtifact,claimPresent:false});
+  if(decision.status!=='CONTINUATION_UNCLAIMED_REAL_TERMINAL')
+   return {...decision,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
+     escalation_attempted:false,already_attempted:alreadyAttempted};
+  const projectId=options.projectId||projectIdForWorkspace(binding.expected_workspace);
+  const registeredTarget=options.registeredTarget===null?null:
+    (options.registeredTarget||continuationContract.registeredTargetFromBinding(binding,projectId,
+      {lease,generation_id:decision.generation_id,plan_sha256:decision.plan_sha256}));
+  const details=continuationContract.buildObservedContinuationDetails({binding,decision,
+    registeredTarget:registeredTarget||undefined});
+  if(!details||!details.registered_target||!continuationContract.observedEventMessageId(details))
+   return {...decision,task_id:binding.task_id,task_token:binding.task_token,
+    phase:binding.phase,status:'CONTINUATION_IDENTITY_INCOMPLETE_NO_SEND',escalation_attempted:false,
+    already_attempted:alreadyAttempted};
+  const observedEventMessageId=continuationContract.observedEventMessageId(details);
+  return {...decision,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
+    observed_event_message_id:observedEventMessageId,already_attempted:alreadyAttempted,
+    ...escalateContinuation(decision,{...details,observed_event_message_id:observedEventMessageId},registeredTarget)};
+ }
  const {claim,file}=claims[0];
  const decision=continuationContract.classifyContinuation({claim,claimFile:file,binding,lease,settlements,responses,transcript});
  if(!['CONTINUATION_PRE_SEND_REFUSAL','CONTINUATION_UNCLAIMED_REAL_TERMINAL'].includes(decision.status))
-  return {...decision,escalation_attempted:false};
- if(options.escalateContinuationRequired===false||options.dryRun)
-  return {...decision,escalation_attempted:false,reason_code:'CONTINUATION_ELIGIBLE_NO_SEND'};
- const escalator=options.escalateContinuationRequired||((c,f)=>require('../dispatcher/wake-failure-escalation.js')
-  .escalateContinuationRequired(c,f,{dataRoot:root}));
- const result=escalator(claim,file,{dataRoot:root});
- return {...decision,escalation_attempted:true,code:String(result?.code||'ESCALATION_RESULT_UNKNOWN').slice(0,100),
-   event_message_id:typeof result?.event_message_id==='string'?result.event_message_id:null,
-   recipient_received:false,recipient_processed:false};
+  return {...decision,escalation_attempted:false,already_attempted:alreadyAttempted};
+ return {...decision,already_attempted:alreadyAttempted,...escalateContinuation(decision,null,file)};
 }
 function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
  const conversationBindingReconciliation=reconcilePendingConversationBindings(root,{...opts,dryRun:dry});
@@ -663,7 +779,8 @@ function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
   error_code:String(e.code||'OBSERVATION_FAILED').replace(/[^A-Z0-9_]/gi,'').slice(0,40)};}
  const latePlanReconciliation=reconcileLatePlanClaims(root,{traceRoot:opts.traceRoot});
  const continuationAssessment=assessContinuationRequired(root,{...opts,traceRoot:opts.traceRoot,
-   escalateContinuationRequired:opts.escalateContinuationRequired});
+   escalateContinuationRequired:opts.escalateContinuationRequired,
+   assessContinuationRequired:opts.assessContinuationRequired});
  const outcome={...result.status,dry_run:false,events_emitted:files.length,event_files:files,
    trace_samples_written:sampleWrites.written,trace_sample_write_failures:sampleWrites.failed,
    transcript_error_records_written:transcriptErrorWrites.written,

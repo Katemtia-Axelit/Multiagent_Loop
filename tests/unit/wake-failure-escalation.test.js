@@ -294,4 +294,75 @@ test('unknown send and settled claims never produce a continuation event', () =>
     assert.equal(second.code, 'CONTINUATION_SETTLED_NO_SEND');
     assert.equal(sends, 0);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});test('unclaimed cross-project real terminal emits one authenticated UNCLAIMED_REAL_TERMINAL event on the registered route', () => {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'observed-continuation-esc-'));
+  try{
+    const continuation=require('../../src/core/wake-continuation-contract.js');
+    const crypto=require('node:crypto');
+    const projectId='super-automation-learning-tool';
+    const workspace=path.join(root,projectId);fs.mkdirSync(workspace,{recursive:true});
+    const planDir=path.join(root,'plans');fs.mkdirSync(planDir,{recursive:true});
+    const token='DOT_LEARN_32_TEST_CONT_20261225',taskId='DOT-LEARN-32-TEST-CONT-20261225';
+    const planToken='DOT_LEARN_32_TEST_PLAN_20261225';
+    const conv='971a311e-f7aa-47d1-a3fb-39a9f1377734',gen='8ad66825-99a4-432f-ba37-ec4761b92085';
+    const thread='01a2785c-625d-79a1-b728-68899efd09e7';
+    const planContent='# Plan\nTASK_ID: '+taskId+'\nTASK_TOKEN: '+token+'\nPLAN_TOKEN: '+planToken+'\n';
+    const planFile=path.join(planDir,'plan.plan.md');fs.writeFileSync(planFile,planContent);
+    const planSha=crypto.createHash('sha256').update(planContent).digest('hex').toUpperCase();
+    const binding={schema_version:1,state:'ARMED',no_retry:true,task_id:taskId,task_token:token,
+      phase:'PlanReady',codex_thread_id:thread,codex_wake_target_source:'REGISTERED_TASK_BINDING',
+      plan_token:planToken,expected_workspace:workspace,plans_directory:planDir,conversation_id:conv};
+    const tx=path.join(root,'transcript.jsonl');fs.writeFileSync(tx,'{}\n');
+    const decision=continuation.classifyObservedContinuation({binding,
+      lease:{state:'ACTIVE',task_token:token},settlements:[],claimPresent:false,
+      responses:[{hook_event_name:'afterAgentResponse',conversation_id:conv,generation_id:gen,
+        transcript_path:tx,text:'',timestamp:'2026-12-25T03:11:12.000Z'}],
+      handoffs:[{generation_id:gen,conversation_id:conv,timestamp:'2026-12-25T03:11:12.000Z',
+        final_response_text:''}],
+      dispatch:{task_token:token,task_id:taskId,status:'SUBMITTED',conversation_id:conv,
+        plan_token:planToken,plan_sha256:planSha},
+      task:{task_token:token,task_id:taskId,workspace},
+      planArtifact:{content:planContent,path:planFile,sha256:planSha},
+      transcript:[{type:'turn_ended',status:'success'}]});
+    assert.equal(decision.status,'CONTINUATION_UNCLAIMED_REAL_TERMINAL');
+    const registeredTarget=continuation.registeredTargetFromBinding(binding,projectId,
+      {generation_id:decision.generation_id,plan_sha256:decision.plan_sha256});
+    const details=continuation.buildObservedContinuationDetails({binding,decision,registeredTarget});
+    let comments=0,body;
+    const options={dataRoot:root,verifyTarget:()=>({ok:true}),postComment:(repo,issue,text)=>{
+      comments++;body=text;
+      assert.equal(repo,'Katemtia-Axelit/Multiagent_Loop');
+      assert.equal(issue,32);
+      return {ok:true,comment_id:4321,
+        url:'https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/32#issuecomment-4321'};
+    }};
+    const first=escalateContinuationRequired(null,null,{...options,observedContinuation:details,
+      registeredTarget});
+    assert.equal(first.ok,true,String(first.code));
+    assert.equal(first.code,'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(first.claim_id,null);
+    assert.equal(first.send_state,'UNKNOWN');
+    assert.equal(first.continuation_class,'UNCLAIMED_REAL_TERMINAL');
+    assert.equal(first.recipient_received,false);
+    assert.equal(comments,1);
+    assert.match(body,/^\[DOT-WAKE\] #32 DOT-INFRA-32-CONTINUATION-EVIDENCE-20261225-1148 SYSTEM_EVENT/);
+    assert.match(body,/notification_target: Katemtia-Axelit\/Multiagent_Loop#32/);
+    assert.match(body,/claim_id: UNKNOWN/);
+    assert.match(body,/send_state: UNKNOWN/);
+    assert.match(body,/continuation_class: UNCLAIMED_REAL_TERMINAL/);
+    assert.match(body,/evidence_sha256: [A-F0-9]{64}/);
+    assert.match(body,new RegExp('target_thread_id: '+thread));
+    assert.match(body,/continuation_instruction: Real terminal evidence only/);
+    assert.match(body,/recipient_received: UNVERIFIED/);
+    assert.doesNotMatch(body,/observed_title/);
+    const stored=readMessage(first.event_message_id,{dataRoot:root});
+    assert.equal(stored.ok,true);
+    assert.equal(stored.record.delivery_state,'ACCEPTED_LOCAL_NOT_SENT');
+    assert.equal(stored.record.no_auto_send,true);
+    assert.equal(stored.record.system_event_delivery.state,'GITHUB_COMMENT_CREATED_UNREAD');
+    const second=escalateContinuationRequired(null,null,{...options,observedContinuation:details,
+      registeredTarget});
+    assert.equal(second.ok,false);
+    assert.equal(comments,1,'one authenticated event per identity marker; no resend on UNKNOWN');
+  }finally{fs.rmSync(root,{recursive:true,force:true})}
 });
