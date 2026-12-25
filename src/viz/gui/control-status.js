@@ -14,6 +14,8 @@ const { readMihomoPanelStatus } = require('../../dev-env/mihomo-dev-scope.js');
 const { readControlQueue } = require('./control-queue.js');
 const { readRecentControlEvents } = require('./control-events.js');
 const { readRunSummaries } = require('./control-run-summary.js');
+const { readControlTaskLogs } = require('./control-task-log.js');
+const { readControlSystem } = require('./control-system.js');
 
 const STATUS_MAX_AGE_MS = 2 * 60 * 1000;
 const SOCKET_TIMEOUT_MS = 500;
@@ -177,10 +179,23 @@ async function readControlStatus(options = {}) {
     ? { state: health.value.state || 'UNKNOWN', observed_at: health.observed_at, source: 'health/watchdog.json' }
     : { state: 'UNKNOWN', observed_at: health.observed_at || null,
       source: 'health/watchdog.json', reason: health.reason || 'LATEST_HEALTH_RECORD_IS_NOT_WATCHDOG' };
+  const runSummaries = readRunSummaries({ dataRoot, now });
   const recentEvents = readRecentControlEvents({ dataRoot, now });
   const queue = readControlQueue({ dataRoot, now });
-
-  return {
+  const issueByToken = new Map();
+  const issueByTask = new Map();
+  for (const row of queue.items || []) {
+    if (!row.issue_ref?.url) continue;
+    if (row.task_token && !issueByToken.has(row.task_token)) issueByToken.set(row.task_token, row.issue_ref);
+    if (row.task_id && !issueByTask.has(row.task_id)) issueByTask.set(row.task_id, row.issue_ref);
+  }
+  for (const run of runSummaries.projects || []) {
+    if (run.issue_ref) continue;
+    run.issue_ref = (run.task_token && issueByToken.get(run.task_token)) ||
+      (run.task_id && issueByTask.get(run.task_id)) || null;
+  }
+  const taskLog = readControlTaskLogs({ dataRoot, now, queue, runSummaries, events: recentEvents });
+  const result = {
     observed_at: observedAt,
     proxy: {
       configuration: { state: config.state, source: config.source, endpoint: config.endpoint_label || null,
@@ -207,8 +222,12 @@ async function readControlStatus(options = {}) {
     policy_consumption: readPolicyConsumption(path.join(dataRoot, 'dispatcher', 'policy-consumption')),
     recent_events: recentEvents,
     queue,
-    run_summaries: readRunSummaries({ dataRoot, now })
+    run_summaries: runSummaries,
+    task_log: taskLog
   };
+  result.system = readControlSystem({ dataRoot, now, controlStatus: result,
+    osProvider: options.osProvider, statfsProvider: options.statfsProvider });
+  return result;
 }
 
 module.exports = { STATUS_MAX_AGE_MS, parseProxyConfiguration, probeLoopback, readRuntimeServiceAttestations,

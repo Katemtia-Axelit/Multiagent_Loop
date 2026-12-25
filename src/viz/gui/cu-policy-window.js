@@ -23,7 +23,7 @@ function withPresentation(preference) {
 }
 
 function createController({ BrowserWindow, ipcMain, store = createStore(), statusReader = readControlStatus,
-  dataRoot, codeRoot }) {
+  dataRoot, codeRoot, openExternal = (url) => require('electron').shell.openExternal(url) }) {
   if (!BrowserWindow || !ipcMain || !store) throw new TypeError('CONTROL_WINDOW_DEPENDENCY_REQUIRED');
   let window = null;
 
@@ -74,6 +74,12 @@ function createController({ BrowserWindow, ipcMain, store = createStore(), statu
         spellcheck: false
       }
     });
+    window.webContents.on?.('will-navigate', (event, url) => {
+      event.preventDefault();
+      if (/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/\d+$/.test(url))
+        Promise.resolve(openExternal(url)).catch(() => {});
+    });
+    window.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }));
     const loaded = window.loadFile(path.join(__dirname, 'cu-policy-panel.html'));
     if (!focus) Promise.resolve(loaded).then(() => {
       if (window && !window.isDestroyed()) window.showInactive();
