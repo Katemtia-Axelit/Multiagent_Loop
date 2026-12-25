@@ -110,11 +110,22 @@ function closedPlanFollowup({root,token,expectedWorkspace,binding=null,successor
   let reserved=false;
   if(successorToken&&/^[A-Z0-9_]{12,110}$/.test(successorToken)&&successorToken!==token&&leases.length===1&&locks.length===1){
    const next=json(file('dispatch-plans',successorToken+'.json')),l=leases[0],w=locks[0];
+   const intent=fs.existsSync(path.join(root,'state','dispatch-auto',successorToken+'.json'))
+    ?json(path.join(root,'state','dispatch-auto',successorToken+'.json')):null;
+   const runtime=fs.existsSync(path.join(root,'state','dispatch-auto-runtime',successorToken+'.json'))
+    ?json(path.join(root,'state','dispatch-auto-runtime',successorToken+'.json')):null;
+   const active=intent?json(path.join(root,'state','cursor-wake-binding.json')):null;
+   const beforeSpawn=intent&&intent.task_token===successorToken&&intent.task_id===next.task_id&&
+    intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&active?.task_token===successorToken&&
+    runtime?.task_token===successorToken&&runtime.supervisor_pid===null&&
+    (runtime.status==='STARTING'||(runtime.status==='SPAWN_FAILED_NO_RETRY'&&
+     runtime.error==='POOL_TARGET_OBSERVATION_UNPROVEN'));
    reserved=next.task_token===successorToken&&next.resolves_prior_task_token===token&&
     norm(next.workspace)===norm(task.workspace)&&l.task_token===successorToken&&l.task_id===next.task_id&&
     l.state==='ACTIVE'&&w.task_token===successorToken&&w.worker_id===l.worker_id&&
     w.lease_epoch===l.lease_epoch&&w.owner==='dispatch-task-run'&&
-    !fs.existsSync(path.join(root,'state','dispatch-auto',successorToken+'.json'))&&
+    (!intent||beforeSpawn)&&
+    !fs.existsSync(path.join(root,'tasks',successorToken+'.json'))&&
     !fs.existsSync(path.join(root,'dispatches',successorToken+'.json'))&&
     !fs.existsSync(path.join(root,'state','cursor-focus-free',successorToken+'.json'));
   }
