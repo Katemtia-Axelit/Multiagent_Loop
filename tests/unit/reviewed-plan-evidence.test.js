@@ -75,6 +75,15 @@ test('closed read-only Plan follow-up requires native terminal, exact review and
   const args={root,token,expectedWorkspace:workspace};
   assert.equal(closedPlanFollowup(args)?.generation_id,gen);
   assert.equal(closedPlanFollowup({...args,expectedWorkspace:path.join(root,'other')}),null);
+  const pool=require('../../src/core/worker-pool-store.js'),next='TEST_NEXT_PLAN_1234',nextId='DOT-NEXT-1234';
+  put(f('dispatch-plans',next+'.json'),{task_token:next,task_id:nextId,workspace,resolves_prior_task_token:token});
+  t.mock.method(pool,'readLeases',()=>[{task_token:next,task_id:nextId,worker_id:'worker-1',
+   workspace_path:workspace,state:'ACTIVE',lease_epoch:2}]);
+  t.mock.method(pool,'readWorkspaceLocks',()=>[{task_token:next,worker_id:'worker-1',
+   workspace_path:workspace,lease_epoch:2,owner:'dispatch-task-run'}]);
+  assert.equal(closedPlanFollowup(args),null);
+  assert.equal(closedPlanFollowup({...args,successorToken:next})?.generation_id,gen);
+  assert.equal(closedPlanFollowup({...args,successorToken:'TEST_WRONG_PLAN_1234'}),null);
   put(tx,JSON.stringify({type:'turn_ended',status:'success'}));
   assert.equal(closedPlanFollowup(args),null);
  }finally{fs.rmSync(root,{recursive:true,force:true})}
