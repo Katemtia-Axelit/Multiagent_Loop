@@ -35,6 +35,17 @@ function registeredOriginalControllerRoute(record, details = null) {
   if (!parsedDetails) { try { parsedDetails = JSON.parse(record.original_body || '{}'); } catch {} }
   const registration = record.registered_target || parsedDetails?.registered_target;
   const detailsRegistration = parsedDetails?.registered_target;
+  const acting = record.acting_controller_id || parsedDetails?.acting_controller_id || null;
+  const reviewReceiver = record.review_receiver || parsedDetails?.review_receiver || null;
+  const actingRole = (typeof acting === 'string' && acting === 'main-controller') ? 'dot'
+    : (typeof acting === 'string' && UUID.test(acting)) ? 'sub_controller' : null;
+  const actingAllowed = (acting === null && reviewReceiver === null) ||
+    (reviewReceiver === null && actingRole === (record.target?.role || null) && acting === record.target?.id) ||
+    (reviewReceiver !== null && typeof acting === 'string' &&
+      ['dot', 'sub_controller', 'main_controller'].includes(String(reviewReceiver)) &&
+      ((reviewReceiver === 'dot' && acting === 'main-controller') ||
+       (reviewReceiver === 'sub_controller' && UUID.test(acting || '')) ||
+       (reviewReceiver === 'main_controller' && UUID.test(acting || ''))));
   if (!registration || typeof registration !== 'object') return null;
   const threadId = registration.codex_thread_id;
   const taskId = registration.task_id;
@@ -54,12 +65,15 @@ function registeredOriginalControllerRoute(record, details = null) {
         detailsRegistration.conversation_id !== conversationId ||
         detailsRegistration.workspace_sha256 !== workspaceSha256)) ||
       record.target?.role !== 'sub_controller' || record.target.id !== threadId ||
+      !actingAllowed ||
       record.project_id !== projectId || record.task_id !== taskId ||
       (record.kind === 'system_event' && record.source?.role === 'runner' &&
         record.source.id !== 'cursor-hook-wake-consumer')) return null;
   return { repo: INFRA, issue: 32, marker: 'DOT-INFRA-32-CONTINUATION-EVIDENCE-20261225-1148',
     title_marker: null, fallback_prs: Object.freeze([]),
     target_thread_id: threadId, target_thread_source: registration.target_thread_source || 'REGISTERED_TASK_BINDING',
+    registered_controller_id: threadId,
+    acting_controller_id: acting, review_receiver: reviewReceiver,
     project_id: projectId, task_id: taskId, task_token: taskToken,
     conversation_id: conversationId, workspace_sha256: workspaceSha256 };
 }
@@ -120,6 +134,9 @@ function messageRoute(record, repo, number, options = {}) {
       title_marker: null, fallback_prs: registered.fallback_prs,
       target_thread_id: registered.target_thread_id,
       target_thread_source: registered.target_thread_source,
+      registered_controller_id: registered.registered_controller_id,
+      acting_controller_id: registered.acting_controller_id,
+      review_receiver: registered.review_receiver,
       project_id: registered.project_id, task_id: registered.task_id,
       task_token: registered.task_token, conversation_id: registered.conversation_id,
       workspace_sha256: registered.workspace_sha256 };

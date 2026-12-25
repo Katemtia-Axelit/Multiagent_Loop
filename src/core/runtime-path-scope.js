@@ -3,7 +3,8 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {readActiveBinding,bindingDigest}=require('./cursor-wake-binding-store.js');
+const { readActiveBindingForTask, bindingDigest, readTaskBinding }=require('./cursor-wake-binding-store.js');
+const poolStore=require('./worker-pool-store.js');
 const paths = require('./paths.js');
 const runtimeServices = require('./runtime-services.js');
 const runtimeQuiescence = require('./runtime-quiescence.js');
@@ -322,16 +323,31 @@ function inspectRuntimePathScope(options = {}) {
 
   let binding = options.binding;
   if (!Object.prototype.hasOwnProperty.call(options, 'binding')) {
-    try {
-      binding = readActiveBinding(dataRoot);
-    } catch (error) {
-      if (error.code !== 'ENOENT') errors.push('ACTIVE_BINDING_UNREADABLE');
-      binding = null;
+    const leases = poolStore.configPath(dataRoot) && fs.existsSync(poolStore.configPath(dataRoot))
+      ? poolStore.readLeases(dataRoot).filter(l => ['ACTIVE', 'RESERVED'].includes(l.state)) : [];
+    const activeTaskBindings = leases.map(l => {
+      try { return readActiveBindingForTask(dataRoot, l.task_token); } catch { return null; }
+    }).filter(Boolean);
+    binding = activeTaskBindings.length === 1 ? activeTaskBindings[0] :
+      (activeTaskBindings.length > 1 ? { state: 'ARMED', multi_task: true, task_count: activeTaskBindings.length } : null);
+    if (!binding) {
+      try { binding = readActiveBindingForTask(dataRoot, options.task_token); }
+      catch (error) { if (error.code !== 'ENOENT') errors.push('ACTIVE_BINDING_UNREADABLE'); binding = null; }
     }
   }
-  const activeBinding = binding?.state === 'ARMED';
+  const activeBinding = binding?.state === 'ARMED' && !binding.multi_task;
   if (activeBinding && path.resolve(String(binding.expected_workspace || '')) !== codeRoot) {
     errors.push('ACTIVE_BINDING_WORKSPACE_OUTSIDE_PROJECT_ROOT');
+  }
+  if (binding?.multi_task) {
+    // Each active lease is validated by its own task-scoped binding; the
+    // global pointer cannot outlaw a different live workspace.
+    for (const item of (options.activeBindings || [])) {
+      if (item?.state === 'ARMED' && path.resolve(String(item.expected_workspace || '')) &&
+          path.resolve(String(item.expected_workspace)) !== codeRoot &&
+          !activeTasks.tasks.some(t => t.task_token === item.task_token))
+        errors.push('ACTIVE_BINDING_WORKSPACE_OUTSIDE_PROJECT_ROOT');
+    }
   }
   if (activeBinding && (!binding.task_id || !binding.task_token || !binding.conversation_id ||
       (['BuildComplete', 'BuildAnomaly'].includes(binding.phase) && !binding.generation_id))) {

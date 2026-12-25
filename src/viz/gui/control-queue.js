@@ -22,6 +22,8 @@ const MAX_FILES_PER_SOURCE = 120;
 const MAX_JSON_BYTES = 256 * 1024;
 const FRESH_MS = 120000; // aligned with control-run-summary.js
 const NEXT_RUN_KEYS = ['next_run_at', 'next_trigger_at', 'scheduled_at', 'next_run'];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ROUTE_RECEIVER = /^(?:dot|sub_controller|main_controller|codex)$/;
 
 const CODE = /^[A-Za-z0-9_.:/-]{1,128}$/;
 const TOKEN = /^[A-Z0-9][A-Z0-9_-]{2,127}$/;
@@ -173,6 +175,8 @@ function collectRecords(dataRoot) {
   const at = (...parts) => path.join(dataRoot, ...parts);
   const dispatches = recentFiles(at('dispatches')).map(x => ({ value: json(x.file), source: 'dispatches/' + x.name }));
   const states = recentFiles(at('state')).map(x => ({ value: json(x.file), source: 'state/' + x.name }));
+  const scopedBindings = recentFiles(at('state', 'cursor-wake-bindings'))
+    .map(x => ({ value: json(x.file), source: 'state/cursor-wake-bindings/' + x.name }));
   const leases = recentFiles(at('state', 'worker-pool', 'leases')).map(x => ({ value: json(x.file),
     source: 'state/worker-pool/leases/' + x.name }));
   const events = recentFiles(at('events')).map(x => ({ value: json(x.file), source: 'events/' + x.name }));
@@ -180,7 +184,35 @@ function collectRecords(dataRoot) {
     source: 'dispatcher/messages/' + x.name }));
   const config = json(at('state', 'worker-pool', 'config.json'));
   const resources = Array.isArray(config?.resources) ? config.resources : [];
-  return { dispatches, states, leases, events, messages, resources };
+  return { dispatches, states, scopedBindings, leases, events, messages, resources };
+}
+
+function taskRoute(value, lease) {
+  if (!value || typeof value !== 'object') return { registered_target: null,
+    acting_controller_id: null, review_receiver: null, route_source: null };
+  const registered = value.registered_target && typeof value.registered_target === 'object'
+    ? value.registered_target : null;
+  const validRegistered = registered && UUID.test(registered.codex_thread_id || '') &&
+    safeToken(registered.task_token) && safeTaskId(registered.task_id) &&
+    safeLabel(registered.project_id) && UUID.test(registered.conversation_id || '') &&
+    /^[A-F0-9]{64}$/.test(registered.workspace_sha256 || '') ? {
+      codex_thread_id: registered.codex_thread_id,
+      task_token: registered.task_token,
+      task_id: registered.task_id,
+      project_id: registered.project_id,
+      conversation_id: registered.conversation_id,
+      workspace_sha256: registered.workspace_sha256,
+      target_thread_source: safeCode(registered.target_thread_source)
+    } : null;
+  const leaseThread = lease?.value?.controller_id && UUID.test(lease.value.controller_id)
+    ? lease.value.controller_id : null;
+  const acting = typeof value.acting_controller_id === 'string' && value.acting_controller_id.length <= 96 &&
+    /^[A-Za-z0-9_.-]+$/.test(value.acting_controller_id) ? value.acting_controller_id : null;
+  const receiver = typeof value.review_receiver === 'string' && ROUTE_RECEIVER.test(value.review_receiver)
+    ? value.review_receiver : null;
+  return { registered_target: validRegistered, acting_controller_id: acting, review_receiver: receiver,
+    route_source: validRegistered || acting || receiver ? 'TASK_SCOPED_BINDING_OR_LEASE' : null,
+    registered_controller_id: validRegistered?.codex_thread_id || leaseThread || null };
 }
 
 function byToken(entries, token) {
@@ -192,6 +224,7 @@ function readControlQueue(options = {}) {
   if (typeof dataRoot !== 'string' || !dataRoot) throw new TypeError('CONTROL_QUEUE_DATA_ROOT_REQUIRED');
   const now = Number.isFinite(options.now) ? options.now : Date.now();
   const records = collectRecords(dataRoot);
+  const poolMode = Boolean(json(path.join(dataRoot, 'state', 'worker-pool', 'config.json')));
   const seen = new Set();
   const items = [];
 
@@ -205,9 +238,12 @@ function readControlQueue(options = {}) {
     seen.add(key);
 
     const stateEntry = byToken(records.states, token);
+    const scopedEntry = token ? byToken(records.scopedBindings, token) : null;
+    const scoped = scopedEntry?.value?.binding || null;
     const dispatch = records.dispatches.find(e => e.value?.task_token === token ||
       (taskId && e.value?.task_id === taskId)) || null;
     const lease = records.leases.find(e => e.value?.task_token === token || e.value?.task_id === taskId) || null;
+    const route = taskRoute(scoped || dispatch?.value || v, lease);
     const resource = records.resources.find(r => r.worker_id === (lease?.value?.worker_id ||
       dispatch?.value?.pool_identity?.worker_id)) || null;
     const relatedEvents = records.events.filter(e => e.value?.task_token === token || e.value?.task_id === taskId ||
@@ -249,6 +285,12 @@ function readControlQueue(options = {}) {
       latest_event_ref: newestEvent ? { at: iso(newestEvent.emitted_at),
         status: safeCode(newestEvent.detail?.status || newestEvent.event_type) || 'UNKNOWN',
         source: 'events', reference: safeCode(newestEvent.event_id) } : null,
+      binding_scope: scopedEntry ? 'TASK_SCOPED' : poolMode ? 'UNAVAILABLE' : 'LEGACY_SINGLE_SLOT',
+      registered_target: route.registered_target,
+      registered_controller_id: route.registered_controller_id,
+      acting_controller_id: route.acting_controller_id,
+      review_receiver: route.review_receiver,
+      route_source: route.route_source,
       reason: fresh === 'UNKNOWN' ? (sourceAt ? 'SOURCE_TIMESTAMP_INVALID_OR_FUTURE' : 'NO_TIMED_RECORD') : null
     });
   };
@@ -268,7 +310,7 @@ function readControlQueue(options = {}) {
       task_token: token, task_id: taskId, status, updated_at: updatedAt },
     source: evidenceSource });
   }
-  for (const entry of [...records.states, ...records.dispatches, ...records.leases, ...records.events])
+  for (const entry of [...records.scopedBindings, ...records.states, ...records.dispatches, ...records.leases, ...records.events])
     add(entry);
 
   items.sort((a, b) => (Date.parse(b.source_at || '') || 0) - (Date.parse(a.source_at || '') || 0));

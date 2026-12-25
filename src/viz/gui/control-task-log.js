@@ -18,6 +18,8 @@ const MAX_MINUTES_PER_TASK = 60;
 const TOKEN = /^[A-Z0-9][A-Z0-9_-]{2,127}$/;
 const TASK_ID = /^[A-Z0-9][A-Z0-9_.-]{2,128}$/;
 const RUN_ID = /^[A-Za-z0-9_.:-]{1,96}$/;
+const ROUTE_RECEIVER = /^(?:dot|sub_controller|main_controller|codex)$/;
+const ROUTE_ACTOR = /^[A-Za-z0-9_.-]{1,96}$/;
 const MINUTE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}):/;
 const ACTIVITY_LABELS = new Set([
   'GENERATING', 'WAITING_FOR_ANSWER', 'NETWORK_FAILURE_VISIBLE',
@@ -96,6 +98,31 @@ function recentTraceFiles(directory) {
   }).filter(Boolean).slice(0, MAX_TASK_FILES);
 }
 
+function routeFields(row) {
+  const registered = row.registered_target && typeof row.registered_target === 'object'
+    ? row.registered_target : null;
+  const acting = typeof row.acting_controller_id === 'string' && ROUTE_ACTOR.test(row.acting_controller_id)
+    ? row.acting_controller_id : null;
+  const receiver = typeof row.review_receiver === 'string' && ROUTE_RECEIVER.test(row.review_receiver)
+    ? row.review_receiver : null;
+  return {
+    registered_target: registered && /^[A-Za-z0-9_.:/-]{1,96}$/.test(registered.codex_thread_id || '') &&
+      safeToken(registered.task_token) ? {
+        codex_thread_id: registered.codex_thread_id,
+        task_token: registered.task_token,
+        task_id: safeTaskId(registered.task_id),
+        project_id: typeof registered.project_id === 'string' && /^[A-Za-z0-9_.-]{1,63}$/.test(registered.project_id)
+          ? registered.project_id : null
+      } : null,
+    registered_controller_id: typeof row.registered_controller_id === 'string' &&
+      ROUTE_ACTOR.test(row.registered_controller_id) ? row.registered_controller_id : null,
+    acting_controller_id: acting,
+    review_receiver: receiver,
+    route_source: typeof row.route_source === 'string' && /^[A-Z_]{1,48}$/.test(row.route_source)
+      ? row.route_source : null
+  };
+}
+
 /**
  * Build one task's independent flow, events and per-minute last-trace summaries.
  * `options` is synthetic-friendly: dataRoot, now, queue, runSummaries, events.
@@ -133,12 +160,16 @@ function readControlTaskLogs(options = {}) {
         minute_summaries: [],
         observed_at: null,
         freshness: 'UNKNOWN',
-        evidence_kind: 'UNKNOWN'
+        evidence_kind: 'UNKNOWN',
+        ...routeFields(row)
       };
       byKey.set(key, entry);
     }
     for (const field of ['task_id', 'task_token', 'run_id', 'project', 'worker_id']) {
       if (!entry[field] && row[field]) entry[field] = row[field];
+    }
+    for (const [field, value] of Object.entries(routeFields(row))) {
+      if (!entry[field] && value) entry[field] = value;
     }
     if (!entry.issue_ref && row.issue_ref?.url && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/\d+$/.test(row.issue_ref.url))
       entry.issue_ref = { url: row.issue_ref.url };

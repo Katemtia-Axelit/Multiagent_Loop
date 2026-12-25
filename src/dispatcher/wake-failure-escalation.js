@@ -174,6 +174,8 @@ function escalateContinuationRequired(claim, claimFile, options = {}) {
       project_id: details.registered_target?.project_id || 'Multiagent_Loop',
       task_id: details.task_id, ...(details.run_id ? { run_id: details.run_id } : {}),
       registered_target: details.registered_target,
+      acting_controller_id: details.acting_controller_id,
+      review_receiver: details.review_receiver,
       body: JSON.stringify(bodyDetails) };
     const accepted = ingestEnvelope(envelope, { dataRoot, now: options.now });
     if (!accepted.ok) return { ok: false, code: 'CONTINUATION_EVENT_PERSIST_FAILED',

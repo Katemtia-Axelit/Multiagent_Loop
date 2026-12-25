@@ -4,6 +4,8 @@ TASK_ID: `DOT-INFRA-1-2-NATIVE-WINDOW-IDENTITY-CORRECTIVE-20261225-0450`
 TASK_TOKEN: `DOT_INFRA_1_2_NATIVE_WINDOW_IDENTITY_CORRECTIVE_20261225_0450`
 PLAN_TOKEN: `DOT_INFRA_NATIVE_WINDOW_IDENTITY_PLAN_20261225_0450`
 
+Dynamic bindings extension: `TASK_ID: DOT-INFRA-1-2-DYNAMIC-BINDINGS-20261225-2304` · `TASK_TOKEN: DOT_INFRA_1_2_DYNAMIC_BINDINGS_20261225_2304` · `PLAN_TOKEN: DOT_INFRA_1_2_DYNAMIC_BINDINGS_PLAN_20261225_2304`
+
 ## Problem
 
 The resource pool registered multiple resources, but `PrimaryCursorCDPDriver` hardcoded port `41383` and the original roaming profile without physical target routing. `Get-Process.MainWindowHandle` can point at a blank `Chrome_WidgetWin_1` window inside the same `Cursor.exe` PID while the actual workspace window is a second top-level HWND. CDP `Target.targetId` and `Browser.getWindowForTarget.windowId` are Chromium DevTools namespace identifiers, distinct from Win32 HWNDs; they must never be assumed equal. An expected ID echoed by a verifier is not observed identity.
@@ -44,6 +46,26 @@ Short UI mutations (model picker, New Agent, `Input.insertText`, submit click, p
 ## PowerShell parse check
 
 `tools/ci/check-syntax.js` attempts `pwsh.exe`, which is unavailable on Windows PowerShell 5.1-only hosts. `tests/unit/cursor-primary-native-identity.test.js` invokes Windows PowerShell 5.1 `[System.Management.Automation.Language.Parser]::ParseFile` on `cursor-primary-cdp-cutover.ps1`, asserts zero parse errors, and asserts zero `^\s*\d+\|` / `^\s*\d+:` line-number prefixes in all `.ps1` sources.
+
+## Authoritative task-scoped wake bindings (dynamic bindings)
+
+`state/cursor-wake-bindings/<TOKEN>.json` is the **sole authoritative binding source** for every task. `state/cursor-wake-binding.json` remains only as a single-slot compatibility pointer for capacity=1 (no pool config) or as an informational "last armed single slot" mirror for capacity>1. It is never an authorization gate, never a CAS prerequisite across different tasks, and never overwrites or blocks another live workspace's binding.
+
+- **CAS facade**: `writeTaskBinding(root, binding, {expectedTaskSha256})` and `readActiveBindingForTask(root, token)` enforce CAS on the exact task snapshot; `writeActiveBinding` keeps its legacy capacity=1 contract for compatibility tests. `preparePlanWakeBinding`, `freezeBuildScope`, `armBuildWakeBindingUnlocked`, `invokeBuildOnceUnlocked`, `reviewFirstHook`/`continueFirstHook`, watchdog conversation binding CAS and failure settlement helpers all resolve by exact `task_token` + workspace.
+- **Atomic end-of-task archive + release**: `settleTaskSlot(root, {task_token, worker_id, archive})` in `src/core/worker-pool-store.js` runs inside `withPoolTransaction`, writing the settled binding snapshot and removing the exact matching slot lease + workspace write lock under one lock. `UNKNOWN` leases are never auto-released; `markSlotUnknown` isolates only that slot and preserves `no_retry`.
+- **Independent registered vs acting routing**: envelopes and persisted records keep `registered_target` / `registered_controller_id` for the original registered controller identity and separate `acting_controller_id` / `review_receiver` for the acting Dot or Codex reviewer/receiver, derived from the task's own lease/binding. `dispatcher-notification-route.js` matches exact `task_token` + `task_id` + `registered_target` + acting receiver; genuine Dot (`role: 'dot', id: 'main-controller'`) is a legitimate acting receiver without claiming Codex review. Ordinary Codex mode stays compatible; no Codex thread, turn or receipt is ever invented.
+- **Generation classification**: `wake-continuation-contract.js` prefer verified actual work generations backed by exact task-bound Plan artifacts over later tokenless summaries/refusals (#197-like evidence), while multiple genuinely distinct work artifacts remain `CONTINUATION_IDENTITY_AMBIGUOUS_NO_SEND`.
+- **Config-driven capacity**: default capacity 1 remains compatible; capacity N comes solely from `DATA_ROOT/state/worker-pool/config.json` with distinct registered workspaces/controllers/targets. Two live different-workspace bindings never overwrite, block or replace each other. Same-workspace concurrent writers are rejected with `WORKSPACE_WRITE_CONFLICT` / `POOL_SLOT_BUSY_OR_UNKNOWN` and `no_retry`.
+- **MAL projections**: `control-queue.js`, `control-system.js` and `control-task-log.js` expose `binding_scope`, `registered_target`, `registered_controller_id`, `acting_controller_id`, `review_receiver` and `route_source` from task-scoped snapshots and active leases; no second scheduler or state machine.
+
+## Minimum production cutover steps (Controller after merge, NOT Build)
+
+1. Freeze/review the build scope; ensure no live Worker or active send; no `git reset`/`clean`.
+2. Merge the reviewed package to master; run full CI gates on master.
+3. Keep existing `DATA_ROOT/state/worker-pool/config.json` (`capacity: 2`) and registered controller UUIDs untouched; zero leases/locks before cutover, as authorized.
+4. Submit `DOT_LEARN_110_124_125_MODULAR_CI_FOLLOWUP_20261224_2315` through the fixed Runner with genuine Dot acting reviewer/receiver and original registered identity in legacy fields only.
+5. Run two real overlapping different-project tasks with distinct registered targets; verify per-task bindings, exact HWND/CDP page, messages, handoffs, receipts and independent no-retry; no live external post or dispatch during Build.
+6. Only after real acceptance, optionally test capacity 3 via config change, never source.
 
 ## Post-deployment verification (separate from Build)
 

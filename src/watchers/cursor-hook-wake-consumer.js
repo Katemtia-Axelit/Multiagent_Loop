@@ -179,7 +179,7 @@ function loadBindingForEvent(root,event){
    if(event[field]&&lease[field]&&event[field]!==lease[field])
     return {binding:null,pool_isolated:true,ambiguous:false,identity_mismatch:true};
   }
-  const source=readTaskBinding(root,lease.task_token)||readActiveBinding(root);
+  const source=readTaskBinding(root,lease.task_token);
   return {binding:source?.task_token===lease.task_token?{...source,expected_workspace:lease.workspace_path,
     expected_model:source.expected_model||null,plan_token:source.plan_token,
     codex_thread_id:source.codex_thread_id||lease.controller_id,
@@ -356,40 +356,50 @@ function retryProvenNoSendClaim(claimFile,binding,event,options={}){
   }
 }
 function reconcileLatePlanClaimsUnlocked(root=DATA_ROOT,options={}){
-  let binding;
-  try{binding=loadBinding(root)}catch{return {checked:0,eligible:0,plan_pending:0,
-    wake_confirmed:0,validated_no_send:0,no_retry:0,unknown:1,reason_code:'BINDING_INVALID'};}
-  if(!binding||binding.phase!=='PlanReady'||binding.state!=='ARMED')
-    return {checked:0,eligible:0,plan_pending:0,wake_confirmed:0,validated_no_send:0,
-      no_retry:0,unknown:0,reason_code:'NO_ACTIVE_PLAN_BINDING'};
-  const dir=path.join(root,'state','cursor-wake-event-claims');
-  let names;
-  try{names=fs.readdirSync(dir).filter(name=>name.endsWith('.json')).sort();}
-  catch(error){if(error.code==='ENOENT')return {checked:0,eligible:0,plan_pending:0,
-    wake_confirmed:0,validated_no_send:0,no_retry:0,unknown:0,reason_code:'NO_CLAIMS'};
-    return {checked:0,eligible:0,plan_pending:0,wake_confirmed:0,validated_no_send:0,
-      no_retry:0,unknown:1,reason_code:'CLAIM_SCAN_FAILED'};}
-  const summary={checked:0,eligible:0,plan_pending:0,wake_confirmed:0,
-    validated_no_send:0,busy_timeout_retry:0,no_retry:0,unknown:0,reason_code:null};
-  for(const name of names){
-    let claim;try{claim=readJson(path.join(dir,name))}catch{continue;}
-    if(claim.task_token!==binding.task_token||claim.phase!=='PlanReady'||!claim.event)continue;
+ const dir=path.join(root,"state","cursor-wake-event-claims");
+ let names;
+ try{names=fs.readdirSync(dir).filter(name=>name.endsWith(".json")).sort();}
+ catch(error){if(error.code==="ENOENT")return {checked:0,eligible:0,plan_pending:0,
+   wake_confirmed:0,validated_no_send:0,no_retry:0,unknown:0,reason_code:"NO_CLAIMS"};
+   return {checked:0,eligible:0,plan_pending:0,wake_confirmed:0,validated_no_send:0,
+     no_retry:0,unknown:1,reason_code:"CLAIM_SCAN_FAILED"};}
+ const claims=[];
+ for(const name of names){try{claims.push({name,claim:readJson(path.join(dir,name))})}catch{continue}}
+ const tokens=[...new Set(claims.map(c=>c.claim?.task_token).filter(t=>typeof t==="string"&&/^[A-Z0-9_]{12,110}$/.test(t)))];
+ if(!tokens.length)return {checked:0,eligible:0,plan_pending:0,wake_confirmed:0,validated_no_send:0,
+   no_retry:0,unknown:0,reason_code:"NO_ACTIVE_PLAN_BINDING"};
+ const bindings=[];
+ for(const token of tokens){
+  try{
+   const binding=readTaskBinding(root,token);
+   if(binding&&binding.phase==="PlanReady"&&binding.state==="ARMED")bindings.push(binding);
+  }catch{}
+ }
+ if(!bindings.length){try{const b=loadBinding(root);if(b&&b.phase==="PlanReady"&&b.state==="ARMED")bindings.push(b)}catch{}}
+ if(!bindings.length)return {checked:0,eligible:0,plan_pending:0,wake_confirmed:0,validated_no_send:0,
+   no_retry:0,unknown:0,reason_code:"NO_ACTIVE_PLAN_BINDING"};
+ const summary={checked:0,eligible:0,plan_pending:0,wake_confirmed:0,
+   validated_no_send:0,busy_timeout_retry:0,no_retry:0,unknown:0,reason_code:null};
+ for(const binding of bindings){
+  for(const {name,claim} of claims){
+    if(claim.task_token!==binding.task_token||claim.phase!=="PlanReady"||!claim.event)continue;
     summary.checked++;
     const event=claim.event;
-    if(validate(event,binding).status!=='MATCHED_EVENT'||
+    if(validate(event,binding).status!=="MATCHED_EVENT"||
         !provenNoSendRetryKind(claim,binding,event,
-          options.wakerPath||path.join(CODE_ROOT,'tools','probes','codex-uia-event-waker-once.ps1')))continue;
+          options.wakerPath||path.join(CODE_ROOT,"tools","probes","codex-uia-event-waker-once.ps1")))continue;
     summary.eligible++;
     const outcome=retryProvenNoSendClaim(path.join(dir,name),binding,event,{...options,dataRoot:root});
-    if(outcome.status==='PLAN_EVIDENCE_PENDING_NO_SEND')summary.plan_pending++;
-    else if(outcome.status==='WAKE_CONFIRMED')summary.wake_confirmed++;
-    else if(outcome.status==='VALIDATED_NO_SEND')summary.validated_no_send++;
-    else if(outcome.status==='DUPLICATE_EVENT_RETRY_IN_PROGRESS_NO_SEND')summary.no_retry++;
+    if(outcome.status==="PLAN_EVIDENCE_PENDING_NO_SEND")summary.plan_pending++;
+    else if(outcome.status==="WAKE_CONFIRMED")summary.wake_confirmed++;
+    else if(outcome.status==="VALIDATED_NO_SEND")summary.validated_no_send++;
+    else if(outcome.status==="DUPLICATE_EVENT_RETRY_IN_PROGRESS_NO_SEND")summary.no_retry++;
     else summary.unknown++;
-    summary.last_retry_status=String(outcome.status||'UNKNOWN').slice(0,80);
-    if(outcome.retry_kind==='TARGET_BUSY_IDLE_TIMEOUT')summary.busy_timeout_retry++;
+    summary.last_retry_status=String(outcome.status||"UNKNOWN").slice(0,80);
+    if(outcome.retry_kind==="TARGET_BUSY_IDLE_TIMEOUT")summary.busy_timeout_retry++;
   }
-  return summary;
+ }
+ return summary;
 }
 function reconcileLatePlanClaims(root=DATA_ROOT,options={}){
  try{return runtimeQuiescence.withAdmission(root,'cursor-hook-late-plan-reconcile',

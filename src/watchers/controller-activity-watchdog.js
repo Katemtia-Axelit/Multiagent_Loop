@@ -8,7 +8,8 @@ const { reconcileLatePlanClaims, continuationContract } = require('./cursor-hook
 const poolStore=require('../core/worker-pool-store.js');
 const { detectPendingAskQuestion } = require('../collect/controller-loop.js');
 const { userTranscript } = require('../driver/cursor-primary-task-runner.js');
-const { readActiveBinding, writeActiveBinding, bindingDigest } = require('../core/cursor-wake-binding-store.js');
+const bindingStore=require('../core/cursor-wake-binding-store.js');
+const { readActiveBindingForTask:readTaskBinding, writeTaskBinding, bindingDigest } = bindingStore;
 const COMPONENT_VERSION=require('../../package.json').version;
 const EVENT_TYPE='TASK_CONTROLLER_STALL_WATCHDOG';
 const STALE_MS=5*60_000,REPEAT_MS=5*60_000,POLL_MS=60_000,LEASE_MS=120_000;
@@ -391,7 +392,7 @@ function reconcilePendingConversationBindings(root=ROOT,opts={}){
    items.push({task_token:token,status:'TASK_STATE_NOT_ACTIVE'});continue;
   }
   let binding;
-  try{binding=readActiveBinding(root)}catch(error){
+  try{binding=bindingStore.readTaskBinding(root,token)||bindingStore.legacyActiveBinding(root,token)}catch(error){
    items.push({task_token:token,status:'ACTIVE_BINDING_UNAVAILABLE',error_code:String(error.code||error.message||'BINDING_READ_FAILED').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,48)});continue;
   }
   if(!binding||binding.task_token!==token||binding.task_id!==task.task_id||
@@ -432,8 +433,8 @@ function reconcilePendingConversationBindings(root=ROOT,opts={}){
       current.status!=='SUBMITTED'||current.no_retry!==true||
       current.conversation_id||current.conversation_binding_pending!==true)
     throw Error('RECEIPT_CHANGED_DURING_BINDING');
-   if(!binding.conversation_id)writeActiveBinding(root,{...binding,conversation_id:match.conversation_id},
-    {expectedActiveSha256:bindingDigest(binding)});
+   if(!binding.conversation_id)writeTaskBinding(root,{...binding,conversation_id:match.conversation_id},
+    {expectedTaskSha256:bindingDigest(binding)});
    const next={...current,conversation_id:match.conversation_id,conversation_binding_pending:false,
     conversation_binding:{kind:proof?'PRIMARY_CURSOR_CDP_TASK_MARKERS':
      match.proof_format==='EXACT_ACTIVE_WAKE_BINDING'?'EXACT_ACTIVE_WAKE_BINDING':'CURSOR_USER_TRANSCRIPT',
@@ -655,15 +656,27 @@ function projectIdForWorkspace(workspace) {
   return /^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/.test(project || '') ? project : null;
 }
 function assessContinuationRequired(root=ROOT,options={}){
- let binding;
- try{binding=readActiveBinding(root)}catch{return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'BINDING_INVALID'}}
- if(!binding||binding.state!=='ARMED'||binding.no_retry!==true||!['PlanReady','BuildComplete'].includes(binding.phase))
-  return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'NO_ACTIVE_BINDING'};
  const leases=poolStore.configPath(root)?poolStore.readLeases(root):[];
  const activeLeases=leases.filter(l=>['ACTIVE','RESERVED'].includes(l.state));
+ const tokens=options.task_token?[options.task_token]:
+   (activeLeases.length?activeLeases.map(l=>l.task_token):
+    (()=>{try{const a=bindingStore.readActiveBinding(root);return a?[a.task_token]:[]}catch{return []}})());
+ if(!tokens.length)return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'NO_ACTIVE_BINDING'};
+ const assessments=[];
+ for(const token of tokens){
+  let binding;
+  try{binding=bindingStore.readTaskBinding(root,token)||bindingStore.legacyActiveBinding(root,token)}catch{return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'BINDING_INVALID'}}
+  if(!binding||binding.state!=='ARMED'||binding.no_retry!==true||!['PlanReady','BuildComplete'].includes(binding.phase)||
+     binding.task_token!==token)continue;
+  const assessment=assessContinuationForBinding(root,binding,activeLeases,options);
+  assessments.push(assessment);
+ }
+ if(!assessments.length)return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'NO_ACTIVE_BINDING'};
+ return assessments.length===1?assessments[0]:{status:'MULTI_TASK_CONTINUATION_ASSESSMENT',no_retry:true,
+   task_count:assessments.length,assessments};
+}
+function assessContinuationForBinding(root,binding,activeLeases,options){
  const lease=activeLeases.find(l=>l.task_token===binding.task_token)||null;
- if(activeLeases.length>1)
-  return {status:'NO_CONTINUATION_ELIGIBLE',no_retry:true,reason_code:'POOL_TARGET_AMBIGUOUS_NO_SEND'};
  const claimDir=path.join(root,'state','cursor-wake-event-claims');
  let names=[];try{names=fs.readdirSync(claimDir).filter(n=>n.endsWith('.json')).sort()}catch{}
  const claims=[];
@@ -734,8 +747,11 @@ function assessContinuationRequired(root=ROOT,options={}){
  };
  if(claims.length===0){
  const planArtifact=options.planArtifact===null?null:(options.planArtifact||planArtifactForBinding(root,binding,{dispatch,responses,plan_sha256:dispatch?.plan_sha256||binding?.preflight?.manual_receipt?.plan_sha256||null}));
- const decision=continuationContract.classifyObservedContinuation({binding,lease,settlements,responses,
-   transcript,handoffs,dispatch,task,planArtifact,claimPresent:false});
+  const sameTaskLeases=activeLeases.filter(l=>l.task_token===binding.task_token);
+  const distinctLeaseTasks=new Set(activeLeases.map(l=>l.task_token));
+  const decision=continuationContract.classifyObservedContinuation({binding,lease:sameTaskLeases[0]||null,settlements,responses,
+   transcript,handoffs,dispatch,task,planArtifact,claimPresent:false,
+   observedFallbackOnly:sameTaskLeases.length>0&&distinctLeaseTasks.size>1});
   if(decision.status!=='CONTINUATION_UNCLAIMED_REAL_TERMINAL')
    return {...decision,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
      escalation_attempted:false,already_attempted:alreadyAttempted};

@@ -168,9 +168,10 @@ function verifiedIdentity(binding, lease = null, poolBindings = []) {
       !PHASES.has(binding.phase) || binding.no_retry !== true ||
       !UUID.test(binding.codex_thread_id || '') || typeof binding.expected_workspace !== 'string') return null;
   if (lease && (lease.task_token !== binding.task_token ||
-      (lease.controller_id && lease.controller_id !== binding.codex_thread_id) ||
+      (lease.controller_id && UUID.test(lease.controller_id) && lease.controller_id !== binding.codex_thread_id) ||
       !['ACTIVE', 'RESERVED'].includes(lease.state))) return null;
-  if (Array.isArray(poolBindings) && poolBindings.length > 1) return null;
+  if (Array.isArray(poolBindings) && poolBindings.length > 1 &&
+      !poolBindings.some(b => b && b.task_token === binding.task_token)) return null;
   return {
     task_id: binding.task_id, task_token: binding.task_token, phase: binding.phase,
     conversation_id: binding.conversation_id || null, generation_id: binding.generation_id || null,
@@ -233,6 +234,8 @@ function selectActualWorkGeneration({binding, responses = [], handoffs = [], set
     .filter(Number.isFinite).sort((a, b) => b - a)[0] : undefined;
   const tokenInText = text => typeof text === 'string' && text.includes(expectedToken);
   const planTokenInText = text => typeof text === 'string' && !!expectedPlanToken && text.includes(expectedPlanToken);
+  const normWorkspace = value => typeof value === 'string'
+    ? value.trim().replace(/^\/([a-z]):\//i, '$1:/').replace(/\//g, '\\').replace(/[\\/]+$/, '').toLowerCase() : null;
   const dispatchEvidence = Boolean(dispatch && dispatch.task_token === expectedToken &&
     (!dispatch.task_id || dispatch.task_id === binding.task_id) &&
     dispatch.status === 'SUBMITTED' &&
@@ -248,10 +251,10 @@ function selectActualWorkGeneration({binding, responses = [], handoffs = [], set
     const handoff = handoffRows.find(h => h.conversation_id === conversationId &&
       h.generation_id === row.generation_id);
     const text = typeof row.text === 'string' ? row.text : '';
+    const emptyResponse = text.trim() === '';
     const tokenEvidence = tokenInText(text) || tokenInText(handoff?.final_response_text) || tokenInText(handoff?.text);
     const planEvidence = planTokenInText(text) || planTokenInText(handoff?.final_response_text) ||
       planTokenInText(handoff?.text);
-    const emptyResponse = text.trim() === '';
     const dispatchReviewed = dispatch?.plan_ready_generation && dispatch.plan_ready_generation === row.generation_id;
     const manualReviewed = binding.preflight?.manual_receipt?.generation_id === row.generation_id;
     const planProven = emptyResponse && !!planArtifactIdentity(planArtifact, binding, {
@@ -271,15 +274,21 @@ function selectActualWorkGeneration({binding, responses = [], handoffs = [], set
   if (!candidates.length) return {status: 'CONTINUATION_IDENTITY_INCOMPLETE_NO_SEND'};
   // More than one genuine work generation requires independent artifact review.
   // Later tokenless summaries are excluded above and never override the actual work.
-  const distinct = [...new Set(candidates.map(c => c.row.generation_id))];
+  // A genuine task-bound plan artifact proves the exact work generation even when
+  // a subsequent tokenless summary/refusal exists (#197-like evidence).
+  const artifactProven = candidates.filter(c => c.planProven);
+  const distinct = [...new Set((artifactProven.length ? artifactProven : candidates).map(c => c.row.generation_id))];
   if (distinct.length !== 1) return {status: 'CONTINUATION_IDENTITY_AMBIGUOUS_NO_SEND'};
-  const chosen = candidates.find(c => c.row.generation_id === distinct[0]);
-  if (Number.isFinite(settledAt) && Math.max(chosen.responseTime, chosen.handoffTime) > settledAt)
+  const chosen = (artifactProven.length ? artifactProven : candidates)
+    .find(c => c.row.generation_id === distinct[0]);
+  const chosenTime = Math.max(chosen.responseTime, chosen.handoffTime);
+  if (Number.isFinite(settledAt) && chosenTime > settledAt)
     return {status: 'CONTINUATION_IDENTITY_AMBIGUOUS_NO_SEND'};
   const laterWriting = rows.some(r => r.generation_id !== chosen.row.generation_id &&
-    Number.isFinite(Date.parse(r.timestamp || '')) && Date.parse(r.timestamp) > Math.max(chosen.responseTime, chosen.handoffTime) &&
+    Number.isFinite(Date.parse(r.timestamp || '')) && Date.parse(r.timestamp) > chosenTime &&
     (typeof r.text === 'string' ? r.text.trim() !== '' : false) &&
-    !settledGenerations.has(r.generation_id));
+    !settledGenerations.has(r.generation_id) &&
+    !tokenInText(r.text) && !planTokenInText(r.text));
   if (laterWriting)
     return {status: 'CONTINUATION_IDENTITY_AMBIGUOUS_NO_SEND'};
   return {status: 'SELECTED', candidate: chosen, rows};
@@ -297,9 +306,14 @@ function observedFallback({binding, responses = [], transcript = [], claimPresen
 
 function classifyObservedContinuation({binding = null, lease = null, settlements = [], responses = [],
   transcript = [], handoffs = [], dispatch = null, task = null, planArtifact = null,
-  claimPresent = false, poolBindings = []} = {}) {
-  const identity = verifiedIdentity(binding, lease, poolBindings);
+  claimPresent = false, poolBindings = [], observedFallbackOnly = false} = {}) {
+  const identity = verifiedIdentity(binding, lease, []);
   if (!identity) return {status: 'CONTINUATION_REGISTERED_BINDING_MISMATCH_NO_SEND', no_retry: true};
+  // Multi-slot ambiguity applies only when distinct live bindings are supplied.
+  if (Array.isArray(poolBindings) && poolBindings.length > 1)
+    return {status: 'CONTINUATION_REGISTERED_BINDING_MISMATCH_NO_SEND', no_retry: true};
+  if (observedFallbackOnly) return {status: 'NO_CONTINUATION_ELIGIBLE', no_retry: true,
+    reason_code: 'POOL_TARGET_AMBIGUOUS_NO_SEND'};
   const conversation = binding.conversation_id;
   if (claimPresent) return {status: 'NO_CONTINUATION_ELIGIBLE', no_retry: true};
   if (settledByReview({task_token: binding.task_token, phase: binding.phase,
@@ -414,6 +428,10 @@ function buildObservedContinuationDetails({binding, decision, evidence = {}, reg
     continuation_instruction: 'Real terminal evidence only, not a Codex receipt: read native target turn first and reconcile by exact authenticated readback; do not invent a claim, do not create a second slot, and do not resend on UNKNOWN.'
   };
   if (target) details.registered_target = target;
+  if (typeof binding.acting_controller_id === 'string' && /^[A-Za-z0-9_.-]{1,96}$/.test(binding.acting_controller_id))
+    details.acting_controller_id = binding.acting_controller_id;
+  if (typeof binding.review_receiver === 'string' && /^(?:dot|sub_controller|main_controller|codex)$/.test(binding.review_receiver))
+    details.review_receiver = binding.review_receiver;
   details.observed_event_message_id = observedEventMessageId(details);
   return details;
 }

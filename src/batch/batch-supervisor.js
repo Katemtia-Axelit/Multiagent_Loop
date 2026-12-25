@@ -172,7 +172,8 @@ function validateResolutionEvidence(root, batch, row, resolution, note) {
   // A verified pre-registration rejection has no task-state record to mark
   // terminal. Preserve that absence and close only the exact matching batch.
   if (!state && resolution === 'INTERRUPTED_UNVERIFIED' && noteText && !hasCollection && !hasReview) {
-    const binding = require('../core/cursor-wake-binding-store.js').readActiveBinding(root);
+    const binding = require('../core/cursor-wake-binding-store.js').scopedBinding(root, token)
+      || require('../core/cursor-wake-binding-store.js').legacyActiveBinding(root, token);
     if (binding?.task_token !== token || binding.task_id !== row.task_id) throw new Error('PRE_REGISTRATION_BATCH_BINDING_MISMATCH');
     const evidence = require('../dispatch/controller-dispatch-task.js').preSubmitDispatchFailureEvidence(root, binding);
     if (evidence.proof.kind !== 'PRE_REGISTRATION_DISPATCH_FAILURE' || evidence.proof.batch_id !== batch.batch_id)
