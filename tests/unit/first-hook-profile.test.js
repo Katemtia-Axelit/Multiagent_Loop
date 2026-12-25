@@ -205,3 +205,21 @@ test('approvedModel requires controller-reviewed identity and target, unapproved
   assert.throws(()=>first.approvedModel(f.root,profile),/FIRST_HOOK_MAPPING_INVALID/);
  }finally{f.cleanup()}
 });
+test('model lookup reuses the exact reviewed profile across controllers without granting target approval',()=>{
+ const f=fixture();try{
+  const {hookFor}=require('../../src/dispatch/controller-dispatch-task.js');
+  const p={model:'Claude Opus 5.6',context:'picker',reasoning:'High',fast:false};
+  const reviewed={status:'CONTROLLER_REVIEWED_FIRST_HOOK',model:'claude-opus-5-6-high',
+   profile_sha256:first.profileHash(p),review_turn_id:turn,codex_thread_id:thread,
+   conversation_id:conv,generation_id:gen,evidence_sha256:'A'.repeat(64),observed_context:'300K'};
+  f.put(first.mappingFile(f.root,p),reviewed);
+  for(const id of [thread,conv]){
+   assert.equal(hookFor({model_profile:p,codex_thread_id:id},'PlanReady',f.root),'claude-opus-5-6-high');
+   assert.equal(hookFor({model_profile:p,codex_thread_id:id},'BuildComplete',f.root),'claude-opus-5-6-high');
+  }
+  assert.throws(()=>first.approvedModel(f.root,p,{codexThreadId:conv}),/MAPPING_TARGET_MISMATCH/);
+  const other={model:'Claude Sonnet 5.6',context:'picker',reasoning:'Low',fast:false};
+  assert.equal(first.approvedModel(f.root,other),null);
+  assert.equal(hookFor({model_profile:other,first_hook_observation:['PlanReady']},'PlanReady',f.root,true),first.PENDING);
+ }finally{f.cleanup()}
+});
