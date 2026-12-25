@@ -499,7 +499,7 @@ function assertPoolLease(root,e,{requireActive=false}={}){
 }
 function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  workerScript=path.join(CODE_ROOT,'src','dispatch','controller-dispatch-worker.js'),
- observeTargetFn=observePoolTargetIdentity,unstartedRuntimeSha=null}={}){
+ observeTargetFn=observePoolTargetIdentity,unstartedRuntimeSha=null,expectedObservedTarget=null}={}){
  const runtimeDir=path.join(root,'state','dispatch-auto-runtime');
  const runtimeFile=path.join(runtimeDir,m.task_token+'.json');
  const logDir=path.join(root,'logs','dispatch-workers');
@@ -518,6 +518,9 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  try{
   const resource=selectPoolResource(root,{workspace:m.workspace});
   const observedTarget=resource?observeTargetFn(root,{workspace:m.workspace,task_token:m.task_token},resource):null;
+  if(expectedObservedTarget)assert(observedTarget&&observedTarget.window_id===expectedObservedTarget.window_id&&
+   observedTarget.cdp_page_id===expectedObservedTarget.cdp_page_id&&
+   observedTarget.identity_sha256===expectedObservedTarget.identity_sha256,'UNSTARTED_PLAN_TARGET_CHANGED_NO_RETRY');
   const child=spawnFn(process.execPath,[workerScript,m.task_token],
    {cwd:CODE_ROOT,windowsHide:true,detached:true,stdio:'ignore',
     env:{...process.env,CONTROLLER_LOOP_ROOT:root,CONTROLLER_LOOP_CODE_ROOT:CODE_ROOT,
@@ -566,15 +569,21 @@ function resumeUnstartedPlan(m,e,expectedSha,{root=ROOT}={}){
    fs.statSync(path.join(root,'logs','dispatch-workers',token+'.log')).size===0,
    'UNSTARTED_PLAN_RECOVERY_NOT_PROVEN_NO_RETRY');
   const observed=observePoolTargetIdentity(root,e,resource);
-  assert(observed.window_id===intent.window_id&&observed.cdp_page_id===intent.cdp_page_id&&
-   observed.identity_sha256===intent.identity_sha256,'UNSTARTED_PLAN_TARGET_CHANGED_NO_RETRY');
+  // An initial observation refusal leaves no target in the original intent.
+  // Bind a fresh verified observation and recheck it immediately before spawn.
+  const hasTarget=[intent.window_id,intent.cdp_page_id,intent.identity_sha256].some(v=>v!=null);
+  assert(observed.window_id&&observed.cdp_page_id&&observed.identity_sha256&&
+   (!hasTarget||(observed.window_id===intent.window_id&&observed.cdp_page_id===intent.cdp_page_id&&
+    observed.identity_sha256===intent.identity_sha256)),'UNSTARTED_PLAN_TARGET_CHANGED_NO_RETRY');
   const history=path.join(root,'state','dispatch-unstarted-recoveries',token+'.json');
   fs.mkdirSync(path.dirname(history),{recursive:true});
   const record={schema_version:1,task_token:token,task_id:m.task_id,prior_runtime_sha256:expectedSha,
-   prior_runtime:runtime,intent_sha256:shaFile(file('dispatch-auto')),confirmed_at:new Date().toISOString(),
+   prior_runtime:runtime,intent_sha256:shaFile(file('dispatch-auto')),
+   observed_target:{window_id:observed.window_id,cdp_page_id:observed.cdp_page_id,identity_sha256:observed.identity_sha256},
+   confirmed_at:new Date().toISOString(),
    source:'CONTROLLER_CONFIRMED_SYNCHRONOUS_PRE_SPAWN_REFUSAL',no_auto_retry:true};
   fs.writeFileSync(history,JSON.stringify(record,null,2)+'\n',{encoding:'utf8',flag:'wx'});
-  return startSendWorker(m,{sha256:intent.envelope_sha256},{root,unstartedRuntimeSha:expectedSha});
+  return startSendWorker(m,{sha256:intent.envelope_sha256},{root,unstartedRuntimeSha:expectedSha,expectedObservedTarget:observed});
  });
 }
 // Recover only an already-confirmed UI submission whose detached receipt writer
