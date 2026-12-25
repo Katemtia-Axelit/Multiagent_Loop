@@ -883,7 +883,41 @@ function bindingClaimRows(root,binding){
  return binding.plan_ready_claim_selection?selectPlanReadyClaims(claims,binding).claims:claims;
 }
 function acceptedPlanWithoutWake(root,m,e,binding,claims,model){
- // Never bypass an existing, uncertain or conflicting wake claim.
+ // The acting Dot may actually receive the authenticated Dispatcher failure
+ // event and review the exact collected Plan. Preserve the original failed
+ // Codex claim and the no-retry semantics; this is not a Codex receipt.
+ if(claims.length===1){
+  const c=claims[0],d=c.dispatcher_escalation;
+  if(c.phase==='PlanReady'&&c.status==='TARGET_THREAD_OR_MODE_MISMATCH'&&
+   c.receiver_exit_code===4&&c.receiver_send_attempted!==true&&c.no_retry===true&&
+   c.receiver_diagnostics?.observed_title==='dot'&&c.receiver_diagnostics?.observed_mode==='ChatGPT'&&
+   c.task_id===m.task_id&&c.task_token===m.task_token&&c.model===model&&
+   canonicalWorkspacePath(c.workspace)===canonicalWorkspacePath(e.workspace)&&
+   c.binding?.codex_thread_id===binding.codex_thread_id&&UUID.test(d?.system_event_message_id||'')){
+   const {readMessage}=require('../dispatcher/message-store.js');
+   const event=readMessage(d.system_event_message_id,{dataRoot:root}).record;
+   const source=readMessage(d.event_message_id,{dataRoot:root}).record;
+   const review=readMaybe(path.join(root,'reviews',m.task_token+'.json'));
+   const receipt=event?.recipient_receipts?.find(x=>x.confirmed_by==='dot'&&x.comment_id===d.comment_id);
+   const body=source&&JSON.parse(source.original_body);
+   if(event?.delivery_state==='DOT_READBACK_CONFIRMED'&&event.source?.role==='dispatcher'&&
+    event.target?.role==='dot'&&event.task_id===m.task_id&&
+    event.event_source_message_id===source?.message_id&&receipt&&
+    event.system_event_delivery?.comment_id===d.comment_id&&
+    event.system_event_delivery?.record_sha256===source?.system_event_delivery?.record_sha256&&
+    source?.source?.role==='runner'&&source.target?.role==='dot'&&
+    body?.event_type==='runner-wake-failure'&&body.task_token===m.task_token&&
+    body.phase==='PlanReady'&&body.conversation_id===c.conversation_id&&body.generation_id===c.generation_id&&
+    body.target_thread_id===binding.codex_thread_id&&body.claim_status===c.status&&
+    review?.note?.startsWith('Dot acting controller:')&&review.note.endsWith('Source Dispatcher event '+d.comment_id+'.')){
+    const proven=reviewedPlan({root,m,e,binding,expectedModel:model});
+    assert(proven.conversation_id===c.conversation_id&&proven.generation_id===c.generation_id,'DOT_PLAN_REVIEW_IDENTITY_MISMATCH');
+    return {...proven,source:'COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT',dot_receipt_id:receipt.receipt_id};
+   }
+  }
+  return null;
+ }
+ // Other existing, uncertain, or conflicting wake claims remain unchanged.
  if(claims.length||!m.first_hook_observation?.includes('PlanReady')||
     (binding.expected_model!==firstHook.PENDING&&binding.plan_ready_confirmation!=='REVIEWED_COMMITTED_PLAN_NO_WAKE'))
   return null;
@@ -2140,7 +2174,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
 }
 function derivedPlanEvidence(root,m,e,binding){
  const manual=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
- const conversation=binding?.conversation_id||manual?.conversation_id;
+ const dotClaims=claimRows(root,m.task_token); const dotAccepted=acceptedPlanWithoutWake(root,m,e,binding,dotClaims,hookFor(m,'PlanReady',root)); const conversation=binding?.conversation_id||manual?.conversation_id||dotAccepted?.conversation_id;
  assert(m.build_scope_policy&&e.derived_build_scope&&binding?.state==='ARMED'&&binding.no_retry===true&&
   ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.task_id===m.task_id&&
   binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
@@ -2178,7 +2212,7 @@ function derivedPlanEvidence(root,m,e,binding){
     controllerReviewedComposerDispositionMatches(claim,manual)&&manual.auto_receiver_status===claim.status&&
     manual.auto_receiver_exit_code===claim.receiver_exit_code));
  const recipient=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,path.resolve(e.workspace),model);
- assert((binding.conversation_id||reviewed)&&(accepted||automatic||reviewed||recipient),'DERIVED_SCOPE_PLAN_HANDOFF_UNCONFIRMED');
+ assert((binding.conversation_id||reviewed||accepted)&&(accepted||automatic||reviewed||recipient),'DERIVED_SCOPE_PLAN_HANDOFF_UNCONFIRMED');
  const candidates=fs.readdirSync(binding.plans_directory).filter(n=>n.endsWith('.plan.md')).flatMap(n=>{
   const file=path.join(binding.plans_directory,n),stat=fs.lstatSync(file);
   if(!stat.isFile()||stat.isSymbolicLink()||stat.size>200000)return [];
@@ -2312,7 +2346,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
    conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,binding_file:bindingFile,
    plan_sha256:binding.build_plan_sha256||null,plan_sha256_verified:binding.build_plan_sha256===planSha256};
  }
- assert(claims.length===(accepted?0:1),'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
+ assert(claims.length===(accepted&&accepted.source!=='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?0:1),'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
  const armedAt=now().toISOString();
  const next={...binding,phase:'BuildComplete',conversation_id:claim.conversation_id,
   ...(derived?{frozen_build_scope_sha256:derived.frozen_sha256}:{}),
@@ -2323,10 +2357,10 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   first_hook_profile_sha256:buildExpectedModel===firstHook.PENDING?firstHook.profileHash(buildProfile(m)):null,
   task_started_utc:armedAt,build_armed_from_generation:claim.generation_id,build_armed_at:armedAt,
   build_plan_file:plans[0],build_plan_sha256:planSha256,
-  plan_ready_confirmation:accepted?'REVIEWED_COMMITTED_PLAN_NO_WAKE':autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+  plan_ready_confirmation:accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
   preflight:{...(binding.preflight||{}),plan_ready_generation:claim.generation_id,build_armed_at:armedAt,
-   plan_ready_confirmation:accepted?'REVIEWED_COMMITTED_PLAN_NO_WAKE':autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+   plan_ready_confirmation:accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
    manual_receipt_file:manualConfirmed?manualReceiptFile:null,
    recipient_receipt_file:recipientConfirmed?path.join(root,'state','cursor-wake-recipient-receipts',
@@ -2398,7 +2432,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   claim.event.conversation_id===claim.conversation_id&&claim.event.generation_id===claim.generation_id))&&
   claim.conversation_id===binding.conversation_id&&claim.generation_id===armedGeneration&&
   (accepted||autoConfirmed||manualConfirmed||recipientConfirmed)&&binding.plan_ready_confirmation===
-   (accepted?'REVIEWED_COMMITTED_PLAN_NO_WAKE':autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+   (accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN'),
   'BUILD_PLAN_READY_EVENT_MISMATCH_NO_RETRY');
  const planFiles=[];
