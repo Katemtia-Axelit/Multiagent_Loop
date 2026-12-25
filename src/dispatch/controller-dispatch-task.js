@@ -1745,9 +1745,10 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken){
   assert(claims.length===0,'PRIOR_PRE_SUBMIT_FAILURE_EVENT_CLAIM_CONFLICT');
   return verifyPreSubmitFailureSettlement(root,prior,resolvesPriorTaskToken);
  }
- if(prior.phase==='BuildComplete'&&claims.length===0){
+ if(prior.phase==='BuildComplete'){
   const settlement=readMaybe(path.join(root,'state','cursor-wake-failure-settlements',prior.task_token+'.BuildComplete.json'));
-  if(settlement?.status==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY')
+  if(settlement?.status==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY' ||
+     (claims.length===0&&settlement?.status==='TERMINAL_BUILD_FAILED_MODEL_MISMATCH'))
    return verifyFailedBuildSettlement(root,prior,resolvesPriorTaskToken);
  }
  if(claims.length){
