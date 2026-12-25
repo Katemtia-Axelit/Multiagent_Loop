@@ -2123,10 +2123,12 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
 }
 function derivedPlanEvidence(root,m,e,binding){
+ const manual=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
+ const conversation=binding?.conversation_id||manual?.conversation_id;
  assert(m.build_scope_policy&&e.derived_build_scope&&binding?.state==='ARMED'&&binding.no_retry===true&&
   ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.task_id===m.task_id&&
   binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
-  UUID.test(binding.conversation_id||'')&&UUID.test(binding.codex_thread_id||'')&&
+  UUID.test(conversation||'')&&UUID.test(binding.codex_thread_id||'')&&
   canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(e.workspace),
   'DERIVED_SCOPE_BINDING_INVALID');
  const allClaims=claimRows(root,m.task_token);
@@ -2137,7 +2139,7 @@ function derivedPlanEvidence(root,m,e,binding){
  const claim=accepted||claims[0];
  if(!accepted){
  assert(claim.task_id===m.task_id&&claim.task_token===m.task_token&&claim.no_retry===true&&
-  claim.conversation_id===binding.conversation_id&&UUID.test(claim.generation_id||'')&&claim.model===model&&
+  claim.conversation_id===conversation&&UUID.test(claim.generation_id||'')&&claim.model===model&&
   canonicalWorkspacePath(claim.workspace)===canonicalWorkspacePath(e.workspace)&&
   claim.event?.hook_event_name==='afterAgentResponse'&&claim.event.conversation_id===claim.conversation_id&&
   claim.event.generation_id===claim.generation_id&&claim.event.model===model&&
@@ -2145,7 +2147,6 @@ function derivedPlanEvidence(root,m,e,binding){
   canonicalWorkspacePath(claim.event.workspace_roots[0])===canonicalWorkspacePath(e.workspace),
   'DERIVED_SCOPE_PLAN_CLAIM_MISMATCH');
  }
- const manual=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
  const automatic=claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED'&&claim.receiver_ok===true&&claim.receiver_send_attempted===true&&
   claim.receiver_send_method==='UIA_INVOKE_NO_FOCUS'&&Array.isArray(claim.receiver_stages)&&
@@ -2161,7 +2162,7 @@ function derivedPlanEvidence(root,m,e,binding){
     controllerReviewedComposerDispositionMatches(claim,manual)&&manual.auto_receiver_status===claim.status&&
     manual.auto_receiver_exit_code===claim.receiver_exit_code));
  const recipient=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,path.resolve(e.workspace),model);
- assert(accepted||automatic||reviewed||recipient,'DERIVED_SCOPE_PLAN_HANDOFF_UNCONFIRMED');
+ assert((binding.conversation_id||reviewed)&&(accepted||automatic||reviewed||recipient),'DERIVED_SCOPE_PLAN_HANDOFF_UNCONFIRMED');
  const candidates=fs.readdirSync(binding.plans_directory).filter(n=>n.endsWith('.plan.md')).flatMap(n=>{
   const file=path.join(binding.plans_directory,n),stat=fs.lstatSync(file);
   if(!stat.isFile()||stat.isSymbolicLink()||stat.size>200000)return [];

@@ -107,6 +107,25 @@ async function run(){
    collection_path:collectionFile,collection_sha256:digest});
   const reviewSha=scopeStore.hash(fs.readFileSync(reviewFile));
   assert.throws(()=>armBuildWakeBinding(f.m,f.e,{root:f.root,workspace:f.workspace}),/ENOENT|FROZEN/);
+  // A reviewed pre-send refusal can leave the active Plan binding without a
+  // conversation. Its exact claim and controller receipt must supply it.
+  binding.conversation_id=null;fs.writeFileSync(bindingFile,JSON.stringify(binding));
+  assert.throws(()=>freezeBuildScope(f.m,f.e,reviewSha,{root:f.root}),/DERIVED_SCOPE_BINDING_INVALID/);
+  Object.assign(claim,{status:'TARGET_THREAD_OR_MODE_MISMATCH',receiver_status:'TARGET_THREAD_OR_MODE_MISMATCH',
+   receiver_exit_code:4,receiver_ok:false,receiver_send_attempted:false,receiver_send_method:null,
+   receiver_stages:['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+    'expected_generation_found','transcript_success_verified','plan_binding_verified','bound_generation_validated',
+    'before_chatgpt_window_lookup','chatgpt_window_found','initial_control_tree_read']});
+  fs.writeFileSync(claimFile,JSON.stringify(claim));
+  const manualFile=path.join(f.root,'state','cursor-wake-manual-receipts',task.task_token+'.json');
+  const manual={status:'MANUAL_PLAN_READY_ACKNOWLEDGED',no_retry:true,task_id:task.task_id,
+   task_token:task.task_token,conversation_id:conversation,generation_id:generation,
+   codex_thread_id:binding.codex_thread_id,codex_review_turn_id:'c1b2c3d4-1234-4234-8234-123456789abc',
+   workspace:path.resolve(f.workspace),model:claim.model,source:'CONTROLLER_VERIFIED_CODEX_REVIEW',
+   auto_receiver_status:claim.status,auto_receiver_exit_code:4,plan_file:f.planFile,plan_sha256:planSha};
+  write(manualFile,{...manual,codex_thread_id:'d1b2c3d4-1234-4234-8234-123456789abc'});
+  assert.throws(()=>freezeBuildScope(f.m,f.e,reviewSha,{root:f.root}),/DERIVED_SCOPE_PLAN_HANDOFF_UNCONFIRMED/);
+  write(manualFile,manual);
   freezeBuildScope(f.m,f.e,reviewSha,{root:f.root});
   assert.equal(armBuildWakeBinding(f.m,f.e,{root:f.root,workspace:f.workspace}).stage,'BUILD_WAKE_ARMED');
   const behavior={};const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,driverFactory:makeDriver(f,behavior)});
