@@ -117,9 +117,16 @@ function closedPlanFollowup({root,token,expectedWorkspace,binding=null,successor
    const active=intent?json(path.join(root,'state','cursor-wake-binding.json')):null;
    const beforeSpawn=intent&&intent.task_token===successorToken&&intent.task_id===next.task_id&&
     intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&active?.task_token===successorToken&&
-    runtime?.task_token===successorToken&&runtime.supervisor_pid===null&&
-    (runtime.status==='STARTING'||(runtime.status==='SPAWN_FAILED_NO_RETRY'&&
-     runtime.error==='POOL_TARGET_OBSERVATION_UNPROVEN'));
+    runtime?.task_token===successorToken&&(
+     (runtime.supervisor_pid===null&&(runtime.status==='STARTING'||
+      (runtime.status==='SPAWN_FAILED_NO_RETRY'&&runtime.error==='POOL_TARGET_OBSERVATION_UNPROVEN')))||
+     (Number.isInteger(runtime.supervisor_pid)&&runtime.supervisor_pid>0&&
+      ['RUNNER_STARTING','RUNNER_RUNNING'].includes(runtime.status))||
+     (runtime.status==='CHILD_EXITED_WITHOUT_RECEIPT'&&runtime.runner_exit_code===1&&
+      runtime.runner_signal===null&&runtime.runner_received_task_token===successorToken&&
+      runtime.runner_receive_result==='ACCEPTED'&&typeof runtime.runner_exited_at==='string'&&
+      fs.readFileSync(path.join(root,'logs','dispatch-workers',successorToken+'.log'),'utf8').trim()===
+       '{"ok":false,"error":"POOL_TARGET_OBSERVATION_UNPROVEN","no_retry":true}'));
    reserved=next.task_token===successorToken&&next.resolves_prior_task_token===token&&
     norm(next.workspace)===norm(task.workspace)&&l.task_token===successorToken&&l.task_id===next.task_id&&
     l.state==='ACTIVE'&&w.task_token===successorToken&&w.worker_id===l.worker_id&&

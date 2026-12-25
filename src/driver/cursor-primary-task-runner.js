@@ -346,7 +346,7 @@ function resolveObservedTarget(root,e,{ensureWindow=false}={}){
  let observation=null;
  for(const stage of stages){
   const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,
-   '-Stage',stage,'-Workspace',resource.workspace_path];
+   '-Stage',stage,'-Workspace',resource.workspace_path,'-SuccessorToken',e.task_token];
   let raw;
   try{raw=cp.execFileSync('powershell.exe',args,{encoding:'utf8',timeout:20000,windowsHide:true});}
   catch(error){

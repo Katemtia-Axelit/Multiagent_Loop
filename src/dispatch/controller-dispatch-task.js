@@ -557,8 +557,14 @@ function resumeUnstartedPlan(m,e,expectedSha,{root=ROOT}={}){
    b.state==='ARMED'&&b.no_retry===true&&b.conversation_id==null&&
    path.resolve(b.expected_workspace).toLowerCase()===path.resolve(e.workspace).toLowerCase()&&
    /^[A-F0-9]{64}$/.test(expectedSha||'')&&shaFile(runtimeFile)===expectedSha&&
-   runtime?.task_token===token&&runtime.task_id===m.task_id&&runtime.status==='SPAWN_FAILED_NO_RETRY'&&
-   runtime.supervisor_pid===null&&runtime.error==='POOL_TARGET_OBSERVATION_UNPROVEN'&&runtime.no_retry===true&&
+   runtime?.task_token===token&&runtime.task_id===m.task_id&&runtime.no_retry===true&&
+   ((runtime.status==='SPAWN_FAILED_NO_RETRY'&&runtime.supervisor_pid===null&&
+     runtime.error==='POOL_TARGET_OBSERVATION_UNPROVEN')||
+    (runtime.status==='CHILD_EXITED_WITHOUT_RECEIPT'&&runtime.runner_exit_code===1&&
+     runtime.runner_signal===null&&runtime.runner_receive_result==='ACCEPTED'&&
+     runtime.runner_received_task_token===token&&typeof runtime.runner_exited_at==='string'&&
+     fs.readFileSync(path.join(root,'logs','dispatch-workers',token+'.log'),'utf8').trim()===
+      '{"ok":false,"error":"POOL_TARGET_OBSERVATION_UNPROVEN","no_retry":true}'))&&
    intent?.task_token===token&&intent.task_id===m.task_id&&intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&
    intent.envelope_sha256===shaFile(envelopeFile)&&runtime.envelope_sha256===intent.envelope_sha256&&
    lease?.task_token===token&&lease.task_id===m.task_id&&lease.state==='ACTIVE'&&
@@ -566,7 +572,8 @@ function resumeUnstartedPlan(m,e,expectedSha,{root=ROOT}={}){
    lock.owner==='dispatch-task-run'&&claimRows(root,token).length===0&&
    ![path.join(root,'tasks',token+'.json'),path.join(root,'dispatches',token+'.json'),
     file('cursor-focus-free')].some(f=>fs.existsSync(f))&&
-   fs.statSync(path.join(root,'logs','dispatch-workers',token+'.log')).size===0,
+   (runtime.status==='CHILD_EXITED_WITHOUT_RECEIPT'||
+    fs.statSync(path.join(root,'logs','dispatch-workers',token+'.log')).size===0),
    'UNSTARTED_PLAN_RECOVERY_NOT_PROVEN_NO_RETRY');
   const observed=observePoolTargetIdentity(root,e,resource);
   // An initial observation refusal leaves no target in the original intent.
@@ -575,7 +582,7 @@ function resumeUnstartedPlan(m,e,expectedSha,{root=ROOT}={}){
   assert(observed.window_id&&observed.cdp_page_id&&observed.identity_sha256&&
    (!hasTarget||(observed.window_id===intent.window_id&&observed.cdp_page_id===intent.cdp_page_id&&
     observed.identity_sha256===intent.identity_sha256)),'UNSTARTED_PLAN_TARGET_CHANGED_NO_RETRY');
-  const history=path.join(root,'state','dispatch-unstarted-recoveries',token+'.json');
+  const history=path.join(root,'state','dispatch-unstarted-recoveries',token+'.'+expectedSha+'.json');
   fs.mkdirSync(path.dirname(history),{recursive:true});
   const record={schema_version:1,task_token:token,task_id:m.task_id,prior_runtime_sha256:expectedSha,
    prior_runtime:runtime,intent_sha256:shaFile(file('dispatch-auto')),
