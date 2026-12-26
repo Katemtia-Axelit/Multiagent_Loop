@@ -2230,6 +2230,36 @@ function activePoolScopeBinding(root,m,e){
   if(!priorToken||poolContract.normalizeWorkspace(pointer.expected_workspace)!==poolContract.normalizeWorkspace(e.workspace))return null;
   return scopedBinding(root,priorToken)||(pointer?.task_token===priorToken?pointer:null);
 }
+// A pool settlement changes only the binding state and settlement metadata.
+// Validate that exact scoped record and resource before presenting its
+// pre-settlement identity to the existing terminal-evidence verifier.
+function settledPredecessorForVerification(root,prior,m,e){
+ assert(poolEnabled(root)&&prior?.state==='SETTLED'&&prior.no_retry===true&&
+  prior.phase==='BuildComplete'&&m.resolves_prior_task_token===prior.task_token&&
+  canonicalWorkspacePath(prior.expected_workspace)===canonicalWorkspacePath(e.workspace)&&
+  prior.codex_thread_id===m.codex_thread_id,'SETTLED_PREDECESSOR_SCOPE_MISMATCH');
+ const {resource,lease}=assertPoolLease(root,e,{requireActive:true});
+ assert(resource.controller_id===prior.codex_thread_id,'SETTLED_PREDECESSOR_RESOURCE_MISMATCH');
+ const snapshot=readMaybe(taskBindingPath(root,prior.task_token));
+ const settlement=snapshot?.settlement;
+ assert(snapshot?.record_kind==='BINDING_SNAPSHOT'&&JSON.stringify(snapshot.binding)===JSON.stringify(prior)&&
+  settlement?.no_retry===true&&settlement.disposition==='REVIEWED_BUILD_ACCEPTED_NO_REPLAY'&&
+  prior.settlement_disposition===settlement.disposition&&prior.settled_at===settlement.settled_at&&
+  settlement.worker_id===resource.worker_id&&Number.isSafeInteger(settlement.lease_epoch)&&
+  /^[A-F0-9]{64}$/.test(settlement.snapshot_sha256||''),'SETTLED_PREDECESSOR_RECORD_INVALID');
+ const review=readMaybe(path.join(root,'state','cursor-wake-failure-settlements',prior.task_token+'.BuildComplete.json'));
+ assert(review?.review?.decision==='ACCEPTED'&&review.review.codex_thread_id===prior.codex_thread_id,
+  'SETTLED_PREDECESSOR_REVIEW_INVALID');
+ const lock=poolStore.readWorkspaceLock(root,e.workspace);
+ assert(!poolStore.readLeases(root).some(l=>l.task_token===prior.task_token||
+  (poolContract.normalizeWorkspace(l.workspace_path)===poolContract.normalizeWorkspace(e.workspace)&&
+   l.task_token!==m.task_token))&&(!lock||(lock.task_token===m.task_token&&
+    lock.worker_id===resource.worker_id&&lock.lease_epoch===lease.lease_epoch)),
+  'SETTLED_PREDECESSOR_RESOURCE_BUSY');
+ // This is a verifier input only. No stored binding is changed. The caller
+ // must still verify the original terminal evidence through previousBindingSettled.
+ return {...prior,state:'ARMED'};
+}
 function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CODE_ROOT,now=()=>new Date(),
  workspaceIdForFn=workspaceIdFor,cursorPlansDirectory=path.join(os.homedir(),'.cursor','plans')}={}){
  assert(e.mode==='Plan','WAKE_BINDING_PLAN_MODE_REQUIRED');
@@ -2247,7 +2277,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   const prior=activePredecessorBinding(root,m,e)||activePoolScopeBinding(root,m,e);
   if(!prior&&poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
   assert(prior&&prior.schema_version===1&&
-  ['ARMED','OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'].includes(prior.state)&&prior.no_retry===true&&
+  ['ARMED','OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY','SETTLED'].includes(prior.state)&&prior.no_retry===true&&
   ['BuildComplete','PlanReady'].includes(prior.phase)&&
   (prior.conversation_id==null||UUID.test(prior.conversation_id))&&
   UUID.test(prior.codex_thread_id||'')&&typeof prior.codex_thread_title==='string'&&
@@ -2267,7 +2297,10 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   assert(planStat.isDirectory()&&!planStat.isSymbolicLink(),'CROSS_WORKSPACE_PLAN_DIRECTORY_UNVERIFIED');
   plansDirectory=expectedPlans;
  }
- const priorDisposition=previousBindingSettled(root,prior,m.resolves_prior_task_token,m.task_token);
+ const verificationPrior=prior.state==='SETTLED'?settledPredecessorForVerification(root,prior,m,e):prior;
+ const priorDisposition=previousBindingSettled(root,verificationPrior,m.resolves_prior_task_token,m.task_token);
+ if(prior.state==='SETTLED')assert(priorDisposition==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED',
+  'SETTLED_PREDECESSOR_PROOF_INVALID');
  assert(claimRows(root,m.task_token).length===0,'WAKE_TASK_ALREADY_CLAIMED_NO_RETRY');
  const expectedModel=hookFor(m,'PlanReady',root,true);
  const derivedBase=m.build_scope_policy?derivedScope.saveBase(root,m.task_token,normalizedWorkspace):null;
@@ -2296,7 +2329,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  // The caller owns the slot during binding preparation. Never acquire it twice.
  if(poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
  fs.mkdirSync(path.dirname(bindingFile),{recursive:true});
- if(['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
+ if(prior.state!=='SETTLED'&&['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
     .includes(priorDisposition))archiveSettledBinding(root,prior);
  writeBindingForTask(root,next,{expectedSha:bindingRotationTargetSha(root,prior,m.task_token)});
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
@@ -3072,4 +3105,4 @@ module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,mai
  inspectBindingScope,hookFor,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
- probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision};
+ probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
