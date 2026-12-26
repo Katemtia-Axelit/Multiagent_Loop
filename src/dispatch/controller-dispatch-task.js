@@ -2576,7 +2576,8 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   'BUILD_MANUAL_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
  if(recipientConfirmed)assert(recipientReceipt.phase==='PlanReady'&&recipientReceipt.plan_token===m.plan_token,
   'BUILD_RECIPIENT_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
- const driver=driverFactory({workspace:normalizedWorkspace,root,modelProfile:buildProfile(m)});
+ const driver=driverFactory({workspace:normalizedWorkspace,root,modelProfile:buildProfile(m),
+  ...(poolLease?{successorToken:m.task_token}:{})});
  let targetCheck,firstPickerProof=null;
  try{
   if(typeof driver.configurePlanBuildModelProfile==='function')await driver.configurePlanBuildModelProfile();

@@ -8,6 +8,43 @@ const read = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').toUpperCase();
 const data = (...p) => path.join(root, ...p);
 
+// A Build may target an already reviewed Plan before that task is settled.
+// Only the explicit successor token can select this path. Never treat a
+// configured window or an unrelated active lease as observed identity.
+function activeReviewedWindowIdentity(token, workspace, selected, rootDir = root) {
+  try {
+    if (!/^[A-Z0-9_]{12,110}$/.test(token || '')) return null;
+    const file = (...parts) => path.join(rootDir, ...parts);
+    const load = (...parts) => JSON.parse(fs.readFileSync(file(...parts)));
+    const m = load('dispatch-plans', token + '.json');
+    const e = load('envelopes', token + '.json');
+    const scoped = load('state', 'cursor-wake-bindings', token + '.json');
+    const b = scoped.binding;
+    const pool = require('../core/worker-pool-store');
+    const leases = pool.readLeases(rootDir).filter(l => l.task_token === token);
+    if (leases.length !== 1) return null;
+    const lease = leases[0], dispatch = load('dispatches', token + '.json');
+    const locks = pool.readWorkspaceLocks(rootDir).filter(l => norm(l.workspace_path) === norm(workspace));
+    if (m.task_token !== token || e.task_token !== token || e.task_id !== m.task_id ||
+        norm(e.workspace) !== norm(workspace) || scoped.task_token !== token ||
+        b?.state !== 'ARMED' || b.phase !== 'BuildComplete' || b.no_retry !== true ||
+        b.task_token !== token || b.task_id !== m.task_id || norm(b.expected_workspace) !== norm(workspace) ||
+        b.conversation_id !== selected || dispatch.conversation_id !== selected ||
+        dispatch.pool_identity?.identity_sha256 !== lease.identity_sha256 ||
+        dispatch.pool_identity?.worker_id !== lease.worker_id ||
+        lease.task_id !== m.task_id || norm(lease.workspace_path) !== norm(workspace) ||
+        !['ACTIVE', 'RESERVED'].includes(lease.state) ||
+        locks.length !== 1 || locks[0].task_token !== token ||
+        fs.existsSync(file('state', 'cursor-build-invocations', token + '.json'))) return null;
+    const p = require('../core/reviewed-plan-evidence').reviewedPlan({
+      root: rootDir, m, e, binding: b, expectedModel: b.plan_expected_model
+    });
+    if (p.conversation_id !== selected || p.plan_sha256 !== b.build_plan_sha256 ||
+        path.resolve(p.plan_file) !== path.resolve(b.build_plan_file)) return null;
+    return { token, conversation_id: selected, plan_sha256: p.plan_sha256 };
+  } catch { return null; }
+}
+
 // A settled conversation may remain selected after the editor changes files.
 // The dispatch can predate conversation binding; use the persisted scoped
 // binding, reviewed settlement and exact Plan identity together.
@@ -139,6 +176,10 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
         busy: !!document.querySelector('[aria-label="Stop generating"],[title="Stop generating"],[aria-label="Stop"]') };
     });
     if (view.selected.length !== 1) throw Error('SELECTED_CHAT_NOT_UNIQUE');
+    if (successorToken && view.empty && !view.busy) {
+      const active = activeReviewedWindowIdentity(successorToken, workspace, view.selected[0]);
+      if (active) return { ok: true, code: 'EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND', page_id: target, ...active };
+    }
     const matches = [];
     for (const file of fs.readdirSync(data('collections'))) {
       if (!/^[A-Z0-9_]+\.json$/.test(file)) continue;
@@ -177,4 +218,4 @@ if (require.main === module) prove(process.argv[2], process.argv[3], Number(proc
   .then(x => console.log(JSON.stringify(x)), e => {
     console.log(JSON.stringify({ ok: false, code: e.message })); process.exitCode = 1;
   });
-module.exports = { prove, settledWindowIdentity, snapshotArchiveIdentity };
+module.exports = { prove, settledWindowIdentity, snapshotArchiveIdentity, activeReviewedWindowIdentity };

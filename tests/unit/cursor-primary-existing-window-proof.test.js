@@ -1,5 +1,6 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
 const {settledWindowIdentity}=require('../../src/driver/cursor-primary-existing-window-proof');
 const workspace='D:\\registered\\workspace',token='DOT_TEST_WINDOW_IDENTITY_20261225',task='DOT-TEST-WINDOW-IDENTITY',conversation='11111111-1111-4111-8111-111111111111',sha='A'.repeat(64),thread='22222222-2222-4222-8222-222222222222';
 function fixture(){
@@ -14,6 +15,33 @@ function fixture(){
 }
 test('settled identity uses scoped conversation when original dispatch binding was pending',()=>{
  const {c,d,scoped,s}=fixture();assert.equal(settledWindowIdentity(c,d,scoped,s,workspace),true);
+});
+
+test('active review requires the exact task, selected chat, lease, lock and reviewed Plan',t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'active-window-proof-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const proof=require('../../src/driver/cursor-primary-existing-window-proof').activeReviewedWindowIdentity;
+ const pool=require('../../src/core/worker-pool-store'),review=require('../../src/core/reviewed-plan-evidence');
+ const lease={task_token:token,task_id:task,workspace_path:workspace,worker_id:'infra-worker',
+  identity_sha256:sha,state:'ACTIVE'};
+ const lock={task_token:token,workspace_path:workspace};
+ t.mock.method(pool,'readLeases',()=>[lease]);
+ t.mock.method(pool,'readWorkspaceLocks',()=>[lock]);
+ const plan=path.join(root,'plan.md');
+ t.mock.method(review,'reviewedPlan',()=>({conversation_id:conversation,plan_file:plan,plan_sha256:sha}));
+ const put=(parts,value)=>{const f=path.join(root,...parts,token+'.json');fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,JSON.stringify(value));};
+ const m={task_token:token,task_id:task},e={...m,workspace};
+ const b={...m,state:'ARMED',phase:'BuildComplete',no_retry:true,expected_workspace:workspace,
+  conversation_id:conversation,build_plan_file:plan,build_plan_sha256:sha,plan_expected_model:'model'};
+ const d={...m,conversation_id:conversation,pool_identity:{worker_id:lease.worker_id,identity_sha256:sha}};
+ put(['dispatch-plans'],m);put(['envelopes'],e);put(['state','cursor-wake-bindings'],{task_token:token,binding:b});put(['dispatches'],d);
+ assert.equal(proof(token,workspace,conversation,root)?.plan_sha256,sha);
+ assert.equal(proof(token,workspace,'other',root),null);
+ assert.equal(proof(token,'D:\\other',conversation,root),null);
+ lease.identity_sha256='B'.repeat(64);assert.equal(proof(token,workspace,conversation,root),null);
+ lease.identity_sha256=sha;lock.task_token='OTHER';assert.equal(proof(token,workspace,conversation,root),null);
+ lock.task_token=token;put(['state','cursor-build-invocations'],{status:'UNKNOWN'});
+ assert.equal(proof(token,workspace,conversation,root),null);
 });
 test('different conversation, workspace, plan, review or task cannot establish identity',()=>{
  for(const mutate of [

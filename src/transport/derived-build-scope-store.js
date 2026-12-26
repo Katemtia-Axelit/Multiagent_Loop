@@ -129,6 +129,9 @@ function readBase(root, token, binding) {
 }
 // Append-only approval for a narrowly scoped driver repair after the original freeze.
 function driverBootstrapPath(root, token) { return frozenPath(root, token).replace(/\.json$/, '.driver-bootstrap.json'); }
+const DRIVER_BOOTSTRAP_PATHS = ['src/driver/cursor-primary-cdp-driver.js',
+  'src/dispatch/controller-dispatch-task.js','src/driver/cursor-primary-cdp-cutover.ps1',
+  'src/driver/cursor-primary-existing-window-proof.js'];
 function readDriverBootstrap(root, token, record, workspace) {
   const file = driverBootstrapPath(root, token);
   if (!fs.existsSync(file)) return null;
@@ -139,7 +142,7 @@ function readDriverBootstrap(root, token, record, workspace) {
     proof.from_head === record.execution_base_head && /^[0-9a-f]{40}$/.test(proof.head || '') &&
     proof.confirmation === 'CONTROLLER_REVIEWED_DRIVER_BOOTSTRAP', 'DERIVED_SCOPE_BOOTSTRAP_INVALID');
   verifyCommittedScope(workspace, proof.from_head, proof.head, record.proposal.files, proof.head,
-    ['src/driver/cursor-primary-cdp-driver.js','src/dispatch/controller-dispatch-task.js']);
+    DRIVER_BOOTSTRAP_PATHS);
   return proof.head;
 }
 function approveDriverBootstrap(root, token, binding, head, frozenSha) {
@@ -149,7 +152,7 @@ function approveDriverBootstrap(root, token, binding, head, frozenSha) {
     !fs.existsSync(path.join(root, 'state', 'cursor-build-invocations', token + '.json')),
     'DERIVED_SCOPE_BOOTSTRAP_INVALID');
   verifyCommittedScope(workspace, record.execution_base_head, head, record.proposal.files, head,
-    ['src/driver/cursor-primary-cdp-driver.js','src/dispatch/controller-dispatch-task.js']);
+    DRIVER_BOOTSTRAP_PATHS);
   const proof = { task_token: token, frozen_sha256: frozenSha, from_head: record.execution_base_head,
     head, confirmation: 'CONTROLLER_REVIEWED_DRIVER_BOOTSTRAP', approved_at: new Date().toISOString() };
   const fd = fs.openSync(driverBootstrapPath(root, token), 'wx');
