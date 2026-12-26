@@ -53,11 +53,12 @@ function classifyPendingQuestionMetadata(value,{taskToken,processId,now=Date.now
 }
 class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  constructor({workspace,root,modelProfile=null,target=null,port=null,profilePath=null,
-  browserKey=null,targetKey=null,windowId=null,cdpPageId=null,successorToken=null}={}){
+  browserKey=null,targetKey=null,windowId=null,cdpPageId=null,successorToken=null,pendingObservation=false}={}){
   super({workspace,root,port:port??target?.cdp_port??41383,
    profilePath:profilePath??target?.profile_path??path.join(process.env.APPDATA||'', 'Cursor')});
   this.primary=true;
   this.successorToken=successorToken;
+  this.pendingObservation=pendingObservation===true;
   this.boundPhysical=null;
   this.modelProfile=modelProfile;
   this.target=target||null;
@@ -92,6 +93,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    '-Stage',stage,'-Workspace',this.workspace,'-Port',String(this.port),
    '-ProfilePath',this.profilePath];
   if(/^[A-Z0-9_]{12,110}$/.test(this.successorToken||''))args.push('-SuccessorToken',this.successorToken);
+  if(stage==='VerifyTarget'&&this.pendingObservation)args.push('-PendingObservation');
   if(this.windowId)args.push('-ExpectedWindowId',String(this.windowId));
   if(this.cdpPageId)args.push('-ExpectedCdpPageId',String(this.cdpPageId));
   let s;
@@ -141,7 +143,8 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   if(stage==='VerifyTarget'){
    const observedWindow=String(d.target_window_id||'');
    const observedPage=String(d.cdp_page_id||'');
-   if(!observedWindow||!observedPage||!['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP','NATIVE_ENUM_REVIEWED_ACTIVE_PLAN_CDP'].includes(d.identity_evidence))
+   if(!observedWindow||!observedPage||!(['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP','NATIVE_ENUM_REVIEWED_ACTIVE_PLAN_CDP'].includes(d.identity_evidence)||
+      (this.pendingObservation&&d.identity_evidence==='NATIVE_ENUM_PENDING_TASK_CDP')))
     throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
    if(this.windowId&&this.windowId!==observedWindow)throw Error('TARGET_WINDOW_ID_MISMATCH');
    if(this.cdpPageId&&this.cdpPageId!==observedPage)throw Error('TARGET_PAGE_ID_MISMATCH');
@@ -291,10 +294,16 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    if(chat.length!==1||selected.length!==1)return {status:'UNKNOWN',reason_code:
     chat.length!==1?'CONVERSATION_TAB_NOT_UNIQUE':'CONVERSATION_NOT_SELECTED',
     conversation_tab_count:chat.length,selected_conversation_count:selected.length};
-   const options=[...document.querySelectorAll('[class*="composer-questionnaire-toolbar-option"]')].filter(visible);
+   // The questionnaire toolbar can be a sibling of the rendered message.
+   // Count only visible letter buttons in the one actual toolbar, not its
+   // nested labels, option wrappers or off-screen historical choices.
+   const inViewport=el=>{if(!visible(el))return false;const r=el.getBoundingClientRect();
+    return r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight;};
+   const toolbars=[...document.querySelectorAll('.composer-questionnaire-toolbar')].filter(inViewport);
+   const options=toolbars.length===1?[...toolbars[0].querySelectorAll(
+    'button.composer-questionnaire-toolbar-option-letter')].filter(inViewport):[];
    const selectedOptions=options.filter(x=>x.classList.contains('composer-questionnaire-toolbar-option-letter-selected'));
-   const questionCards=[...new Set(options.map(el=>el.closest('.composer-rendered-message')).filter(Boolean))];
-   const questionLabel=questionCards.some(el=>/\bQuestions\b/i.test(String(el.innerText||el.textContent||'')));
+   const questionLabel=toolbars.length===1&&/\bQuestions\b/i.test(String(toolbars[0].innerText||''));
    const question=questionLabel&&options.length>0;
    const rendered=[...document.querySelectorAll('.composer-rendered-message')].filter(visible)
     .map(el=>String(el.innerText||el.textContent||''));

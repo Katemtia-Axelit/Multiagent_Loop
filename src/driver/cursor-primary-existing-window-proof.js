@@ -8,6 +8,40 @@ const read = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').toUpperCase();
 const data = (...p) => path.join(root, ...p);
 
+// Read-only observation of a submitted task whose conversation has not yet
+// been formally bound. This does not bind a generation or authorize sending.
+function pendingTaskIdentity(token, workspace, selected, marker, rootDir = root) {
+  try {
+    if (!/^[A-Z0-9_]{12,110}$/.test(token || '') || marker?.tokenCount !== 1) return null;
+    const file = (...parts) => path.join(rootDir, ...parts);
+    const load = (...parts) => JSON.parse(fs.readFileSync(file(...parts)));
+    const e = load('envelopes', token + '.json'), d = load('dispatches', token + '.json');
+    const state = load('state', token + '.json');
+    const b = load('state', 'cursor-wake-bindings', token + '.json').binding;
+    const pool = require('../core/worker-pool-store');
+    const leases = pool.readLeases(rootDir).filter(l => l.task_token === token);
+    const locks = pool.readWorkspaceLocks(rootDir).filter(l => norm(l.workspace_path) === norm(workspace));
+    if (leases.length !== 1 || locks.length !== 1) return null;
+    const lease = leases[0];
+    if (e.task_token !== token || norm(e.workspace) !== norm(workspace) ||
+        !selected || !/^[a-f0-9-]{36}$/i.test(selected) ||
+        d.task_token !== token || d.task_id !== e.task_id || d.status !== 'SUBMITTED' ||
+        d.no_retry !== true || d.conversation_id || d.conversation_binding_pending !== true ||
+        norm(d.workspace) !== norm(workspace) ||
+        d.envelope_sha256 !== sha(file('envelopes', token + '.json')) ||
+        state.task_token !== token || !['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY'].includes(state.state) ||
+        b.task_token !== token || b.task_id !== e.task_id || b.state !== 'ARMED' ||
+        b.no_retry !== true || b.conversation_id || norm(b.expected_workspace) !== norm(workspace) ||
+        lease.task_id !== e.task_id || norm(lease.workspace_path) !== norm(workspace) ||
+        !['ACTIVE','RESERVED'].includes(lease.state) || locks[0].task_token !== token ||
+        d.pool_identity?.worker_id !== lease.worker_id ||
+        d.pool_identity?.identity_sha256 !== lease.identity_sha256 ||
+        !e.prompt?.startsWith('TASK_TOKEN: ' + token + '\nTASK_ID: ' + e.task_id + '\n') ||
+        marker.exactCount !== 1) return null;
+    return { token, task_id: e.task_id, conversation_id: selected };
+  } catch { return null; }
+}
+
 // A Build may target an already reviewed Plan before that task is settled.
 // Only the explicit successor token can select this path. Never treat a
 // configured window or an unrelated active lease as observed identity.
@@ -148,7 +182,7 @@ function stoppedBeforeWrite(workspace, token = null) {
     j.no_retry === true && !j.submit_intent_at && !j.prepared_at && !j.verified_mode &&
     !fs.existsSync(data('dispatches', token + '.json'));
 }
-async function prove(workspace, title, port, boundPageId = null, successorToken = null) {
+async function prove(workspace, title, port, boundPageId = null, successorToken = null, pendingObservation = false) {
   const browser = await findPuppeteer().connect({
     browserURL: 'http://127.0.0.1:' + port, protocolTimeout: 10000
   });
@@ -176,6 +210,20 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
         busy: !!document.querySelector('[aria-label="Stop generating"],[title="Stop generating"],[aria-label="Stop"]') };
     });
     if (view.selected.length !== 1) throw Error('SELECTED_CHAT_NOT_UNIQUE');
+    if (pendingObservation && /^[A-Z0-9_]{12,110}$/.test(successorToken || '')) {
+      const envelope = read(data('envelopes', successorToken + '.json'));
+      if (envelope && /^[A-Za-z0-9_.:-]{8,160}$/.test(envelope.task_id || '')) {
+        const marker = await page.evaluate(({token,id}) => {
+          const messages = [...document.querySelectorAll('.composer-rendered-message')]
+            .filter(x => !!x.getClientRects().length && getComputedStyle(x).visibility !== 'hidden');
+          const hits = messages.filter(x => (x.innerText || '').includes(token));
+          return {tokenCount:hits.length, exactCount:hits.filter(x => (x.innerText || '').includes(id)).length};
+        }, {token:successorToken,id:envelope.task_id});
+        const pending = pendingTaskIdentity(successorToken, workspace, view.selected[0], marker);
+        if (pending) return {ok:true,code:'EXISTING_PENDING_TASK_WINDOW_BOUND',page_id:target,...pending};
+      }
+      throw Error('PENDING_TASK_WINDOW_UNPROVEN');
+    }
     if (successorToken && view.empty && !view.busy) {
       const active = activeReviewedWindowIdentity(successorToken, workspace, view.selected[0]);
       if (active) return { ok: true, code: 'EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND', page_id: target, ...active };
@@ -214,8 +262,8 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
     return { ok: true, code: 'EXISTING_SETTLED_WINDOW_BOUND', page_id: target, ...matches[0] };
   } finally { browser.disconnect(); }
 }
-if (require.main === module) prove(process.argv[2], process.argv[3], Number(process.argv[4]), process.argv[5] === '-' ? null : process.argv[5] || null, process.argv[6] || null)
+if (require.main === module) prove(process.argv[2], process.argv[3], Number(process.argv[4]), process.argv[5] === '-' ? null : process.argv[5] || null, process.argv[6] || null, process.argv[7] === '--pending-observation')
   .then(x => console.log(JSON.stringify(x)), e => {
     console.log(JSON.stringify({ ok: false, code: e.message })); process.exitCode = 1;
   });
-module.exports = { prove, settledWindowIdentity, snapshotArchiveIdentity, activeReviewedWindowIdentity };
+module.exports = { prove, settledWindowIdentity, snapshotArchiveIdentity, activeReviewedWindowIdentity, pendingTaskIdentity };

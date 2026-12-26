@@ -336,7 +336,7 @@ function buildReceipt(e,j,digest,journalPath,{root=ROOT,workerId=process.env.CON
   phase_model_profiles:e.phase_model_profiles||{plan:e.model_profile||null,build:e.model_profile||null},
   updated_at:new Date().toISOString()};
 }
-function resolveObservedTarget(root,e,{ensureWindow=false}={}){
+function resolveObservedTarget(root,e,{ensureWindow=false,pendingObservation=false}={}){
  if(!fs.existsSync(poolStore.configPath(root)))return null;
  const config=poolStore.readConfig(root);
  const resource=config.resources.find(r=>poolContract.normalizeWorkspace(r.workspace_path)===poolContract.normalizeWorkspace(e.workspace));
@@ -347,6 +347,7 @@ function resolveObservedTarget(root,e,{ensureWindow=false}={}){
  for(const stage of stages){
   const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,
    '-Stage',stage,'-Workspace',resource.workspace_path,'-SuccessorToken',e.task_token];
+  if(pendingObservation&&stage==='VerifyTarget')args.push('-PendingObservation');
   let raw;
   try{raw=cp.execFileSync('powershell.exe',args,{encoding:'utf8',timeout:20000,windowsHide:true});}
   catch(error){
@@ -369,7 +370,8 @@ function resolveObservedTarget(root,e,{ensureWindow=false}={}){
    if(report.ok!==true)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
    observation={window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
     browser_key:targetContract.browserIdentity(registry).browser_key,
-    evidence:report.identity_evidence,evidence_true:['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP'].includes(report.identity_evidence)};
+    evidence:report.identity_evidence,evidence_true:['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP'].includes(report.identity_evidence)||
+     (pendingObservation&&report.identity_evidence==='NATIVE_ENUM_PENDING_TASK_CDP')};
    continue;
   }
   if(report.code!=='ORIGINAL_PRIMARY_CDP_VERIFIED')throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
@@ -383,7 +385,7 @@ function resolveObservedTarget(root,e,{ensureWindow=false}={}){
   browser_key:observation.browser_key,identity_sha256:targetContract.targetKeyHash(bound)});
 }
 function driverOptionsFor(root,e,extra={}){
- const target=resolveObservedTarget(root,e);
+ const target=resolveObservedTarget(root,e,{pendingObservation:extra.pendingObservation===true});
  return {root,workspace:e.workspace,successorToken:e.task_token,modelProfile:null,...(target?{target,
   browserKey:target.browser_key,targetKey:target.target_key,
   windowId:target.window_id,cdpPageId:target.cdp_page_id,
@@ -410,7 +412,7 @@ async function runUnlocked(action,token,observationId=null){
      !e.prompt.startsWith('TASK_TOKEN: '+token+'\nTASK_ID: '+e.task_id+'\n'))
    return {ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',status:'UNKNOWN',
     reason_code:'PENDING_TASK_SCOPE_UNVERIFIED',task_token:token,observed_at:new Date().toISOString()};
-  const driver=new PrimaryCursorCDPDriver(driverOptionsFor(ROOT,e));
+  const driver=new PrimaryCursorCDPDriver(driverOptionsFor(ROOT,e,{pendingObservation:true}));
   try{
    const result=await withTimeout(driver.observePendingInteraction({taskToken:token,taskId:e.task_id}),22000,
     'PENDING_INTERACTION_OBSERVE_TIMEOUT');
