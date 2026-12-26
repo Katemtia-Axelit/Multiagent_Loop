@@ -495,14 +495,29 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'}))),identity);
   if(!state.ok)throw Error(state.code);
   if(!state.plan_selected){
-   const result=await page.evaluate(name=>{
-    const matches=[...document.querySelectorAll('[role="tab"][data-resource-name]')]
-     .filter(x=>x.getAttribute('data-resource-name')===name);
-    if(matches.length!==1)return {ok:false,code:'BUILD_PLAN_TAB_NOT_UNIQUE'};
-    if(matches[0].getAttribute('aria-selected')==='true')return {ok:true};
-    matches[0].click();return {ok:true};
-   },planName);
-   if(!result?.ok)throw Error(result?.code||'BUILD_PLAN_TAB_SELECTION_FAILED');
+   const point=await page.evaluate(({name,conversationId})=>{
+    const tabs=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
+    const chats=tabs.filter(x=>x.getAttribute('data-resource-name')===conversationId&&x.getAttribute('aria-selected')==='true');
+    const matches=tabs.filter(x=>x.getAttribute('data-resource-name')===name);
+    if(chats.length!==1||matches.length!==1)return null;
+    const tab=matches[0],r=tab.getBoundingClientRect();
+    if(tab.getAttribute('aria-selected')==='true')return {selected:true};
+    for(const fraction of [0.5,0.65,0.35]){
+     const x=r.left+r.width*fraction,y=r.top+r.height/2;
+     if(r.width<=0||r.height<=0||x<0||y<0||x>=innerWidth||y>=innerHeight)continue;
+     const hit=document.elementFromPoint(x,y);
+     if(hit&&hit.closest('[role="tab"][data-resource-name]')===tab&&
+        !hit.closest('button,[role="button"],.editor-actions'))return {x,y};
+    }
+    return null;
+   },{name:planName,conversationId});
+   if(!point)throw Error('BUILD_PLAN_TAB_HIT_UNPROVEN');
+   if(!point.selected){
+    this.osGuard();
+    // Puppeteer's mouse uses the existing page CDP session; DOM click is
+    // untrusted and does not reliably activate Monaco tabs.
+    await page.mouse.click(point.x,point.y);
+   }
    let confirmed=false;
    for(let attempt=0;attempt<20;attempt++){
     await wait(100);this.osGuard();

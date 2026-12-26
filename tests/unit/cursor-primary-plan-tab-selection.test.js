@@ -18,16 +18,19 @@ function tabs(planSelected=false,duplicatePlan=false){
  if(duplicatePlan)result.push(make(planName,false));
  return result;
 }
-function pageFor(tabRows,actions,native=false){
+function pageFor(tabRows,actions,native=false,hitProven=true){
  const model={innerText:'Gemini 4 Neon High'};
  const build={innerText:'Build',disabled:false,getAttribute:()=>null,getClientRects:()=>[{}],
   getBoundingClientRect:()=>({x:10,y:10,width:20,height:20}),
   click(){actions.build++}};
  const card={textContent:taskId};
- return {evaluate:async(fn,arg)=>{
+ const planTab=tabRows[1];
+ planTab.getBoundingClientRect=()=>({left:10,top:10,width:100,height:20});
+ const hit={closest:selector=>hitProven&&selector==='[role="tab"][data-resource-name]'?planTab:null};
+ return {mouse:{click:async()=>{planTab.selected=true}},evaluate:async(fn,arg)=>{
   const prior=global.document;
   global.innerWidth=800;global.innerHeight=600;
-  global.document={elementFromPoint:()=>build,querySelectorAll(selector){
+  global.document={elementFromPoint:()=>planTab.selected?build:hit,querySelectorAll(selector){
    if(selector==='[role="tab"][data-resource-name]')return tabRows;
    if(selector==='.composer-rendered-message')return [card];
    if(selector==='.plan-breadcrumb-controls button')return [{
@@ -81,6 +84,11 @@ async function run(){
   const inspected=await driver.inspectPlanBuild({conversationId,planFile,planSha256,taskId});
   equal(inspected.ready,true);equal(inspected.clicked,false);equal(inspected.requires_plan_selection,true);
   equal(tabRows[1].selected,false);equal(actions.build,0);
+  const unhit=Object.create(PrimaryCursorCDPDriver.prototype);
+  unhit.assertStealthWindow=driver.assertStealthWindow;unhit.osGuard=driver.osGuard;
+  const unhitTabs=tabs(false);unhit.getPage=async()=>pageFor(unhitTabs,actions,false,false);
+  await assert.rejects(unhit.selectPlanBuildTab({conversationId,planFile,planSha256}),/BUILD_PLAN_TAB_HIT_UNPROVEN/);
+  equal(unhitTabs[1].selected,false);
   const selection=await driver.selectPlanBuildTab({conversationId,planFile,planSha256});
   equal(selection.selected,true);equal(selection.conversation_id,conversationId);
   equal(tabRows[1].selected,true);equal(actions.build,0);
