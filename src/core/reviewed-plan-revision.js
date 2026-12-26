@@ -13,7 +13,7 @@ const norm=x=>path.win32.normalize((x||'').replace(/^\/(?=[A-Za-z]:)/,'')).toLow
 const text=x=>(x.message?.content||[]).filter(i=>i.type==='text').map(i=>i.text||'').join('');
 const unwrap=x=>x.match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/)?.[1]||x;
 const compact=x=>x.replace(/\s+/g,'');
-function verifyRevisionSegment(transcript,{originalPrompt,marker,promptSha,responseText,planSha,planFile=null}){
+function verifyRevisionSegment(transcript,{originalPrompt,marker,promptSha,responseText,planSha,planFile=null,originalPlan=null,originalPlanFile=null}){
  const users=transcript.map((x,i)=>x.role==='user'&&unwrap(text(x)).includes(marker)?i:-1).filter(i=>i>=0);
  const original=transcript.find(x=>x.role==='user');
  check(original&&compact(unwrap(text(original)))===compact(originalPrompt)&&users.length===1&&users[0]>transcript.indexOf(original),
@@ -24,6 +24,29 @@ function verifyRevisionSegment(transcript,{originalPrompt,marker,promptSha,respo
  const ends=segment.filter(x=>x.type==='turn_ended'),matches=segment.filter(x=>x.role==='assistant'&&text(x)===responseText);
  check(ends.length===1&&ends[0].status==='success'&&typeof responseText==='string',
   'REVISION_TERMINAL_NOT_PROVEN');
+ // Replay only exact, ordered native StrReplace operations against the
+ // preserved original. A matching final digest alone cannot authorize edits.
+ const tools=segment.filter(x=>x.role==='assistant').flatMap(x=>x.message?.content||[])
+  .filter(i=>i.type==='tool_use');
+ const edits=tools.filter(i=>i.name==='StrReplace');
+ if(edits.length){
+  check((responseText===''||matches.length===1)&&Buffer.isBuffer(originalPlan)&&
+   typeof originalPlanFile==='string'&&path.win32.isAbsolute(originalPlanFile)&&
+   !tools.some(i=>['Write','CreatePlan','ApplyPatch'].includes(i.name)),
+   'REVISION_REPLACE_BASELINE_INVALID');
+  let body=originalPlan.toString('utf8');
+  for(const edit of edits){
+   const input=edit.input||{},old=input.old_string,replacement=input.new_string;
+   check(typeof input.path==='string'&&norm(input.path)===norm(originalPlanFile)&&
+    typeof old==='string'&&old.length>0&&typeof replacement==='string'&&
+    (input.replace_all===undefined||input.replace_all===false),'REVISION_REPLACE_INPUT_INVALID');
+   const at=body.indexOf(old);
+   check(at>=0&&at===body.lastIndexOf(old),'REVISION_REPLACE_NOT_UNIQUE');
+   body=body.slice(0,at)+replacement+body.slice(at+old.length);
+  }
+  check(sha(body)===planSha,'REVISION_REPLACE_HASH_MISMATCH');
+  return originalPlanFile;
+ }
  // Native CreatePlan may emit an empty afterAgentResponse. Require the exact
  // reviewed artifact and the unique native tool input in this revision segment.
  if(responseText===''&&planFile){
@@ -73,8 +96,13 @@ function probeReviewedRevision(token,{conversation,generation,marker,planSha,rev
  const matchingFiles=r.text===''?fs.readdirSync(plans).filter(n=>n.endsWith('.plan.md')).map(n=>path.join(plans,n))
   .filter(f=>{try{return sha(read(f,200000))===planSha}catch{return false}}):[];
  check(r.text!==''||matchingFiles.length===1,'REVISION_ARTIFACT_NOT_UNIQUE');
+ const originalCollection=json(path.join(root,'collections',token+'.json'));
+ check(originalCollection.task_token===token&&originalCollection.identity?.conversation_id===conversation&&
+  originalCollection.plan_artifact?.sha256===intent.plan_sha256&&
+  typeof originalCollection.plan_artifact.path==='string','REVISION_ORIGINAL_COLLECTION_MISMATCH');
  const writePath=verifyRevisionSegment(rows(tx),{originalPrompt:task.prompt,marker,promptSha:intent.prompt_sha256,
-  responseText:r.text,planSha,planFile:matchingFiles[0]||null});
+  responseText:r.text,planSha,planFile:matchingFiles[0]||null,
+  originalPlan:read(path.join(dir,backup[0]),200000),originalPlanFile:originalCollection.plan_artifact.path});
  const file=path.resolve(writePath);
  check(norm(path.dirname(file))===norm(plans)&&file.endsWith('.plan.md')&&sha(read(file,200000))===planSha,
   'REVISION_ARTIFACT_MISMATCH');

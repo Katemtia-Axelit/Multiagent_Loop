@@ -33,3 +33,21 @@ test('accepts only the exact native CreatePlan artifact for an empty response',(
   assert.throws(()=>verifyRevisionSegment(tx.map((x,i)=>i===4?{...x,message:{content:[{type:'tool_use',name:'CreatePlan',input:{plan:'other'}}]}}:x),a),/REVISION_CREATEPLAN_NOT_PROVEN/);
  }finally{fs.rmSync(dir,{recursive:true,force:true})}
 });
+
+test('replays only unique ordered StrReplace edits on the exact original Plan',()=>{
+ const path=require('node:path'),os=require('node:os');
+ const {tx,args}=fixture(),file=path.join(os.tmpdir(),'original.plan.md');
+ const edit=(old_string,new_string,extra={})=>({role:'assistant',message:{content:[
+  {type:'tool_use',name:'StrReplace',input:{path:file,old_string,new_string,...extra}}]}});
+ const segment=[...tx.slice(0,4),edit('alpha','gamma'),edit('gamma beta','final'),...tx.slice(5)];
+ const a={...args,originalPlan:Buffer.from('alpha beta'),originalPlanFile:file,planSha:sha('final')};
+ assert.equal(verifyRevisionSegment(segment,a),file);
+ assert.throws(()=>verifyRevisionSegment(segment,{...a,planSha:sha('other')}),/REVISION_REPLACE_HASH_MISMATCH/);
+ assert.throws(()=>verifyRevisionSegment(segment,{...a,originalPlan:Buffer.from('alpha alpha beta')}),/REVISION_REPLACE_NOT_UNIQUE/);
+ for(const bad of [edit('alpha','gamma',{replace_all:true}),edit('alpha','gamma',{path:file+'-other'})]){
+  const altered=[...segment];altered[4]=bad;
+  assert.throws(()=>verifyRevisionSegment(altered,a),/REVISION_REPLACE_INPUT_INVALID/);
+ }
+ const mixed=[...segment];mixed.splice(4,0,tx[4]);
+ assert.throws(()=>verifyRevisionSegment(mixed,a),/REVISION_REPLACE_BASELINE_INVALID/);
+});
