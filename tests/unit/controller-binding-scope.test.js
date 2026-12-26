@@ -193,3 +193,34 @@ test('explicit settled predecessor is scoped independently of another live works
   assert.throws(() => dispatch.preparePlanWakeBinding(manifest, envelope, { root: env.root }), /PRIOR_TASK_OUTCOME_UNKNOWN_NO_RETRY/);
   assert.equal(bindingStore.readTaskBinding(env.root, next.task_token), null);
 });
+
+test('settled predecessor admission requires exact released resource and reviewed evidence', t => {
+  const env=envFor(2); t.after(env.cleanup);
+  const priorId=identity(env.resources[0],1), nextId=identity(env.resources[0],3);
+  const otherId=identity(env.resources[1],2);
+  assert.equal(store.acquireSlotLease(env.root,priorId).ok,true);
+  bindingStore.writeTaskBinding(env.root,scopedBinding(priorId,{phase:'BuildComplete'}));
+  assert.equal(store.settleTaskSlot(env.root,priorId,{archive:{disposition:'REVIEWED_BUILD_ACCEPTED_NO_REPLAY'}}).ok,true);
+  assert.equal(store.acquireSlotLease(env.root,nextId).ok,true);
+  assert.equal(store.acquireSlotLease(env.root,otherId).ok,true);
+  const prior=bindingStore.readTaskBinding(env.root,priorId.task_token);
+  const reviewFile=path.join(env.root,'state','cursor-wake-failure-settlements',priorId.task_token+'.BuildComplete.json');
+  fs.mkdirSync(path.dirname(reviewFile),{recursive:true});
+  fs.writeFileSync(reviewFile,JSON.stringify({review:{decision:'ACCEPTED',codex_thread_id:THREAD}}));
+  const {settledPredecessorForVerification:check,previousBindingSettled}=require('../../src/dispatch/controller-dispatch-task.js');
+  const m={task_token:nextId.task_token,resolves_prior_task_token:priorId.task_token,codex_thread_id:THREAD};
+  const e={task_id:nextId.task_id,task_token:nextId.task_token,workspace:nextId.workspace_path};
+  const candidate=check(env.root,prior,m,e);
+  assert.equal(candidate.state,'ARMED');
+  assert.equal(bindingStore.readTaskBinding(env.root,priorId.task_token).state,'SETTLED');
+  // A pool settlement and an accepted label alone never replace the terminal proof.
+  assert.notEqual(previousBindingSettled(env.root,candidate,priorId.task_token,nextId.task_token),'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED');
+  assert.throws(()=>check(env.root,prior,{...m,codex_thread_id:OTHER_THREAD},e),/SCOPE_MISMATCH/);
+  assert.throws(()=>check(env.root,prior,{...m,resolves_prior_task_token:nextId.task_token},e),/SCOPE_MISMATCH/);
+  // A different epoch is not the successor's own lock.
+  const lockFile=store.workspaceLockPath(env.root,e.workspace);
+  const lock=JSON.parse(fs.readFileSync(lockFile,'utf8'));
+  fs.writeFileSync(lockFile,JSON.stringify({...lock,lease_epoch:lock.lease_epoch+1}));
+  assert.throws(()=>check(env.root,prior,m,e),/RESOURCE_BUSY/);
+  assert.equal(store.readLease(env.root,otherId.worker_id).state,'ACTIVE');
+});
