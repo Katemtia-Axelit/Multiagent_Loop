@@ -4,14 +4,28 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const recovery=require('../../src/core/runtime-admission-recovery.js');
 const q=require('../../src/core/runtime-quiescence.js');
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex').toUpperCase();
-function fixture() {
+function fixture(owner='cursor-primary-task-runner:observe-interaction') {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'admission-recovery-test-'));
   const file=q.lockPath(root);fs.mkdirSync(path.dirname(file),{recursive:true});
-  const bytes=Buffer.from(JSON.stringify({owner:'cursor-primary-task-runner:observe-interaction',
+  const bytes=Buffer.from(JSON.stringify({owner,
     pid:123456789,acquired_at:'2026-12-24T05:57:21.110Z'})+'\n');
   fs.writeFileSync(file,bytes);return {root,file,bytes,hash:sha(bytes)};
 }
 const dead={processProbe:()=>({complete:true,count:3,matches:0,created:null}),signalProbe:()=>true};
+test('pending-conversation observation uses the same exact dead-owner proof',()=>{
+  const f=fixture('cursor-primary-task-runner:observe-pending-conversation');try {
+    assert.equal(recovery.inspect(f.root,dead).owner,'cursor-primary-task-runner:observe-pending-conversation');
+    assert.throws(()=>recovery.quarantine(f.root,f.hash,recovery.CONFIRM,{...dead,signalProbe:()=>false}),/IDENTITY_NOT_PROVEN/);
+    const out=recovery.quarantine(f.root,f.hash,recovery.CONFIRM,dead);
+    assert.deepEqual(fs.readFileSync(out.archive),f.bytes);assert.equal(out.task_settled,false);
+  } finally {fs.rmSync(f.root,{recursive:true,force:true});}
+});
+test('other admission owners remain ineligible',()=>{
+  const f=fixture('cursor-primary-task-runner:send');try {
+    assert.throws(()=>recovery.quarantine(f.root,f.hash,recovery.CONFIRM,dead),/OWNER_NOT_SUPPORTED/);
+    assert.deepEqual(fs.readFileSync(f.file),f.bytes);
+  } finally {fs.rmSync(f.root,{recursive:true,force:true});}
+});
 test('quarantines only the exact proven-dead observation lease, retaining original bytes',()=>{
   const f=fixture();try {
     const out=recovery.quarantine(f.root,f.hash,recovery.CONFIRM,dead);

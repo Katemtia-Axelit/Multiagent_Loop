@@ -1,18 +1,19 @@
 'use strict';
 
-// Recover only an abandoned observe-interaction admission lease. The original
+// Recover only an abandoned read-only observation admission lease. The original
 // lease is moved intact to a unique evidence path; task records are untouched.
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const quiescence = require('./runtime-quiescence.js');
 const OWNER = 'cursor-primary-task-runner:observe-interaction';
+const PENDING_OWNER = 'cursor-primary-task-runner:observe-pending-conversation';
 const CONFIRM = 'QUARANTINE_PROVEN_DEAD_OBSERVE_LEASE_NO_RETRY';
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
 function readLease(root) {
   const file = quiescence.lockPath(root), stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) throw Error('ADMISSION_LOCK_UNSAFE');
   const bytes = fs.readFileSync(file), value = JSON.parse(bytes.toString('utf8'));
-  if (value.owner !== OWNER || !Number.isSafeInteger(value.pid) || value.pid < 1 ||
+  if (![OWNER, PENDING_OWNER].includes(value.owner) || !Number.isSafeInteger(value.pid) || value.pid < 1 ||
       !Number.isFinite(Date.parse(value.acquired_at))) throw Error('ADMISSION_LOCK_OWNER_NOT_SUPPORTED');
   return { file, bytes, sha256:digest(bytes), owner:value.owner, pid:value.pid, acquired_at:value.acquired_at };
 }
