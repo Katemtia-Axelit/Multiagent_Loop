@@ -181,7 +181,8 @@ test('panel queue rows link to same task/run event filtering without rendering p
   }
   const ids = ['policy', 'status', 'refresh', 'consumption-status', 'observed-at',
     'event-count', 'event-list', 'filter-task', 'filter-phase', 'filter-status', 'filter-source',
-    'filter-time-from', 'filter-time-to', 'filter-run', 'run-summaries', 'queue-list', 'queue-count',
+    'filter-time-from', 'filter-time-to', 'filter-run', 'run-summaries', 'dynamic-slots',
+    'dynamic-slot-count', 'queue-list', 'queue-count',
     'global-event-count', 'global-event-list', 'task-log-list', 'task-count', 'system-view',
     'system-observed', 'open-task-log'];
   const elements = Object.fromEntries(ids.map((id) => [id, new Element()]));
@@ -195,7 +196,25 @@ test('panel queue rows link to same task/run event filtering without rendering p
   const document = { getElementById: (id) => elements[id], createElement: () => new Element(),
     querySelectorAll: (selector) => selector === '.page-tab' ? tabs : pages };
   const status = { observed_at: time(0), proxy: {}, dispatcher: {}, runner: {},
-    run_summaries: { projects: [] }, task_log: { state: 'UNKNOWN', tasks: [] },
+    run_summaries: { projects: [] },
+    dynamic_slots: { state: 'OBSERVED', observed_at: time(0), count: 1, slots: [
+      { task_id: TASK_A, task_token: TOKEN_A, run_id: 'RUN_A', worker_id: 'infra-worker',
+        project: 'Multiagent_Loop', queue_bucket: 'RUNNING', binding_scope: 'TASK_SCOPED',
+        route_source: 'TASK_SCOPED_BINDING', phase: 'PlanReady', status: 'ACTIVE',
+        latest_action: 'GENERATING', source: 'state/worker-pool/leases/infra-worker.json',
+        source_at: time(-1), freshness: 'FRESH', evidence_kind: 'LIVE_EVIDENCE',
+        expected_models: { plan: 'Opus 5.6 High', build: 'Sonnet 5.6 Low' },
+        actual_models: { plan: 'Opus 5.6 High', build: 'Sonnet 5.6 Low' },
+        issue_ref: { url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/38' } }
+    ] },
+    task_log: { state: 'OBSERVED', observed_at: time(0), count: 2, tasks: [
+      { task_id: TASK_A, task_token: TOKEN_A, run_id: 'RUN_A', freshness: 'FRESH',
+        issue_ref: { url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/38' },
+        flow: [{ stage: 'RUNNING', status: 'ACTIVE', at: time(-1), source: 'queue', freshness: 'FRESH' }],
+        events: [], minute_summaries: [] },
+      { task_id: TASK_B, task_token: TOKEN_B, run_id: 'RUN_B', freshness: 'STALE',
+        flow: [], events: [], minute_summaries: [] }
+    ] },
     system: { observed_at: time(0) },
     queue: { state: 'OBSERVED', observed_at: time(0), count: 1, items: [
       { project: 'Multiagent_Loop', task_id: TASK_A, task_token: TOKEN_A, run_id: 'RUN_A',
@@ -221,6 +240,19 @@ test('panel queue rows link to same task/run event filtering without rendering p
     status: async () => status, set: async () => ({ status: 'INVALID_RECORD' }) } }, Date, console });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(elements['queue-list'].children.length, 1);
+  assert.equal(elements['dynamic-slots'].children.length, 1);
+  assert.equal(elements['task-log-list'].children.length, 2);
+  const slotCard = elements['dynamic-slots'].children[0];
+  const slotButton = slotCard.children[0].listeners.click;
+  assert.ok(slotButton);
+  slotButton();
+  assert.equal(elements['filter-task'].value, TOKEN_A);
+  assert.equal(elements['filter-run'].value, 'RUN_A');
+  assert.equal(elements['global-event-list'].children.length, 1);
+  assert.match(elements['global-event-list'].children[0].children[1].textContent, /Run RUN_A/);
+  assert.equal(elements['task-log-list'].children.length, 1);
+  assert.match(elements['task-log-list'].children[0].children[0].children[0].textContent, new RegExp(TASK_A));
+
   const card = elements['queue-list'].children[0];
   const button = card.children[0].listeners.click;
   assert.ok(button);
@@ -229,5 +261,6 @@ test('panel queue rows link to same task/run event filtering without rendering p
   assert.equal(elements['filter-run'].value, 'RUN_A');
   assert.equal(elements['global-event-list'].children.length, 1);
   assert.match(elements['global-event-list'].children[0].children[1].textContent, /Run RUN_A/);
+  assert.equal(elements['task-log-list'].children.length, 1);
   assert.doesNotMatch(JSON.stringify(elements), /PRIVATE_/);
 });

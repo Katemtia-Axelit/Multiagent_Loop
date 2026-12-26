@@ -72,7 +72,10 @@ test('task log groups independent task flow, events and safe minute summaries fr
       delta_bytes: 5 }), 'TRACE_ACTIVITY_OBSERVED');
     assert.equal(activityLabel({ native_interaction_status: 'UNKNOWN' }), 'UNKNOWN');
     assert.doesNotMatch(JSON.stringify(result), /must never be exposed|secret question|private_text|question_body/);
-    assert.doesNotMatch(JSON.stringify(result), /must never be exposed|secret question|private_text|question_body/);
+    assert.equal(result.tasks.every((t) => t.minute_summaries.every((m) =>
+      ['GENERATING', 'WAITING_FOR_ANSWER', 'NETWORK_FAILURE_VISIBLE',
+        'AGENT_STOPPED_RETRYING', 'TRACE_ACTIVITY_OBSERVED', 'UNKNOWN'].includes(m.activity_label))), true);
+    assert.equal(result.tasks.every((t) => t.minute_summaries.every((m) => m.source === 'minute-trace')), true);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -97,5 +100,54 @@ test('task log returns UNKNOWN on empty or stale evidence and never claims conti
     assert.equal(stale.tasks[0].minute_summaries[0].freshness, 'STALE');
     assert.equal(stale.tasks[0].minute_summaries[0].evidence_kind, 'SAVED_HISTORY');
     assert.doesNotMatch(JSON.stringify(stale), /private stale text/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('task log keeps two tasks strictly isolated by exact task/run identity', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'control-task-log-isolate-'));
+  try {
+    const queue = { state: 'OBSERVED', items: [
+      { task_token: 'TASK_TOKEN_A', task_id: 'DOT-INFRA-A', run_id: 'RUN-A', project: 'Multiagent_Loop',
+        source: 'dispatches/a.json', source_at: '2026-12-25T07:59:00.000Z',
+        freshness: 'FRESH', evidence_kind: 'LIVE_EVIDENCE' },
+      { task_token: 'TASK_TOKEN_B', task_id: 'DOT-INFRA-B', run_id: 'RUN-B', project: 'Learning tool',
+        source: 'dispatches/b.json', source_at: '2026-12-25T07:50:00.000Z',
+        freshness: 'STALE', evidence_kind: 'SAVED_HISTORY' }
+    ] };
+    const events = { state: 'OBSERVED', items: [
+      { at: '2026-12-25T07:59:40.000Z', task_id: 'DOT-INFRA-A', task_token: 'TASK_TOKEN_A',
+        run_id: 'RUN-A', phase: 'BuildComplete', status: 'ACTIVE', source: 'event-log',
+        event_type: 'TASK_CONTROLLER_READY' },
+      { at: '2026-12-25T07:50:10.000Z', task_id: 'DOT-INFRA-B', task_token: 'TASK_TOKEN_B',
+        run_id: 'RUN-B', phase: 'PlanReady', status: 'COMPLETED', source: 'event-log',
+        event_type: 'TASK_RECEIPT' }
+    ] };
+    const traceDir = path.join(root, 'state', 'controller-watchdog', 'trace-samples');
+    fs.mkdirSync(traceDir, { recursive: true });
+    fs.writeFileSync(path.join(traceDir, 'TASK_TOKEN_A.2026-12-25.jsonl'), JSON.stringify({
+      sampled_at: '2026-12-25T07:59:10.000Z', task_id: 'DOT-INFRA-A', task_token: 'TASK_TOKEN_A',
+      sample_interval_ms: 60000, native_interaction_status: 'GENERATING'
+    }) + '\n');
+    fs.writeFileSync(path.join(traceDir, 'TASK_TOKEN_B.2026-12-24.jsonl'), JSON.stringify({
+      sampled_at: '2026-12-24T07:50:10.000Z', task_id: 'DOT-INFRA-B', task_token: 'TASK_TOKEN_B',
+      sample_interval_ms: 60000, native_interaction_status: 'WAITING_FOR_ANSWER'
+    }) + '\n');
+    const result = readControlTaskLogs({ dataRoot: root, now: NOW, queue, events });
+    assert.equal(result.count, 2);
+    const a = result.tasks.find((t) => t.task_token === 'TASK_TOKEN_A');
+    const b = result.tasks.find((t) => t.task_token === 'TASK_TOKEN_B');
+    assert.equal(a.events.length, 1);
+    assert.equal(a.events[0].run_id, 'RUN-A');
+    assert.equal(a.minute_summaries.length, 1);
+    assert.equal(a.minute_summaries[0].activity_label, 'GENERATING');
+    assert.equal(a.minute_summaries[0].freshness, 'FRESH');
+    assert.equal(b.events.length, 1);
+    assert.equal(b.events[0].run_id, 'RUN-B');
+    assert.equal(b.minute_summaries.length, 1);
+    assert.equal(b.minute_summaries[0].freshness, 'STALE');
+    assert.equal(b.minute_summaries[0].evidence_kind, 'SAVED_HISTORY');
+    assert.equal(a.events.every((e) => e.task_token !== 'TASK_TOKEN_B'), true);
+    assert.equal(b.events.every((e) => e.task_token !== 'TASK_TOKEN_A'), true);
+    assert.equal(result.basis, 'STRUCTURED_METADATA_AND_MINUTE_SAMPLES_NOT_CONTINUOUS_DURATION');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

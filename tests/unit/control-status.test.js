@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { parseProxyConfiguration, readControlStatus, readRuntimeServiceAttestations } = require('../../src/viz/gui/control-status.js');
+const { parseProxyConfiguration, readControlStatus, readRuntimeServiceAttestations, readDynamicSlots } = require('../../src/viz/gui/control-status.js');
 const { readRecentControlEvents } = require('../../src/viz/gui/control-events.js');
 const runtimeServices = require('../../src/core/runtime-services.js');
 const runtimeAttestation = require('../../src/core/runtime-service-attestation.js');
@@ -45,6 +45,9 @@ test('status projection uses configured proxy port and keeps local listener sepa
     assert.equal(status.runner.watchdog_health.state, 'UNKNOWN');
     assert.equal(status.queue.observed_at, '2026-12-23T10:00:00.000Z');
     assert.equal(status.queue.state, 'UNKNOWN');
+    assert.deepEqual(status.dynamic_slots, { state: 'UNKNOWN',
+      reason: 'NO_REGISTERED_DYNAMIC_SLOTS', observed_at: '2026-12-23T10:00:00.000Z',
+      count: 0, slots: [] });
     fs.rmSync(codeRoot, { recursive: true, force: true });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -147,6 +150,87 @@ test('recent control event projection joins existing sources and omits private b
       item.error_code === 'CONNECTION_FAILED'));
     assert.doesNotMatch(JSON.stringify(result), /private composer|private prompt|private receipt|private final|private evidence|private question/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('dynamic-slot projection binds real records and stays conservative on missing, stale and future evidence', () => {
+  const now = Date.parse('2026-12-25T08:00:00.000Z');
+  const issue = { url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/38' };
+  const queue = { state: 'OBSERVED', items: [
+    { task_token: 'TASK_TOKEN_A', task_id: 'DOT-INFRA-A', run_id: 'RUN-A', worker_id: 'W1',
+      project: 'Multiagent_Loop', queue_bucket: 'RUNNING', phase: 'BUILD_SUBMITTED', status: 'ACTIVE',
+      source: 'state/worker-pool/leases/w1.json', source_at: '2026-12-25T07:59:00.000Z',
+      freshness: 'FRESH', evidence_kind: 'LIVE_EVIDENCE', binding_scope: 'TASK_SCOPED',
+      route_source: 'TASK_SCOPED_BINDING', issue_ref: issue },
+    { task_token: 'TASK_TOKEN_OLD', task_id: 'DOT-INFRA-OLD', run_id: 'RUN-OLD', worker_id: 'W2',
+      project: 'Learning tool', queue_bucket: 'TERMINAL', phase: 'TERMINAL', status: 'COMPLETED',
+      source: 'dispatches/old.json', source_at: '2026-12-25T07:00:00.000Z',
+      freshness: 'STALE', evidence_kind: 'SAVED_HISTORY', issue_ref: null }
+  ] };
+  const runSummaries = { projects: [
+    { task_token: 'TASK_TOKEN_A', task_id: 'DOT-INFRA-A', run_id: 'RUN-A', phase: 'BUILD_SUBMITTED',
+      latest_action: 'TRACE_ACTIVITY_OBSERVED', observed_at: '2026-12-25T07:59:30.000Z',
+      expected_models: { plan: 'Opus 5.6 High', build: 'Sonnet 5.6 Low' },
+      actual_models: { plan: 'Opus 5.6 High', build: 'Sonnet 5.6 Low' },
+      source: 'dispatches/a.json' }
+  ] };
+  const events = { state: 'OBSERVED', items: [
+    { task_token: 'ORPHAN_TOKEN', task_id: 'DOT-INFRA-ORPHAN', at: '2026-12-25T07:59:55.000Z',
+      source: 'event-log', phase: 'BuildComplete', status: 'ACTIVE',
+      issue_ref: { url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/9999' } },
+    { task_token: 'TASK_TOKEN_A', at: '2026-12-25T07:59:45.000Z', source: 'event-log',
+      phase: 'BuildComplete', status: 'ACTIVE' }
+  ] };
+  const taskLog = { state: 'OBSERVED', tasks: [
+    { task_token: 'TASK_TOKEN_A', task_id: 'DOT-INFRA-A', observed_at: '2026-12-25T07:59:40.000Z',
+      evidence_kind: 'LIVE_EVIDENCE' }
+  ] };
+  const system = { active_task_routes: { state: 'OBSERVED', tasks: [
+    { task_token: 'TASK_TOKEN_A', task_id: 'DOT-INFRA-A', phase: 'BUILD_SUBMITTED',
+      project_id: 'Multiagent_Loop', route_source: 'TASK_SCOPED_BINDING',
+      source_at: '2026-12-25T07:59:50.000Z', freshness: 'FRESH' }
+  ] } };
+
+  const observed = readDynamicSlots({ now, queue, runSummaries, events, taskLog, system });
+  assert.equal(observed.state, 'OBSERVED');
+  assert.equal(observed.count, 2);
+  assert.equal(observed.slots.some((s) => s.task_token === 'ORPHAN_TOKEN'), false);
+  const live = observed.slots.find((s) => s.task_token === 'TASK_TOKEN_A');
+  assert.equal(live.task_id, 'DOT-INFRA-A');
+  assert.equal(live.run_id, 'RUN-A');
+  assert.equal(live.worker_id, 'W1');
+  assert.equal(live.project, 'Multiagent_Loop');
+  assert.equal(live.phase, 'BUILD_SUBMITTED');
+  assert.equal(live.latest_action, 'TRACE_ACTIVITY_OBSERVED');
+  assert.equal(live.source, 'state/worker-pool/leases/w1.json');
+  assert.equal(live.source_at, '2026-12-25T07:59:00.000Z');
+  assert.equal(live.freshness, 'FRESH');
+  assert.equal(live.evidence_kind, 'LIVE_EVIDENCE');
+  assert.deepEqual(live.expected_models, { plan: 'Opus 5.6 High', build: 'Sonnet 5.6 Low' });
+  assert.deepEqual(live.actual_models, { plan: 'Opus 5.6 High', build: 'Sonnet 5.6 Low' });
+  assert.deepEqual(live.issue_ref, issue);
+  assert.equal(live.binding_scope, 'TASK_SCOPED');
+  assert.equal(live.route_source, 'TASK_SCOPED_BINDING');
+  const stale = observed.slots.find((s) => s.task_token === 'TASK_TOKEN_OLD');
+  assert.equal(stale.freshness, 'STALE');
+  assert.equal(stale.evidence_kind, 'SAVED_HISTORY');
+  assert.equal(stale.phase, 'TERMINAL');
+  assert.equal(stale.issue_ref, null);
+  assert.equal(stale.latest_action, 'COMPLETED');
+
+  const future = readDynamicSlots({ now: now - 10 * 60000, queue: { items: [] },
+    runSummaries: { projects: [] }, events: { items: [] }, taskLog: { tasks: [] },
+    system: { active_task_routes: { tasks: [] } } });
+  assert.equal(future.state, 'UNKNOWN');
+  const untimed = readDynamicSlots({ now, queue: { items: [
+    { task_token: 'TASK_TOKEN_UNTIMED', task_id: 'DOT-INFRA-UNTIMED', source: 'dispatches/u.json' }
+  ] }, runSummaries: { projects: [] }, events: { items: [] }, taskLog: { tasks: [] },
+  system: { active_task_routes: { tasks: [] } } });
+  assert.equal(untimed.slots[0].freshness, 'UNKNOWN');
+  assert.equal(untimed.slots[0].evidence_kind, 'UNKNOWN');
+  const empty = readDynamicSlots({ now, queue: { items: [] }, runSummaries: { projects: [] },
+    events: { items: [] }, taskLog: { tasks: [] }, system: { active_task_routes: { tasks: [] } } });
+  assert.equal(empty.state, 'UNKNOWN');
+  assert.equal(empty.reason, 'NO_REGISTERED_DYNAMIC_SLOTS');
 });
 
 test('runtime service panel shows source-attestation evidence without claiming process liveness', () => {
