@@ -1,0 +1,41 @@
+'use strict';
+const test = require('node:test'), assert = require('node:assert/strict');
+const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const crypto = require('node:crypto');
+const { archivedBlankWindowIdentity: prove } = require('../../src/driver/cursor-primary-existing-window-proof');
+const { bindingDigest, forceArchivePath } = require('../../src/core/cursor-wake-binding-store');
+test('archived Plan requires exact native prior and empty new agent', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'archived-window-proof-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir,'data'), traces = path.join(dir,'traces'), projects = path.join(dir,'projects');
+  const old = 'TEST_OLD_TASK_0001', next = 'TEST_NEW_TASK_0002', id = 'TEST-OLD-0001';
+  const conv = '11111111-1111-4111-8111-111111111111', fresh = '22222222-2222-4222-8222-222222222222';
+  const workspace = path.join(dir,'Workspace');
+  const write = (f, obj, raw=false) => {fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,raw?obj:JSON.stringify(obj));};
+  const f = (...p) => path.join(root,...p);
+  const hash = b => crypto.createHash('sha256').update(b).digest('hex').toUpperCase();
+  const env = {task_id:id,task_token:old,workspace,mode:'Plan'};
+  write(f('envelopes',old+'.json'),env);
+  write(f('dispatch-plans',next+'.json'),{task_id:'TEST-NEW-0002',task_token:next,workspace,resolves_prior_task_token:old});
+  write(f('dispatches',old+'.json'),{task_id:id,task_token:old,workspace,status:'SUBMITTED',verified_mode:'Plan',
+    envelope_sha256:hash(fs.readFileSync(f('envelopes',old+'.json')))});
+  const archive = {kind:'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY',task_id:id,task_token:old,workspace,
+    authorization:{source:'USER_DIRECT',confirmation:'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY'},delivery_outcome:'UNKNOWN',no_retry:true};
+  write(forceArchivePath(root,old),archive);
+  write(f('state','cursor-wake-bindings',old+'.json'),{binding:{task_id:id,task_token:old,expected_workspace:workspace,
+    state:'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY',phase:'PlanReady',no_retry:true,plan_expected_model:'model',
+    operator_archive_sha256:bindingDigest(archive)}});
+  const transcript=path.join(projects,conv,conv+'.jsonl');
+  write(transcript, JSON.stringify({role:'user',message:{content:'TASK_TOKEN: '+old+' TASK_ID: '+id}})+'\n'+
+    JSON.stringify({type:'turn_ended',status:'success'})+'\n',true);
+  write(path.join(traces,path.basename(workspace),conv,'responses.jsonl'),
+    JSON.stringify({conversation_id:conv,generation_id:'generation',model:'model',transcript_path:transcript})+'\n',true);
+  const view={empty:true,busy:false,selected:[fresh],selectedLabel:'New Agent',tabs:[conv,fresh]};
+  const run = v => prove(workspace,next,v,root,traces,projects);
+  assert.equal(run(view)?.conversation_id,conv);
+  assert.equal(run({...view,busy:true}),null);
+  assert.equal(run({...view,selectedLabel:'Old task'}),null);
+  assert.equal(run({...view,tabs:[fresh]}),null);
+  write(forceArchivePath(root,old),{...archive,no_retry:false});
+  assert.equal(run(view),null);
+});
