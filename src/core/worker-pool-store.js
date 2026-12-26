@@ -416,6 +416,54 @@ function settleTaskSlot(root, request, { now = () => new Date(), archive = null 
   });
 }
 
+// Release only a user-authorized, independently archived UNKNOWN task. Keep
+// the binding and its archive unchanged; never promote UNKNOWN to success.
+function releaseArchivedTaskSlot(root, request, { confirmation, probe, now = () => new Date() } = {}) {
+  if (confirmation !== 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' || typeof probe !== 'function')
+    throw Error('OPERATOR_ARCHIVE_CONFIRMATION_REQUIRED');
+  return withPoolTransaction(root, { operation: 'RELEASE_ARCHIVED_TASK_SLOT', task_token: request?.task_token,
+    worker_id: request?.worker_id }, () => {
+    const verified = verifyIdentity(root, request);
+    if (!verified.ok) return verified;
+    const lease = verified.lease, store = require('./cursor-wake-binding-store.js');
+    const binding = store.readTaskBinding(root, lease.task_token);
+    const archiveFile = store.forceArchivePath(root, lease.task_token);
+    const record = readJsonMaybe(archiveFile);
+    const lock = readWorkspaceLock(root, lease.workspace_path);
+    if (lease.state !== 'UNKNOWN' || lease.no_retry !== true || !binding ||
+        binding.state !== 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY' || binding.no_retry !== true ||
+        binding.task_id !== lease.task_id || binding.task_token !== lease.task_token ||
+        pool.normalizeWorkspace(binding.expected_workspace) !== pool.normalizeWorkspace(lease.workspace_path) ||
+        record?.kind !== 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' || record.task_id !== lease.task_id ||
+        record.task_token !== lease.task_token || record.workspace !== binding.expected_workspace ||
+        record.authorization?.source !== 'USER_DIRECT' || record.authorization?.confirmation !== confirmation ||
+        record.delivery_outcome !== 'UNKNOWN' || record.no_retry !== true ||
+        binding.operator_archive_sha256 !== store.bindingDigest(record) ||
+        !lock || lock.task_token !== lease.task_token || lock.worker_id !== lease.worker_id ||
+        lock.lease_epoch !== lease.lease_epoch)
+      return { ok: false, code: 'ARCHIVED_TASK_SLOT_IDENTITY_MISMATCH', no_retry: true };
+    const occupancy = probe(root, lease.task_token);
+    if (occupancy?.matching_task_process_count !== 0 || occupancy?.shared_ui_lease_available !== true)
+      return { ok: false, code: 'ARCHIVED_TASK_SLOT_OCCUPANCY_UNPROVEN', no_retry: true };
+    const dir = path.join(poolDir(root), 'recovery-evidence');
+    fs.mkdirSync(dir, { recursive: true });
+    const id = crypto.randomUUID(), at = now().toISOString();
+    const evidence = { lease_sha256: sha(fs.readFileSync(leasePath(root, lease.worker_id))),
+      lock_sha256: sha(fs.readFileSync(workspaceLockPath(root, lease.workspace_path))),
+      operator_archive_sha256: binding.operator_archive_sha256 };
+    durableNew(path.join(dir, lease.worker_id + '.' + id + '.lease.json'), lease);
+    durableNew(path.join(dir, lease.worker_id + '.' + id + '.lock.json'), lock);
+    durableNew(path.join(dir, lease.worker_id + '.' + id + '.receipt.json'), {
+      schema_version: 1, code: 'POOL_ARCHIVED_TASK_SLOT_RELEASED_NO_RETRY', at,
+      task_token: lease.task_token, worker_id: lease.worker_id, lease_epoch: lease.lease_epoch,
+      evidence, occupancy, task_records_changed: false, no_retry: true });
+    fs.unlinkSync(leasePath(root, lease.worker_id));
+    fs.unlinkSync(workspaceLockPath(root, lease.workspace_path));
+    return { ok: true, code: 'POOL_ARCHIVED_TASK_SLOT_RELEASED_NO_RETRY', task_token: lease.task_token,
+      worker_id: lease.worker_id, lease_epoch: lease.lease_epoch, evidence, no_retry: true };
+  });
+}
+
 function drainAndRecover(root, { maintenanceId, confirmation, archiveLease, now = () => new Date() } = {}) {
   if (confirmation !== 'POOL_DRAIN_RECOVERY_CONFIRMED') throw Error('POOL_DRAIN_CONFIRMATION_REQUIRED');
   return withPoolTransaction(root, { operation: 'DRAIN_AND_RECOVER' }, () => {
@@ -459,5 +507,5 @@ module.exports = {
   readConfig, writeConfig, readLeases, readLease, readWorkspaceLocks, readWorkspaceLock,
   withPoolLock, withPoolTransaction, acquireSlotLease, verifyIdentity, renewSlotLease,
   releaseSlotLease, settleTaskSlot, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,
-  inspectPool, readBindingForTask, drainAndRecover
+  inspectPool, readBindingForTask, drainAndRecover, releaseArchivedTaskSlot
 };

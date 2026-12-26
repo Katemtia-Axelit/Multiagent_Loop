@@ -61,7 +61,13 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expec
  check(body.includes(m.task_id)&&body.includes(m.task_token)&&
   body.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token,
   'REVIEWED_PLAN_TOKEN_MISMATCH');
+ const revision=c.revision_evidence;
+ if(revision)check(revision.source==='CONTROLLER_CONFIRMED_SAME_CONVERSATION_REVISION'&&
+  /^PLAN_REVISION_REQUEST_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(revision.marker||'')&&
+  UUID.test(revision.review_message_id||'')&&/^[A-F0-9]{64}$/.test(revision.response_sha256||''),
+  'REVIEWED_PLAN_REVISION_IDENTITY_INVALID');
  return {conversation_id:id.conversation_id,generation_id:id.generation_id,model:r.model,
+  revision_marker:revision?.marker||null,
   plan_file:p.path,plan_sha256:p.sha256,collection_sha256:digest,
   source:expectedDecision==='ACCEPTED'?'COMMITTED_ACCEPTED_PLAN_COLLECTION_NO_WAKE':'COMMITTED_FOLLOWUP_PLAN_COLLECTION'};
 }

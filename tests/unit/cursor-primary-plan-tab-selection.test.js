@@ -174,6 +174,18 @@ async function run(){
   const duplicateCard=makeDriver(tabs(true),actions,{native:true,cards:[{textContent:taskId+' '+planToken},{textContent:taskId+' '+planToken}]});
   await assert.rejects(duplicateCard.invokePlanBuild(args),/BUILD_TASK_PLAN_CARD_NOT_UNIQUE/);checks++;
   equal(actions.build,1);
+  const marker='PLAN_REVISION_REQUEST_11111111-1111-4111-8111-111111111111';
+  const human=textContent=>({textContent,getAttribute:name=>name==='data-message-role'?'human':null});
+  const revision=makeDriver(tabs(true),actions,{native:true,cards:[human(taskId+' '+planToken),human(taskId+' '+planToken+' '+marker)]});
+  revision.revisionMarker=marker;
+  equal((await revision.inspectPlanBuild(args)).matching_task_card_count,1);
+  revision.revisionMarker='PLAN_REVISION_REQUEST_22222222-2222-4222-8222-222222222222';
+  await assert.rejects(revision.invokePlanBuild(args),/NO_MATCHING_TASK_CARD_VIRTUALIZED/);checks++;
+  revision.revisionMarker=marker;
+  const ambiguous=makeDriver(tabs(true),actions,{native:true,cards:[human(taskId+' '+planToken+' '+marker),human(taskId+' '+planToken+' '+marker)]});
+  ambiguous.revisionMarker=marker;
+  await assert.rejects(ambiguous.invokePlanBuild(args),/BUILD_TASK_PLAN_CARD_NOT_UNIQUE/);checks++;
+  equal(actions.build,1);
   const wrongConversation=makeDriver(tabs(true),actions,{native:true});
   await assert.rejects(wrongConversation.invokePlanBuild({...args,conversationId:'not-a-uuid'}),
    /BUILD_TARGET_IDENTITY_REQUIRED/);checks++;
