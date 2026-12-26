@@ -59,3 +59,21 @@ test('pending dispatch requires explicit pending status and never accepts a diff
  assert.equal(matches({conversation_id:null,conversation_binding_pending:false},c),false);
  assert.equal(matches({conversation_id:'different',conversation_binding_pending:true},c),false);
 });
+
+
+test('requires complete successful native writes to tolerate an absent replacement',()=>{
+ const path=require('node:path'),os=require('node:os'),file=path.join(os.tmpdir(),'original.plan.md');
+ const {tx,args}=fixture();
+ const edit=(old_string,new_string)=>({role:'assistant',message:{content:[
+  {type:'tool_use',name:'StrReplace',input:{path:file,old_string,new_string}}]}});
+ const write=content=>({tool_name:'Write',tool_input:{file_path:file,content},tool_output:{file_path:file,success:true}});
+ const segment=[...tx.slice(0,4),edit('alpha','gamma'),edit('absent','ignored'),edit('gamma beta','final'),...tx.slice(5)];
+ const a={...args,originalPlan:Buffer.from('alpha beta'),originalPlanFile:file,planSha:sha('final'),
+  nativeWrites:[write('gamma beta'),write('final')]};
+ assert.equal(verifyRevisionSegment(segment,a),file);
+ for(const nativeWrites of [null,[],[write('gamma beta')],[write('gamma beta'),{...write('final'),tool_output:{file_path:file,success:false}}],
+  [write('gamma beta'),write('different')],[write('gamma beta'),write('final'),write('extra')]]){
+  assert.throws(()=>verifyRevisionSegment(segment,{...a,nativeWrites}),/REVISION_/);
+ }
+ assert.throws(()=>verifyRevisionSegment(segment,{...a,planSha:sha('other')}),/REVISION_REPLACE_HASH_MISMATCH/);
+});

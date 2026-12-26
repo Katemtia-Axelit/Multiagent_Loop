@@ -79,6 +79,39 @@ function reviewedRevisionForBinding({root,m,e,binding,expectedModel,claims,compl
  const hookWorkspace=x=>workspace(typeof x==='string'&&/^\/[a-z]:[\\/]/i.test(x)?x.slice(1):x);
  check(revision.revision_marker,'REVIEWED_REVISION_MARKER_REQUIRED');
  const plans=claims.filter(c=>c.phase==='PlanReady');
+ // A revision may itself have the confirmed wake, while the original
+ // generation was refused before send. Keep both actual claims intact.
+ if(binding.build_armed_from_generation===revision.generation_id&&plans.length===2){
+  const matches=c=>c.task_id===m.task_id&&c.task_token===m.task_token&&c.no_retry===true&&
+   c.conversation_id===revision.conversation_id&&c.model===expectedModel&&
+   workspace(c.workspace)===workspace(e.workspace)&&c.event?.hook_event_name==='afterAgentResponse'&&
+   c.event.conversation_id===c.conversation_id&&c.event.generation_id===c.generation_id&&
+   c.event.model===expectedModel&&Array.isArray(c.event.workspace_roots)&&c.event.workspace_roots.length===1&&
+   hookWorkspace(c.event.workspace_roots[0])===workspace(e.workspace)&&c.binding?.task_id===m.task_id&&
+   c.binding.task_token===m.task_token&&c.binding.plan_token===m.plan_token&&
+   c.binding.expected_model===expectedModel&&workspace(c.binding.expected_workspace)===workspace(e.workspace)&&
+   c.binding.codex_thread_id===binding.codex_thread_id&&
+   (c.binding.conversation_id==null||c.binding.conversation_id===revision.conversation_id);
+  const confirmed=plans.filter(c=>matches(c)&&c.generation_id===revision.generation_id&&
+   c.status==='WAKE_CONFIRMED'&&c.receiver_status==='UIA_WAKE_CONFIRMED'&&c.receiver_exit_code===0&&
+   c.receiver_ok===true&&c.receiver_send_attempted===true&&c.receiver_send_method==='UIA_INVOKE_NO_FOCUS'&&
+   ['uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified']
+    .every(s=>c.receiver_stages?.includes(s)));
+  const refused=plans.filter(c=>matches(c)&&c.generation_id!==revision.generation_id&&
+   c.status==='COMPOSER_NOT_EMPTY'&&c.receiver_status===c.status&&c.receiver_exit_code===4&&
+   c.receiver_ok===false&&c.receiver_send_attempted===false&&c.receiver_send_method==null&&
+   Array.isArray(c.receiver_stages)&&c.receiver_stages.at(-1)==='post_idle_composer_pattern_verified'&&
+   !c.receiver_stages.some(s=>/send_button_invoke|enter_sent|message_marker_readback_verified|draft_written/.test(s)));
+  check(confirmed.length===1&&refused.length===1&&
+   Number.isFinite(Date.parse(refused[0].completed_at))&&
+   Date.parse(refused[0].completed_at)<Date.parse(confirmed[0].claimed_at),
+   'REVIEWED_REVISION_CLAIMS_NOT_PROVEN');
+  const proof={schema_version:1,selected_claim_sha256:sha(JSON.stringify(confirmed[0])),
+   excluded_claim_sha256:[sha(JSON.stringify(refused[0]))]};
+  if(binding.phase==='BuildComplete')check(JSON.stringify(binding.reviewed_revision_claim_selection)===JSON.stringify(proof),
+   'REVIEWED_REVISION_SELECTION_CHANGED');
+  return {...revision,revision_claim_selection:proof};
+ }
  const same=c=>c.task_id===m.task_id&&c.task_token===m.task_token&&c.no_retry===true&&
   c.conversation_id===binding.conversation_id&&c.model===expectedModel&&
   workspace(c.workspace)===workspace(e.workspace)&&c.event?.hook_event_name==='afterAgentResponse'&&
