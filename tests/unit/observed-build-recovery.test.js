@@ -225,3 +225,34 @@ test('settlement requires controller confirmation, preserves original UNKNOWN by
    {traceRoot:f.traceRoot,projectsRoot:f.projectsRoot}),/SETTLEMENT_EXISTS/);
  }finally{fs.rmSync(f.root,{recursive:true,force:true})}
 });
+
+
+test('binds a tokenless native work response to frozen successful writes and rejects active summaries',()=>{
+ const f=slotFixture();
+ try{
+  const token=f.b.task_token,dir=path.dirname(f.responseFile),scope=['src/file.js'];
+  const frozen=path.join(f.root,'state','frozen-build-scopes',token+'.json');
+  put(frozen,{task_id:f.b.task_id,task_token:token,plan_sha256:f.b.build_plan_sha256,
+   proposal:{files:scope.map(path=>({path}))}});
+  change(f,f.invFile,{frozen_build_scope_sha256:sha(fs.readFileSync(frozen)),build_write_scope:scope});
+  const reply='Implementation complete.',summary='Background checks completed.';
+  const response={...f.response,text:reply},summaryRow={...response,
+   generation_id:'92c6b223-2fbe-46e1-b938-3e0616aa9c91',timestamp:'2026-12-27T00:20:28.000Z',text:summary};
+  put(f.responseFile,[response,summaryRow].map(x=>JSON.stringify(x)).join('\n')+'\n');
+  const msg=text=>({role:'assistant',message:{content:[{type:'text',text}]}});
+  put(f.tx,[{role:'user',message:{content:[{type:'text',text:f.task.prompt}]}},msg(reply),
+   {type:'turn_ended',status:'success'},msg(summary),{type:'turn_ended',status:'success'}]
+   .map(x=>JSON.stringify(x)).join('\n')+'\n');
+  const target=path.join(f.workspace,scope[0]),tool={conversation_id:f.b.conversation_id,
+   generation_id:response.generation_id,tool_name:'Write',timestamp:'2026-12-27T00:20:00.000Z',
+   tool_input:{file_path:target},tool_output:{file_path:target,success:true}};
+  const tools=path.join(dir,'tools.jsonl');put(tools,JSON.stringify(tool)+'\n');
+  const resolve=()=>resolveObservedBuildRecovery(f.root,f.b,{traceRoot:f.traceRoot,projectsRoot:f.projectsRoot});
+  assert.equal(resolve().proof.generation_id,response.generation_id);
+  assert.ok(resolve().proof.native_write_evidence_sha256);
+  const undo=change(f,tools,(_,lines)=>[...lines,{...tool,generation_id:summaryRow.generation_id}]);
+  assert.throws(resolve,/ALTERNATE_NONEMPTY_SUMMARY|WORK_GENERATION_NOT_UNIQUE/);undo();
+  change(f,tools,{tool_output:{file_path:target,success:false}});
+  assert.throws(resolve,/WORK_GENERATION_NOT_UNIQUE/);
+ }finally{fs.rmSync(f.root,{recursive:true,force:true})}
+});

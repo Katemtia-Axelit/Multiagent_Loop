@@ -147,16 +147,39 @@ function observedWorkRow(root,b,{traceRoot=TRACE_ROOT,projectsRoot=PROJECTS_ROOT
   Number.isFinite(Date.parse(r.timestamp||''))&&
   Date.parse(r.timestamp)>=Date.parse(inv.build_intent_at)&&
   !(r.model!==WORK_MODEL&&postIntentPlanGens.has(r.generation_id)));
- // A later tokenless background summary is not a work generation; reject any
- // non-empty alternate row while allowing an empty summary with empty text.
- const summaries=postIntent.filter(r=>!(r.model===WORK_MODEL&&typeof r.text==='string'&&
-  r.text.trim().length>0&&tokenTail(r.text,token)));
- check(summaries.every(r=>typeof r.text==='string'&&r.text.trim().length===0),
-  'ALTERNATE_NONEMPTY_SUMMARY');
- const work=postIntent.filter(r=>r.model===WORK_MODEL&&typeof r.text==='string'&&
-  r.text.trim().length>0&&tokenTail(r.text,token));
+ // Some native final responses omit the token. In that case bind the
+ // work generation to successful native writes in the exact frozen scope;
+ // the original prompt, terminal response and archive are verified below.
+ const nativeToolFile=path.join(traceDir,'tools.jsonl');
+ let nativeTools=[],nativeScope=null;
+ if(fs.existsSync(nativeToolFile)&&typeof inv.frozen_build_scope_sha256==='string'){
+  const frozenFile=path.join(root,'state','frozen-build-scopes',token+'.json');
+  check(shaFile(frozenFile)===inv.frozen_build_scope_sha256,'FROZEN_SCOPE_HASH_MISMATCH');
+  const frozen=readMaybe(frozenFile);
+  check(frozen?.task_id===b.task_id&&frozen.task_token===token&&
+   frozen.plan_sha256===b.build_plan_sha256&&Array.isArray(frozen.proposal?.files)&&
+   JSON.stringify(frozen.proposal.files.map(x=>x.path))===JSON.stringify(inv.build_write_scope),
+   'FROZEN_SCOPE_INVALID');
+  nativeScope=new Set(inv.build_write_scope.map(p=>canonicalWorkspacePath(path.join(b.expected_workspace,p))));
+  nativeTools=rows(nativeToolFile);
+ }
+ const writesFor=r=>nativeScope?nativeTools.filter(w=>w.conversation_id===b.conversation_id&&
+  w.generation_id===r.generation_id&&w.tool_name==='Write'&&w.tool_output?.success===true&&
+  typeof w.tool_input?.file_path==='string'&&
+  canonicalWorkspacePath(w.tool_input.file_path)===canonicalWorkspacePath(w.tool_output.file_path)&&
+  nativeScope.has(canonicalWorkspacePath(w.tool_input.file_path))&&
+  Date.parse(w.timestamp)>=Date.parse(inv.build_intent_at)&&Date.parse(w.timestamp)<=Date.parse(r.timestamp)):[];
+ const work=postIntent.filter(r=>r.model===WORK_MODEL&&typeof r.text==='string'&&r.text.trim().length>0&&
+  (tokenTail(r.text,token)||writesFor(r).length>0));
  check(work.length===1,'WORK_GENERATION_NOT_UNIQUE');
- const r=work[0];
+ const r=work[0],nativeWrites=tokenTail(r.text,token)?[]:writesFor(r);
+ const summaries=postIntent.filter(x=>x!==r);
+ const nativeSummaries=summaries.filter(x=>typeof x.text==='string'&&x.text.trim().length>0);
+ check(summaries.every(x=>typeof x.text==='string'&&(x.text.trim().length===0||
+  nativeWrites.length>0&&x.model===WORK_MODEL&&Date.parse(x.timestamp)>Date.parse(r.timestamp)&&
+  !x.text.includes(token)&&x.transcript_path===r.transcript_path&&
+  !nativeTools.some(w=>w.generation_id===x.generation_id))),
+  'ALTERNATE_NONEMPTY_SUMMARY');
  check(firstHook.validModel(r.model)&&r.model===b.build_expected_model&&
   typeof r.transcript_path==='string','MODEL_INVALID');
  const transcript=fs.realpathSync(r.transcript_path);
@@ -186,6 +209,15 @@ function observedWorkRow(root,b,{traceRoot=TRACE_ROOT,projectsRoot=PROJECTS_ROOT
  check(prompts.length===1&&hits.length===1&&prompts[0].i<hits[0],'TRANSCRIPT_IDENTITY_AMBIGUOUS');
  const boundary=tx.slice(hits[0]+1).find(x=>x.type==='turn_ended'||x.role==='assistant'||x.role==='user');
  check(boundary?.type==='turn_ended'&&boundary.status==='success','TERMINAL_NOT_PROVEN');
+ for(const summary of nativeSummaries){
+  const matches=tx.map((x,i)=>x.role==='assistant'&&text(x)===summary.text?i:-1).filter(i=>i>=0);
+  check(matches.length===1&&matches[0]>hits[0],'SUMMARY_TRANSCRIPT_AMBIGUOUS');
+  let start=matches[0]-1;while(start>=0&&tx[start].type!=='turn_ended')start--;
+  const end=tx.slice(matches[0]+1).find(x=>x.type==='turn_ended'||x.role==='assistant'||x.role==='user');
+  check(start>=0&&end?.type==='turn_ended'&&end.status==='success'&&
+   !tx.slice(start+1,matches[0]+1).some(x=>(x.message?.content||[]).some(c=>c.type==='tool_use'&&(!['GetDynamicTools','CallDynamicTool'].includes(c.name)||c.input?.namespace!=='cursor'||c.input?.toolName!=='TodoWrite'))),
+   'SUMMARY_NOT_READ_ONLY_TERMINAL');
+ }
  const proof={schema_version:1,kind:'OBSERVED_TERMINAL_BUILD_GENERATION_NO_REPLAY',no_retry:true,
   task_id:b.task_id,task_token:token,plan_token:b.plan_token,plan_sha256:b.build_plan_sha256,
   current_plan_sha256:currentPlanSha,plan_frontmatter_status_only:currentPlanSha!==b.build_plan_sha256,
@@ -193,6 +225,8 @@ function observedWorkRow(root,b,{traceRoot=TRACE_ROOT,projectsRoot=PROJECTS_ROOT
   expected_model:b.build_expected_model,observed_model:r.model,generation_id:r.generation_id,
   build_intent_at:inv.build_intent_at,response_timestamp:r.timestamp,
   response_sha256:shaJson(r),matching_prompt_count:prompts.length,terminal_sha256:shaJson(boundary),
+  ...(nativeWrites.length?{native_write_evidence_sha256:shaJson(nativeWrites),
+   summary_evidence_sha256:shaJson(nativeSummaries)}:{}),
   invocation_sha256:shaFile(invFile),archive_sha256:shaJson(archiveWithoutObserved(archive)),binding_sha256:archive.binding_sha256,
   handoff_file:handoffName,handoff_sha256:handoffSha};
  return {proof,evidence_sha256:shaJson(proof)};
