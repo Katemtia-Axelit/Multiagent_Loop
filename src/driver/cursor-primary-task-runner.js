@@ -600,5 +600,5 @@ async function run(action,token,observationId=null){
  const lease=runtimeQuiescence.acquireAdmission(ROOT,'cursor-primary-task-runner:'+action);
  try{return await runUnlocked(action,token,observationId)}finally{lease.release()}
 }
-module.exports={run,buildReceipt,validateTask,validateWorkspaceBinding,boundedFile,gateBatch,noReuse,userTranscript,
+module.exports={run,driverOptionsFor,buildReceipt,validateTask,validateWorkspaceBinding,boundedFile,gateBatch,noReuse,userTranscript,
  userQueryMatches,submissionUiAck,validateNativeResumeCandidate,WORKSPACE};

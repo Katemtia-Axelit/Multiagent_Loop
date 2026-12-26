@@ -23,7 +23,7 @@ function verifiedPlanBytes(content, expectedSha, completedBuild=false) {
  const restored=Buffer.from(front.replace(/status: completed/g,'status: pending')+text.slice(front.length));
  return sha(restored)===expectedSha?restored:null;
 }
-function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false}){
+function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expectedDecision='ACCEPTED'}){
  check(/^[A-Z0-9_]{12,110}$/.test(m.task_token||'')&&binding?.task_id===m.task_id&&
   binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
   UUID.test(binding.codex_thread_id||'')&&workspace(binding.expected_workspace)===workspace(e.workspace),
@@ -41,7 +41,8 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false}){
   commit?.status==='COMMITTED'&&commit.task_id===m.task_id&&commit.task_token===m.task_token&&
   commit.collection_sha256===digest&&commit.transaction_id===c.collection_commit_transaction_id&&
   commit.conversation_id===id.conversation_id&&commit.generation_id===id.generation_id&&
-  review.task_id===m.task_id&&review.task_token===m.task_token&&review.decision==='ACCEPTED'&&
+  review.task_id===m.task_id&&review.task_token===m.task_token&&
+  ['ACCEPTED','NEEDS_FOLLOWUP'].includes(expectedDecision)&&review.decision===expectedDecision&&
   review.collection_sha256===digest&&path.resolve(review.collection_path)===path.resolve(file)&&
   dispatch.status==='SUBMITTED'&&dispatch.task_id===m.task_id&&dispatch.task_token===m.task_token&&
   (dispatch.conversation_id===id.conversation_id||
@@ -62,7 +63,7 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false}){
   'REVIEWED_PLAN_TOKEN_MISMATCH');
  return {conversation_id:id.conversation_id,generation_id:id.generation_id,model:r.model,
   plan_file:p.path,plan_sha256:p.sha256,collection_sha256:digest,
-  source:'COMMITTED_ACCEPTED_PLAN_COLLECTION_NO_WAKE'};
+  source:expectedDecision==='ACCEPTED'?'COMMITTED_ACCEPTED_PLAN_COLLECTION_NO_WAKE':'COMMITTED_FOLLOWUP_PLAN_COLLECTION'};
 }
 // A generic committed collection can retain a real Plan response without a
 // plan_artifact or a wake claim. Prove that narrower case from its native
