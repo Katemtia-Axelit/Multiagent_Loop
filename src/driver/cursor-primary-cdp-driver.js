@@ -86,7 +86,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    this.modelProfile,firstHook.pickerProof(this.modelProfile,await this.verifyTaskModel('plan-build')));
   return result;
  }
- osGuard(stage=this.boundPhysical?'Verify':this.target?.identity_observed?'VerifyTarget':'Verify'){
+ osGuard(stage=this.boundPhysical?'Verify':this.successorToken||this.target?.identity_observed?'VerifyTarget':'Verify'){
   const script=path.join(__dirname, './cursor-primary-cdp-cutover.ps1');
   const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,
    '-Stage',stage,'-Workspace',this.workspace,'-Port',String(this.port),
@@ -141,7 +141,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   if(stage==='VerifyTarget'){
    const observedWindow=String(d.target_window_id||'');
    const observedPage=String(d.cdp_page_id||'');
-   if(!observedWindow||!observedPage||!['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP'].includes(d.identity_evidence))
+   if(!observedWindow||!observedPage||!['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP','NATIVE_ENUM_REVIEWED_ACTIVE_PLAN_CDP'].includes(d.identity_evidence))
     throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
    if(this.windowId&&this.windowId!==observedWindow)throw Error('TARGET_WINDOW_ID_MISMATCH');
    if(this.cdpPageId&&this.cdpPageId!==observedPage)throw Error('TARGET_PAGE_ID_MISMATCH');
