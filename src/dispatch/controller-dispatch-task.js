@@ -966,6 +966,13 @@ function bindingClaimRows(root,binding){
  return binding.plan_ready_claim_selection?selectPlanReadyClaims(claims,binding).claims:claims;
 }
 function acceptedPlanWithoutWake(root,m,e,binding,claims,model){
+ const revisionCollection=readMaybe(path.join(root,'collections',m.task_token+'.json'));
+ if(revisionCollection?.revision_evidence){
+  const proven=reviewedPlan({root,m,e,binding,expectedModel:model});
+  const revision=reviewedRevisionForBinding({root,m,e,expectedModel:model,claims,
+   binding:{...binding,conversation_id:proven.conversation_id,build_armed_from_generation:proven.generation_id}});
+  return {...revision,source:'COMMITTED_ACCEPTED_REVIEWED_REVISION'};
+ }
  // A native written Plan may have two failed pre-send wake attempts, the
  // second for a tokenless background summary. Neither is a recipient receipt.
  // Only the committed, independently accepted artifact authorizes continuation.
@@ -2625,16 +2632,17 @@ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
  const next={...binding,phase:'BuildComplete',conversation_id:claim.conversation_id,
   ...(derived?{frozen_build_scope_sha256:derived.frozen_sha256}:{}),
   ...(selection.proof?{plan_ready_claim_selection:selection.proof}:{}),
+  ...(accepted?.revision_claim_selection?{reviewed_revision_claim_selection:accepted.revision_claim_selection}:{}),
   expected_model:buildExpectedModel,plan_expected_model:planExpectedModel,
   build_expected_model:buildExpectedModel,build_hook_pending:false,
   first_hook_pending:buildExpectedModel===firstHook.PENDING,
   first_hook_profile_sha256:buildExpectedModel===firstHook.PENDING?firstHook.profileHash(buildProfile(m)):null,
   task_started_utc:armedAt,build_armed_from_generation:claim.generation_id,build_armed_at:armedAt,
   build_plan_file:plans[0],build_plan_sha256:planSha256,
-  plan_ready_confirmation:accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+  plan_ready_confirmation:accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':accepted.source==='COMMITTED_ACCEPTED_REVIEWED_REVISION'?'AUTOMATIC_WAKE_CONFIRMED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
   preflight:{...(binding.preflight||{}),plan_ready_generation:claim.generation_id,build_armed_at:armedAt,
-   plan_ready_confirmation:accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+   plan_ready_confirmation:accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':accepted.source==='COMMITTED_ACCEPTED_REVIEWED_REVISION'?'AUTOMATIC_WAKE_CONFIRMED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
    manual_receipt_file:manualConfirmed?manualReceiptFile:null,
    recipient_receipt_file:recipientConfirmed?path.join(root,'state','cursor-wake-recipient-receipts',
@@ -2718,7 +2726,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   claim.event.conversation_id===claim.conversation_id&&claim.event.generation_id===claim.generation_id))&&
   claim.conversation_id===binding.conversation_id&&claim.generation_id===armedGeneration&&
   (accepted||autoConfirmed||manualConfirmed||recipientConfirmed)&&binding.plan_ready_confirmation===
-   (accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+   (accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':accepted.source==='COMMITTED_ACCEPTED_REVIEWED_REVISION'?'AUTOMATIC_WAKE_CONFIRMED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN'),
   'BUILD_PLAN_READY_EVENT_MISMATCH_NO_RETRY');
  const planFiles=[];

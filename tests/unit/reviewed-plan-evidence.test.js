@@ -62,6 +62,18 @@ test('accepted collection is independent of wake telemetry and remains bound to 
   assert.throws(()=>prove([wake,{...duplicate,receiver_send_attempted:true}]),/CLAIMS_NOT_PROVEN/);
   assert.throws(()=>prove([wake,{...duplicate,generation_id:original}]),/CLAIMS_NOT_PROVEN/);
   assert.throws(()=>prove([wake,duplicate,{...duplicate}]),/CLAIMS_NOT_PROVEN/);
+  // A confirmed revised generation can follow an original pre-send refusal.
+  args.binding.build_armed_from_generation=gen;
+  const revisedWake={...wake,generation_id:gen,event:{...wake.event,generation_id:gen},
+   binding:{...wake.binding,conversation_id:null},claimed_at:'2026-01-01T00:00:02Z'};
+  const refused={...claim(original,'COMPOSER_NOT_EMPTY'),receiver_exit_code:4,receiver_ok:false,
+   receiver_send_attempted:false,receiver_send_method:null,claimed_at:'2026-01-01T00:00:00Z',completed_at:'2026-01-01T00:00:01Z',receiver_stages:['post_idle_composer_pattern_verified']};
+  const selected=prove([refused,revisedWake]).revision_claim_selection;
+  args.binding.phase='BuildComplete';args.binding.reviewed_revision_claim_selection=selected;
+  assert.equal(prove([refused,revisedWake]).generation_id,gen);
+  assert.throws(()=>prove([{...refused,receiver_send_attempted:true},revisedWake]),/CLAIMS_NOT_PROVEN/);
+  assert.throws(()=>prove([refused,{...revisedWake,model:'other'}]),/CLAIMS_NOT_PROVEN/);
+  delete args.binding.phase;delete args.binding.reviewed_revision_claim_selection;
   delete args.binding.conversation_id;delete args.binding.build_armed_from_generation;
   put(plan,'changed');assert.throws(()=>reviewedPlan(args),/ARTIFACT_CHANGED/);
  }finally{fs.rmSync(root,{recursive:true,force:true})}
