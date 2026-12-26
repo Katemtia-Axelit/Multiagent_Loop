@@ -75,4 +75,4 @@ function quarantine(root, expected, confirmation, options={}) {
       receipt,task_settled:false,no_retry:true};
   } finally {control.release();}
 }
-module.exports={inspect,quarantine,CONFIRM};
+module.exports={inspect,quarantine,CONFIRM,inventory,signalAbsent};

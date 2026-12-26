@@ -1,0 +1,33 @@
+'use strict';
+const test = require('node:test'), assert = require('node:assert/strict');
+const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), crypto = require('node:crypto');
+const observer = require('../../src/core/runtime-observer-ownership.js');
+const { CODE_ROOT } = require('../../src/core/paths.js');
+test('dead observer archive requires exact absent identity and preserves evidence', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'observer-dead-'));
+  const id = 'controller-activity-watchdog', instance = crypto.randomUUID();
+  const base = path.join(root, 'state', 'runtime-observer-ownership', id);
+  const owner = { schema_version: 1, service_id: id, instance_id: instance, pid: 123456,
+    started_at: new Date().toISOString(), code_root: CODE_ROOT, capture_installed: true };
+  const digest = b => crypto.createHash('sha256').update(b).digest('hex').toUpperCase();
+  const options = { processProbe: () => ({ process_inventory_status: 'COMPLETE',
+    services: [{ id, probe_status: 'PROVEN_ABSENT' }] }),
+    pidProbe: () => ({ complete: true, matches: 0, count: 10 }), signalAbsent: () => true };
+  try {
+    fs.mkdirSync(path.dirname(base), { recursive: true });
+    fs.writeFileSync(base + '.owner.json', JSON.stringify(owner));
+    fs.writeFileSync(base + '.' + instance + '.version.json', JSON.stringify({ ...owner, source_tree_sha256: 'A'.repeat(64) }));
+    const sha = digest(fs.readFileSync(base + '.owner.json')), confirm = 'ARCHIVE_DEAD_OWNER_' + instance;
+    assert.throws(() => observer.archiveDeadOwner(root, id, instance, sha, confirm,
+      { ...options, signalAbsent: () => false }), /QUIESCENCE_UNPROVEN/);
+    assert.throws(() => observer.archiveDeadOwner(root, id, instance, 'B'.repeat(64), confirm, options), /IDENTITY_UNPROVEN/);
+    fs.writeFileSync(base + '.stop.json', '{}');
+    assert.throws(() => observer.archiveDeadOwner(root, id, instance, sha, confirm, options), /IDENTITY_UNPROVEN/);
+    fs.unlinkSync(base + '.stop.json');
+    const result = observer.archiveDeadOwner(root, id, instance, sha, confirm, options);
+    assert.equal(result.code, 'DEAD_OWNER_ARCHIVED');
+    assert.equal(digest(fs.readFileSync(result.archive)), sha);
+    assert.equal(fs.existsSync(base + '.owner.json'), false);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(result.evidence_directory, 'receipt.json'))).cooperative_stop_proven, false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

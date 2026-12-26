@@ -9,6 +9,8 @@ function main(args, root = DATA_ROOT, probe = processes) {
   if (action === 'source-tree' && args.length <= 2)
     return { ok: true, source_tree_sha256: observer.sourceTree(id || CODE_ROOT) };
   if (!observer.IDS.has(id)) return { ok: false, code: 'OBSERVER_SERVICE_NOT_SUPPORTED' };
+  if (action === 'archive-dead-owner' && args.length === 5)
+    return observer.archiveDeadOwner(root, id, instance, rollbackRoot, confirmation, { processProbe: probe });
   const inventory = probe();
   if (inventory.process_inventory_status !== 'COMPLETE')
     return { ok: false, code: 'OBSERVER_PROCESS_INVENTORY_INCOMPLETE_NO_WRITE' };
