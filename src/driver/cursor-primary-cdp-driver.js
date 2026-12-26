@@ -691,7 +691,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
       (intentAt&&Date.parse(observed.observed_at)<Date.parse(intentAt)))return null;
    let generationId=null;
    try{
-    const traceDir=path.join(this.traceRoot||DATA_ROOT,'trace','Cursor');
+    const traceDir=this.traceRoot||TRACE_ROOT;
     const dir=path.join(traceDir,path.basename(this.workspace),observed.selected_conversation_ids[0]);
     const responseFile=path.join(dir,'responses.jsonl');
     if(fs.existsSync(responseFile)){
