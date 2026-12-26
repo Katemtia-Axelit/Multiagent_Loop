@@ -4,7 +4,7 @@
 // No alternate transport, automatic retry, or edits to prior task records.
 const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=require('crypto');
 const {OneShotDispatcher,validateEnvelope}=require('./cursor-focus-free-core.js');
-const {PrimaryCursorCDPDriver}=require('./cursor-primary-cdp-driver.js');
+const {PrimaryCursorCDPDriver,classifyNativeInteractionEvidence}=require('./cursor-primary-cdp-driver.js');
 const {checkProfile,label}=require('../core/cursor-model-profile.js');
 const {acquireSharedCursorLock}=require('../core/cursor-shared-lock.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
@@ -369,6 +369,7 @@ function resolveObservedTarget(root,e,{ensureWindow=false,pendingObservation=fal
   if(report.ok===true&&['TARGET_IDENTITY_OBSERVED','ORIGINAL_PRIMARY_CDP_VERIFIED'].includes(report.code)){
    if(report.ok!==true)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
    observation={window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
+    owner_pid:report.pid,process_started_at:report.process_started_at,
     browser_key:targetContract.browserIdentity(registry).browser_key,
     evidence:report.identity_evidence,evidence_true:['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP'].includes(report.identity_evidence)||
      (pendingObservation&&report.identity_evidence==='NATIVE_ENUM_PENDING_TASK_CDP')};
@@ -381,8 +382,45 @@ function resolveObservedTarget(root,e,{ensureWindow=false,pendingObservation=fal
  const bound=targetContract.resolveResourceTarget({...resource,window_id:observation.window_id,
   cdp_page_id:observation.cdp_page_id},registry,{window_id:observation.window_id,
   worker_id:resource.worker_id,cdp_page_id:observation.cdp_page_id,workspace_path:resource.workspace_path,evidence:true});
- return Object.freeze({...bound,owner_pid:null,process_started_at:null,
+ return Object.freeze({...bound,owner_pid:pendingObservation?observation.owner_pid:null,
+  process_started_at:pendingObservation?observation.process_started_at:null,
   browser_key:observation.browser_key,identity_sha256:targetContract.targetKeyHash(bound)});
+}
+
+// This subclass is used only by the read-only pending observation command.
+// The normal send/build driver and its frozen contract remain unchanged.
+class PendingObservationDriver extends PrimaryCursorCDPDriver {
+ constructor(options){
+  super(options);
+  const t=options.target;
+  check(options.pendingObservation===true&&t?.identity_observed===true&&t.window_id&&t.cdp_page_id&&
+   Number.isSafeInteger(t.owner_pid)&&t.process_started_at,'PENDING_PHYSICAL_TARGET_UNPROVEN');
+  this.boundPhysical={handle:t.window_id,page:t.cdp_page_id,pid:t.owner_pid,started:t.process_started_at};
+ }
+ async observeInteraction(args){
+  const original=await super.observeInteraction(args);
+  if(original.status!=='UNKNOWN'||original.reason_code!=='QUESTION_SURFACE_INCOMPLETE')return original;
+  const before=this.osGuard(),page=await this.getPage();
+  const view=await page.evaluate(cid=>{
+   const visible=x=>{if(!x?.getClientRects().length)return false;const r=x.getBoundingClientRect(),s=getComputedStyle(x);
+    return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight&&s.visibility!=='hidden'&&s.display!=='none';};
+   const selected=[...document.querySelectorAll('[role="tab"][data-resource-name]')]
+    .filter(x=>x.getAttribute('data-resource-name')===cid&&x.getAttribute('aria-selected')==='true');
+   const bars=[...document.querySelectorAll('.composer-questionnaire-toolbar')].filter(visible);
+   const buttons=bars.length===1?[...bars[0].querySelectorAll('button.composer-questionnaire-toolbar-option-letter')].filter(visible):[];
+   return {selected:selected.length,bars:bars.length,label:bars.length===1&&/\bQuestions\b/i.test(bars[0].innerText||''),
+    options:buttons.length,chosen:buttons.filter(x=>x.classList.contains('composer-questionnaire-toolbar-option-letter-selected')).length};
+  },args.conversationId);
+  const after=this.osGuard();
+  if(before.pid!==after.pid||before.process_started_at!==after.process_started_at||
+     before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
+   throw Error('PENDING_OBSERVATION_TARGET_CHANGED');
+  if(view.selected!==1||view.bars!==1||!view.label||view.options<1)return original;
+  const classified=classifyNativeInteractionEvidence({conversation_tab_count:1,selected_conversation_count:1,
+   question_label_visible:true,question_option_count:view.options,selected_question_option_count:view.chosen,
+   assistant_busy:original.assistant_busy===true});
+  return {...original,...classified,source:'PRIMARY_CURSOR_CDP_DOM_READ_ONLY'};
+ }
 }
 function driverOptionsFor(root,e,extra={}){
  const target=resolveObservedTarget(root,e,{pendingObservation:extra.pendingObservation===true});
@@ -412,7 +450,7 @@ async function runUnlocked(action,token,observationId=null){
      !e.prompt.startsWith('TASK_TOKEN: '+token+'\nTASK_ID: '+e.task_id+'\n'))
    return {ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',status:'UNKNOWN',
     reason_code:'PENDING_TASK_SCOPE_UNVERIFIED',task_token:token,observed_at:new Date().toISOString()};
-  const driver=new PrimaryCursorCDPDriver(driverOptionsFor(ROOT,e,{pendingObservation:true}));
+  const driver=new PendingObservationDriver(driverOptionsFor(ROOT,e,{pendingObservation:true}));
   try{
    const result=await withTimeout(driver.observePendingInteraction({taskToken:token,taskId:e.task_id}),22000,
     'PENDING_INTERACTION_OBSERVE_TIMEOUT');
