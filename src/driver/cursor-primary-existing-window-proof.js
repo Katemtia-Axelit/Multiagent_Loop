@@ -23,15 +23,19 @@ function pendingTaskIdentity(token, workspace, selected, marker, rootDir = root)
     const locks = pool.readWorkspaceLocks(rootDir).filter(l => norm(l.workspace_path) === norm(workspace));
     if (leases.length !== 1 || locks.length !== 1) return null;
     const lease = leases[0];
+    const unbound = !d.conversation_id && d.conversation_binding_pending === true && !b.conversation_id;
+    const bound = b.phase === 'PlanReady' && d.conversation_id === selected &&
+      b.conversation_id === selected && d.conversation_binding_pending === false;
+    if (!unbound && !bound) return null;
     if (e.task_token !== token || norm(e.workspace) !== norm(workspace) ||
         !selected || !/^[a-f0-9-]{36}$/i.test(selected) ||
         d.task_token !== token || d.task_id !== e.task_id || d.status !== 'SUBMITTED' ||
-        d.no_retry !== true || d.conversation_id || d.conversation_binding_pending !== true ||
+        d.no_retry !== true ||
         norm(d.workspace) !== norm(workspace) ||
         d.envelope_sha256 !== sha(file('envelopes', token + '.json')) ||
         state.task_token !== token || !['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY'].includes(state.state) ||
         b.task_token !== token || b.task_id !== e.task_id || b.state !== 'ARMED' ||
-        b.no_retry !== true || b.conversation_id || norm(b.expected_workspace) !== norm(workspace) ||
+        b.no_retry !== true || norm(b.expected_workspace) !== norm(workspace) ||
         lease.task_id !== e.task_id || norm(lease.workspace_path) !== norm(workspace) ||
         !['ACTIVE','RESERVED'].includes(lease.state) || locks[0].task_token !== token ||
         d.pool_identity?.worker_id !== lease.worker_id ||

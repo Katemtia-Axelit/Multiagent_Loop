@@ -36,6 +36,15 @@ test('pending observation requires exact submitted task and independent slot own
  put(['state','cursor-wake-bindings'],{binding:{task_token:token,task_id:task,state:'ARMED',no_retry:true,expected_workspace:workspace}});
  const marker={tokenCount:1,exactCount:1};
  assert.equal(proof(token,workspace,conversation,marker,root)?.conversation_id,conversation);
+ d.conversation_id=conversation;d.conversation_binding_pending=false;
+ put(['dispatches'],d);
+ const binding={task_token:token,task_id:task,state:'ARMED',phase:'PlanReady',no_retry:true,expected_workspace:workspace,conversation_id:conversation};
+ put(['state','cursor-wake-bindings'],{binding});
+ assert.equal(proof(token,workspace,conversation,marker,root)?.conversation_id,conversation);
+ assert.equal(proof(token,workspace,'00000000-0000-0000-0000-000000000000',marker,root),null);
+ binding.phase='BuildComplete';put(['state','cursor-wake-bindings'],{binding});
+ assert.equal(proof(token,workspace,conversation,marker,root),null);
+
  assert.equal(proof(token,workspace,conversation,{...marker,exactCount:0},root),null);
  assert.equal(proof(token,'D:\\other',conversation,marker,root),null);
  lock.task_token='OTHER';assert.equal(proof(token,workspace,conversation,marker,root),null);
