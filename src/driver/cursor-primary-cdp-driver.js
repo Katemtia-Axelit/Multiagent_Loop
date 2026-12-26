@@ -584,6 +584,35 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   const before=this.assertStealthWindow();
   const identity=requireExactPlanIdentity(planFile,planSha256,taskId,conversationId,taskToken,planToken);
   const {planName}=identity,page=await this.getPage();
+  // Cursor may retain the reviewed file as a transcript attachment without
+  // opening an editor tab. Open only the exact reviewed file, never Build.
+  const readTabMetadata=()=>page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
+   .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'})));
+  const initialTabs=await readTabMetadata();
+  if(!initialTabs.some(x=>x.resourceName===planName)){
+   const point=await page.evaluate(({file,conversationId})=>{
+    const selected=[...document.querySelectorAll('[role="tab"][data-resource-name][aria-selected="true"]')]
+     .filter(x=>x.getAttribute('data-resource-name')===conversationId);
+    const files=[...document.querySelectorAll('[title]')].filter(x=>
+     x.getAttribute('title')===file&&x.closest('.agent-transcript-row')&&getComputedStyle(x).cursor==='pointer');
+    if(selected.length!==1||files.length!==1)return null;
+    const x=files[0];x.scrollIntoView({block:'center',inline:'nearest'});
+    const r=x.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2;
+    if(r.width<=0||r.height<=0||cx<0||cy<0||cx>=innerWidth||cy>=innerHeight)return null;
+    const hit=document.elementFromPoint(cx,cy);
+    return hit&&(hit===x||x.contains(hit))?{x:cx,y:cy}:null;
+   },{file:path.resolve(planFile),conversationId});
+   if(!point)throw Error('BUILD_REVIEWED_PLAN_ATTACHMENT_NOT_UNIQUE_OR_HIT_UNPROVEN');
+   this.osGuard();
+   await page.mouse.click(point.x,point.y);
+   let opened=false;
+   for(let attempt=0;attempt<20;attempt++){
+    await wait(100);this.osGuard();
+    const tabs=await readTabMetadata();
+    if(tabs.filter(x=>x.resourceName===planName).length===1){opened=true;break;}
+   }
+   if(!opened)throw Error('BUILD_REVIEWED_PLAN_ATTACHMENT_OPEN_UNCONFIRMED');
+  }
   let state=classifyPlanBuildTabs(await page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
    .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'}))),
    {conversationId,planName});
