@@ -440,12 +440,14 @@ async function runUnlocked(action,token,observationId=null){
   try{receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));state=JSON.parse(fs.readFileSync(stateFile,'utf8'));
    binding=readTaskBinding(ROOT,token)}catch{return {ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',status:'UNKNOWN',
     reason_code:'FORMAL_TASK_BINDING_UNAVAILABLE',task_token:token,observed_at:new Date().toISOString()}}
-  if(receipt?.task_token!==token||receipt.task_id!==e.task_id||receipt.status!=='SUBMITTED'||
+  const unbound=!receipt.conversation_id&&receipt.conversation_binding_pending===true&&!binding?.conversation_id;
+  const bound=binding?.phase==='PlanReady'&&typeof binding.conversation_id==='string'&&
+   receipt.conversation_id===binding.conversation_id&&receipt.conversation_binding_pending===false;
+  if((!unbound&&!bound)||receipt?.task_token!==token||receipt.task_id!==e.task_id||receipt.status!=='SUBMITTED'||
      receipt.no_retry!==true||receipt.envelope_sha256!==digest||normWin(receipt.workspace)!==normWin(e.workspace)||
-     receipt.conversation_id||receipt.conversation_binding_pending!==true||
      state?.task_token!==token||!['DISPATCHED','RUNNING','HANDOFF_FOUND','CONTROLLER_READY'].includes(state.state)||
      binding?.task_token!==token||binding.task_id!==e.task_id||binding.state!=='ARMED'||binding.no_retry!==true||
-     binding.conversation_id||normWin(binding.expected_workspace)!==normWin(e.workspace)||
+     normWin(binding.expected_workspace)!==normWin(e.workspace)||
      !/^TASK_TOKEN: [A-Z0-9_]{12,110}\nTASK_ID: [A-Za-z0-9_.:-]{8,160}\n/.test(e.prompt)||
      !e.prompt.startsWith('TASK_TOKEN: '+token+'\nTASK_ID: '+e.task_id+'\n'))
    return {ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',status:'UNKNOWN',
