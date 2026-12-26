@@ -24,7 +24,7 @@ function pendingTaskIdentity(token, workspace, selected, marker, rootDir = root)
     if (leases.length !== 1 || locks.length !== 1) return null;
     const lease = leases[0];
     const unbound = !d.conversation_id && d.conversation_binding_pending === true && !b.conversation_id;
-    const bound = b.phase === 'PlanReady' && d.conversation_id === selected &&
+    const bound = ['PlanReady','BuildComplete'].includes(b.phase) && d.conversation_id === selected &&
       b.conversation_id === selected && d.conversation_binding_pending === false;
     if (!unbound && !bound) return null;
     if (e.task_token !== token || norm(e.workspace) !== norm(workspace) ||
@@ -37,11 +37,31 @@ function pendingTaskIdentity(token, workspace, selected, marker, rootDir = root)
         b.task_token !== token || b.task_id !== e.task_id || b.state !== 'ARMED' ||
         b.no_retry !== true || norm(b.expected_workspace) !== norm(workspace) ||
         lease.task_id !== e.task_id || norm(lease.workspace_path) !== norm(workspace) ||
-        !['ACTIVE','RESERVED'].includes(lease.state) || locks[0].task_token !== token ||
+        locks[0].task_token !== token ||
         d.pool_identity?.worker_id !== lease.worker_id ||
         d.pool_identity?.identity_sha256 !== lease.identity_sha256 ||
         !e.prompt?.startsWith('TASK_TOKEN: ' + token + '\nTASK_ID: ' + e.task_id + '\n') ||
         marker.exactCount !== 1) return null;
+    if (b.phase === 'BuildComplete') {
+      // Observation only. An uncertain click does not establish delivery.
+      const i = load('state', 'cursor-build-invocations', token + '.json');
+      const lock = locks[0], p = d.pool_identity;
+      if (!bound || lease.state !== 'UNKNOWN' || lease.no_retry !== true ||
+          lease.unknown_reason_code !== 'BUILD_CLICK_UNCERTAIN' ||
+          !lease.worker_id || !lease.project_id || !lease.controller_id ||
+          !lease.identity_sha256 || !lease.browser_key || !lease.target_key ||
+          !Number.isInteger(lease.lease_epoch) || lease.lease_epoch < 1 ||
+          lock.worker_id !== lease.worker_id || lock.lease_epoch !== lease.lease_epoch ||
+          lock.browser_key !== lease.browser_key || lock.target_key !== lease.target_key ||
+          p?.project_id !== lease.project_id || p?.controller_id !== lease.controller_id ||
+          p?.browser_key !== lease.browser_key || p?.target_key !== lease.target_key ||
+          i.task_token !== token || i.task_id !== e.task_id || norm(i.workspace) !== norm(workspace) ||
+          i.worker_id !== lease.worker_id || i.project_id !== lease.project_id ||
+          i.controller_id !== lease.controller_id || i.identity_sha256 !== lease.identity_sha256 ||
+          i.conversation_id !== selected || !/^[A-F0-9]{64}$/i.test(b.build_plan_sha256 || '') ||
+          i.plan_sha256 !== b.build_plan_sha256 || i.status !== 'BUILD_CLICK_UNCERTAIN_NO_RETRY' ||
+          i.no_retry !== true || i.outcome !== 'UNKNOWN_NO_GENERATION_START_PROOF') return null;
+    } else if (!['ACTIVE','RESERVED'].includes(lease.state)) return null;
     return { token, task_id: e.task_id, conversation_id: selected };
   } catch { return null; }
 }

@@ -102,3 +102,43 @@ test('operator snapshot identifies only the exact stopped archived window, never
  assert.equal(snapshotArchiveIdentity({...a,source_snapshot:{...a.source_snapshot,conversation_bound:false}},b,c,d,ws),false);
  assert.equal(snapshotArchiveIdentity(a,{...b,build_plan_sha256:'B'.repeat(64)},c,d,ws),false);
 });
+
+test('uncertain Build observation requires exact original intent and occupied slot',t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'unknown-build-window-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const proof=require('../../src/driver/cursor-primary-existing-window-proof').pendingTaskIdentity;
+ const pool=require('../../src/core/worker-pool-store');
+ const lease={task_token:token,task_id:task,workspace_path:workspace,worker_id:'learning-worker',
+  project_id:'learning',controller_id:thread,identity_sha256:sha,state:'UNKNOWN',no_retry:true,
+  unknown_reason_code:'BUILD_CLICK_UNCERTAIN',lease_epoch:1,browser_key:'browser',target_key:'target'};
+ const lock={task_token:token,workspace_path:workspace,worker_id:lease.worker_id,lease_epoch:1,
+  browser_key:'browser',target_key:'target'};
+ t.mock.method(pool,'readLeases',()=>[lease]);
+ t.mock.method(pool,'readWorkspaceLocks',()=>[lock]);
+ const put=(parts,value)=>{const f=path.join(root,...parts,token+'.json');fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,JSON.stringify(value));return f};
+ const e={task_token:token,task_id:task,workspace,prompt:'TASK_TOKEN: '+token+'\nTASK_ID: '+task+'\n'};
+ const ef=put(['envelopes'],e),digest=crypto.createHash('sha256').update(fs.readFileSync(ef)).digest('hex').toUpperCase();
+ const d={...e,status:'SUBMITTED',no_retry:true,conversation_id:conversation,conversation_binding_pending:false,
+  envelope_sha256:digest,pool_identity:{worker_id:lease.worker_id,project_id:lease.project_id,controller_id:thread,
+   identity_sha256:sha,browser_key:'browser',target_key:'target'}};
+ const b={task_token:token,task_id:task,state:'ARMED',phase:'BuildComplete',no_retry:true,
+  expected_workspace:workspace,conversation_id:conversation,build_plan_sha256:sha};
+ const i={task_token:token,task_id:task,workspace,worker_id:lease.worker_id,project_id:lease.project_id,
+  controller_id:thread,identity_sha256:sha,conversation_id:conversation,plan_sha256:sha,
+  status:'BUILD_CLICK_UNCERTAIN_NO_RETRY',no_retry:true,outcome:'UNKNOWN_NO_GENERATION_START_PROOF'};
+ put(['dispatches'],d);put(['state'],{task_token:token,state:'CONTROLLER_READY'});
+ put(['state','cursor-wake-bindings'],{binding:b});put(['state','cursor-build-invocations'],i);
+ const marker={tokenCount:1,exactCount:1};
+ assert.equal(proof(token,workspace,conversation,marker,root)?.conversation_id,conversation);
+ for(const [obj,key,value] of [[lease,'state','ACTIVE'],[lease,'unknown_reason_code','OTHER'],
+  [lock,'lease_epoch',2],[lock,'target_key','other'],[lease,'identity_sha256','B'.repeat(64)]]){
+  const old=obj[key];obj[key]=value;assert.equal(proof(token,workspace,conversation,marker,root),null);obj[key]=old;
+ }
+ for(const [key,value] of [['task_token','OTHER'],['conversation_id','other'],['plan_sha256','B'.repeat(64)],
+  ['no_retry',false],['outcome','GENERATION_START_OBSERVED']]){
+  put(['state','cursor-build-invocations'],{...i,[key]:value});
+  assert.equal(proof(token,workspace,conversation,marker,root),null);
+ }
+ put(['state','cursor-build-invocations'],i);
+ assert.equal(proof(token,workspace,conversation,{tokenCount:2,exactCount:1},root),null);
+});
