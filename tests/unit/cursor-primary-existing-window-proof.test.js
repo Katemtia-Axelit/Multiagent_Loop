@@ -1,6 +1,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+const crypto=require('node:crypto');
 const {settledWindowIdentity}=require('../../src/driver/cursor-primary-existing-window-proof');
 const workspace='D:\\registered\\workspace',token='DOT_TEST_WINDOW_IDENTITY_20261225',task='DOT-TEST-WINDOW-IDENTITY',conversation='11111111-1111-4111-8111-111111111111',sha='A'.repeat(64),thread='22222222-2222-4222-8222-222222222222';
 function fixture(){
@@ -15,6 +16,29 @@ function fixture(){
 }
 test('settled identity uses scoped conversation when original dispatch binding was pending',()=>{
  const {c,d,scoped,s}=fixture();assert.equal(settledWindowIdentity(c,d,scoped,s,workspace),true);
+});
+
+test('pending observation requires exact submitted task and independent slot ownership',t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'pending-window-proof-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const proof=require('../../src/driver/cursor-primary-existing-window-proof').pendingTaskIdentity;
+ const pool=require('../../src/core/worker-pool-store');
+ const lease={task_token:token,task_id:task,workspace_path:workspace,worker_id:'infra-worker',
+  identity_sha256:sha,state:'ACTIVE'},lock={task_token:token,workspace_path:workspace};
+ t.mock.method(pool,'readLeases',()=>[lease]);
+ t.mock.method(pool,'readWorkspaceLocks',()=>[lock]);
+ const put=(parts,value)=>{const f=path.join(root,...parts,token+'.json');fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,JSON.stringify(value));return f};
+ const e={task_token:token,task_id:task,workspace,prompt:'TASK_TOKEN: '+token+'\nTASK_ID: '+task+'\n'};
+ const ef=put(['envelopes'],e),digest=crypto.createHash('sha256').update(fs.readFileSync(ef)).digest('hex').toUpperCase();
+ const d={task_token:token,task_id:task,workspace,status:'SUBMITTED',no_retry:true,
+  conversation_binding_pending:true,envelope_sha256:digest,pool_identity:{worker_id:lease.worker_id,identity_sha256:sha}};
+ put(['dispatches'],d);put(['state'],{task_token:token,state:'DISPATCHED'});
+ put(['state','cursor-wake-bindings'],{binding:{task_token:token,task_id:task,state:'ARMED',no_retry:true,expected_workspace:workspace}});
+ const marker={tokenCount:1,exactCount:1};
+ assert.equal(proof(token,workspace,conversation,marker,root)?.conversation_id,conversation);
+ assert.equal(proof(token,workspace,conversation,{...marker,exactCount:0},root),null);
+ assert.equal(proof(token,'D:\\other',conversation,marker,root),null);
+ lock.task_token='OTHER';assert.equal(proof(token,workspace,conversation,marker,root),null);
 });
 
 test('active review requires the exact task, selected chat, lease, lock and reviewed Plan',t=>{

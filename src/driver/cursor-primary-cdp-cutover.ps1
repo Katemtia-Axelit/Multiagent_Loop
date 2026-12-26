@@ -10,6 +10,7 @@
  [int]$BoundPid=0,
  [string]$BoundStartedAt='',
  [string]$SuccessorToken='',
+ [switch]$PendingObservation,
  # Layer B: expected native HWND and CDP targetId, compared against independently observed identity.
  [string]$ExpectedWindowId='',
  [string]$ExpectedCdpPageId='',
@@ -18,6 +19,8 @@
  [string]$SyntheticCdpPagesFile=''
 )
 $ErrorActionPreference='Stop'
+if($PendingObservation -and ($Stage -notin @('VerifyTarget','ObserveTarget') -or
+   $SuccessorToken -notmatch '^[A-Z0-9_]{12,110}$')){throw 'PENDING_OBSERVATION_SCOPE_REQUIRED'}
 Add-Type @'
 using System;
 using System.Text;
@@ -174,14 +177,16 @@ function Observe-Target([int]$ownerPid,[string]$expectedPath,[string]$workspaceL
    $pair=$pairs[0]
    $proofArgs=@($expectedPath,$pair.win.title,[string]$Port)
    if($SuccessorToken){$proofArgs+=@('-',$SuccessorToken)}
+   if($PendingObservation -and $SuccessorToken){$proofArgs+='--pending-observation'}
    $proofText=& node (Join-Path $PSScriptRoot 'cursor-primary-existing-window-proof.js') @proofArgs
    if($LASTEXITCODE -eq 0){
     $proof=($proofText -join "`n")|ConvertFrom-Json
-    if($proof.ok -and $proof.code -in @('EXISTING_SETTLED_WINDOW_BOUND','EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND') -and
+    if($proof.ok -and ($proof.code -in @('EXISTING_SETTLED_WINDOW_BOUND','EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND') -or
+       ($PendingObservation -and $proof.code -eq 'EXISTING_PENDING_TASK_WINDOW_BOUND')) -and
        [string]$proof.page_id -ceq [string]$pair.page.target_id){
      return @{ok=$true;code='TARGET_IDENTITY_OBSERVED';window_id=[string]$pair.win.handle;
       cdp_page_id=[string]$pair.page.target_id;observed_page_title=[string]$pair.page.title;
-      evidence=if($proof.code -eq 'EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND'){'NATIVE_ENUM_REVIEWED_ACTIVE_PLAN_CDP'}else{'NATIVE_ENUM_SETTLED_CDP'};
+      evidence=if($proof.code -eq 'EXISTING_PENDING_TASK_WINDOW_BOUND'){'NATIVE_ENUM_PENDING_TASK_CDP'}elseif($proof.code -eq 'EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND'){'NATIVE_ENUM_REVIEWED_ACTIVE_PLAN_CDP'}else{'NATIVE_ENUM_SETTLED_CDP'};
       window_count=$windows.Count;cdp_page_count=$cdp.Count}
     }
    }
