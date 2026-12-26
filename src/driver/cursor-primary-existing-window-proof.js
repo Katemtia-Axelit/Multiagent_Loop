@@ -87,7 +87,9 @@ function activeReviewedWindowIdentity(token, workspace, selected, rootDir = root
         norm(e.workspace) !== norm(workspace) || scoped.task_token !== token ||
         b?.state !== 'ARMED' || b.phase !== 'BuildComplete' || b.no_retry !== true ||
         b.task_token !== token || b.task_id !== m.task_id || norm(b.expected_workspace) !== norm(workspace) ||
-        b.conversation_id !== selected || dispatch.conversation_id !== selected ||
+        b.conversation_id !== selected ||
+        !(dispatch.conversation_id === selected ||
+          (dispatch.conversation_id == null && dispatch.conversation_binding_pending === true)) ||
         dispatch.pool_identity?.identity_sha256 !== lease.identity_sha256 ||
         dispatch.pool_identity?.worker_id !== lease.worker_id ||
         lease.task_id !== m.task_id || norm(lease.workspace_path) !== norm(workspace) ||

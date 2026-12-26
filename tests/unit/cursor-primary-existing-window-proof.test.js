@@ -69,6 +69,13 @@ test('active review requires the exact task, selected chat, lease, lock and revi
  const d={...m,conversation_id:conversation,pool_identity:{worker_id:lease.worker_id,identity_sha256:sha}};
  put(['dispatch-plans'],m);put(['envelopes'],e);put(['state','cursor-wake-bindings'],{task_token:token,binding:b});put(['dispatches'],d);
  assert.equal(proof(token,workspace,conversation,root)?.plan_sha256,sha);
+ d.conversation_id=null;d.conversation_binding_pending=true;put(['dispatches'],d);
+ assert.equal(proof(token,workspace,conversation,root)?.plan_sha256,sha);
+ d.conversation_binding_pending=false;put(['dispatches'],d);
+ assert.equal(proof(token,workspace,conversation,root),null);
+ d.conversation_id='other';d.conversation_binding_pending=true;put(['dispatches'],d);
+ assert.equal(proof(token,workspace,conversation,root),null);
+ d.conversation_id=conversation;put(['dispatches'],d);
  assert.equal(proof(token,workspace,'other',root),null);
  assert.equal(proof(token,'D:\\other',conversation,root),null);
  lease.identity_sha256='B'.repeat(64);assert.equal(proof(token,workspace,conversation,root),null);
