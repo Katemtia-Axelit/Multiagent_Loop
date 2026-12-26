@@ -271,6 +271,15 @@ function writeStateUnlocked(token, state, detail, context = {}) {
     throw new Error('COMMITTED_COLLECTION_STATE_IS_TERMINAL');
   }
   let marker = derivedTransition ? null : (context.collection_commit || priorMarker);
+  if (context.kind === 'REVIEWED_REVISION_PREPARE') {
+    const canonical = collectionPath(token);
+    if (from !== 'CONTROLLER_READY' || state !== 'CONTROLLER_READY' ||
+        priorMarker?.status !== 'COMMITTED' || marker?.status !== 'PREPARED' ||
+        marker.task_token !== token || marker.revision_previous_collection_sha256 !== priorMarker.collection_sha256 ||
+        sha256File(canonical) !== priorMarker.collection_sha256 ||
+        sha256File(revisionHistoryPath(token, priorMarker.collection_sha256)) !== priorMarker.collection_sha256)
+      throw new Error('REVISION_PREPARE_MARKER_INVALID');
+  }
   if (context.kind === 'COLLECTION_PREPARE') {
     if (priorMarker || state !== 'HANDOFF_FOUND' || marker?.status !== 'PREPARED' ||
         marker.task_token !== token) throw new Error('COLLECTION_PREPARE_MARKER_INVALID');
@@ -901,11 +910,25 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
       const membership = collectorMembershipLocked(token, task);
       const prior = readStateIfExists(token);
       const output = collectionPath(token);
+      if (prior?.collection_commit?.status === 'PREPARED') {
+        try {
+          const recovered = recoverPreparedCollectionLocked(token, membership, match);
+          return { kind: 'READY', ...recovered, idempotent: false };
+        } catch (error) {
+          return { kind: 'FAIL', code: error.code || error.message, reason: String(error.message || error) };
+        }
+      }
+      let revisionBase = null;
       if (prior?.state === 'CONTROLLER_READY') {
         const existing = readJsonMaybe(output);
         if (!existing || existing.task_token !== token) return { kind: 'FAIL', code: 'READY_STATE_COLLECTION_INVALID_NO_OVERWRITE' };
-        return { kind: 'READY', collection: existing, collection_path: output,
+        const sameRevision = !revision || (existing.identity?.generation_id === proof.generation_id &&
+          existing.plan_artifact?.sha256 === proof.plan_sha256 &&
+          existing.revision_evidence?.marker === proof.revision_review?.marker);
+        if (sameRevision) return { kind: 'READY', collection: existing, collection_path: output,
           collection_sha256: sha256File(output), state: prior, idempotent: true };
+        try { revisionBase = reviewedRevisionBase(token, membership, prior, existing, proof); }
+        catch (error) { return { kind: 'FAIL', code: error.message }; }
       }
       if (membership.ledger.status !== 'OPEN' || membership.row.resolution) {
         return { kind: 'LATE', batch_id: membership.batch_id, match, detail: {
@@ -917,18 +940,10 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
           handoff_path: match.path, handoff_sha256: match.sha256, plan_artifact: proof.plan_path
         }};
       }
-      if (prior?.collection_commit?.status === 'PREPARED') {
-        try {
-          const recovered = recoverPreparedCollectionLocked(token, membership, match);
-          return { kind: 'READY', ...recovered, idempotent: false };
-        } catch (error) {
-          return { kind: 'FAIL', code: error.code || error.message, reason: String(error.message || error) };
-        }
-      }
-      if (prior?.state === 'CONTROLLER_READY' || fs.existsSync(output)) {
+      if (!revisionBase && (prior?.state === 'CONTROLLER_READY' || fs.existsSync(output))) {
         return { kind: 'FAIL', code: 'COLLECTION_EXISTS_WITHOUT_VERIFIED_COMMIT' };
       }
-      if (!['READY', 'DISPATCHED', 'RUNNING'].includes(prior?.state)) {
+      if (!revisionBase && !['READY', 'DISPATCHED', 'RUNNING'].includes(prior?.state)) {
         return { kind: 'FAIL', code: 'PLAN_STATE_NOT_ELIGIBLE', state: prior?.state || null };
       }
       const evidence = resolveResponseAndTranscript(match, token);
@@ -939,11 +954,12 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
         return { kind: 'FAIL', code: 'PLAN_RESPONSE_EVIDENCE_MISMATCH' };
       }
       if (task.subagent_policy === 'DENY_INTERNAL' && evidence.subagents.length) {
+        if (revisionBase) return { kind: 'FAIL', code: 'POLICY_VIOLATION_INTERNAL_SUBAGENT' };
         if (prior.state !== 'RUNNING') writeStateUnlocked(token, 'RUNNING', { operation: 'collect-plan' });
         const state = writeStateUnlocked(token, 'POLICY_VIOLATION_INTERNAL_SUBAGENT', { count: evidence.subagents.length });
         return { kind: 'FAIL', code: 'POLICY_VIOLATION_INTERNAL_SUBAGENT', state };
       }
-      if (prior.state !== 'RUNNING') writeStateUnlocked(token, 'RUNNING', { operation: 'collect-plan' });
+      if (!revisionBase && prior.state !== 'RUNNING') writeStateUnlocked(token, 'RUNNING', { operation: 'collect-plan' });
       let derivedProposal = null;
       if (task.derived_build_scope) {
         try {
@@ -960,7 +976,8 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
         response_evidence: { ...evidence.response, artifact_identity_source: 'CURSOR_PLAN_FILE', token_in_plan_artifact: true },
         plan_artifact: { path: proof.plan_path, sha256: proof.plan_sha256, bytes: proof.plan_bytes,
           token_verified: true, final_response_empty: !revision, mode: 'Plan' },
-        ...(revision ? { revision_evidence: proof.revision_review } : {}),
+        ...(revision ? { revision_evidence: { ...proof.revision_review,
+          ...(revisionBase ? { previous_collection_sha256: revisionBase.sha256 } : {}) } } : {}),
         tools_evidence: evidence.tools, transcript: evidence.transcript,
         internal_subagents_detected: evidence.subagents.length, internal_subagents: evidence.subagents,
         dispatch: { path: dispatchFile, ...dispatch },
@@ -970,7 +987,9 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
         collection_policy: 'PLAN_ARTIFACT_IDENTIFIED_NOT_ACCEPTED', review_required: true
       };
       try {
-        const committed = commitCollectionLocked(token, membership, match, collection);
+        const committed = revisionBase
+          ? commitReviewedRevisionLocked(token, membership, match, collection, revisionBase)
+          : commitCollectionLocked(token, membership, match, collection);
         return { kind: 'READY', ...committed, idempotent: false, plan_artifact: collection.plan_artifact };
       } catch (error) {
         return { kind: 'FAIL', code: error.code || error.message, reason: String(error.message || error) };
@@ -1056,10 +1075,57 @@ function verifyPreparedMatch(marker, match) {
     throw new Error('COLLECTION_RECOVERY_HANDOFF_SHA_MISMATCH');
   }
 }
+function revisionHistoryPath(token, digest) {
+  if (!/^[A-F0-9]{64}$/.test(digest || '')) throw new Error('REVISION_BASE_HASH_INVALID');
+  return path.join(COLLECTIONS_DIR, 'history', sanitizeToken(token) + '.' + digest + '.json');
+}
+function reviewedRevisionBase(token, membership, state, existing, proof) {
+  const output = collectionPath(token), digest = sha256File(output), marker = state.collection_commit;
+  const review = readJsonMaybe(reviewPath(token));
+  if (membership.ledger.status !== 'OPEN' || membership.row.resolution ||
+      marker?.status !== 'COMMITTED' || marker.task_token !== token ||
+      marker.task_id !== membership.row.task_id || marker.batch_id !== membership.batch_id ||
+      marker.collection_sha256 !== digest || state.collection_sha256 !== digest ||
+      existing.collection_commit_transaction_id !== marker.transaction_id ||
+      review?.task_token !== token || review.task_id !== membership.row.task_id ||
+      review.batch_id !== membership.batch_id || review.decision !== 'NEEDS_FOLLOWUP' ||
+      review.collection_sha256 !== digest || path.resolve(review.collection_path || '') !== path.resolve(output) ||
+      proof.revision_review?.original_collection_sha256 !== digest ||
+      proof.revision_review?.original_plan_sha256 !== existing.plan_artifact?.sha256 ||
+      proof.conversation_id !== existing.identity?.conversation_id ||
+      proof.generation_id === existing.identity?.generation_id || proof.plan_sha256 === existing.plan_artifact?.sha256)
+    throw new Error('REVIEWED_REVISION_BASE_MISMATCH');
+  return { sha256: digest, path: revisionHistoryPath(token, digest), review_sha256: sha256File(reviewPath(token)) };
+}
+function commitReviewedRevisionLocked(token, membership, match, collection, base) {
+  const output = collectionPath(token);
+  fs.mkdirSync(path.dirname(base.path), { recursive: true });
+  if (!fs.existsSync(base.path)) writeExclusiveFlushed(base.path, fs.readFileSync(output));
+  if (sha256File(base.path) !== base.sha256 || sha256File(output) !== base.sha256)
+    throw new Error('REVISION_BASE_ARCHIVE_MISMATCH');
+  const transactionId = crypto.randomBytes(16).toString('hex');
+  const staging = path.join(COLLECTIONS_DIR, '.' + sanitizeToken(token) + '.' + transactionId + '.pending');
+  const committedCollection = { ...collection, collection_commit_transaction_id: transactionId };
+  const serialized = JSON.stringify(committedCollection, null, 2) + '\n';
+  const digest = crypto.createHash('sha256').update(serialized).digest('hex').toUpperCase();
+  writeExclusiveFlushed(staging, serialized);
+  const marker = { ...collectionMarker(token, membership, transactionId, staging, digest, match),
+    revision_previous_collection_sha256: base.sha256, revision_previous_review_sha256: base.review_sha256 };
+  writeStateUnlocked(token, 'CONTROLLER_READY', { operation: 'reviewed-plan-revision' }, {
+    kind: 'REVIEWED_REVISION_PREPARE', collection_commit: marker
+  });
+  fs.renameSync(staging, output);
+  if (sha256File(output) !== digest) throw new Error('COLLECTION_POST_RENAME_SHA_MISMATCH');
+  const state = writeStateUnlocked(token, 'CONTROLLER_READY', {
+    collection: output, collection_sha256: digest, transaction_id: transactionId
+  }, { kind: 'COLLECTION_COMMIT_COMPLETE' });
+  return { collection: committedCollection, collection_path: output, collection_sha256: digest, state, recovered: false };
+}
 function recoverPreparedCollectionLocked(token, membership, match) {
   const state = readStateIfExists(token);
   const marker = state?.collection_commit;
-  if (state?.state !== 'HANDOFF_FOUND' || marker?.status !== 'PREPARED' ||
+  const revision = !!marker?.revision_previous_collection_sha256;
+  if ((state?.state !== 'HANDOFF_FOUND' && !(revision && state?.state === 'CONTROLLER_READY')) || marker?.status !== 'PREPARED' ||
       marker.task_token !== token || marker.batch_id !== membership.batch_id ||
       marker.task_id !== membership.row.task_id) {
     throw new Error('COLLECTION_PREPARED_MARKER_IDENTITY_MISMATCH');
@@ -1073,8 +1139,20 @@ function recoverPreparedCollectionLocked(token, membership, match) {
   if (!staging.toLowerCase().startsWith(collectionsRoot.toLowerCase())) {
     throw new Error('COLLECTION_PREPARED_STAGING_PATH_UNSAFE');
   }
+  if (revision && !fs.existsSync(canonical)) throw new Error('REVISION_RECOVERY_CANONICAL_MISSING');
+  if (revision) {
+    const previous = marker.revision_previous_collection_sha256;
+    if (sha256File(revisionHistoryPath(token, previous)) !== previous ||
+        sha256File(reviewPath(token)) !== marker.revision_previous_review_sha256)
+      throw new Error('REVISION_RECOVERY_BASE_MISMATCH');
+  }
   if (fs.existsSync(canonical)) {
-    if (sha256File(canonical) !== marker.collection_sha256) {
+    const current = sha256File(canonical);
+    if (revision && current === marker.revision_previous_collection_sha256) {
+      if (!fs.existsSync(staging) || sha256File(staging) !== marker.collection_sha256)
+        throw new Error('COLLECTION_RECOVERY_STAGING_MISSING_OR_SHA_MISMATCH');
+      fs.renameSync(staging, canonical);
+    } else if (current !== marker.collection_sha256) {
       throw new Error('COLLECTION_RECOVERY_CANONICAL_SHA_MISMATCH');
     }
   } else {
@@ -2201,6 +2279,7 @@ if (require.main === module) {
 module.exports = {
   TERMINAL_STATES, transitionAllowed, writeState, writeStateUnlocked,
   findCompletedPlanArtifact, collect, collectLocked, commitCollectionLocked, recoverPreparedCollectionLocked,
+  reviewedRevisionBase, commitReviewedRevisionLocked,
   markState, watch, findHandoffMatches, resolveResponseAndTranscript, detectPendingAskQuestion,
   dispatchFailureRecoveryEvidence, recoverDispatchReceiptLocked,
   reviewTask, writeLateCompletionReport
