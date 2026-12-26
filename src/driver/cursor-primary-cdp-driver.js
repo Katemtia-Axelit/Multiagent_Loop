@@ -79,26 +79,32 @@ function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,plan
   hits.push({text:(x.innerText||'').trim().slice(0,80),first_line:(x.innerText||'').trim().split(/\r?\n/)[0].trim(),
    disabled:x.disabled===true||x.getAttribute('aria-disabled')==='true',in_viewport:inViewport,
    hit_ok:hitOk,model_menu_hit:modelMenuHit,
-   hit_tag:hit?.tagName||null,hit_class:typeof hit?.className==='string'?hit.className.slice(0,120):null});
+   hit_tag:hit?.tagName||null,hit_class:typeof hit?.className==='string'?hit.className.slice(0,120):null,
+   point:inViewport?{x:cx,y:cy}:null});
  }
  const ready=[];
  for(let i=0;i<candidates.length;i++){
   const h=hits[i],x=candidates[i],firstLine=(x.innerText||'').trim().split(/\r?\n/)[0].trim();
-  if(firstLine==='Build'&&!h.disabled&&h.hit_ok&&!h.model_menu_hit)ready.push({index:i,element:x,hit:h});
+  if(firstLine==='Build'&&!h.disabled&&h.hit_ok&&!h.model_menu_hit)ready.push({index:i,element:x,point:h.point,hit:h});
  }
  const firstLineCount=ready.length;
  const buildText=ready[0]?.hit.text||null;
  if(menuOpen||candidates.some((_,i)=>hits[i].model_menu_hit&&hits[i].first_line==='Build'))
   throw Error('BUILD_MODEL_MENU_NOT_BUILD:'+JSON.stringify({menu_open:menuOpen,candidate_hits:hits}));
- if(ready.length!==1||firstLineCount!==1)throw Error('BUILD_CONTROL_NOT_UNIQUE:'+JSON.stringify({candidate_hits:hits}));
+ if(ready.length!==1||firstLineCount!==1||!ready[0].point||
+    !Number.isFinite(ready[0].point.x)||!Number.isFinite(ready[0].point.y))
+  throw Error('BUILD_CONTROL_NOT_UNIQUE:'+JSON.stringify({candidate_hits:hits}));
  if(document.querySelector('[aria-label="Stop generating"],[title="Stop generating"]'))
   throw Error('CURSOR_ALREADY_GENERATING_NO_RETRY');
- if(click)ready[0].element.click();
+ // DOM .click() is untrusted and cannot be relied on to activate Build.
+ // Only return the hit-tested pointer coordinate; checkPlanBuild performs
+ // the single trusted mouse action after all guards have been re-checked.
  return {ready:true,clicked:click,conversation_id:conversationId,plan_name:planName,task_id:taskId,
   plan_sha256:planSha256,plan_token:planToken,plan_tab_selected:true,requires_plan_selection:false,
   build_control_text:buildText,build_model:modelNames[0],matching_task_card_count:cards.length,
   task_card_virtualized:virtualized,model_menu_open:false,
-  hit_evidence:{candidate_count:candidates.length,unique_build_control:ready.length,candidate_hits:hits}};
+  hit_evidence:{candidate_count:candidates.length,unique_build_control:ready.length,
+   build_point:ready[0].point,candidate_hits:hits}};
 }
 function classifyPlanBuildTabs(tabs,{conversationId,planName}){
  const all=Array.isArray(tabs)?tabs:[];
@@ -733,13 +739,41 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   }
   if(!tabState.plan_selected)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
   const result=await page.evaluate(strictPlanBuildPageProbe,{conversationId,planName,taskId,taskToken,
-   planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click,revisionMarker:this.revisionMarker});
+   planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click:false,revisionMarker:this.revisionMarker});
+  if(result?.ready!==true||result.clicked!==false||result.plan_tab_selected!==true||
+    result.conversation_id!==conversationId||result.plan_name!==planName||result.task_id!==taskId||
+    result.plan_sha256!==actualPlanSha256||result.plan_token!==planToken)
+   throw Error('BUILD_TARGET_NOT_READY');
+  const point=result.hit_evidence?.build_point;
+  if(!point||!Number.isFinite(point.x)||!Number.isFinite(point.y))
+   throw Error('BUILD_POINTER_HIT_UNPROVEN');
+  if(click){
+   // Puppeteer's mouse uses the existing page CDP session; DOM .click() is
+   // untrusted and must never be used as the Build activation.
+   const beforeClick=this.assertStealthWindow();
+   if(before.main_is_foreground!==beforeClick.main_is_foreground||
+      before.main_minimized!==beforeClick.main_minimized)
+    throw Error('BUILD_CLICK_FOCUS_STATE_CHANGED_NO_RETRY');
+   await this.guardPlanBuildModel();
+   await page.mouse.click(point.x,point.y);
+   const afterClick=this.osGuard();
+   if(before.main_is_foreground!==afterClick.main_is_foreground||
+      before.main_minimized!==afterClick.main_minimized)
+    throw Error('BUILD_CLICK_FOCUS_STATE_CHANGED_NO_RETRY');
+   const recheck=classifyPlanBuildTabs(await readTabs(),{conversationId,planName});
+   if(!recheck.ok)throw Error(recheck.code);
+   if(!recheck.plan_selected)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
+   const reprbed=await page.evaluate(strictPlanBuildPageProbe,{conversationId,planName,taskId,taskToken,
+    planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click:false,revisionMarker:this.revisionMarker});
+   if(reprbed?.ready!==true||reprbed.hit_evidence?.build_point?.x!==point.x||
+      reprbed.hit_evidence?.build_point?.y!==point.y)
+    throw Error('BUILD_CLICK_TARGET_CHANGED_NO_RETRY');
+  }
   const after=this.osGuard();
   if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
    throw Error('BUILD_CLICK_FOCUS_STATE_CHANGED_NO_RETRY');
-  if(result?.ready!==true||result.clicked!==click)throw Error(click?
-   'BUILD_CLICK_NOT_CONFIRMED_NO_RETRY':'BUILD_TARGET_NOT_READY');
-  return {...result,focus_state_unchanged:true,main_is_foreground:after.main_is_foreground,
+  if(result?.ready!==true)throw Error('BUILD_TARGET_NOT_READY');
+  return {...result,clicked:click,focus_state_unchanged:true,main_is_foreground:after.main_is_foreground,
    main_minimized:after.main_minimized};
  }
  async submit(e){

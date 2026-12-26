@@ -56,7 +56,8 @@ function makeDriver(f,behavior={}){
     plan_tab_selected:!behavior.unselected||behavior.selected===true,
     requires_plan_selection:!!behavior.unselected&&behavior.selected!==true,
     build_model:behavior.build_model||require('../../src/core/cursor-model-profile.js').label(profile),
-    hit_evidence:behavior.hit_evidence||{candidate_count:1,unique_build_control:1,candidate_hits:[]}}},
+    hit_evidence:behavior.hit_evidence||{candidate_count:1,unique_build_control:1,
+     build_point:behavior.build_point||{x:20,y:20},candidate_hits:[]}}},
   async selectPlanBuildTab(args){behavior.selections=(behavior.selections||[]).concat([args]);
    const selection_changed=!!behavior.unselected&&!behavior.selected;behavior.selected=true;return {selected:true,selection_changed,conversation_id:args.conversationId,
     plan_name:path.basename(args.planFile)}},
@@ -72,6 +73,28 @@ function makeDriver(f,behavior={}){
 async function run(){
  let passed=0;
  const test=async(name,fn)=>{const f=fixture();try{await fn(f);passed++;console.log('PASS '+name)}finally{fs.rmSync(f.root,{recursive:true,force:true})}};
+ await test('single trusted pointer action has hit-tested point and durable intent persisted before invoke',async f=>{
+  const behavior={};let seenPoint=null,intentBeforeInvoke=false;
+  const factory=makeDriver(f,behavior);
+  const wrapped=()=>{
+   const driver=factory();
+   const inspect=driver.inspectPlanBuild;
+   driver.inspectPlanBuild=async args=>{
+    const inspected=await inspect(args);
+    assert.equal(inspected.clicked,false);
+    seenPoint=inspected.hit_evidence?.build_point;
+    assert.equal(seenPoint?.x,20);assert.equal(seenPoint?.y,20);
+    intentBeforeInvoke=!fs.existsSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json'));
+    return inspected;
+   };
+   return driver;
+  };
+  const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,driverFactory:wrapped});
+  assert.equal(out.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');
+  assert.equal(behavior.calls.length,1);
+  assert.equal(seenPoint.x,20);assert.equal(seenPoint.y,20);
+  assert.equal(intentBeforeInvoke,true,'intent must be persisted before the single pointer action');
+ });
  await test('reviewed derived scope arms and invokes once without changing the Plan evidence',async f=>{
   const {spawnSync}=require('node:child_process');
   fs.mkdirSync(path.join(f.workspace,'src','timer'),{recursive:true});
