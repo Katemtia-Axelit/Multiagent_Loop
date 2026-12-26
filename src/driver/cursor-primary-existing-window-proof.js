@@ -146,7 +146,7 @@ function snapshotArchiveIdentity(archive, b, c, d, workspace) {
 }
  // An explicitly archived, observed completed Build can prove reuse of its
  // exact idle tab, not delivery success. Only the declared successor may use it.
- function archivedWindowIdentity(c, d, scoped, workspace, successorToken) {
+ function archivedWindowIdentity(c, d, scoped, workspace, successorToken, rootDir = root) {
    try {
      const b = scoped?.binding, token = c?.task_token, conversation = c?.identity?.conversation_id;
      // A reviewed Plan may be archived before Build, without a bound
@@ -157,7 +157,7 @@ function snapshotArchiveIdentity(archive, b, c, d, workspace) {
            norm(b.expected_workspace) !== norm(workspace)) return false;
        const store = require('../core/cursor-wake-binding-store');
        const archive = read(store.forceArchivePath(root, token));
-       const next = read(data('dispatch-plans', successorToken + '.json'));
+       const next = read(path.join(rootDir, 'dispatch-plans', successorToken + '.json'));
        const m = read(data('dispatch-plans', token + '.json'));
        const e = read(data('envelopes', token + '.json'));
        const snapshot = archive?.source_snapshot;
@@ -179,8 +179,8 @@ function snapshotArchiveIdentity(archive, b, c, d, workspace) {
        if (proof.conversation_id !== conversation || proof.plan_sha256 !== c.plan_artifact?.sha256 ||
            d?.task_id !== b.task_id || d.task_token !== token) return false;
        const pool = require('../core/worker-pool-store');
-       const leases = pool.readLeases(root).filter(l => norm(l.workspace_path) === norm(workspace));
-       const locks = pool.readWorkspaceLocks(root).filter(l => norm(l.workspace_path) === norm(workspace));
+       const leases = pool.readLeases(rootDir).filter(l => norm(l.workspace_path) === norm(workspace));
+       const locks = pool.readWorkspaceLocks(rootDir).filter(l => norm(l.workspace_path) === norm(workspace));
        return leases.every(l => l.task_token === successorToken && l.task_id === next.task_id &&
          ['RESERVED','ACTIVE'].includes(l.state)) && locks.every(l => l.task_token === successorToken);
      }
@@ -191,8 +191,8 @@ function snapshotArchiveIdentity(archive, b, c, d, workspace) {
          d.task_id !== c.envelope?.task_id || b.task_id !== d.task_id ||
          norm(d.workspace) !== norm(workspace)) return false;
      const bindingStore = require('../core/cursor-wake-binding-store');
-     const archive = read(bindingStore.forceArchivePath(root, token));
-     const next = read(data('dispatch-plans', successorToken + '.json'));
+     const archive = read(bindingStore.forceArchivePath(rootDir, token));
+     const next = read(path.join(rootDir, 'dispatch-plans', successorToken + '.json'));
      const proof = archive?.observed_build?.proof;
      if (archive?.authorization?.source !== 'USER_DIRECT' ||
          archive.delivery_outcome !== 'UNKNOWN' || archive.no_retry !== true ||
@@ -204,8 +204,8 @@ function snapshotArchiveIdentity(archive, b, c, d, workspace) {
          next?.resolves_prior_task_token !== token || next.task_token !== successorToken ||
          norm(next.workspace) !== norm(workspace)) return false;
      const pool = require('../core/worker-pool-store');
-     const leases = pool.readLeases(root).filter(l => norm(l.workspace_path) === norm(workspace));
-     const locks = pool.readWorkspaceLocks(root).filter(l => norm(l.workspace_path) === norm(workspace));
+     const leases = pool.readLeases(rootDir).filter(l => norm(l.workspace_path) === norm(workspace));
+     const locks = pool.readWorkspaceLocks(rootDir).filter(l => norm(l.workspace_path) === norm(workspace));
      return leases.every(l => l.task_token === successorToken && l.task_id === next.task_id &&
        ['RESERVED','ACTIVE'].includes(l.state)) &&
        locks.every(l => l.task_token === successorToken);
@@ -234,6 +234,17 @@ function archivedBlankWindowIdentity(workspace, successorToken, view, rootDir = 
     const d = read(file('dispatches', token + '.json'));
     const store = require('../core/cursor-wake-binding-store');
     const archive = read(store.forceArchivePath(rootDir, token));
+    // A blank new agent can follow an exact archived Build. Reuse the
+    // existing archived-build identity proof and its original Plan bytes.
+    if (b?.phase === 'BuildComplete' && !selectedPrior) {
+      const c = read(file('collections', token + '.json'));
+      const conversation = c?.identity?.conversation_id;
+      if (!conversation || (view.tabs || []).filter(x => x === conversation).length !== 1 ||
+          !archivedWindowIdentity(c, d, scoped, workspace, successorToken, rootDir) ||
+          !c.plan_artifact?.path || !require('../core/reviewed-plan-evidence').verifiedPlanBytes(
+            fs.readFileSync(c.plan_artifact.path), c.plan_artifact.sha256, true)) return null;
+      return { token, conversation_id: conversation };
+    }
     if (!b || b.state !== 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY' || b.phase !== 'PlanReady' ||
         b.no_retry !== true || b.task_token !== token || b.task_id !== e?.task_id ||
         norm(b.expected_workspace) !== norm(workspace) || norm(e?.workspace) !== norm(workspace) ||

@@ -46,3 +46,34 @@ test('archived Plan requires exact native prior and empty new agent', t => {
   write(forceArchivePath(root,old),{...archive,no_retry:false});
   assert.equal(run(view),null);
 });
+
+test('archived BuildComplete can identify only the exact idle new-agent predecessor', t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'archived-build-window-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const root=path.join(dir,'data'),old='TEST_OLD_BUILD_0001',next='TEST_NEW_BUILD_0002',id='TEST-OLD-0001';
+  const conv='11111111-1111-4111-8111-111111111111',fresh='22222222-2222-4222-8222-222222222222';
+  const registry=require('../../src/core/workspace-registry'),workspace=registry.workspacePath('main');
+  const write=(f,o,raw=false)=>{fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,raw?o:JSON.stringify(o))};
+  const f=(...p)=>path.join(root,...p),sha=b=>crypto.createHash('sha256').update(b).digest('hex').toUpperCase();
+  const plan=path.join(dir,'old.plan.md');write(plan,'original Plan',true);const digest=sha(fs.readFileSync(plan));
+  const source={present:true,sha256:'A'.repeat(64)};
+  const archive={kind:'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY',task_id:id,task_token:old,workspace,
+    delivery_outcome:'UNKNOWN',no_retry:true,authorization:{source:'USER_DIRECT',confirmation:'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY'},
+    operator_observation:{status:'USER_CONFIRMED_STOPPED',conversation_bound:true},binding_sha256:'B'.repeat(64),
+    source_snapshot:{binding_sha256:'B'.repeat(64),workspace_id:registry.workspaceIdFor(workspace),
+      phase:'BuildComplete',conversation_bound:true,occupancy:{matching_task_process_count:0,shared_ui_lease_available:true},
+      sources:{task:source,dispatch_intent:source,runtime:source,dispatch_receipt:source}}};
+  write(forceArchivePath(root,old),archive);
+  write(f('state','cursor-wake-bindings',old+'.json'),{binding:{task_id:id,task_token:old,expected_workspace:workspace,
+    state:'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY',phase:'BuildComplete',no_retry:true,conversation_id:conv,
+    build_plan_sha256:digest,operator_archive_sha256:bindingDigest(archive)}});
+  write(f('collections',old+'.json'),{task_token:old,identity:{conversation_id:conv},envelope:{task_id:id},
+    plan_artifact:{path:plan,sha256:digest}});
+  write(f('dispatches',old+'.json'),{task_id:id,task_token:old,workspace});
+  write(f('dispatch-plans',next+'.json'),{task_id:'TEST-NEW-0002',task_token:next,workspace,resolves_prior_task_token:old});
+  const view={empty:true,busy:false,selected:[fresh],selectedLabel:'New Agent',tabs:[conv,fresh]};
+  const run=v=>prove(workspace,next,v,root);
+  assert.equal(run(view)?.conversation_id,conv);
+  assert.equal(run({...view,tabs:[fresh]}),null);
+  assert.equal(run({...view,busy:true}),null);
+});
