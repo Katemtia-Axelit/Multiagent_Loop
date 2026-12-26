@@ -947,7 +947,9 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
         return { kind: 'FAIL', code: 'PLAN_STATE_NOT_ELIGIBLE', state: prior?.state || null };
       }
       const evidence = resolveResponseAndTranscript(match, token);
-      if (!evidence.response || (!revision && evidence.response.final_response_text !== '') ||
+      if (!evidence.response || (!revision && !proof.native_write_verified && evidence.response.final_response_text !== '') ||
+          (proof.native_write_verified && (!evidence.response.final_response_text ||
+           crypto.createHash('sha256').update(evidence.response.final_response_text).digest('hex').toUpperCase() !== proof.response_sha256)) ||
           evidence.response.conversation_id !== proof.conversation_id ||
           evidence.response.generation_id !== proof.generation_id || !evidence.transcript.exists ||
           !transcriptHasExactPrompt(evidence.transcript.path, task.prompt)) {
@@ -975,7 +977,8 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
           final_response_time: proof.response_time, same_conversation_intermediate_handoffs: [] },
         response_evidence: { ...evidence.response, artifact_identity_source: 'CURSOR_PLAN_FILE', token_in_plan_artifact: true },
         plan_artifact: { path: proof.plan_path, sha256: proof.plan_sha256, bytes: proof.plan_bytes,
-          token_verified: true, final_response_empty: !revision, mode: 'Plan' },
+          token_verified: true, final_response_empty: proof.final_response_empty === true && !revision, mode: 'Plan',
+          ...(proof.native_write_verified ? { native_write_verified: true } : {}) },
         ...(revision ? { revision_evidence: { ...proof.revision_review,
           ...(revisionBase ? { previous_collection_sha256: revisionBase.sha256 } : {}) } } : {}),
         tools_evidence: evidence.tools, transcript: evidence.transcript,
