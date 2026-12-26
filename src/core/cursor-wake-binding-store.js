@@ -209,7 +209,9 @@ function archiveActiveBinding(root,{taskId,taskToken,expectedWorkspace,expectedA
    archiveRecord.workspace!==expectedWorkspace||archiveRecord.delivery_outcome!=='UNKNOWN'||
    archiveRecord.no_retry!==true||typeof archiveRecord.archived_at!=='string')
   throw Error('OPERATOR_BINDING_ARCHIVE_CONTRACT_INVALID');
- const activeFile=activeBindingPath(root),lockFile=activeFile+'.lock';
+ const activeFile=activeBindingPath(root);
+ const scopedMode=poolConfigPresent(root);
+ const lockFile=(scopedMode?taskBindingPath(root,taskToken):activeFile)+'.lock';
  fs.mkdirSync(path.dirname(lockFile),{recursive:true});
  let fd;
  try{fd=fs.openSync(lockFile,'wx')}catch(error){
@@ -217,7 +219,7 @@ function archiveActiveBinding(root,{taskId,taskToken,expectedWorkspace,expectedA
   throw error;
  }
  try{
-  const current=readMaybe(activeFile,16*1024);
+  const current=scopedMode?readTaskBinding(root,taskToken):readMaybe(activeFile,16*1024);
   if(!current||current.task_id!==taskId||current.task_token!==taskToken||
     path.resolve(current.expected_workspace||'').toLowerCase()!==path.resolve(expectedWorkspace).toLowerCase()||
     current.no_retry!==true)throw Error('OPERATOR_BINDING_ARCHIVE_TARGET_MISMATCH');
@@ -251,7 +253,18 @@ function archiveActiveBinding(root,{taskId,taskToken,expectedWorkspace,expectedA
   // The task snapshot is written first. A crash between the two atomic writes
   // makes readers fail closed; a repeated exact archive can complete the pointer.
   writeAtomic(taskBindingPath(root,taskToken),scoped);
-  writeAtomic(activeFile,archived);
+  if(!scopedMode)writeAtomic(activeFile,archived);
+  else{
+   // The compatibility pointer may belong to another task.
+   let pointerFd;
+   try{pointerFd=fs.openSync(activeFile+'.lock','wx')}
+   catch(error){if(error.code!=='EEXIST')throw error}
+   if(pointerFd!==undefined)try{
+    const pointer=readMaybe(activeFile,16*1024);
+    if(pointer?.task_token===taskToken&&bindingDigest(pointer)===bindingDigest(current))
+     writeAtomic(activeFile,archived);
+   }finally{fs.closeSync(pointerFd);try{fs.unlinkSync(activeFile+'.lock')}catch{}}
+  }
   return {stage:'OPERATOR_FORCE_ARCHIVED_UNKNOWN_NO_RETRY',binding:archived,
    archive_file:archiveFile,archive_sha256:archiveSha,active_file:activeFile};
  }finally{fs.closeSync(fd);try{fs.unlinkSync(lockFile)}catch{}}
