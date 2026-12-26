@@ -219,7 +219,11 @@ function archivedBlankWindowIdentity(workspace, successorToken, view, rootDir = 
   traceRoot = TRACE_ROOT, projectsRoot = PROJECTS_ROOT) {
   try {
     if (!/^[A-Z0-9_]{12,110}$/.test(successorToken || '') || !view.empty || view.busy ||
-        view.selected?.length !== 1 || view.selectedLabel !== 'New Agent') return null;
+        view.selected?.length !== 1) return null;
+    const selectedPrior = view.selectedLabel !== 'New Agent' &&
+      /^[a-f0-9-]{36}$/i.test(view.selected[0] || '') &&
+      (view.tabs || []).filter(x => x === view.selected[0]).length === 1;
+    if (view.selectedLabel !== 'New Agent' && !selectedPrior) return null;
     const file = (...p) => path.join(rootDir, ...p);
     const next = read(file('dispatch-plans', successorToken + '.json'));
     const token = next?.resolves_prior_task_token;
@@ -248,9 +252,15 @@ function archivedBlankWindowIdentity(workspace, successorToken, view, rootDir = 
     if (leases.some(l => l.task_token !== successorToken || l.task_id !== next.task_id ||
         !['RESERVED','ACTIVE'].includes(l.state)) ||
         locks.some(l => l.task_token !== successorToken)) return null;
+    // An already selected prior is allowed only for an archived, uncollected
+    // Plan without Build intent. Its successful native transcript must match.
+    if (selectedPrior && (fs.existsSync(file('collections', token + '.json')) ||
+        fs.existsSync(file('state', 'cursor-build-invocations', token + '.json')) ||
+        b.build_armed_from_generation)) return null;
     const matches = [];
     for (const conversation of view.tabs || []) {
-      if (conversation === view.selected[0] || !/^[a-f0-9-]{36}$/i.test(conversation || '')) continue;
+      if ((selectedPrior ? conversation !== view.selected[0] : conversation === view.selected[0]) ||
+          !/^[a-f0-9-]{36}$/i.test(conversation || '')) continue;
       const responseFile = path.join(traceRoot, path.win32.basename(workspace), conversation, 'responses.jsonl');
       if (!fs.existsSync(responseFile)) continue;
       const responses = fs.readFileSync(responseFile, 'utf8').trim().split(/\r?\n/).map(JSON.parse)

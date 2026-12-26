@@ -32,6 +32,13 @@ test('archived Plan requires exact native prior and empty new agent', t => {
     JSON.stringify({conversation_id:conv,generation_id:'generation',model:'model',transcript_path:transcript})+'\n',true);
   const view={empty:true,busy:false,selected:[fresh],selectedLabel:'New Agent',tabs:[conv,fresh]};
   const run = v => prove(workspace,next,v,root,traces,projects);
+  const selected = {...view,selected:[conv],selectedLabel:'Original Plan'};
+  assert.equal(run(selected)?.conversation_id,conv);
+  assert.equal(run({...selected,selected:[fresh]}),null);
+  const invocation=f('state','cursor-build-invocations',old+'.json');
+  write(invocation,{status:'UNKNOWN'});
+  assert.equal(run(selected),null);
+  fs.unlinkSync(invocation);
   assert.equal(run(view)?.conversation_id,conv);
   assert.equal(run({...view,busy:true}),null);
   assert.equal(run({...view,selectedLabel:'Old task'}),null);
