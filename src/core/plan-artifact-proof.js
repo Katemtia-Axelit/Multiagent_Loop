@@ -62,6 +62,36 @@ function submissionTime(dispatch,token,task){
  }
  return observedAt||null;
 }
+// Cursor can write the Plan with its native Write tool and then emit a
+// nonempty summary. Bind only the unique successful turn and exact file bytes
+// (allowing the editor's single trailing newline normalization).
+function nativeWrittenPlan(tx,responses,token,plansRoot){
+ const text=x=>(x.message?.content||[]).filter?.(y=>y.type==='text').map(y=>y.text||'').join('')||'';
+ const normalize=s=>s.replace(/\r\n/g,'\n').replace(/\n$/,'');
+ const matches=[];
+ for(const response of responses){
+  if(typeof response.text!=='string'||!response.text)continue;
+  const hits=tx.map((x,i)=>x.role==='assistant'&&text(x)===response.text?i:-1).filter(i=>i>=0);
+  if(hits.length!==1)continue;
+  const end=tx.slice(hits[0]+1).find(x=>x.type==='turn_ended'||x.role==='assistant'||x.role==='user');
+  if(end?.type!=='turn_ended'||end.status!=='success')continue;
+  let start=hits[0]-1;while(start>=0&&tx[start].type!=='turn_ended')start--;
+  const writes=tx.slice(start+1,hits[0]).flatMap(x=>(x.message?.content||[]).filter?.(y=>
+   y.type==='tool_use'&&y.name==='Write'&&typeof y.input?.path==='string'&&
+   path.resolve(path.dirname(y.input.path))===path.resolve(plansRoot)&&y.input.path.endsWith('.plan.md')&&
+   typeof y.input.contents==='string'&&y.input.contents.includes(token))||[]);
+  if(writes.length!==1)continue;
+  const file=path.resolve(writes[0].input.path);
+  const mutations=tx.flatMap(x=>(x.message?.content||[]).filter?.(y=>y.type==='tool_use'&&
+   ['Write','StrReplace'].includes(y.name)&&typeof y.input?.path==='string'&&path.resolve(y.input.path)===file)||[]);
+  try{
+   const st=fs.lstatSync(file),body=fs.readFileSync(file,'utf8');
+   if(mutations.length===1&&st.isFile()&&!st.isSymbolicLink()&&st.size<=200000&&
+      normalize(body)===normalize(writes[0].input.contents))matches.push({response,file});
+  }catch{}
+ }
+ return matches.length===1?matches[0]:null;
+}
 function probe(token,transcriptPath,{confirmedDispatch=null}={}){
   if(!/^[A-Za-z0-9_.:-]{8,}$/.test(token||'')||!transcriptPath)return null;
   const task=json(path.join(root,'tasks',token+'.json'));
@@ -81,9 +111,11 @@ function probe(token,transcriptPath,{confirmedDispatch=null}={}){
   if(!observedAt)return null;
   const sent=Date.parse(observedAt||'');
   if(!Number.isFinite(sent))return null;
-  const eligible=responses.filter(x=>x?.conversation_id===conv&&x.text===''&&Date.parse(x.timestamp||'')>=sent);
-  if(eligible.length!==1)return null;
-  const response=eligible[0];
+  const eligible=responses.filter(x=>x?.conversation_id===conv&&Date.parse(x.timestamp||'')>=sent);
+  const empty=eligible.filter(x=>x.text==='');
+  const written=empty.length===0?nativeWrittenPlan(tx,eligible,token,plansDir):null;
+  if(empty.length!==1&&!written)return null;
+  const response=written?.response||empty[0];
   const respTime=Date.parse(response.timestamp||'');
   if(!Number.isFinite(respTime)||!response.generation_id)return null;
   if(!response.transcript_path||
@@ -104,15 +136,16 @@ function probe(token,transcriptPath,{confirmedDispatch=null}={}){
       return md.includes(token)&&md.includes('isProject: false');
     }catch{return false}
   });
-  const plan=selectPlanArtifact(valid,transcriptPath,token,{requireCreatePlan:true});
+  const plan=written?(valid.some(p=>path.resolve(p)===written.file)?written.file:null):
+   selectPlanArtifact(valid,transcriptPath,token,{requireCreatePlan:true});
   if(!plan)return null;
   return {type:'CURSOR_PLAN_ARTIFACT',task_token:token,
     conversation_id:conv,generation_id:response.generation_id,project,
     workspace:task.workspace,transcript_path:transcriptPath,
     response_path:path.join(traceDir,'responses.jsonl'),
-    response_time:response.timestamp,response_sha256:crypto.createHash('sha256').update('').digest('hex').toUpperCase(),
+    response_time:response.timestamp,response_sha256:crypto.createHash('sha256').update(response.text).digest('hex').toUpperCase(),
     handoff_path:hs[0],handoff_sha256:hash(hs[0]),
     plan_path:plan,plan_sha256:hash(plan),plan_bytes:fs.statSync(plan).size,
-    verified_mode:'Plan',token_in_plan:true,final_response_empty:true};
+    verified_mode:'Plan',token_in_plan:true,final_response_empty:!written,...(written?{native_write_verified:true}:{})};
 }
-module.exports={probe,submissionTime,selectPlanArtifact,selectBoundPlan};
+module.exports={probe,submissionTime,selectPlanArtifact,selectBoundPlan,nativeWrittenPlan};

@@ -960,6 +960,44 @@ function bindingClaimRows(root,binding){
  return binding.plan_ready_claim_selection?selectPlanReadyClaims(claims,binding).claims:claims;
 }
 function acceptedPlanWithoutWake(root,m,e,binding,claims,model){
+ // A native written Plan may have two failed pre-send wake attempts, the
+ // second for a tokenless background summary. Neither is a recipient receipt.
+ // Only the committed, independently accepted artifact authorizes continuation.
+ if(claims.length===2){
+  const collection=readMaybe(path.join(root,'collections',m.task_token+'.json'));
+  if(collection?.plan_artifact?.native_write_verified===true){
+   const proven=reviewedPlan({root,m,e,binding,expectedModel:model});
+   const original=claims.find(c=>c.generation_id===proven.generation_id),other=claims.find(c=>c!==original);
+   const valid=c=>c&&c.phase==='PlanReady'&&c.task_id===m.task_id&&c.task_token===m.task_token&&
+    c.conversation_id===proven.conversation_id&&c.model===model&&c.binding?.codex_thread_id===binding.codex_thread_id&&
+    c.binding?.task_token===m.task_token&&c.binding?.plan_token===m.plan_token&&
+    canonicalWorkspacePath(c.workspace)===canonicalWorkspacePath(e.workspace)&&
+    c.event?.model===model&&c.event.conversation_id===c.conversation_id&&c.event.generation_id===c.generation_id&&
+    Array.isArray(c.event.workspace_roots)&&c.event.workspace_roots.length===1&&
+    canonicalWorkspacePath(c.event.workspace_roots[0])===canonicalWorkspacePath(e.workspace)&&
+    c.status==='TARGET_THREAD_OR_MODE_MISMATCH'&&preSendPlanReadyFailure(c);
+   if(valid(original)&&valid(other)&&other.generation_id!==original.generation_id&&
+      Date.parse(original.completed_at)<Date.parse(other.claimed_at)){
+    const dir=path.join(TRACE_ROOT,path.win32.basename(e.workspace),proven.conversation_id);
+    const rows=fs.readFileSync(path.join(dir,'responses.jsonl'),'utf8').split(/\r?\n/).filter(Boolean).map(JSON.parse);
+    const later=rows.filter(r=>r.generation_id===other.generation_id&&r.conversation_id===proven.conversation_id&&
+     r.model===model&&r.hook_event_name==='afterAgentResponse'&&typeof r.text==='string'&&r.text.length>0);
+    if(later.length===1&&!later[0].text.includes(m.task_token)){
+     const tx=fs.readFileSync(later[0].transcript_path,'utf8').split(/\r?\n/).filter(Boolean).map(JSON.parse);
+     const text=x=>(x.message?.content||[]).filter?.(i=>i.type==='text').map(i=>i.text||'').join('')||'';
+     const hits=tx.map((x,i)=>x.role==='assistant'&&text(x)===later[0].text?i:-1).filter(i=>i>=0);
+     if(hits.length===1){
+      let start=hits[0]-1;while(start>=0&&tx[start].type!=='turn_ended')start--;
+      const end=tx.slice(hits[0]+1).find(x=>x.type==='turn_ended'||x.role==='assistant'||x.role==='user');
+      const readOnly=tx.slice(start+1,hits[0]).every(x=>!(x.message?.content||[]).some?.(i=>i.type==='tool_use'&&
+       !(i.name==='Read'&&typeof i.input?.path==='string'&&/[\\/]terminals[\\/][^\\/]+\.txt$/i.test(i.input.path))));
+      if(start>=0&&readOnly&&end?.type==='turn_ended'&&end.status==='success')
+       return {...proven,source:'COMMITTED_ACCEPTED_NATIVE_WRITE_PLAN_PRE_SEND_FAILURES'};
+     }
+    }
+   }
+  }
+ }
  // The acting Dot may actually receive the authenticated Dispatcher failure
  // event and review the exact collected Plan. Preserve the original failed
  // Codex claim and the no-retry semantics; this is not a Codex receipt.
@@ -1563,8 +1601,7 @@ function settledPlanWakeMismatch(root,prior,claim,resolvesPriorTaskToken){
   'PRIOR_PLAN_FAILURE_HAS_DOWNSTREAM_WORK');
  return 'PLAN_WAKE_FAILURE_INFRASTRUCTURE_SETTLED';
 }
-function controllerReviewedPlanReadyFailure(claim,codexThreadId,reviewTurnId){
- if(!UUID.test(codexThreadId||'')||!UUID.test(reviewTurnId||''))return false;
+function preSendPlanReadyFailure(claim){
  const stages=claim?.receiver_stages;
  if(typeof claim?.status!=='string'||!claim.status||claim.receiver_status!==claim.status||
   !Number.isInteger(claim.receiver_exit_code)||claim.receiver_exit_code<=0||claim.receiver_ok!==false||
@@ -1597,6 +1634,9 @@ function controllerReviewedPlanReadyFailure(claim,codexThreadId,reviewTurnId){
    'post_idle_composer_pattern_verified'].every(stage=>stages.includes(stage));
  }
  return true;
+}
+function controllerReviewedPlanReadyFailure(claim,codexThreadId,reviewTurnId){
+ return UUID.test(codexThreadId||'')&&UUID.test(reviewTurnId||'')&&preSendPlanReadyFailure(claim);
 }
 function controllerReviewedComposerDispositionMatches(claim,receipt){
  return claim?.status!=='COMPOSER_NOT_EMPTY'||
@@ -2355,9 +2395,9 @@ function derivedPlanEvidence(root,m,e,binding){
   canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(e.workspace),
   'DERIVED_SCOPE_BINDING_INVALID');
  const allClaims=claimRows(root,m.task_token);
- const claims=selectPlanReadyClaims(allClaims,binding).claims.filter(c=>c.phase==='PlanReady');
  const model=hookFor(m,'PlanReady',root);
  const accepted=acceptedPlanWithoutWake(root,m,e,binding,allClaims,model);
+ const claims=(accepted?[]:selectPlanReadyClaims(allClaims,binding).claims).filter(c=>c.phase==='PlanReady');
  assert(claims.length===1||accepted,'DERIVED_SCOPE_PLAN_CLAIM_NOT_UNIQUE');
  const claim=accepted||claims[0];
  if(!accepted){
@@ -2506,7 +2546,7 @@ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
   'PLAN_READY_BINDING_MISMATCH_NO_RETRY');
  const rawClaims=claimRows(root,m.task_token);
  const accepted=acceptedPlanWithoutWake(root,m,e,binding,rawClaims,planExpectedModel);
- const selection=selectPlanReadyClaims(rawClaims,binding);
+ const selection=accepted?{claims:[],proof:null}:selectPlanReadyClaims(rawClaims,binding);
  const claims=selection.claims;
  const planClaims=claims.filter(x=>x.phase==='PlanReady');
  assert(planClaims.length===1||accepted,'PLAN_READY_CLAIM_NOT_UNIQUE_NO_RETRY');
@@ -2796,7 +2836,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
    build_mutation:writeProfiles.build.mutation,build_write_scope:writeProfiles.build.write_scope,
    ...(writeProfiles.build.frozen_sha256?{frozen_build_scope_sha256:writeProfiles.build.frozen_sha256}:{}),
    plan_file:planFiles[0],plan_sha256:planSha256,
-   plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+   plan_ready_confirmation:accepted?binding.plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
    created_at:intentCreatedAt,build_intent_record:'state/cursor-build-invocations/'+m.task_token+'.json',
    intent_data_root:root,build_intent_at:intentCreatedAt};
