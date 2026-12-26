@@ -96,7 +96,13 @@ function probeReviewedRevision(token,{conversation,generation,marker,planSha,rev
  const matchingFiles=r.text===''?fs.readdirSync(plans).filter(n=>n.endsWith('.plan.md')).map(n=>path.join(plans,n))
   .filter(f=>{try{return sha(read(f,200000))===planSha}catch{return false}}):[];
  check(r.text!==''||matchingFiles.length===1,'REVISION_ARTIFACT_NOT_UNIQUE');
- const originalCollection=json(path.join(root,'collections',token+'.json'));
+ const currentCollection=json(path.join(root,'collections',token+'.json'));
+ const previousSha=currentCollection.revision_evidence?.previous_collection_sha256;
+ const originalFile=previousSha&&/^[A-F0-9]{64}$/.test(previousSha)
+  ?path.join(root,'collections','history',token+'.'+previousSha+'.json'):path.join(root,'collections',token+'.json');
+ const originalBytes=read(originalFile);
+ if(previousSha)check(sha(originalBytes)===previousSha,'REVISION_ORIGINAL_COLLECTION_HASH_MISMATCH');
+ const originalCollection=JSON.parse(originalBytes);
  check(originalCollection.task_token===token&&originalCollection.identity?.conversation_id===conversation&&
   originalCollection.plan_artifact?.sha256===intent.plan_sha256&&
   typeof originalCollection.plan_artifact.path==='string','REVISION_ORIGINAL_COLLECTION_MISMATCH');
@@ -117,7 +123,9 @@ function probeReviewedRevision(token,{conversation,generation,marker,planSha,rev
   project,workspace:task.workspace,transcript_path:tx,response_path:path.join(trace,'responses.jsonl'),response_time:r.timestamp,
   handoff_path:handoffs[0],handoff_sha256:sha(read(handoffs[0])),plan_path:file,plan_sha256:planSha,plan_bytes:Buffer.byteLength(body),
   verified_mode:'Plan',token_in_plan:true,final_response_empty:false,
-  revision_review:{source:'CONTROLLER_CONFIRMED_SAME_CONVERSATION_REVISION',review_message_id:reviewId,marker,
+  revision_review:{source:'CONTROLLER_CONFIRMED_SAME_CONVERSATION_REVISION',
+   original_collection_sha256:sha(originalBytes),original_plan_sha256:intent.plan_sha256,
+   review_message_id:reviewId,marker,
    intent_sha256:sha(read(path.join(dir,token+'.plan-revision-intent.json'))),response_sha256:sha(JSON.stringify(r))}};
 }
 module.exports={probeReviewedRevision,verifyRevisionSegment};
