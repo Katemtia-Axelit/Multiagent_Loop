@@ -11,8 +11,7 @@ function table(md,field){const m=md.match(new RegExp('^\\|\\s*'+field+'\\s*\\|\\
 // A preliminary Write can leave another token-bearing plan in the same window.
 // Only the exact body emitted by the unique CreatePlan call resolves ambiguity.
 function selectPlanArtifact(files,transcriptPath,token){
-  if(files.length===1)return files[0];
-  if(files.length<2||!transcriptPath)return null;
+  if(!files.length||!transcriptPath)return null;
   const calls=[];
   for(const row of rows(transcriptPath)){
     if(row.role!=='assistant'||!Array.isArray(row.message?.content))continue;
