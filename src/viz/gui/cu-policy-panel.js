@@ -10,6 +10,8 @@
   const eventCount = byId('event-count');
   const eventList = byId('event-list');
   const runSummaries = byId('run-summaries');
+  const dynamicSlots = byId('dynamic-slots');
+  const dynamicSlotCount = byId('dynamic-slot-count');
   const queueList = byId('queue-list');
   const queueCount = byId('queue-count');
   const taskLogList = byId('task-log-list');
@@ -30,7 +32,9 @@
   };
 
   let recentEvents = [];
+  let taskLogSnapshot = { state: 'UNKNOWN', count: 0, observed_at: null, tasks: [] };
   let selectedRunId = '';
+  let selectedTaskIdentity = '';
   let preference = null;
   let busy = false;
   let currentPage = 'overview';
@@ -161,6 +165,7 @@
     const timeFrom = filters.timeFrom.value ? Date.parse(filters.timeFrom.value) : null;
     const timeTo = filters.timeTo.value ? Date.parse(filters.timeTo.value) : null;
     const shown = items.filter((item) =>
+      (!selectedTaskIdentity || matchesIdentity(item, selectedTaskIdentity, '')) &&
       matchesFilter(item.task_id + ' ' + item.task_token, task) &&
       (!run || item.run_id === run) &&
       matchesFilter(item.phase, phase) &&
@@ -255,18 +260,76 @@
     }
   }
 
-  function filterToQueueRow(item) {
-    const task = item.task_token || item.task_id || '';
-    selectedRunId = item.run_id || '';
-    filters.task.value = task;
+  function matchesIdentity(item, taskIdentity, runId) {
+    if (taskIdentity) {
+      const candidate = String(item.task_token || '') + ' ' + String(item.task_id || '');
+      if (!candidate.split(/\s+/).includes(taskIdentity)) return false;
+    }
+    if (runId && item.run_id !== runId && runId !== 'UNKNOWN') return false;
+    return true;
+  }
+
+  function filterToTask(item) {
+    selectedTaskIdentity = item.task_token || item.task_id || '';
+    selectedRunId = item.run_id === 'UNKNOWN' ? '' : (item.run_id || '');
+    filters.task.value = selectedTaskIdentity;
     if (filters.run) filters.run.value = selectedRunId;
     showPage('task-log');
-    const snapshot = {
+    const eventSnapshot = {
       state: recentEvents.length ? 'OBSERVED' : 'UNKNOWN', count: recentEvents.length,
       observed_at: null, items: recentEvents
     };
-    renderEvents(snapshot, eventList, eventCount, true);
-    renderEvents(snapshot, globalEventList, globalEventCount, false);
+    renderEvents(eventSnapshot, eventList, eventCount, true);
+    renderEvents(eventSnapshot, globalEventList, globalEventCount, false);
+    const tasks = Array.isArray(taskLogSnapshot?.tasks) ? taskLogSnapshot.tasks : [];
+    const isolatedTasks = tasks.filter((task) => matchesIdentity(task, selectedTaskIdentity, selectedRunId));
+    renderTaskLogs({ ...taskLogSnapshot, tasks: isolatedTasks });
+  }
+
+  function filterToQueueRow(item) {
+    filterToTask(item);
+  }
+
+  function renderDynamicSlots(snapshot) {
+    if (!dynamicSlots || !dynamicSlotCount) return;
+    dynamicSlots.replaceChildren();
+    const slots = Array.isArray(snapshot?.slots) ? snapshot.slots : [];
+    dynamicSlotCount.textContent = snapshot?.state === 'OBSERVED'
+      ? '显示 ' + slots.length + ' 条；读取 ' + time(snapshot.observed_at)
+      : 'UNKNOWN (' + (snapshot?.reason || '没有注册动态槽') + ')';
+    if (!slots.length) {
+      line(dynamicSlots, 'UNKNOWN：没有可绑定的注册动态槽。');
+      return;
+    }
+    for (const slot of slots) {
+      const card = el('article');
+      const button = el('button', 'slot-row');
+      button.type = 'button';
+      button.addEventListener('click', () => filterToTask(slot));
+      const head = el('div', 'run-card-head');
+      head.append(el('h3', null, (slot.task_id || slot.task_token || '任务 UNKNOWN') +
+        ' · ' + (slot.queue_bucket || 'SLOT UNKNOWN')),
+        badge(slot.freshness || 'UNKNOWN',
+          slot.freshness === 'FRESH' ? 'fresh' : slot.freshness === 'STALE' ? 'warning' : 'unknown'),
+        badge(slot.evidence_kind || 'UNKNOWN',
+          slot.evidence_kind === 'LIVE_EVIDENCE' ? 'fresh'
+            : slot.evidence_kind === 'SAVED_HISTORY' ? 'warning' : 'unknown'));
+      button.appendChild(head);
+      line(button, '项目 ' + (slot.project || 'UNKNOWN') + '；token ' + (slot.task_token || 'UNKNOWN') +
+        '；Run ' + (slot.run_id || 'UNKNOWN') + '；Worker ' + (slot.worker_id || 'UNKNOWN'));
+      line(button, '阶段 ' + (slot.phase || 'UNKNOWN') + '；最近动作 ' + (slot.latest_action || 'UNKNOWN') +
+        '；来源 ' + (slot.source || 'UNKNOWN') + '；来源时间 ' + time(slot.source_at) +
+        '；时效 ' + (slot.freshness || 'UNKNOWN'));
+      line(button, '模型 预期 Plan ' + (slot.expected_models?.plan || 'UNKNOWN') +
+        ' / Build ' + (slot.expected_models?.build || 'UNKNOWN') +
+        '；实际回调 Plan ' + (slot.actual_models?.plan || 'UNKNOWN') +
+        ' / Build ' + (slot.actual_models?.build || 'UNKNOWN'));
+      line(button, '绑定 ' + (slot.binding_scope || 'UNKNOWN') +
+        '；路由 ' + (slot.route_source || 'UNKNOWN') + '；历史回执不证明当前活跃。');
+      card.appendChild(button);
+      card.appendChild(issueLink(slot.issue_ref?.url));
+      dynamicSlots.appendChild(card);
+    }
   }
 
   function renderQueue(snapshot) {
@@ -436,19 +499,23 @@
         : '最近策略消费：UNKNOWN (' + (consumed.reason || '尚无精确正文读回记录') + ')';
       observedAt.textContent = '观测时间：' + time(value.observed_at) +
         '；所有在线状态只代表列出的证据，不会启停后台。';
+      renderDynamicSlots(value.dynamic_slots);
       renderQueue(value.queue);
       renderEvents(value.recent_events, eventList, eventCount, true, 'UNKNOWN：没有可用结构化记录。');
       renderEvents(value.recent_events, globalEventList, globalEventCount, false);
       renderRuns(value.run_summaries);
+      taskLogSnapshot = value.task_log;
       renderTaskLogs(value.task_log);
       renderSystem(value.system);
     } catch {
       consumptionStatus.textContent = '最近策略消费：UNKNOWN (读取失败)';
       observedAt.textContent = '观测时间：UNKNOWN';
+      renderDynamicSlots({ state: 'UNKNOWN', reason: '读取失败', slots: [] });
       renderQueue({ state: 'UNKNOWN', reason: '读取失败', items: [] });
       renderEvents({ state: 'UNKNOWN', reason: '读取失败', items: [] }, eventList, eventCount, false);
       renderEvents({ state: 'UNKNOWN', reason: '读取失败', items: [] }, globalEventList, globalEventCount, false);
       renderRuns(null);
+      taskLogSnapshot = null;
       renderTaskLogs(null);
       renderSystem(null);
     } finally { if (refresh) refresh.disabled = false; }
@@ -460,14 +527,22 @@
     button.addEventListener('click', () => showPage(button.getAttribute('data-page')));
   }
   for (const input of Object.values(filters)) if (input) input.addEventListener('input', () => {
-    if (input !== filters.task && input !== filters.run) selectedRunId = '';
+    if (input !== filters.task && input !== filters.run) {
+      selectedRunId = '';
+      selectedTaskIdentity = '';
+    }
     if (input === filters.run) selectedRunId = filters.run.value.trim();
-    const snapshot = {
+    if (input === filters.task) selectedTaskIdentity = filters.task.value.trim();
+    const eventSnapshot = {
       state: recentEvents.length ? 'OBSERVED' : 'UNKNOWN', count: recentEvents.length,
       observed_at: null, items: recentEvents
     };
-    renderEvents(snapshot, eventList, eventCount, currentPage === 'overview');
-    renderEvents(snapshot, globalEventList, globalEventCount, false);
+    renderEvents(eventSnapshot, eventList, eventCount, currentPage === 'overview');
+    renderEvents(eventSnapshot, globalEventList, globalEventCount, false);
+    const tasks = Array.isArray(taskLogSnapshot?.tasks) ? taskLogSnapshot.tasks : [];
+    const isolatedTasks = (!selectedTaskIdentity && !selectedRunId) ? tasks
+      : tasks.filter((task) => matchesIdentity(task, selectedTaskIdentity, selectedRunId));
+    renderTaskLogs({ ...taskLogSnapshot, tasks: isolatedTasks });
   });
 
   slider.addEventListener('change', async () => {

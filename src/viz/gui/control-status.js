@@ -143,6 +143,171 @@ function safeTimestamp(value) {
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
 }
 
+const ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/\d+$/;
+const MAX_DYNAMIC_SLOTS = 60;
+
+function safeSlotCode(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:/-]{1,128}$/.test(value) ? value : null;
+}
+
+function safeSlotLabel(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return trimmed && trimmed.length <= 120 && /^[A-Za-z0-9_.:/ -]+$/.test(trimmed) ? trimmed : null;
+}
+
+function safeSlotTimestamp(value) {
+  const timestamp = Date.parse(typeof value === 'string' ? value : '');
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
+}
+
+function safeSlotSource(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:/ -]{1,160}$/.test(value) ? value : null;
+}
+
+function slotFreshness(at, now) {
+  const timestamp = Date.parse(typeof at === 'string' ? at : '');
+  if (!Number.isFinite(timestamp) || timestamp > now) return 'UNKNOWN';
+  return now - timestamp <= STATUS_MAX_AGE_MS ? 'FRESH' : 'STALE';
+}
+
+function slotEvidenceKind(freshness, terminal) {
+  if (freshness === 'FRESH' && !terminal) return 'LIVE_EVIDENCE';
+  if (freshness === 'STALE' || terminal) return 'SAVED_HISTORY';
+  return 'UNKNOWN';
+}
+
+function slotIssueRef(value) {
+  const url = typeof value === 'object' && value !== null ? value.url : value;
+  return typeof url === 'string' && ISSUE_URL.test(url) ? { url } : null;
+}
+
+// Bounded, whitelisted dynamic-slot view derived only from existing projections.
+// No new I/O or authority; a receipt or saved history never becomes active evidence.
+function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system }) {
+  const queueItems = Array.isArray(queue?.items) ? queue.items : [];
+  const runProjects = Array.isArray(runSummaries?.projects) ? runSummaries.projects : [];
+  const eventItems = Array.isArray(events?.items) ? events.items : [];
+  const taskRows = Array.isArray(taskLog?.tasks) ? taskLog.tasks : [];
+  const activeRoutes = Array.isArray(system?.active_task_routes?.tasks)
+    ? system.active_task_routes.tasks : [];
+
+  const runsByToken = new Map();
+  const runsByTask = new Map();
+  for (const run of runProjects) {
+    if (run.task_token && !runsByToken.has(run.task_token)) runsByToken.set(run.task_token, run);
+    if (run.task_id && !runsByTask.has(run.task_id)) runsByTask.set(run.task_id, run);
+  }
+  const tasksByToken = new Map();
+  const tasksByTask = new Map();
+  for (const task of taskRows) {
+    if (task.task_token && !tasksByToken.has(task.task_token)) tasksByToken.set(task.task_token, task);
+    if (task.task_id && !tasksByTask.has(task.task_id)) tasksByTask.set(task.task_id, task);
+  }
+  const routesByToken = new Map();
+  for (const route of activeRoutes) {
+    if (route.task_token && !routesByToken.has(route.task_token)) routesByToken.set(route.task_token, route);
+  }
+
+  const byKey = new Map();
+  const anchoredKeys = new Set();
+  const keyFor = (row) => row?.task_token ? 'T:' + row.task_token
+    : row?.task_id ? 'I:' + row.task_id : null;
+  const ensure = (row, anchor = true) => {
+    const key = keyFor(row);
+    if (!key) return null;
+    let slot = byKey.get(key);
+    if (!slot) {
+      slot = {
+        task_id: safeSlotCode(row.task_id),
+        task_token: safeSlotCode(row.task_token),
+        run_id: safeSlotCode(row.run_id),
+        worker_id: safeSlotCode(row.worker_id),
+        project: safeSlotLabel(row.project || row.project_id),
+        phase: null,
+        expected_models: null,
+        actual_models: null,
+        latest_action: null,
+        source: null,
+        source_at: null,
+        freshness: 'UNKNOWN',
+        evidence_kind: 'UNKNOWN',
+        issue_ref: null,
+        route_source: null,
+        binding_scope: null,
+        queue_bucket: null
+      };
+      byKey.set(key, slot);
+    }
+    for (const field of ['task_id', 'task_token', 'run_id', 'worker_id', 'project'])
+      if (!slot[field] && row[field]) slot[field] = row[field];
+    const issue = slotIssueRef(row.issue_ref);
+    if (!slot.issue_ref && issue) slot.issue_ref = issue;
+    if (anchor && !anchoredKeys.has(key)) {
+      const at = safeSlotTimestamp(row.source_at || row.observed_at || row.at);
+      const rowSource = safeSlotSource(row.source || row.binding_file || row.source_path);
+      if (at || rowSource) {
+        slot.source_at = at;
+        slot.source = rowSource || 'UNKNOWN';
+        anchoredKeys.add(key);
+      }
+    }
+    return slot;
+  };
+
+  for (const [index, sourceList] of [queueItems, runProjects, activeRoutes].entries()) {
+    for (const row of sourceList) {
+      const slot = ensure(row, index === 0 || !anchoredKeys.has(keyFor(row)));
+      if (!slot) continue;
+      if (index === 0) {
+        if (row.queue_bucket) slot.queue_bucket = safeSlotCode(row.queue_bucket);
+        if (row.binding_scope) slot.binding_scope = safeSlotCode(row.binding_scope);
+        if (row.route_source) slot.route_source = safeSlotCode(row.route_source);
+        if (row.phase) slot.phase = safeSlotCode(row.phase);
+        if (row.status) slot.latest_action = safeSlotCode(row.status);
+      } else if (index === 1) {
+        if (row.phase) slot.phase = safeSlotCode(row.phase);
+        if (row.latest_action) slot.latest_action = safeSlotCode(row.latest_action);
+        if (row.expected_models) slot.expected_models = row.expected_models;
+        if (row.actual_models) slot.actual_models = row.actual_models;
+      } else {
+        if (row.route_source) slot.route_source = 'TASK_SCOPED_BINDING';
+        if (!slot.binding_scope) slot.binding_scope = 'TASK_SCOPED';
+        if (!slot.phase && row.phase) slot.phase = safeSlotCode(row.phase);
+      }
+    }
+  }
+
+  // Only registered resources, leases, task-scoped bindings or run summaries
+  // may produce a slot; unanchored event/task rows alone are not enough.
+  const slots = [...byKey.values()]
+    .filter((slot) => queueItems.some((q) => q.task_token === slot.task_token || q.task_id === slot.task_id) ||
+      runProjects.some((r) => r.task_token === slot.task_token || r.task_id === slot.task_id) ||
+      activeRoutes.some((r) => r.task_token === slot.task_token || r.task_id === slot.task_id))
+    .map((slot) => {
+      const run = (slot.task_token && runsByToken.get(slot.task_token)) ||
+        (slot.task_id && runsByTask.get(slot.task_id)) || null;
+      const task = (slot.task_token && tasksByToken.get(slot.task_token)) ||
+        (slot.task_id && tasksByTask.get(slot.task_id)) || null;
+      if (run?.issue_ref && !slot.issue_ref) slot.issue_ref = slotIssueRef(run.issue_ref);
+      if (task?.issue_ref && !slot.issue_ref) slot.issue_ref = slotIssueRef(task.issue_ref);
+      const route = slot.task_token ? routesByToken.get(slot.task_token) : null;
+      if (route && !slot.route_source) slot.route_source = 'TASK_SCOPED_BINDING';
+      const freshness = slotFreshness(slot.source_at, now);
+      const terminal = Boolean(run && /TERMINAL|RECEIPT|ACK/i.test(String(run.phase || ''))) ||
+        (task?.evidence_kind === 'SAVED_HISTORY' && freshness === 'STALE');
+      slot.freshness = freshness;
+      slot.evidence_kind = slotEvidenceKind(freshness, terminal);
+      return slot;
+    })
+    .sort((a, b) => (Date.parse(b.source_at || '') || 0) - (Date.parse(a.source_at || '') || 0))
+    .slice(0, MAX_DYNAMIC_SLOTS);
+
+  return { state: slots.length ? 'OBSERVED' : 'UNKNOWN',
+    reason: slots.length ? null : 'NO_REGISTERED_DYNAMIC_SLOTS',
+    observed_at: new Date(now).toISOString(), count: slots.length, slots };
+}
+
 async function readControlStatus(options = {}) {
   const dataRoot = options.dataRoot || DATA_ROOT;
   const codeRoot = options.codeRoot || CODE_ROOT;
@@ -227,8 +392,10 @@ async function readControlStatus(options = {}) {
   };
   result.system = readControlSystem({ dataRoot, now, controlStatus: result,
     osProvider: options.osProvider, statfsProvider: options.statfsProvider });
+  result.dynamic_slots = readDynamicSlots({ now, queue, runSummaries, events: recentEvents,
+    taskLog, system: result.system });
   return result;
 }
 
 module.exports = { STATUS_MAX_AGE_MS, parseProxyConfiguration, probeLoopback, readRuntimeServiceAttestations,
-  readControlStatus };
+  readDynamicSlots, readControlStatus };

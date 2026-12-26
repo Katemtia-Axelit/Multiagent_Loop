@@ -21,12 +21,13 @@ test('four-page MAL console HTML/CSS/JS stays native, CSP-locked and permission-
   assert.match(html, /min="0"/);
   assert.match(html, /max="2"/);
   for (const id of ['policy', 'status', 'refresh', 'consumption-status', 'observed-at', 'run-summaries',
-    'queue-list', 'queue-count', 'event-list', 'event-count', 'task-log-list', 'global-event-list',
+    'dynamic-slots', 'dynamic-slot-count', 'queue-list', 'queue-count', 'event-list', 'event-count', 'task-log-list', 'global-event-list',
     'filter-task', 'filter-phase', 'filter-status', 'filter-source', 'filter-time-from', 'filter-time-to',
     'filter-run', 'system-view'])
     assert.match(html, new RegExp('id="' + id + '"'));
   assert.match(css, /\.page\.active/);
   assert.match(css, /\.run-summaries/);
+  assert.match(css, /\.dynamic-slots/);
   assert.match(css, /\.system-view/);
   assert.doesNotMatch(html + css + js, /<script[^>]+src=["']https?:|cdn\.|react|vue|angular/);
   assert.doesNotMatch(js, /child_process|\.innerHTML\s*=|ipcRenderer|require\(/);
@@ -48,7 +49,7 @@ function domHarness() {
     return node;
   });
   const ids = ['policy', 'status', 'refresh', 'consumption-status', 'observed-at', 'run-summaries',
-    'queue-list', 'queue-count', 'event-list', 'event-count', 'task-log-list', 'task-count',
+    'dynamic-slots', 'dynamic-slot-count', 'queue-list', 'queue-count', 'event-list', 'event-count', 'task-log-list', 'task-count',
     'global-event-list', 'global-event-count', 'system-view', 'system-observed', 'open-task-log',
     'filter-task', 'filter-phase', 'filter-status', 'filter-source', 'filter-time-from',
     'filter-time-to', 'filter-run'];
@@ -97,12 +98,28 @@ test('four-page renderer shows real issue anchors, task flow, system rows and pr
       source: 'dispatcher/policy-consumption' },
     run_summaries: { projects: [{ project: 'Multiagent_Loop', task_id: 'DOT-INFRA-A', run_id: 'RUN-A',
       phase: 'BUILD_SUBMITTED', latest_action: 'TRACE_ACTIVITY_OBSERVED', freshness: 'FRESH',
-      observed_at: '2026-12-25T07:59:30.000Z', issue_ref: { url: issueUrl },
+      observed_at: '2026-12-25T08:00:00.000Z', issue_ref: { url: issueUrl },
+      expected_models: { plan: 'Opus 5.6 High', build: 'Sonnet 5.6 Low' },
+      actual_models: { plan: 'Opus 5.6 High', build: 'Sonnet 5.6 Low' },
       agents: { dot: 'UNKNOWN', codex: 'UNKNOWN', worker: 'GENERATING' },
       expected_models: { plan: 'Opus', build: 'Sonnet' },
       actual_models: { plan: 'Opus', build: null },
       timing: { observed_span_ms: 60000, possible_activity_upper_ms: 60000,
         activity_window_ms: 60000, question_window_ms: 0, network_window_ms: 0, unclassified_ms: 0 } }] },
+    dynamic_slots: { state: 'OBSERVED', count: 2, observed_at: '2026-12-25T08:00:00.000Z', slots: [
+      { task_id: 'DOT-INFRA-A', task_token: 'TASK_TOKEN_A', run_id: 'RUN-A', worker_id: 'W1',
+        project: 'Multiagent_Loop', queue_bucket: 'RUNNING', binding_scope: 'TASK_SCOPED',
+        route_source: 'TASK_SCOPED_BINDING', phase: 'BUILD_SUBMITTED',
+        latest_action: 'TRACE_ACTIVITY_OBSERVED', source: 'state/worker-pool/leases/w1.json',
+        source_at: '2026-12-25T07:59:30.000Z', freshness: 'FRESH', evidence_kind: 'LIVE_EVIDENCE',
+        expected_models: { plan: 'Opus 5.6 High', build: 'Sonnet 5.6 Low' },
+        actual_models: { plan: 'Opus 5.6 High', build: 'Sonnet 5.6 Low' },
+        issue_ref: { url: issueUrl } },
+      { task_id: 'DOT-INFRA-B', task_token: 'TASK_TOKEN_B', run_id: 'RUN-B', worker_id: 'W2',
+        project: 'Learning tool', queue_bucket: 'TERMINAL', phase: null, latest_action: null,
+        source: 'dispatches/old.json', source_at: '2026-12-25T07:00:00.000Z',
+        freshness: 'STALE', evidence_kind: 'SAVED_HISTORY', issue_ref: null }
+    ] },
     queue: { state: 'OBSERVED', count: 1, observed_at: '2026-12-25T08:00:00.000Z', items: [
       { task_id: 'DOT-INFRA-A', task_token: 'TASK_TOKEN_A', run_id: 'RUN-A', project: 'Multiagent_Loop',
         queue_bucket: 'WAITING', status: 'SUBMITTED', source_at: '2026-12-25T07:59:00.000Z',
@@ -162,11 +179,22 @@ test('four-page renderer shows real issue anchors, task flow, system rows and pr
   await new Promise((resolve) => setImmediate(resolve));
 
   assert.equal(elements['run-summaries'].children.length, 1);
+  assert.equal(elements['dynamic-slots'].children.length, 2);
+  const slotsText = collectText(elements['dynamic-slots']);
+  assert.match(slotsText, /BUILD_SUBMITTED/);
+  assert.match(slotsText, /TRACE_ACTIVITY_OBSERVED/);
+  assert.match(slotsText, /Opus 5\.6 High/);
+  assert.match(slotsText, /Sonnet 5\.6 Low/);
+  assert.match(slotsText, /state\/worker-pool\/leases\/w1\.json/);
+  assert.match(slotsText, /FRESH/);
+  assert.match(slotsText, /STALE/);
+  assert.match(slotsText, /UNKNOWN/);
+  assert.match(elements['dynamic-slot-count'].textContent, /显示 2 条/);
   const anchors = [];
   const walk = (node) => { if (node.href) anchors.push(node.href); node.children.forEach(walk); };
-  for (const root of [...elements['run-summaries'].children, ...elements['queue-list'].children,
-    ...elements['task-log-list'].children]) walk(root);
-  assert.ok(anchors.length >= 3 && anchors.every((a) => a === issueUrl));
+  for (const root of [...elements['dynamic-slots'].children, ...elements['run-summaries'].children,
+    ...elements['queue-list'].children, ...elements['task-log-list'].children]) walk(root);
+  assert.ok(anchors.length >= 4 && anchors.every((a) => a === issueUrl));
   assert.equal(elements['event-list'].children.length, 2);
   assert.equal(elements['global-event-list'].children.length, 2);
   assert.equal(elements['task-log-list'].children.length, 1);
