@@ -907,6 +907,23 @@ function selectPlanReadyClaims(claims,binding){
  const success=successes[0],excluded=plans.filter(c=>c!==success);
  for(const c of excluded){
   const stages=c.receiver_stages;
+  // A later duplicate may select the target sidebar, but must never enter
+  // composer/draft/send processing. Preserve the original confirmed claim.
+  const duplicateNoSend=identity(c)&&c.generation_id!==success.generation_id&&
+   c.status==='DUPLICATE_NO_SEND'&&c.receiver_status===c.status&&
+   c.receiver_exit_code===0&&c.receiver_ok===true&&c.receiver_send_attempted===null&&
+   c.receiver_send_method===null&&Array.isArray(stages)&&
+   ['session_binding_verified','expected_generation_found','transcript_success_verified','plan_binding_verified',
+    'bound_generation_validated','target_selection_readback_complete'].every(s=>stages.includes(s))&&
+   stages.every(s=>['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+    'response_journal_read','expected_generation_found','transcript_success_verified','plan_binding_verified',
+    'bound_generation_validated','before_chatgpt_window_lookup','chatgpt_window_found',
+    'initial_control_tree_read','target_sidebar_invoke_start','target_sidebar_invoke_returned',
+    'target_selection_readback_complete'].includes(s))&&
+   Number.isFinite(Date.parse(success.completed_at))&&Number.isFinite(Date.parse(c.claimed_at))&&
+   Number.isFinite(Date.parse(c.completed_at))&&Date.parse(success.completed_at)<Date.parse(c.claimed_at)&&
+   Date.parse(c.claimed_at)<=Date.parse(c.completed_at);
+  if(duplicateNoSend)continue;
   assert(identity(c)&&c.generation_id!==success.generation_id&&
    c.status==='SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND'&&c.receiver_status===c.status&&
    c.receiver_exit_code===4&&c.receiver_ok===false&&c.receiver_send_attempted!==true&&
@@ -2914,7 +2931,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,

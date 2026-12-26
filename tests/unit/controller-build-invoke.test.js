@@ -184,6 +184,19 @@ async function run(){
     'draft_written','draft_readback_verified'],completed_at:'2026-12-23T12:14:43.535Z'};
   const oldFile=path.join(path.dirname(claimFile),'old.json');fs.writeFileSync(oldFile,JSON.stringify(old));
   const before=fs.readFileSync(oldFile,'utf8');
+  const {selectPlanReadyClaims}=require('../../src/dispatch/controller-dispatch-task');
+  const duplicate={...old,status:'DUPLICATE_NO_SEND',receiver_status:'DUPLICATE_NO_SEND',
+   receiver_exit_code:0,receiver_ok:true,claimed_at:'2026-12-23T12:15:00.000Z',
+   completed_at:'2026-12-23T12:15:01.000Z',
+   receiver_stages:['session_binding_verified','expected_generation_found','transcript_success_verified',
+    'plan_binding_verified','bound_generation_validated','target_sidebar_invoke_start',
+    'target_sidebar_invoke_returned','target_selection_readback_complete']};
+  const confirmed={...good,completed_at:'2026-12-23T12:14:57.000Z'};
+  assert.equal(selectPlanReadyClaims([confirmed,duplicate],binding).claims[0],confirmed);
+  for(const patch of [{receiver_send_attempted:true},{receiver_send_method:'UIA_INVOKE_NO_FOCUS'},
+   {receiver_stages:[...duplicate.receiver_stages,'draft_written']},
+   {claimed_at:'2026-12-23T12:14:56.000Z'},{model:'wrong-model'}])
+   assert.throws(()=>selectPlanReadyClaims([confirmed,{...duplicate,...patch}],binding),/PLAN_READY_CLAIM_SELECTION/);
   for(const patch of [
    {receiver_send_attempted:true}, {receiver_status:'SEND_UNCERTAIN_NO_RETRY'},
    {conversation_id:'d1b2c3d4-1234-4234-8234-123456789abc'}, {model:'wrong-model'},
