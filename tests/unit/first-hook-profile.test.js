@@ -218,7 +218,10 @@ test('model lookup reuses the exact reviewed profile across controllers without 
    assert.equal(hookFor({model_profile:p,codex_thread_id:id},'BuildComplete',f.root),'claude-opus-5-6-high');
   }
   assert.throws(()=>first.approvedModel(f.root,p,{codexThreadId:conv}),/MAPPING_TARGET_MISMATCH/);
-  const other={model:'Claude Sonnet 5.6',context:'picker',reasoning:'Low',fast:false};
+  const sonnet={model:'Claude Sonnet 5.6',context:'picker',reasoning:'Low',fast:false};
+  assert.equal(first.approvedModel(f.root,sonnet),null);
+  assert.equal(hookFor({model_profile:sonnet,first_hook_observation:['PlanReady']},'PlanReady',f.root,true),'claude-sonnet-5-6-low');
+  const other={model:'GPT-6.2 Sol',context:'272K',reasoning:'High',fast:false};
   assert.equal(first.approvedModel(f.root,other),null);
   assert.equal(hookFor({model_profile:other,first_hook_observation:['PlanReady']},'PlanReady',f.root,true),first.PENDING);
  }finally{f.cleanup()}

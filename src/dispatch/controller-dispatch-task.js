@@ -810,8 +810,16 @@ const HOOK_MODEL_PREFIX={
  'GPT-5.6 Sol':'gpt-5-6-sol','Grok 4.7':'grok-4-7','Muse Wonder':'muse-wonder-1-0',
  'GPT-6 Astra':'gpt-6-astra','Auto':'auto'
 };
+// #1216: verified picker label, 300K/nonfast, and native afterAgentResponse
+// agreed on this exact profile. Other efforts/contexts need their own evidence.
+const SONNET_56_LOW_PROFILE_SHA256='E4DC88987FE07B7090125BA681AA0B92F74DA2A766B8C06D7BFC53BD9C72AF5F';
+function exactReviewedHookModelId(profile){
+ return firstHook.profileHash(profile)===SONNET_56_LOW_PROFILE_SHA256?'claude-sonnet-5-6-low':null;
+}
 function hookModelId(profile){
  checkProfile(profile);
+ const reviewed=exactReviewedHookModelId(profile);
+ if(reviewed)return reviewed;
  // Exact native ID observed in the accepted #1441 Plan response. Do not
  // extrapolate other efforts or Fast configurations from this observation.
  if(profile.model==='GPT-6.2 Astra'&&profile.reasoning==='Max'&&profile.fast===false&&profile.context==='272K')
@@ -847,7 +855,8 @@ function continuationDecision({claim,claimFile,binding,lease,settlements,respons
 function hookFor(m,phase,root=ROOT,allowPending=false){
  const profile=phase==='PlanReady'?(m.plan_model_profile||m.model_profile||m.build_model_profile):
   (m.build_model_profile||m.model_profile||m.plan_model_profile);
- if(Object.hasOwn(HOOK_MODEL_PREFIX,profile.model))return hookModelId(profile);
+ const known=knownHookModelId(profile);
+ if(known)return known;
  const approved=firstHook.approvedModel(root,profile);
  if(approved)return approved;
  if(allowPending&&m.first_hook_observation?.includes(phase))return firstHook.PENDING;
@@ -866,7 +875,8 @@ function matchesBuildHookBinding(binding,profile,expected){
 }
 function knownHookModelId(profile){
  checkProfile(profile);
- return Object.hasOwn(HOOK_MODEL_PREFIX,profile.model)?hookModelId(profile):null;
+ const reviewed=exactReviewedHookModelId(profile);
+ return reviewed||(Object.hasOwn(HOOK_MODEL_PREFIX,profile.model)?hookModelId(profile):null);
 }
 function claimRows(root,taskToken){
  const dir=path.join(root,'state','cursor-wake-event-claims');
@@ -3107,7 +3117,7 @@ module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,mai
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
  invokeBuildOnce,reviewFirstHook,continueFirstHook,observedBuildDeviationEvidence,settleObservedBuild,hookModelId,matchesBuildHookBinding,modelProfileDigest,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
- inspectBindingScope,hookFor,
+ inspectBindingScope,hookFor,knownHookModelId,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
  probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
