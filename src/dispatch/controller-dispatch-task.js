@@ -1324,8 +1324,9 @@ function verifyPreSubmitFailureSettlement(root,prior,resolvesPriorTaskToken){
 }
 function archiveSettledBinding(root,prior){
  const file=path.join(root,'state','cursor-wake-binding-history',prior.task_token+'.json');
- const bindingFile=path.join(root,'state','cursor-wake-binding.json');
- const record={schema_version:1,task_token:prior.task_token,binding_sha256:shaFile(bindingFile),
+ const scoped=readTaskBinding(root,prior.task_token);
+ assert(scoped&&JSON.stringify(scoped)===JSON.stringify(prior),'PRIOR_BINDING_ARCHIVE_CONFLICT');
+ const record={schema_version:1,task_token:prior.task_token,binding_sha256:sha(JSON.stringify(scoped,null,2)+'\n'),
   archived_at:new Date().toISOString(),binding:prior};
  fs.mkdirSync(path.dirname(file),{recursive:true});
  try{const fd=fs.openSync(file,'wx');try{fs.writeFileSync(fd,JSON.stringify(record,null,2)+'\n','utf8');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}}
@@ -2910,4 +2911,4 @@ module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startS
  inspectBindingScope,hookFor,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
- probeOperatorArchiveOccupancy,verifyOperatorArchive,continuationDecision};
+ probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,continuationDecision};
