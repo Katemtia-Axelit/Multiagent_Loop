@@ -154,4 +154,64 @@ function complete(root, id, priorInstance, processRow, expectedTree) {
   fs.unlinkSync(p.request);
   return { ok: true, code: 'OBSERVER_REPLACEMENT_VERIFIED', current };
 }
-module.exports = { IDS, installCapture, runObserver, observe, requestStop, stopped, complete, sourceTree };
+function archiveDeadOwner(root, id, instance, expectedHash, confirmation, options = {}) {
+  const quiescence = require('./runtime-quiescence.js');
+  const pool = require('./worker-pool-store.js');
+  const processEvidence = require('./runtime-admission-recovery.js');
+  const probe = options.processProbe || require('./cutover-cli.js').processes;
+  const pidProbe = options.pidProbe || processEvidence.inventory;
+  const absent = options.signalAbsent || processEvidence.signalAbsent;
+  if (!IDS.has(id) || !/^[0-9a-f-]{36}$/i.test(instance || '') ||
+      !/^[A-F0-9]{64}$/.test(expectedHash || '') || confirmation !== 'ARCHIVE_DEAD_OWNER_' + instance)
+    throw Error('OBSERVER_DEAD_OWNER_CONFIRMATION_REQUIRED');
+  const control = quiescence.acquireMaintenanceControl(root, 'archive-dead-observer-owner');
+  try {
+    const p = paths(root, id, instance);
+    function inspect() {
+      const owner = read(p.owner), version = read(p.version);
+      if (!owner || owner.service_id !== id || owner.instance_id !== instance ||
+          !Number.isSafeInteger(owner.pid) || owner.pid < 1 || !owner.capture_installed ||
+          path.resolve(owner.code_root || '').toLowerCase() !== path.resolve(CODE_ROOT).toLowerCase() ||
+          !version || version.pid !== owner.pid || version.instance_id !== instance ||
+          version.service_id !== id || version.started_at !== owner.started_at ||
+          !/^[A-F0-9]{64}$/.test(version.source_tree_sha256 || '') ||
+          hash(fs.readFileSync(p.owner)) !== expectedHash || fs.existsSync(p.request))
+        throw Error('OBSERVER_DEAD_OWNER_IDENTITY_UNPROVEN_NO_WRITE');
+      const processes = probe(), rows = processes.services?.filter(row => row.id === id);
+      const pid = pidProbe(owner.pid);
+      const gate = quiescence.inspect(root), resources = pool.inspectPool(root);
+      if (processes.process_inventory_status !== 'COMPLETE' || rows?.length !== 1 ||
+          rows[0].probe_status !== 'PROVEN_ABSENT' || !pid.complete || pid.matches !== 0 ||
+          owner.pid === process.pid || !absent(owner.pid) ||
+          gate.state !== 'OPEN' || gate.admission_lock !== 'ABSENT' ||
+          gate.active_send_records !== 0 || gate.unreadable_send_records !== 0 ||
+          gate.running_receiver_claims !== 0 || gate.unreadable_receiver_claims !== 0 ||
+          gate.shared_ui_lease !== 'ABSENT' || resources.active_leases !== 0 ||
+          resources.unknown_leases !== 0 || resources.workspace_locks.length !== 0)
+        throw Error('OBSERVER_DEAD_OWNER_QUIESCENCE_UNPROVEN_NO_WRITE');
+      return { owner, version_sha256: hash(fs.readFileSync(p.version)),
+        process_inventory: { status: processes.process_inventory_status, service: rows[0].probe_status,
+          pid_matches: pid.matches, process_count: pid.count },
+        admission: gate.state, active_sends: 0, receiver_claims: 0, leases: 0, workspace_locks: 0 };
+    }
+    const first = inspect(), archiveId = crypto.randomUUID();
+    const dir = path.join(root, 'state', 'runtime-observer-owner-evidence', id, archiveId);
+    fs.mkdirSync(dir, { recursive: true });
+    write(path.join(dir, 'prepared.json'), { schema_version: 1, action: 'ARCHIVE_PROVEN_DEAD_OWNER',
+      at: new Date().toISOString(), expected_owner_sha256: expectedHash, evidence: first,
+      disposition: 'UNEXPECTED_EXIT_UNKNOWN_NO_COOPERATIVE_STOP_RECEIPT' }, true);
+    fs.copyFileSync(p.version, path.join(dir, 'version.json'), fs.constants.COPYFILE_EXCL);
+    const second = inspect();
+    if (first.version_sha256 !== second.version_sha256 || JSON.stringify(first.owner) !== JSON.stringify(second.owner))
+      throw Error('OBSERVER_DEAD_OWNER_CHANGED_NO_WRITE');
+    const archive = path.join(dir, 'owner.json');
+    fs.renameSync(p.owner, archive);
+    if (hash(fs.readFileSync(archive)) !== expectedHash) throw Error('OBSERVER_DEAD_OWNER_ARCHIVE_HASH_MISMATCH');
+    write(path.join(dir, 'receipt.json'), { schema_version: 1, action: 'DEAD_OWNER_ARCHIVED',
+      at: new Date().toISOString(), owner_sha256: expectedHash, evidence: second,
+      cooperative_stop_proven: false, task_records_changed: false, no_retry: true }, true);
+    return { ok: true, code: 'DEAD_OWNER_ARCHIVED', archive, evidence_directory: dir,
+      cooperative_stop_proven: false, no_retry: true };
+  } finally { control.release(); }
+}
+module.exports = { IDS, installCapture, runObserver, observe, requestStop, stopped, complete, sourceTree, archiveDeadOwner };
