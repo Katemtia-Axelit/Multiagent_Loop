@@ -29,6 +29,24 @@ function settledWindowIdentity(c, d, scoped, s, workspace) {
     norm(e.workspace) === norm(workspace) && e.plan_sha256 === c.plan_artifact?.sha256);
 }
 
+function snapshotArchiveIdentity(archive, b, c, d, workspace) {
+  const s = archive?.source_snapshot, o = archive?.operator_observation;
+  const sources = s?.sources;
+  return !!(archive?.kind === 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' &&
+    archive.authorization?.source === 'USER_DIRECT' &&
+    archive.authorization?.confirmation === 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' &&
+    archive.task_token === c.task_token && archive.task_id === d.task_id &&
+    norm(archive.workspace) === norm(workspace) && archive.delivery_outcome === 'UNKNOWN' &&
+    archive.no_retry === true && archive.binding_sha256 === s?.binding_sha256 &&
+    /^[a-f0-9]{64}$/i.test(archive.binding_sha256 || '') &&
+    s?.workspace_id === require('../core/workspace-registry').workspaceIdFor(workspace) &&
+    s.phase === 'BuildComplete' && s.conversation_bound === true &&
+    o?.status === 'USER_CONFIRMED_STOPPED' && o.conversation_bound === true &&
+    s.occupancy?.matching_task_process_count === 0 && s.occupancy?.shared_ui_lease_available === true &&
+    b.build_plan_sha256 === c.plan_artifact?.sha256 &&
+    ['task','dispatch_intent','runtime','dispatch_receipt'].every(k =>
+      sources?.[k]?.present === true && /^[A-F0-9]{64}$/.test(sources[k].sha256 || '')));
+}
  // An explicitly archived, observed completed Build can prove reuse of its
  // exact idle tab, not delivery success. Only the declared successor may use it.
  function archivedWindowIdentity(c, d, scoped, workspace, successorToken) {
@@ -47,9 +65,10 @@ function settledWindowIdentity(c, d, scoped, s, workspace) {
      if (archive?.authorization?.source !== 'USER_DIRECT' ||
          archive.delivery_outcome !== 'UNKNOWN' || archive.no_retry !== true ||
          bindingStore.bindingDigest(archive) !== b.operator_archive_sha256 ||
-         proof?.task_token !== token || proof.task_id !== d.task_id ||
-         proof.conversation_id !== conversation || norm(proof.workspace) !== norm(workspace) ||
-         proof.plan_sha256 !== c.plan_artifact?.sha256 || b.build_plan_sha256 !== proof.plan_sha256 ||
+         (proof ? (proof.task_token !== token || proof.task_id !== d.task_id ||
+          proof.conversation_id !== conversation || norm(proof.workspace) !== norm(workspace) ||
+          proof.plan_sha256 !== c.plan_artifact?.sha256 || b.build_plan_sha256 !== proof.plan_sha256)
+          : !snapshotArchiveIdentity(archive, b, c, d, workspace)) ||
          next?.resolves_prior_task_token !== token || next.task_token !== successorToken ||
          norm(next.workspace) !== norm(workspace)) return false;
      const pool = require('../core/worker-pool-store');
@@ -158,4 +177,4 @@ if (require.main === module) prove(process.argv[2], process.argv[3], Number(proc
   .then(x => console.log(JSON.stringify(x)), e => {
     console.log(JSON.stringify({ ok: false, code: e.message })); process.exitCode = 1;
   });
-module.exports = { prove, settledWindowIdentity };
+module.exports = { prove, settledWindowIdentity, snapshotArchiveIdentity };

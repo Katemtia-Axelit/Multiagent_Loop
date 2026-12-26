@@ -22,3 +22,22 @@ test('different conversation, workspace, plan, review or task cannot establish i
   x=>x.d.task_id='OTHER',x=>x.s.no_retry=false,x=>x.d.conversation_id='other'
  ]){const x=fixture();mutate(x);assert.equal(settledWindowIdentity(x.c,x.d,x.scoped,x.s,workspace),false);}
 });
+
+test('operator snapshot identifies only the exact stopped archived window, never delivery',()=>{
+ const {snapshotArchiveIdentity}=require('../../src/driver/cursor-primary-existing-window-proof');
+ const {c,d,scoped}=fixture(),b=scoped.binding;
+ const ws=require('../../src/core/workspace-registry').workspacePath('main');
+ d.workspace=ws;b.expected_workspace=ws;
+ const source={present:true,sha256:'A'.repeat(64)};
+ const a={kind:'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY',task_token:token,task_id:task,workspace:ws,
+  delivery_outcome:'UNKNOWN',no_retry:true,binding_sha256:'b'.repeat(64),
+  authorization:{source:'USER_DIRECT',confirmation:'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY'},
+  operator_observation:{status:'USER_CONFIRMED_STOPPED',conversation_bound:true},
+  source_snapshot:{binding_sha256:'b'.repeat(64),workspace_id:require('../../src/core/workspace-registry').workspaceIdFor(ws),
+   phase:'BuildComplete',conversation_bound:true,occupancy:{matching_task_process_count:0,shared_ui_lease_available:true},
+   sources:{task:source,dispatch_intent:source,runtime:source,dispatch_receipt:source}}};
+ assert.equal(snapshotArchiveIdentity(a,b,c,d,ws),true);
+ assert.equal(snapshotArchiveIdentity({...a,delivery_outcome:'CONFIRMED'},b,c,d,ws),false);
+ assert.equal(snapshotArchiveIdentity({...a,source_snapshot:{...a.source_snapshot,conversation_bound:false}},b,c,d,ws),false);
+ assert.equal(snapshotArchiveIdentity(a,{...b,build_plan_sha256:'B'.repeat(64)},c,d,ws),false);
+});
