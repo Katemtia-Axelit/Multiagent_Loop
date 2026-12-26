@@ -62,7 +62,7 @@ function canonicalWorkspacePath(value){
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
- 'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
+ 'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -2700,7 +2700,16 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   'BUILD_MANUAL_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
  if(recipientConfirmed)assert(recipientReceipt.phase==='PlanReady'&&recipientReceipt.plan_token===m.plan_token,
   'BUILD_RECIPIENT_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
- const driver=driverFactory({workspace:normalizedWorkspace,root,modelProfile:buildProfile(m),
+ const revisionCollection=readMaybe(path.join(root,'collections',m.task_token+'.json'));
+ let revisionMarker=null;
+ if(revisionCollection?.revision_evidence){
+  const revision=reviewedPlan({root,m,e,binding,expectedModel:planExpectedModel});
+  assert(revision.conversation_id===claim.conversation_id&&revision.generation_id===claim.generation_id&&
+   revision.plan_sha256===planSha256&&path.resolve(revision.plan_file)===path.resolve(planFiles[0])&&
+   revision.revision_marker,'BUILD_REVIEWED_REVISION_IDENTITY_MISMATCH');
+  revisionMarker=revision.revision_marker;
+ }
+ const driver=driverFactory({workspace:normalizedWorkspace,root,modelProfile:buildProfile(m),revisionMarker,
   traceRoot:TRACE_ROOT,
   ...(poolLease?{successorToken:m.task_token}:{})});
   let targetCheck,firstPickerProof=null,earlySelection=null;
@@ -3048,6 +3057,22 @@ async function main(argv){
  if(action==='resolve-task-token'){
   assert(argv.length===2,'USAGE: resolve-task-token TASK_ID');
   return {ok:true,...resolveTaskToken(token)};
+ }
+ if(action==='release-archived-task-slot'){
+  assert(TOKEN.test(token||'')&&argv.length===5&&TASK_ID.test(argv[2]||'')&&
+   /^[a-z0-9-]{1,80}$/.test(argv[3]||'')&&argv[4]==='USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY',
+   'USAGE: release-archived-task-slot TOKEN TASK_ID WORKSPACE_ID USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY');
+  const {m,e}=load(token),workspace=workspacePath(argv[3]);
+  assert(m.task_id===argv[2]&&workspace&&canonicalWorkspacePath(workspace)===canonicalWorkspacePath(e.workspace),
+   'OPERATOR_ARCHIVE_TASK_IDENTITY_MISMATCH');
+  const b=bindingForTask(ROOT,token);
+  assert(b&&verifyOperatorArchive(ROOT,b,token),'OPERATOR_ARCHIVE_NOT_PROVEN');
+  const resource=selectPoolResource(ROOT,e);
+  assert(resource,'POOL_WORKSPACE_NOT_REGISTERED');
+  const result=poolStore.releaseArchivedTaskSlot(ROOT,poolIdentityFromManifest(ROOT,e,resource),
+   {confirmation:argv[4],probe:probeOperatorArchiveOccupancy});
+  assert(result.ok,result.code);
+  return result;
  }
  if(action==='force-archive-stopped-binding'){
   assert(TOKEN.test(token||'')&&argv.length===5&&TASK_ID.test(argv[2]||'')&&

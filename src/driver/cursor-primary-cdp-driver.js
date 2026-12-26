@@ -30,7 +30,7 @@ function requireExactPlanIdentity(planFile,planSha256,taskId,conversationId,task
  if(actualPlanSha256!==planSha256.toUpperCase())throw Error('BUILD_PLAN_CHANGED_BEFORE_CLICK');
  return {planName,planSha256:actualPlanSha256,planToken};
 }
-function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,planSha256,planToken,expectedModel,click}){
+function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,planSha256,planToken,expectedModel,click,revisionMarker=null}){
  const all=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
  const chatTabs=all.filter(x=>x.getAttribute('data-resource-name')===conversationId);
  const planTabs=all.filter(x=>x.getAttribute('data-resource-name')===planName);
@@ -45,8 +45,11 @@ function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,plan
   .replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').trim());
  if(modelControls.length!==1||modelNames[0]!==expectedModel)throw Error('BUILD_PLAN_MODEL_MISMATCH');
  const modelButton=modelControls[0];
+ if(revisionMarker!==null&&!/^PLAN_REVISION_REQUEST_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(revisionMarker))
+  throw Error('BUILD_REVISION_MARKER_INVALID');
  const cards=[...document.querySelectorAll('.composer-rendered-message')]
-  .filter(x=>((x.textContent||'').includes(taskId)||(x.textContent||'').includes(taskToken))&&(x.textContent||'').includes(planToken));
+  .filter(x=>((x.textContent||'').includes(taskId)||(x.textContent||'').includes(taskToken))&&(x.textContent||'').includes(planToken)&&
+   (revisionMarker===null||(x.getAttribute('data-message-role')==='human'&&(x.textContent||'').includes(revisionMarker))));
  if(cards.length>1)throw Error('BUILD_TASK_PLAN_CARD_NOT_UNIQUE');
  const virtualized=cards.length===0;
  if(virtualized&&click)throw Error('NO_MATCHING_TASK_CARD_VIRTUALIZED');
@@ -144,12 +147,13 @@ function classifyPendingQuestionMetadata(value,{taskToken,processId,now=Date.now
 }
 class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  constructor({workspace,root,modelProfile=null,target=null,port=null,profilePath=null,
-  browserKey=null,targetKey=null,windowId=null,cdpPageId=null,successorToken=null,traceRoot=null}={}){
+  browserKey=null,targetKey=null,windowId=null,cdpPageId=null,successorToken=null,traceRoot=null,revisionMarker=null}={}){
   super({workspace,root,port:port??target?.cdp_port??41383,
    profilePath:profilePath??target?.profile_path??path.join(process.env.APPDATA||'', 'Cursor')});
   this.primary=true;
   this.traceRoot=traceRoot||process.env.CONTROLLER_LOOP_TRACE_ROOT||TRACE_ROOT;
   this.successorToken=successorToken;
+  this.revisionMarker=revisionMarker;
   this.boundPhysical=null;
   this.modelProfile=modelProfile;
   this.target=target||null;
@@ -700,7 +704,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   }
   if(!tabState.plan_selected)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
   const result=await page.evaluate(strictPlanBuildPageProbe,{conversationId,planName,taskId,taskToken,
-   planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click});
+   planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click,revisionMarker:this.revisionMarker});
   const after=this.osGuard();
   if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
    throw Error('BUILD_CLICK_FOCUS_STATE_CHANGED_NO_RETRY');
