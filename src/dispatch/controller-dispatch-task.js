@@ -1563,7 +1563,20 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
  const runtime=readMaybe(path.join(root,'state','dispatch-auto-runtime',m.task_token+'.json'));
  const receipt=readMaybe(path.join(root,'dispatches',m.task_token+'.json'));
  const intent=readMaybe(path.join(root,'state','dispatch-auto',m.task_token+'.json'));
- const stoppedControllerReady=state?.state==='CONTROLLER_READY'&&binding.phase==='BuildComplete';
+ // A reviewed Plan can stop before any Build was armed. Preserve its actual
+ // collection and review; operator authorization and occupancy checks still apply.
+ let stoppedReviewedPlan=false;
+ if(state?.state==='CONTROLLER_READY'&&binding.phase==='PlanReady'){
+  assert(!binding.build_armed_from_generation&&
+   !fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json')),
+   'OPERATOR_ARCHIVE_BUILD_ALREADY_ARMED');
+  try{
+   reviewedPlan({root,m,e,binding,expectedModel:binding.plan_expected_model});
+   stoppedReviewedPlan=true;
+  }catch(error){fail('OPERATOR_ARCHIVE_REVIEWED_PLAN_NOT_PROVEN: '+String(error.message||error))}
+ }
+ const stoppedControllerReady=state?.state==='CONTROLLER_READY'&&
+  (binding.phase==='BuildComplete'||stoppedReviewedPlan);
  assert(state?.task_token===m.task_token&&
   (state.task_id===undefined||state.task_id===m.task_id)&&
   (state.state==='DISPATCHED'||stoppedControllerReady),
