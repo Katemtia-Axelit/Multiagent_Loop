@@ -51,3 +51,11 @@ test('replays only unique ordered StrReplace edits on the exact original Plan',(
  const mixed=[...segment];mixed.splice(4,0,tx[4]);
  assert.throws(()=>verifyRevisionSegment(mixed,a),/REVISION_REPLACE_BASELINE_INVALID/);
 });
+test('pending dispatch requires explicit pending status and never accepts a different bound conversation',()=>{
+ const {dispatchConversationMatches:matches}=require('../../src/core/reviewed-plan-revision');
+ const c='11111111-1111-4111-8111-111111111111';
+ assert.equal(matches({conversation_id:c},c),true);
+ assert.equal(matches({conversation_id:null,conversation_binding_pending:true},c),true);
+ assert.equal(matches({conversation_id:null,conversation_binding_pending:false},c),false);
+ assert.equal(matches({conversation_id:'different',conversation_binding_pending:true},c),false);
+});

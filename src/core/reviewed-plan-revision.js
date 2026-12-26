@@ -66,19 +66,25 @@ function verifyRevisionSegment(transcript,{originalPrompt,marker,promptSha,respo
  check(writes.length===1,'REVISION_WRITE_NOT_UNIQUE');
  return writes[0].input.path;
 }
+// A pending dispatch can be corroborated only by the exact original collection
+// and revision intent checked later in probeReviewedRevision.
+function dispatchConversationMatches(dispatch,conversation){
+ return dispatch.conversation_id===conversation ||
+  (dispatch.conversation_id==null && dispatch.conversation_binding_pending===true);
+}
 function probeReviewedRevision(token,{conversation,generation,marker,planSha,reviewId,confirmed}){
  check(/^[A-Z0-9_]{12,110}$/.test(token)&&uuid.test(conversation)&&uuid.test(generation)&&
   /^PLAN_REVISION_REQUEST_[0-9a-f-]{36}$/i.test(marker)&&/^[A-F0-9]{64}$/.test(planSha)&&
   uuid.test(reviewId)&&confirmed===true,'REVISION_REVIEW_REQUIRED');
  const task=json(path.join(root,'tasks',token+'.json')),dispatch=json(path.join(root,'dispatches',token+'.json'));
  check(task.task_token===token&&task.mode==='Plan'&&dispatch.status==='SUBMITTED'&&
-  dispatch.task_id===task.task_id&&dispatch.task_token===token&&dispatch.conversation_id===conversation&&
+  dispatch.task_id===task.task_id&&dispatch.task_token===token&&dispatchConversationMatches(dispatch,conversation)&&
   dispatch.verified_mode==='Plan'&&dispatch.requested_mode==='Plan'&&
   dispatch.envelope_sha256===sha(read(path.join(root,'tasks',token+'.json'))),'REVISION_DISPATCH_MISMATCH');
  const dir=path.join(os.homedir(),'.cursor','controller-loop','recovery-evidence');
  const intent=json(path.join(dir,token+'.plan-revision-intent.json'));
  const result=json(path.join(dir,token+'.plan-revision-result.json'));
- check(intent.task_token===token&&intent.conversation_id===conversation&&intent.marker===marker&&
+ check(intent.task_token===token&&intent.task_id===task.task_id&&intent.conversation_id===conversation&&intent.marker===marker&&
   intent.no_retry===true&&result.task_token===token&&result.conversation_id===conversation&&result.marker===marker&&
   result.send_attempted===true&&result.confirmation==='REVISION_MARKER_RENDERED','REVISION_INTENT_MISMATCH');
  const backup=fs.readdirSync(dir).filter(n=>n===token+'.original-plan-'+intent.plan_sha256+'.md');
@@ -103,7 +109,8 @@ function probeReviewedRevision(token,{conversation,generation,marker,planSha,rev
  const originalBytes=read(originalFile);
  if(previousSha)check(sha(originalBytes)===previousSha,'REVISION_ORIGINAL_COLLECTION_HASH_MISMATCH');
  const originalCollection=JSON.parse(originalBytes);
- check(originalCollection.task_token===token&&originalCollection.identity?.conversation_id===conversation&&
+ check(originalCollection.task_token===token&&originalCollection.envelope?.task_id===task.task_id&&
+  norm(originalCollection.identity?.workspace)===norm(task.workspace)&&originalCollection.identity?.conversation_id===conversation&&
   originalCollection.plan_artifact?.sha256===intent.plan_sha256&&
   typeof originalCollection.plan_artifact.path==='string','REVISION_ORIGINAL_COLLECTION_MISMATCH');
  const writePath=verifyRevisionSegment(rows(tx),{originalPrompt:task.prompt,marker,promptSha:intent.prompt_sha256,
@@ -128,4 +135,4 @@ function probeReviewedRevision(token,{conversation,generation,marker,planSha,rev
    review_message_id:reviewId,marker,
    intent_sha256:sha(read(path.join(dir,token+'.plan-revision-intent.json'))),response_sha256:sha(JSON.stringify(r))}};
 }
-module.exports={probeReviewedRevision,verifyRevisionSegment};
+module.exports={probeReviewedRevision,verifyRevisionSegment,dispatchConversationMatches};
