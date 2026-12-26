@@ -1325,8 +1325,13 @@ function verifyPreSubmitFailureSettlement(root,prior,resolvesPriorTaskToken){
 function archiveSettledBinding(root,prior){
  const file=path.join(root,'state','cursor-wake-binding-history',prior.task_token+'.json');
  const scoped=readTaskBinding(root,prior.task_token);
- assert(scoped&&JSON.stringify(scoped)===JSON.stringify(prior),'PRIOR_BINDING_ARCHIVE_CONFLICT');
- const record={schema_version:1,task_token:prior.task_token,binding_sha256:sha(JSON.stringify(scoped,null,2)+'\n'),
+ // Legacy single-slot records may predate scoped snapshots. Only use the
+ // compatibility file when its complete binding is the exact prior itself.
+ const legacy=scoped?null:readCompatibilityPointer(root);
+ const authoritative=scoped||legacy;
+ assert(authoritative&&JSON.stringify(authoritative)===JSON.stringify(prior),'PRIOR_BINDING_ARCHIVE_CONFLICT');
+ const digest=scoped?sha(JSON.stringify(scoped,null,2)+'\n'):shaFile(activeBindingPath(root));
+ const record={schema_version:1,task_token:prior.task_token,binding_sha256:digest,
   archived_at:new Date().toISOString(),binding:prior};
  fs.mkdirSync(path.dirname(file),{recursive:true});
  try{const fd=fs.openSync(file,'wx');try{fs.writeFileSync(fd,JSON.stringify(record,null,2)+'\n','utf8');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}}
