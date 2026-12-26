@@ -29,7 +29,13 @@ function selectPlanArtifact(files,transcriptPath,token,{requireCreatePlan=false}
       if(!st.isFile()||st.isSymbolicLink()||st.size>200000)return false;
       const md=fs.readFileSync(file,'utf8');
       const front=md.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
-      return !!front&&front[1].split(/\r?\n/).includes('name: '+name)&&
+      if(!front||/[\r\n]/.test(name))return false;
+      // Cursor may serialize the same YAML scalar with quotes, notably for
+      // names beginning with '#'. Compare only exact scalar encodings.
+      const names=front[1].split(/\r?\n/).filter(line=>/^name:\s/.test(line));
+      const encodings=['name: '+name,'name: '+JSON.stringify(name),
+        "name: '"+name.replace(/'/g,"''")+"'"];
+      return names.length===1&&encodings.includes(names[0])&&
         md.slice(front[0].length).trim()===plan.trim();
     }catch{return false}
   });
