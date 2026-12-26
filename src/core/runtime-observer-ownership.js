@@ -187,12 +187,19 @@ function archiveDeadOwner(root, id, instance, expectedHash, confirmation, option
           gate.active_send_records !== 0 || gate.unreadable_send_records !== 0 ||
           gate.running_receiver_claims !== 0 || gate.unreadable_receiver_claims !== 0 ||
           gate.shared_ui_lease !== 'ABSENT' || resources.active_leases !== 0 ||
-          resources.unknown_leases !== 0 || resources.workspace_locks.length !== 0)
+          !Array.isArray(resources.leases) || !Array.isArray(resources.workspace_locks) ||
+          resources.leases.some(l => l.state !== 'UNKNOWN') ||
+          resources.workspace_locks.some(k => !resources.leases.some(l =>
+            l.task_token === k.task_token && l.worker_id === k.worker_id &&
+            l.lease_epoch === k.lease_epoch &&
+            path.resolve(l.workspace_path).toLowerCase() === path.resolve(k.workspace_path).toLowerCase())))
         throw Error('OBSERVER_DEAD_OWNER_QUIESCENCE_UNPROVEN_NO_WRITE');
       return { owner, version_sha256: hash(fs.readFileSync(p.version)),
         process_inventory: { status: processes.process_inventory_status, service: rows[0].probe_status,
           pid_matches: pid.matches, process_count: pid.count },
-        admission: gate.state, active_sends: 0, receiver_claims: 0, leases: 0, workspace_locks: 0 };
+        admission: gate.state, active_sends: 0, receiver_claims: 0,
+        preserved_resources_sha256: hash(JSON.stringify([resources.leases, resources.workspace_locks])),
+        unknown_leases: resources.unknown_leases, workspace_locks: resources.workspace_locks.length };
     }
     const first = inspect(), archiveId = crypto.randomUUID();
     const dir = path.join(root, 'state', 'runtime-observer-owner-evidence', id, archiveId);
@@ -202,7 +209,8 @@ function archiveDeadOwner(root, id, instance, expectedHash, confirmation, option
       disposition: 'UNEXPECTED_EXIT_UNKNOWN_NO_COOPERATIVE_STOP_RECEIPT' }, true);
     fs.copyFileSync(p.version, path.join(dir, 'version.json'), fs.constants.COPYFILE_EXCL);
     const second = inspect();
-    if (first.version_sha256 !== second.version_sha256 || JSON.stringify(first.owner) !== JSON.stringify(second.owner))
+    if (first.preserved_resources_sha256 !== second.preserved_resources_sha256 ||
+        first.version_sha256 !== second.version_sha256 || JSON.stringify(first.owner) !== JSON.stringify(second.owner))
       throw Error('OBSERVER_DEAD_OWNER_CHANGED_NO_WRITE');
     const archive = path.join(dir, 'owner.json');
     fs.renameSync(p.owner, archive);
