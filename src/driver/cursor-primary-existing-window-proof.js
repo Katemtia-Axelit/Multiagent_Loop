@@ -149,6 +149,41 @@ function snapshotArchiveIdentity(archive, b, c, d, workspace) {
  function archivedWindowIdentity(c, d, scoped, workspace, successorToken) {
    try {
      const b = scoped?.binding, token = c?.task_token, conversation = c?.identity?.conversation_id;
+     // A reviewed Plan may be archived before Build, without a bound
+     // conversation on the old binding. The committed review supplies it.
+     if (b?.phase === 'PlanReady' && b.state === 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY') {
+       if (!/^[A-Z0-9_]{12,110}$/.test(successorToken || '') || !token || !conversation ||
+           b.task_token !== token || b.no_retry !== true || b.build_armed_from_generation ||
+           norm(b.expected_workspace) !== norm(workspace)) return false;
+       const store = require('../core/cursor-wake-binding-store');
+       const archive = read(store.forceArchivePath(root, token));
+       const next = read(data('dispatch-plans', successorToken + '.json'));
+       const m = read(data('dispatch-plans', token + '.json'));
+       const e = read(data('envelopes', token + '.json'));
+       const snapshot = archive?.source_snapshot;
+       if (archive?.kind !== 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' ||
+           archive.authorization?.source !== 'USER_DIRECT' ||
+           archive.authorization?.confirmation !== 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' ||
+           archive.task_token !== token || archive.task_id !== b.task_id ||
+           norm(archive.workspace) !== norm(workspace) || archive.delivery_outcome !== 'UNKNOWN' ||
+           archive.no_retry !== true || store.bindingDigest(archive) !== b.operator_archive_sha256 ||
+           snapshot?.phase !== 'PlanReady' || snapshot.lifecycle?.task_state !== 'CONTROLLER_READY' ||
+           snapshot.occupancy?.matching_task_process_count !== 0 ||
+           snapshot.occupancy?.shared_ui_lease_available !== true ||
+           next?.resolves_prior_task_token !== token || next.task_token !== successorToken ||
+           norm(next.workspace) !== norm(workspace) ||
+           fs.existsSync(data('state', 'cursor-build-invocations', token + '.json'))) return false;
+       const proof = require('../core/reviewed-plan-evidence').reviewedPlan({
+         root, m, e, binding: b, expectedModel: b.plan_expected_model
+       });
+       if (proof.conversation_id !== conversation || proof.plan_sha256 !== c.plan_artifact?.sha256 ||
+           d?.task_id !== b.task_id || d.task_token !== token) return false;
+       const pool = require('../core/worker-pool-store');
+       const leases = pool.readLeases(root).filter(l => norm(l.workspace_path) === norm(workspace));
+       const locks = pool.readWorkspaceLocks(root).filter(l => norm(l.workspace_path) === norm(workspace));
+       return leases.every(l => l.task_token === successorToken && l.task_id === next.task_id &&
+         ['RESERVED','ACTIVE'].includes(l.state)) && locks.every(l => l.task_token === successorToken);
+     }
      if (!/^[A-Z0-9_]{12,110}$/.test(successorToken || '') || !token || !conversation ||
          b?.state !== 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY' || b.task_token !== token ||
          b.no_retry !== true || b.conversation_id !== conversation ||
