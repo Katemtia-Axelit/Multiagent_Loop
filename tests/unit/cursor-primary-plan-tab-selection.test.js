@@ -31,7 +31,7 @@ function pageFor(tabRows,actions,options={}){
  const modelText={innerText:expectedModel};
  const build=element({text:options.buildText||'Build\nCtrl+⏎'});
  build.click=()=>{actions.build++};
- const modelButton={querySelector:()=>modelText,getBoundingClientRect:()=>({x:100,y:10,width:80,height:20}),
+ const modelButton={getAttribute:n=>n==='aria-expanded'&&options.expanded?'true':'false',querySelector:()=>modelText,getBoundingClientRect:()=>({x:100,y:10,width:80,height:20}),
   contains:(x)=>x===modelButton,click:()=>{actions.modelMenu++}};
  const menu=options.menuOpen?{getAttribute:()=>null,getBoundingClientRect:()=>({x:90,y:30,width:160,height:120}),
   contains:(x)=>x===menu||x===options.menuHit}:null;
@@ -53,6 +53,7 @@ function pageFor(tabRows,actions,options={}){
     if(selector==='[role="tab"][data-resource-name]')return tabRows;
     if(selector==='.composer-rendered-message')return cards;
     if(selector==='.plan-breadcrumb-controls button')return [modelButton];
+    if(selector.startsWith('[role="menu"],[role="listbox"]'))return options.menuOpen?[menu]:[];
     if(selector==='.plan-breadcrumb-controls .plan-build-button')return options.native?[build]:[];
     if(selector==='button')return options.native?[]:[build];
     return [];
@@ -148,6 +149,13 @@ async function run(){
   const modelMenu=makeDriver(tabs(true),actions,{native:true,menuOpen:true,menuHit,hit:menuHit});
   await assert.rejects(modelMenu.invokePlanBuild(args),/BUILD_MODEL_MENU_NOT_BUILD/);checks++;
   equal(actions.build,1);equal(actions.modelMenu,0);
+  const expanded=makeDriver(tabs(true),actions,{native:true,expanded:true});
+  await assert.rejects(expanded.invokePlanBuild(args),/BUILD_MODEL_MENU_NOT_BUILD/);checks++;
+  equal(actions.build,1);
+  // Model-labelled editor tabs are ordinary controls, not open popups.
+  const ordinary=makeDriver(tabs(true),actions,{native:true});
+  equal((await ordinary.inspectPlanBuild(args)).ready,true);
+
   const menuButton=makeDriver(tabs(true),actions,{native:true,hit:element({tag:'BUTTON',className:'model-picker-trigger',text:'Model'})});
   await assert.rejects(menuButton.invokePlanBuild(args),/BUILD_CONTROL_NOT_UNIQUE/);checks++;
   equal(actions.build,1);

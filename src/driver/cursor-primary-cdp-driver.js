@@ -50,8 +50,15 @@ function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,plan
  if(cards.length>1)throw Error('BUILD_TASK_PLAN_CARD_NOT_UNIQUE');
  const virtualized=cards.length===0;
  if(virtualized&&click)throw Error('NO_MATCHING_TASK_CARD_VIRTUALIZED');
- const menu=document.querySelector('[role="menu"],[role="listbox"],[aria-label*="model" i],[class*="model-picker"] [class*="menu"],[class*="model-picker"] [class*="dropdown"]');
- const menuOpen=!!menu&&visible(menu)&&(menu.getAttribute('aria-hidden')!=='true');
+ // A model-labelled tab or trigger is not a popup. Only visible popup
+ // semantics or an explicitly expanded Plan picker establish an open menu.
+ const popupSelector='[role="menu"],[role="listbox"],.vscode-model-picker__menu,.model-picker-menu';
+ const popups=[...document.querySelectorAll(popupSelector)].filter(x=>{
+  const r=x.getBoundingClientRect();
+  return visible(x)&&r.x<innerWidth&&r.y<innerHeight&&r.x+r.width>0&&r.y+r.height>0&&
+   x.getAttribute('aria-hidden')!=='true'&&!x.closest?.('[aria-hidden="true"]');
+ });
+ const menuOpen=popups.length>0||modelControls.some(x=>x.getAttribute('aria-expanded')==='true');
  const native=[...document.querySelectorAll('.plan-breadcrumb-controls .plan-build-button')];
  const candidates=native.length===1?native:[...document.querySelectorAll('button')].filter(x=>{
   const firstLine=(x.innerText||'').trim().split(/\r?\n/)[0].trim();
@@ -64,7 +71,7 @@ function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,plan
   const inViewport=r.width>0&&r.height>0&&cx>=0&&cy>=0&&cx<innerWidth&&cy<innerHeight;
   const hit=inViewport?document.elementFromPoint(cx,cy):null;
   const hitOk=!!hit&&(hit===x||x.contains(hit));
-  const menuHit=!!hit&&(menu?.contains(hit)||hit.closest?.('[role="menu"],[role="listbox"]'));
+  const menuHit=!!hit&&popups.some(p=>p===hit||p.contains(hit));
   const modelMenuHit=!!hit&&(hit===modelButton||modelButton.contains(hit)||menuHit);
   hits.push({text:(x.innerText||'').trim().slice(0,80),first_line:(x.innerText||'').trim().split(/\r?\n/)[0].trim(),
    disabled:x.disabled===true||x.getAttribute('aria-disabled')==='true',in_viewport:inViewport,
