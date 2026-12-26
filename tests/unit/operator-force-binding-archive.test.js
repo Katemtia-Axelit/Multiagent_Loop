@@ -107,6 +107,14 @@ try{
    [path.join('state','dispatch-auto-runtime',token+'.json'),{task_id:taskId,task_token:token,status:'RECEIPT_CONFIRMED',runner_exit_code:0,runner_exited_at:'2026-12-20T00:02:00.000Z'}],
    [path.join('dispatches',token+'.json'),{task_id:taskId,task_token:token,status:'SUBMITTED',workspace}]
   ]){const file=path.join(badRoot,relative);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(value));}
+  const stateFile=path.join(badRoot,'state',token+'.json');
+  const originalState=fs.readFileSync(stateFile);
+  fs.writeFileSync(stateFile,JSON.stringify({task_id:taskId,task_token:token,state:'CONTROLLER_READY'}));
+  assert.throws(()=>forceArchiveStoppedUnknownBinding(m,e,{root:badRoot,workspaceId:'multiagent-loop',
+   confirmation:'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY',occupancyProbe:()=>occupancy}),
+   /OPERATOR_ARCHIVE_REVIEWED_PLAN_NOT_PROVEN/);
+  check(!fs.existsSync(forceArchivePath(badRoot,token)),'unproven Plan cannot be archived');
+  fs.writeFileSync(stateFile,originalState);
   fs.writeFileSync(activeBindingPath(badRoot)+'.lock','held\n');
   assert.throws(()=>forceArchiveStoppedUnknownBinding(m,e,{root:badRoot,workspaceId:'multiagent-loop',
    confirmation:'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY',occupancyProbe:()=>occupancy}),/WAKE_BINDING_UPDATE_IN_PROGRESS_NO_SEND/);
