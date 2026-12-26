@@ -44,3 +44,26 @@ test('multiple token-bearing plans require one exact CreatePlan body and name',(
   assert.equal(selectPlanArtifact([first,second],transcript,token),null);
  }finally{fs.rmSync(dir,{recursive:true,force:true})}
 });
+
+
+test('CreatePlan proof accepts exact quoted YAML names without relaxing body or uniqueness',()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'quoted-plan-proof-'));
+ try{
+  const file=path.join(dir,'actual.plan.md'),other=path.join(dir,'other.plan.md');
+  const transcript=path.join(dir,'transcript.jsonl');
+  const token='TEST_QUOTED_PLAN_TOKEN',name='#142 protection gaps',body='# Plan\n'+token;
+  const call={type:'tool_use',name:'CreatePlan',input:{name,plan:body}};
+  fs.writeFileSync(transcript,JSON.stringify({role:'assistant',message:{content:[call]}})+'\n');
+  const write=(f,front,b=body)=>fs.writeFileSync(f,'---\n'+front+'\n---\n'+b+'\n');
+  write(file,'name: "#142 protection gaps"');
+  assert.equal(selectPlanArtifact([file],transcript,token,{requireCreatePlan:true}),file);
+  write(file,"name: '#142 protection gaps'");
+  assert.equal(selectPlanArtifact([file],transcript,token,{requireCreatePlan:true}),file);
+  write(file,'name: "#142 protection gaps"',body+' changed');
+  assert.equal(selectPlanArtifact([file],transcript,token,{requireCreatePlan:true}),null);
+  write(file,'name: "#142 protection gaps"\nname: other');
+  assert.equal(selectPlanArtifact([file],transcript,token,{requireCreatePlan:true}),null);
+  write(file,'name: "#142 protection gaps"');write(other,'name: "#142 protection gaps"');
+  assert.equal(selectPlanArtifact([file,other],transcript,token,{requireCreatePlan:true}),null);
+ }finally{fs.rmSync(dir,{recursive:true,force:true})}
+});
