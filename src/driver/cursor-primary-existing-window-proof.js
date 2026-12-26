@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { findPuppeteer } = require('../transport/focus-free-transport');
-const { DATA_ROOT: root } = require('../core/paths');
+const { DATA_ROOT: root, TRACE_ROOT, PROJECTS_ROOT } = require('../core/paths');
 const norm = x => typeof x === 'string' ? path.resolve(x.replace(/^\/(?=[A-Za-z]:)/, '')).toLowerCase() : '';
 const read = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').toUpperCase();
@@ -176,6 +176,68 @@ function snapshotArchiveIdentity(archive, b, c, d, workspace) {
        locks.every(l => l.task_token === successorToken);
    } catch { return false; }
  }
+// An operator-archived Plan may lack a collected conversation. A newly
+// opened empty Agent tab is usable only when the prior exact task is still
+// independently visible in this same workspace page and its native trace
+// corroborates the archived dispatch. This proves target continuity only.
+function archivedBlankWindowIdentity(workspace, successorToken, view, rootDir = root,
+  traceRoot = TRACE_ROOT, projectsRoot = PROJECTS_ROOT) {
+  try {
+    if (!/^[A-Z0-9_]{12,110}$/.test(successorToken || '') || !view.empty || view.busy ||
+        view.selected?.length !== 1 || view.selectedLabel !== 'New Agent') return null;
+    const file = (...p) => path.join(rootDir, ...p);
+    const next = read(file('dispatch-plans', successorToken + '.json'));
+    const token = next?.resolves_prior_task_token;
+    if (!/^[A-Z0-9_]{12,110}$/.test(token || '') || next.task_token !== successorToken ||
+        norm(next.workspace) !== norm(workspace)) return null;
+    const scoped = read(file('state', 'cursor-wake-bindings', token + '.json'));
+    const b = scoped?.binding, e = read(file('envelopes', token + '.json'));
+    const d = read(file('dispatches', token + '.json'));
+    const store = require('../core/cursor-wake-binding-store');
+    const archive = read(store.forceArchivePath(rootDir, token));
+    if (!b || b.state !== 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY' || b.phase !== 'PlanReady' ||
+        b.no_retry !== true || b.task_token !== token || b.task_id !== e?.task_id ||
+        norm(b.expected_workspace) !== norm(workspace) || norm(e?.workspace) !== norm(workspace) ||
+        d?.task_token !== token || d.task_id !== b.task_id || d.status !== 'SUBMITTED' ||
+        d.verified_mode !== 'Plan' || norm(d.workspace) !== norm(workspace) ||
+        d.envelope_sha256 !== sha(file('envelopes', token + '.json')) ||
+        archive?.kind !== 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' ||
+        archive.authorization?.source !== 'USER_DIRECT' ||
+        archive.authorization?.confirmation !== 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' ||
+        archive.task_token !== token || archive.task_id !== b.task_id ||
+        norm(archive.workspace) !== norm(workspace) || archive.delivery_outcome !== 'UNKNOWN' ||
+        archive.no_retry !== true || store.bindingDigest(archive) !== b.operator_archive_sha256) return null;
+    const pool = require('../core/worker-pool-store');
+    const leases = pool.readLeases(rootDir).filter(l => norm(l.workspace_path) === norm(workspace));
+    const locks = pool.readWorkspaceLocks(rootDir).filter(l => norm(l.workspace_path) === norm(workspace));
+    if (leases.some(l => l.task_token !== successorToken || l.task_id !== next.task_id ||
+        !['RESERVED','ACTIVE'].includes(l.state)) ||
+        locks.some(l => l.task_token !== successorToken)) return null;
+    const matches = [];
+    for (const conversation of view.tabs || []) {
+      if (conversation === view.selected[0] || !/^[a-f0-9-]{36}$/i.test(conversation || '')) continue;
+      const responseFile = path.join(traceRoot, path.win32.basename(workspace), conversation, 'responses.jsonl');
+      if (!fs.existsSync(responseFile)) continue;
+      const responses = fs.readFileSync(responseFile, 'utf8').trim().split(/\r?\n/).map(JSON.parse)
+        .filter(x => x.conversation_id === conversation && x.model === b.plan_expected_model);
+      const last = responses.at(-1), transcript = last?.transcript_path;
+      if (!last?.generation_id || !transcript ||
+          path.basename(transcript).toLowerCase() !== conversation.toLowerCase() + '.jsonl' ||
+          path.basename(path.dirname(transcript)).toLowerCase() !== conversation.toLowerCase() ||
+          !path.resolve(transcript).toLowerCase().startsWith(path.resolve(projectsRoot).toLowerCase() + path.sep)) continue;
+      const tx = fs.readFileSync(transcript, 'utf8').trim().split(/\r?\n/).map(x => {
+        try { return JSON.parse(x); } catch { return null; }
+      }).filter(Boolean);
+      if (tx.at(-1)?.type !== 'turn_ended' || tx.at(-1)?.status !== 'success' ||
+          !tx.some(x => x.role === 'user' &&
+            JSON.stringify(x.message || {}).includes('TASK_TOKEN: ' + token) &&
+            JSON.stringify(x.message || {}).includes('TASK_ID: ' + b.task_id))) continue;
+      matches.push(conversation);
+    }
+    return matches.length === 1 ? { token, conversation_id: matches[0] } : null;
+  } catch { return null; }
+}
+
 // This is a read-only initial proof. A stopped pre-submit chat may leave an
 // empty selected tab; the original settled tab must still exist in this page.
 function stoppedBeforeWrite(workspace, token = null) {
@@ -232,6 +294,7 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
       const editors = [...document.querySelectorAll('.aislash-editor-input')];
       return { tabs: tabs.map(e => e.getAttribute('data-resource-name')),
         selected: selected.map(e => e.getAttribute('data-resource-name')),
+        selectedLabel: selected.length === 1 ? (selected[0].getAttribute('aria-label') || '').split(', Chat Editors:')[0] : '',
         empty: editors.length === 1 && !(editors[0].innerText || '').trim(),
         busy: !!document.querySelector('[aria-label="Stop generating"],[title="Stop generating"],[aria-label="Stop"]') };
     });
@@ -251,6 +314,8 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
       throw Error('PENDING_TASK_WINDOW_UNPROVEN');
     }
     if (successorToken && view.empty && !view.busy) {
+      const blank = archivedBlankWindowIdentity(workspace, successorToken, view);
+      if (blank) return { ok: true, code: 'EXISTING_SETTLED_WINDOW_BOUND', page_id: target, ...blank };
       const active = activeReviewedWindowIdentity(successorToken, workspace, view.selected[0]);
       if (active) return { ok: true, code: 'EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND', page_id: target, ...active };
     }
@@ -292,4 +357,4 @@ if (require.main === module) prove(process.argv[2], process.argv[3], Number(proc
   .then(x => console.log(JSON.stringify(x)), e => {
     console.log(JSON.stringify({ ok: false, code: e.message })); process.exitCode = 1;
   });
-module.exports = { prove, settledWindowIdentity, snapshotArchiveIdentity, activeReviewedWindowIdentity, pendingTaskIdentity };
+module.exports = { archivedBlankWindowIdentity, prove, settledWindowIdentity, snapshotArchiveIdentity, activeReviewedWindowIdentity, pendingTaskIdentity };
