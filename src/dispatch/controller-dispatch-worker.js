@@ -2,12 +2,14 @@
 'use strict';
 const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=require('crypto');
 const ROOT = process.env.CONTROLLER_LOOP_ROOT || __dirname;
-let readActiveBinding=null;
-try{readActiveBinding=require('../core/cursor-wake-binding-store.js').readActiveBinding}catch{}
-if(!readActiveBinding&&process.env.CONTROLLER_LOOP_CODE_ROOT){
+let readTaskBinding=null,legacyActiveBinding=null;
+try{
+ ({readTaskBinding,legacyActiveBinding}=require('../core/cursor-wake-binding-store.js'));
+}catch{}
+if(!readTaskBinding&&process.env.CONTROLLER_LOOP_CODE_ROOT){
  const codeRoot=path.resolve(process.env.CONTROLLER_LOOP_CODE_ROOT);
  const store=path.join(codeRoot,'src','core','cursor-wake-binding-store.js');
- if(fs.existsSync(store))readActiveBinding=require(store).readActiveBinding;
+ if(fs.existsSync(store))({readTaskBinding,legacyActiveBinding}=require(store));
 }
 /**
  * Resolve a sibling script. This module is copied into the runtime data root
@@ -88,8 +90,17 @@ function runController(args){
  return out;
 }
 function reconcileWakeBinding(root,taskToken,taskId){
- if(typeof readActiveBinding!=='function')return {status:'WAKE_BINDING_READER_UNAVAILABLE',conversation_bound:false,no_retry:true};
- let binding;try{binding=readActiveBinding(root)}catch{return {status:'WAKE_BINDING_INVALID',conversation_bound:false,no_retry:true}}
+ if(typeof readTaskBinding!=='function')return {status:'WAKE_BINDING_READER_UNAVAILABLE',conversation_bound:false,no_retry:true};
+ let binding=null,activeMismatch=false;
+ try{
+  const active=legacyActiveBinding(root,taskToken);
+  const poolMode=fs.existsSync(require('node:path').join(root,'state','worker-pool','config.json'));
+  // Legacy single-slot mode treats a foreign global pointer as a task mismatch.
+  // Pool mode ignores the informational pointer: task-scoped bindings are authoritative.
+  activeMismatch=!poolMode&&active&&active.task_token!==taskToken&&(active.task_id!==taskId||!taskId);
+  binding=readTaskBinding(root,taskToken)||active;
+ }catch{return {status:'WAKE_BINDING_INVALID',conversation_bound:false,no_retry:true}}
+ if(activeMismatch)return {status:'WAKE_BINDING_TASK_MISMATCH',conversation_bound:false,no_retry:true};
  if(!binding)return {status:'WAKE_BINDING_NOT_FOUND',conversation_bound:false,no_retry:true};
  if(binding.task_token!==taskToken||binding.task_id!==taskId)return {status:'WAKE_BINDING_TASK_MISMATCH',conversation_bound:false,no_retry:true};
  if(binding.state!=='ARMED'||binding.no_retry!==true||!['PlanReady','BuildComplete','BuildAnomaly'].includes(binding.phase)||

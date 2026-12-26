@@ -7,7 +7,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DATA_ROOT, TRACE_ROOT } = require('./paths.js');
-const { readActiveBinding } = require('./cursor-wake-binding-store.js');
+const { scopedBinding, legacyActiveBinding, bindingDigest } = require('./cursor-wake-binding-store.js');
+const poolStore = require('./worker-pool-store.js');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN = /^[A-Z0-9_]{12,110}$/;
@@ -49,7 +50,7 @@ function latestBoundToolActivity(file, project, conversation, planGeneration) {
 function observe(root = DATA_ROOT, token, options = {}) {
   if (!TOKEN.test(token || '')) return { ok:false, code:'QUOTA_TOKEN_INVALID' };
   try {
-    const binding = readActiveBinding(root);
+    const binding = scopedBinding(root, token) || legacyActiveBinding(root, token);
     const task = JSON.parse(read(path.join(root,'tasks',token+'.json')));
     const receipt = JSON.parse(read(path.join(root,'dispatches',token+'.json')));
     const build = JSON.parse(read(path.join(root,'state','cursor-build-invocations',token+'.json')));
@@ -126,9 +127,40 @@ function verify(root, details, options = {}) {
   return actual.some(x => JSON.stringify(x) === JSON.stringify(details));
 }
 function cycle(root = DATA_ROOT, options = {}) {
-  const binding = (()=>{try{return readActiveBinding(root)}catch{return null}})();
-  if (!binding || binding.phase !== 'BuildComplete') return {observed:0,published:0};
-  const result = observe(root,binding.task_token,options);
+  const store = require('./cursor-wake-binding-store.js');
+  const leases = fs.existsSync(poolStore.configPath(root))
+    ? poolStore.readLeases(root).filter(l => ['ACTIVE', 'RESERVED'].includes(l.state))
+    : [];
+  const tokens = leases.length
+    ? leases.map(l => l.task_token)
+    : (() => { const active = store.readActiveBinding(root); return active?.phase === 'BuildComplete' ? [active.task_token] : []; })();
+  const seen = new Set(), results = [];
+  for (const token of tokens) {
+    if (!TOKEN.test(token || '') || seen.has(token)) continue;
+    seen.add(token);
+    const binding = scopedBinding(root, token);
+    if (!binding || binding.phase !== 'BuildComplete' || binding.state !== 'ARMED') continue;
+    results.push(observeCycleForToken(root, token, options));
+  }
+  const fallbackToken = leases.length ? null : store.readActiveBinding(root)?.task_token;
+  if (!results.length && (options.task_token || fallbackToken)) {
+    const token = options.task_token || fallbackToken;
+    const b = scopedBinding(root, token) || legacyActiveBinding(root, token);
+    if (b?.phase === 'BuildComplete' && b.state === 'ARMED')
+      results.push(observeCycleForToken(root, token, options));
+  }
+  const summary = results.reduce((acc, r) => ({
+    observed: acc.observed + r.observed, written: acc.written + r.written,
+    published: acc.published + r.published, code: acc.code || r.code,
+    tasks: [...acc.tasks, { task_token: r.task_token, ...r }]
+  }), { observed: 0, written: 0, published: 0, code: null, tasks: [] });
+  return summary.tasks.length > 1 ? summary : {
+    observed: summary.observed, written: summary.written,
+    published: summary.published, code: summary.code
+  };
+}
+function observeCycleForToken(root, token, options) {
+  const result = observe(root, token, options);
   let written=0,published=0;
   for (const item of result.observations || []) {
     const saved=persist(root,item);
@@ -150,6 +182,6 @@ function cycle(root = DATA_ROOT, options = {}) {
       message_id:outcome?.message_id||null,comment_id:outcome?.comment_id||null};
     fs.writeFileSync(saved.file+'.publish-result.json',JSON.stringify(summary,null,2)+'\n',{flag:'wx',mode:0o600});
   }
-  return {observed:result.observations?.length||0,written,published,code:result.code||null};
+  return {observed:result.observations?.length||0,written,published,code:result.code||null,task_token:token};
 }
 module.exports={observe,persist,verify,cycle,observationPath};

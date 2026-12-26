@@ -5,7 +5,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { readActiveBinding, bindingDigest } = require('./cursor-wake-binding-store.js');
+const { scopedBinding, legacyActiveBinding, bindingDigest } = require('./cursor-wake-binding-store.js');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN = /^[A-Z0-9_]{12,110}$/;
@@ -66,12 +66,30 @@ function validateTerminalEvent(event, binding) {
   }
   return null;
 }
+function bindingsForEvent(root,event){
+ const poolPath=require('./worker-pool-store.js').configPath(root);
+ const leases=fs.existsSync(poolPath)
+  ? require('./worker-pool-store.js').readLeases(root).filter(l=>['ACTIVE','RESERVED'].includes(l.state))
+  : [];
+ const candidates=leases.length
+  ? leases.map(l=>({lease:l,binding:scopedBinding(root,l.task_token)})).filter(x=>x.binding)
+  : (()=>{const active=require('./cursor-wake-binding-store.js').readActiveBinding(root);
+      return active?[{lease:null,binding:active}]:[]})();
+ if(!event?.conversation_id)return candidates;
+ const exact=candidates.filter(c=>c.binding.conversation_id===event.conversation_id);
+ return exact.length?exact:candidates;
+}
 function recordTerminal(root, raw, { now = () => new Date(), binding: suppliedBinding } = {}) {
   const event = typeof raw === 'string' ? JSON.parse(raw) : raw;
   if (!event || typeof event !== 'object' || Array.isArray(event)) return { status: 'TERMINAL_EVENT_INVALID_NO_PROOF' };
-  const binding = suppliedBinding || readActiveBinding(root);
-  const reason = validateTerminalEvent(event, binding);
-  if (reason) return { status: reason, no_wake: true, no_retry: true };
+  const options=suppliedBinding?[suppliedBinding]:bindingsForEvent(root,event).map(x=>x.binding);
+  let reason='TERMINAL_TASK_BINDING_INVALID',binding=null;
+  for(const candidate of options){
+   const r=validateTerminalEvent(event,candidate);
+   if(!r){binding=candidate;reason=null;break}
+   if(reason==='TERMINAL_TASK_BINDING_INVALID')reason=r;
+  }
+  if(reason) return { status: reason, no_wake: true, no_retry: true };
   let names;
   try { names = fs.readdirSync(directory(root)).filter(name => name.endsWith('.json')); }
   catch (error) { if (error.code !== 'ENOENT') return { status: 'TERMINAL_EVIDENCE_READ_FAILED_NO_PROOF' }; names = []; }
@@ -258,14 +276,25 @@ function inspectActiveTaskProofs(root, activeTasks) {
   const completeInventory = Number.isInteger(activeTasks?.count) && activeTasks.count === taskRows.length &&
     !(activeTasks.errors || []).length;
   const tasks = taskRows.slice();
-  let activeBinding = null;
-  try { activeBinding = require('./cursor-wake-binding-store.js').readActiveBinding(root); } catch {}
-  if (activeBinding?.state === 'ARMED' && !tasks.some(task => task.task_token === activeBinding.task_token)) {
-    tasks.push({ task_id: activeBinding.task_id, task_token: activeBinding.task_token, state: 'ACTIVE_BINDING' });
+  let activeBindings = [];
+  try {
+    const leases=require('./worker-pool-store.js').readLeases(root)
+      .filter(l => ['ACTIVE','RESERVED'].includes(l.state));
+    activeBindings = leases.map(l => scopedBinding(root,l.task_token))
+      .concat(leases.map(l => legacyActiveBinding(root,l.task_token)))
+      .filter(b => b?.state === 'ARMED');
+    if (!activeBindings.length) {
+      const active = require('./cursor-wake-binding-store.js').readActiveBinding(root);
+      if (active?.state === 'ARMED') activeBindings = [active];
+    }
+  } catch {}
+  for (const item of activeBindings) {
+    if (!tasks.some(task => task.task_token === item.task_token))
+      tasks.push({ task_id: item.task_id, task_token: item.task_token, state: 'ACTIVE_BINDING' });
   }
   const results = tasks.map(task => {
     let binding = null;
-    try { binding = require('./cursor-wake-binding-store.js').readTaskBinding(root, task.task_token); } catch {}
+    try { binding = scopedBinding(root, task.task_token) || legacyActiveBinding(root, task.task_token); } catch {}
     if (!binding || (task.task_id && binding.task_id !== task.task_id) || binding.task_token !== task.task_token) {
       return { task_token: task.task_token, status: 'TASK_BINDING_UNAVAILABLE' };
     }

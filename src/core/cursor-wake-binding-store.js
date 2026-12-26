@@ -11,7 +11,7 @@ const DEFAULT_WORKER_ID='single-slot';
 // the legacy single-slot pointer remains intact for capacity=1 compatibility.
 function poolStore(){return require('./worker-pool-store.js')}
 function poolConfigPresent(root){
- try{return require('node:fs').existsSync(poolStore().configPath(root))}catch{return false}
+ try{return fs.existsSync(poolStore().configPath(root))}catch{return false}
 }
 const activeBindingPath=root=>path.join(root,'state','cursor-wake-binding.json');
 const forceArchivePath=(root,token)=>{
@@ -59,15 +59,67 @@ function validateScopedRecord(record,binding){
   record.phase===binding.phase&&record.workspace===binding.expected_workspace&&
   JSON.stringify(record.binding)===JSON.stringify(binding);
 }
+function makeRecord(active,updatedAt=new Date().toISOString()){
+ return {schema_version:1,scope_version:1,record_kind:'BINDING_SNAPSHOT',
+  task_id:active.task_id,task_token:active.task_token,run_id:active.run_id||null,
+  workspace:active.expected_workspace,phase:active.phase,
+  conversation_id:active.conversation_id||null,generation_id:active.generation_id||null,
+  updated_at:updatedAt,binding:active};
+}
+function syncCompatibilityPointer(root,binding){
+ const file=activeBindingPath(root);
+ const active={...binding,binding_scope_version:1};
+ const current=readMaybe(file,16*1024);
+  // In pool mode the global pointer is informational last-armed single slot:
+ // never overwrite an ARMED pointer owned by a different live task.
+ if(poolConfigPresent(root)&&current?.state==='ARMED'&&current.task_token!==active.task_token)return;
+  writeAtomic(file,active);
+}
+function writeTaskSnapshot(root,active,updatedAt){
+ const file=taskBindingPath(root,active.task_token);
+ const record=makeRecord(active,updatedAt);
+ writeAtomic(file,record);
+ return {task_file:file,record};
+}
+
 function readActiveBinding(root,{duringWrite=false}={}){
  const lockFile=activeBindingPath(root)+'.lock';
  if(!duringWrite&&fs.existsSync(lockFile))throw Error('WAKE_BINDING_UPDATE_IN_PROGRESS_NO_SEND');
  const active=readMaybe(activeBindingPath(root),16*1024);
  if(!active)return null;
  if(active.binding_scope_version!==1)return active; // Backward compatible legacy record.
+ if(poolConfigPresent(root)){
+  // Pool mode: the global pointer is informational only; never fail closed
+  // because another live workspace advanced it.
+  return active;
+ }
  const scoped=readMaybe(taskBindingPath(root,active.task_token),64*1024);
  if(!validateScopedRecord(scoped,active))throw Error('ACTIVE_WAKE_BINDING_SCOPE_MISMATCH');
  return active;
+}
+function readActiveBindingForTask(root,token){
+ return readTaskBinding(root,token);
+}
+function writeTaskBinding(root,binding,{expectedTaskSha256}={}){
+ if(!binding||!TOKEN.test(binding.task_token||'')||typeof binding.task_id!=='string'||
+   !binding.expected_workspace||!binding.phase)throw Error('WAKE_BINDING_SCOPE_REQUIRED');
+ const lockFile=taskBindingPath(root,binding.task_token)+'.lock';
+ fs.mkdirSync(path.dirname(lockFile),{recursive:true});
+ let fd;
+ try{fd=fs.openSync(lockFile,'wx')}catch(error){
+  if(error.code==='EEXIST')throw Error('TASK_WAKE_BINDING_LOCK_BUSY_NO_RETRY');
+  throw error;
+ }
+ try{
+  const previous=readTaskBinding(root,binding.task_token);
+  if(expectedTaskSha256!==undefined&&bindingDigest(previous)!==expectedTaskSha256)
+   throw Error('TASK_WAKE_BINDING_CHANGED_NO_RETRY');
+  if(previous&&!sameScope(previous,binding))throw Error('TASK_WAKE_BINDING_SCOPE_CONFLICT_NO_RETRY');
+  const active={...binding,binding_scope_version:1};
+  const written=writeTaskSnapshot(root,active);
+  syncCompatibilityPointer(root,active);
+  return {...written,binding:active,active_file:activeBindingPath(root)};
+ }finally{fs.closeSync(fd);try{fs.unlinkSync(lockFile)}catch{}}
 }
 function readTaskBinding(root,token){
  const scoped=readMaybe(taskBindingPath(root,token),64*1024);
@@ -78,6 +130,16 @@ function readTaskBinding(root,token){
    scoped.workspace!==scoped.binding.expected_workspace)throw Error('TASK_WAKE_BINDING_SCOPE_INVALID');
  return scoped.binding;
 }
+function scopedBinding(root,token){
+ try{return readTaskBinding(root,token)}catch{return null}
+}
+function readCompatibilityPointer(root){
+ try{return readMaybe(activeBindingPath(root),16*1024)}catch{return null}
+}
+function legacyActiveBinding(root,expectedToken){
+ const active=(()=>{try{return readActiveBinding(root)}catch{return null}})();
+ return active?active:null;
+}
 function writeActiveBinding(root,binding,{expectedActiveSha256}={}){
  if(!binding||!TOKEN.test(binding.task_token||'')||typeof binding.task_id!=='string'||
    !binding.expected_workspace||!binding.phase)throw Error('WAKE_BINDING_SCOPE_REQUIRED');
@@ -85,7 +147,7 @@ function writeActiveBinding(root,binding,{expectedActiveSha256}={}){
  fs.mkdirSync(path.dirname(lockFile),{recursive:true});
  let fd;
  try{fd=fs.openSync(lockFile,'wx')}catch(error){
-  if(error.code==='EEXIST')throw Error('WAKE_BINDING_LOCK_BUSY_NO_RETRY');
+  if(error.code==='EEXIST')throw Error('WAKE_BINDING_UPDATE_IN_PROGRESS_NO_SEND');
   throw error;
  }
  try{
@@ -99,11 +161,7 @@ function writeActiveBinding(root,binding,{expectedActiveSha256}={}){
    if(!sameScope(previous,active))throw Error('TASK_WAKE_BINDING_SCOPE_CONFLICT_NO_RETRY');
   }
   if(current&&current.task_token!==active.task_token)preserveTaskBinding(root,current);
-  const record={schema_version:1,scope_version:1,record_kind:'BINDING_SNAPSHOT',task_id:active.task_id,
-   task_token:active.task_token,run_id:active.run_id||null,workspace:active.expected_workspace,
-   phase:active.phase,conversation_id:active.conversation_id||null,
-   generation_id:active.generation_id||null,updated_at:new Date().toISOString(),binding:active};
-  writeAtomic(file,record);
+  writeTaskSnapshot(root,active);
   writeAtomic(activeBindingPath(root),active);
   return {active_file:activeBindingPath(root),task_file:file,binding:active};
  }finally{fs.closeSync(fd);try{fs.unlinkSync(lockFile)}catch{}}
@@ -155,7 +213,7 @@ function archiveActiveBinding(root,{taskId,taskToken,expectedWorkspace,expectedA
  fs.mkdirSync(path.dirname(lockFile),{recursive:true});
  let fd;
  try{fd=fs.openSync(lockFile,'wx')}catch(error){
-  if(error.code==='EEXIST')throw Error('WAKE_BINDING_LOCK_BUSY_NO_RETRY');
+  if(error.code==='EEXIST')throw Error('WAKE_BINDING_UPDATE_IN_PROGRESS_NO_SEND');
   throw error;
  }
  try{
@@ -211,6 +269,8 @@ function activePoolBindings(root){
    .map(l=>({...l,binding:store.readBindingForTask(root,l.task_token)?.resource||null}));
  }catch{return []}
 }
-module.exports={activeBindingPath,taskBindingPath,forceArchivePath,readActiveBinding,readTaskBinding,
+module.exports={activeBindingPath,taskBindingPath,forceArchivePath,readActiveBinding,
+ readActiveBindingForTask,readTaskBinding,scopedBinding,legacyActiveBinding,readCompatibilityPointer,writeTaskBinding,
  writeActiveBinding,preserveTaskBinding,archiveActiveBinding,bindingDigest,
  readBindingForTask,activePoolBindings,DEFAULT_WORKER_ID};
+

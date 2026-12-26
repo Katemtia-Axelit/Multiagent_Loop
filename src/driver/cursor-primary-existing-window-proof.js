@@ -62,8 +62,10 @@ function settledWindowIdentity(c, d, scoped, s, workspace) {
  }
 // This is a read-only initial proof. A stopped pre-submit chat may leave an
 // empty selected tab; the original settled tab must still exist in this page.
-function stoppedBeforeWrite(workspace) {
-  const active = read(data('state', 'cursor-wake-binding.json'));
+function stoppedBeforeWrite(workspace, token = null) {
+  const active = token
+    ? read(data('state', 'cursor-wake-bindings', token + '.json'))?.binding
+    : read(data('state', 'cursor-wake-binding.json'));
   const candidates = [active?.task_token, active?.prior_task_resolution_token, active?.preflight?.prior_task_resolution_token];
   // A settled pre-registration stop has no UI journal of its own. Follow only
   // its exact preserved prior binding, never an arbitrary historical token.
@@ -76,16 +78,16 @@ function stoppedBeforeWrite(workspace) {
         scoped?.binding?.task_token === t && norm(scoped.binding.expected_workspace) === norm(workspace))
       candidates.push(scoped.binding.preflight?.prior_task_resolution_token);
   }
-  const token = candidates.find(t => {
+  const stoppedToken = candidates.find(t => {
     if (!/^[A-Z0-9_]{12,110}$/.test(t || '')) return false;
     const j = read(data('state', 'cursor-focus-free', t + '.json'));
     return j?.failed_from === 'NEW_CHAT_INTENT' && j.failure_code === 'PRIMARY_CDP_VERIFY_FAILED';
   });
-  if (!/^[A-Z0-9_]{12,110}$/.test(token || '')) return false;
-  const j = read(data('state', 'cursor-focus-free', token + '.json'));
-  const t = read(data('tasks', token + '.json'));
+  if (!/^[A-Z0-9_]{12,110}$/.test(stoppedToken || '')) return false;
+  const j = read(data('state', 'cursor-focus-free', stoppedToken + '.json'));
+  const t = read(data('tasks', stoppedToken + '.json'));
   return t && norm(t.workspace) === norm(workspace) && j?.task_id === t.task_id &&
-    j.task_token === token && j.state === 'PAUSED_NO_RETRY' &&
+    j.task_token === stoppedToken && j.state === 'PAUSED_NO_RETRY' &&
     j.failed_from === 'NEW_CHAT_INTENT' && j.failure_code === 'PRIMARY_CDP_VERIFY_FAILED' &&
     j.no_retry === true && !j.submit_intent_at && !j.prepared_at && !j.verified_mode &&
     !fs.existsSync(data('dispatches', token + '.json'));
@@ -145,7 +147,7 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
       if (!view.empty || view.busy) continue;
       if (archived && view.selected[0] !== conversation) continue;
       if (view.selected[0] !== conversation &&
-          !(title.includes(path.basename(c.plan_artifact.path)) && stoppedBeforeWrite(workspace))) continue;
+          !(title.includes(path.basename(c.plan_artifact.path)) && stoppedBeforeWrite(workspace, token))) continue;
       matches.push({ token, conversation_id: conversation, plan_sha256: c.plan_artifact.sha256 });
     }
     if (matches.length !== 1) throw Error('SETTLED_BINDING_NOT_UNIQUE');

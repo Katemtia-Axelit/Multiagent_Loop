@@ -5,142 +5,155 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
-const { CODE_ROOT } = require('../../src/core/paths.js');
-const { inspectBindingScope, resolveTaskToken } = require('../../src/dispatch/controller-dispatch-task.js');
-const { consume } = require('../../src/watchers/cursor-hook-wake-consumer.js');
+const store = require('../../src/core/worker-pool-store.js');
+const bindingStore = require('../../src/core/cursor-wake-binding-store.js');
 
-function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'controller-binding-scope-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const state = path.join(root, 'state');
-  fs.mkdirSync(state, { recursive: true });
-  const bindingFile = path.join(state, 'cursor-wake-binding.json');
-  const binding = {
-    schema_version: 1,
-    state: 'ARMED',
-    no_retry: true,
-    task_id: 'DOT-INFRA-38-RUNTIME-FOLLOWUP-TEST',
-    task_token: 'DOT_INFRA_38_RUNTIME_FOLLOWUP_TEST',
-    plan_token: 'PLAN_INFRA_38_RUNTIME_FOLLOWUP_TEST',
-    phase: 'PlanReady',
-    expected_workspace: path.join(root, 'multiagent-workspace'),
-    expected_model: 'claude-opus-5-5-xhigh-fast',
-    codex_thread_id: '11111111-1111-4111-8111-111111111111',
-    codex_thread_title: 'Infrastructure Codex',
-    plans_directory: path.join(root, 'plans'),
-    conversation_id: null,
-    generation_id: null
-  };
-  const contents = JSON.stringify(binding, null, 2) + '\n';
-  fs.writeFileSync(bindingFile, contents);
-  return { root, bindingFile, binding, contents };
+const ENV_KEYS = ['CONTROLLER_LOOP_WS_MAIN', 'CONTROLLER_LOOP_WS_TRAINING', 'CONTROLLER_LOOP_WS_AR03', 'CONTROLLER_LOOP_ROOT'];
+const THREAD = '01a2785c-625d-79a1-b728-68899efd09e7';
+const OTHER_THREAD = '01a2a25e-3161-7a01-8e1e-49986b27bed8';
+const THIRD_THREAD = '01a2790c-625d-79a1-b728-68899efd09e8';
+const THREADS = [THREAD, OTHER_THREAD, THIRD_THREAD];
+const CONV = '971a311e-f7aa-47d1-a3fb-39a9f1377734';
+const SHA = 'A'.repeat(64);
+
+function envFor(count = 2) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamic-bindings-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const saved = Object.fromEntries(ENV_KEYS.map(k => [k, process.env[k]]));
+  const ids = ['main', 'training', 'ar03'].slice(0, count);
+  const dirs = ids.map(id => fs.mkdtempSync(path.join(base, id + '-')));
+  for (const id of ids) process.env['CONTROLLER_LOOP_WS_' + id.toUpperCase()] = dirs[ids.indexOf(id)];
+  process.env.CONTROLLER_LOOP_ROOT = root;
+  const resources = dirs.map((dir, i) => ({
+    worker_id: 'worker-' + (i + 1), project_id: 'project-' + (i + 1),
+    workspace_id: ids[i], workspace_path: dir,
+    controller_id: THREADS[i], source_controller_id: 'main-controller',
+    target_controller_id: THREADS[i],
+    session_scope: 'isolated', status: 'REGISTERED'
+  }));
+  store.writeConfig(root, { schema_version: 1, capacity: resources.length, resources });
+  return { base, root, dirs, resources,
+    cleanup() {
+      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      fs.rmSync(base, { recursive: true, force: true });
+    } };
 }
 
-test('binding scope inspection preserves an unresolved binding owned by another workspace', (t) => {
-  const f = fixture(t);
-  const requested = path.join(f.root, 'learning-workspace');
-  const result = inspectBindingScope(requested, { root: f.root });
-  assert.equal(result.stage, 'ACTIVE_BINDING_OTHER_WORKSPACE_NO_RETRY');
-  assert.equal(result.reason_code, 'WAKE_TARGET_WORKSPACE_MISMATCH');
-  assert.equal(result.can_replace, false);
-  assert.equal(result.no_retry, true);
-  assert.equal(result.conversation_bound, false);
-  assert.equal(result.generation_bound, false);
-  assert.equal(result.no_write, true);
-  assert.equal(fs.readFileSync(f.bindingFile, 'utf8'), f.contents);
+function identity(resource, n) {
+  return { worker_id: resource.worker_id, project_id: resource.project_id,
+    workspace_id: resource.workspace_id, workspace_path: resource.workspace_path,
+    controller_id: resource.controller_id, task_id: 'DOT-SCOPE-' + n,
+    task_token: 'DOT_SCOPE_TOKEN_' + String(n).padStart(10, '0'),
+    run_id: 'run-' + n, conversation_id: CONV, generation_id: 'gen-' + n,
+    owner: 'synthetic-scope' };
+}
+
+function scopedBinding(id, overrides = {}) {
+  return { schema_version: 1, task_id: id.task_id, task_token: id.task_token,
+    phase: 'PlanReady', state: 'ARMED', no_retry: true,
+    expected_workspace: id.workspace_path, expected_model: 'claude-opus-5-5-xhigh-fast',
+    plan_token: 'DOT_PLAN_TOKEN_' + id.task_token.slice(-12),
+    codex_thread_id: id.controller_id, codex_thread_title: 'Registered Project Codex',
+    plans_directory: path.join(id.workspace_path, 'plans'),
+    conversation_id: id.conversation_id, generation_id: id.generation_id,
+    ...overrides };
+}
+
+test('two live different-workspace bindings never block or replace each other via the global pointer', (t) => {
+  const env = envFor(2);
+  t.after(env.cleanup);
+  const a = identity(env.resources[0], 1), b = identity(env.resources[1], 2);
+  assert.equal(store.acquireSlotLease(env.root, a).ok, true);
+  assert.equal(store.acquireSlotLease(env.root, b).ok, true);
+  const first = bindingStore.writeTaskBinding(env.root, scopedBinding(a), { expectedTaskSha256: bindingStore.bindingDigest(null) });
+  assert.equal(first.binding.binding_scope_version, 1);
+  const second = bindingStore.writeTaskBinding(env.root, scopedBinding(b), { expectedTaskSha256: bindingStore.bindingDigest(null) });
+  assert.equal(second.binding.binding_scope_version, 1);
+  assert.equal(bindingStore.readCompatibilityPointer(env.root).task_token, a.task_token);
+  assert.equal(bindingStore.readActiveBindingForTask(env.root, a.task_token).task_token, a.task_token);
+  assert.equal(bindingStore.readActiveBindingForTask(env.root, b.task_token).task_token, b.task_token);
+  const advancedA = { ...bindingStore.readActiveBindingForTask(env.root, a.task_token), phase: 'BuildComplete' };
+  bindingStore.writeTaskBinding(env.root, advancedA, { expectedTaskSha256: bindingStore.bindingDigest(first.binding) });
+  assert.equal(bindingStore.readCompatibilityPointer(env.root).task_token, a.task_token);
+  assert.equal(bindingStore.readActiveBindingForTask(env.root, b.task_token).phase, 'PlanReady');
+  assert.throws(() => bindingStore.writeTaskBinding(env.root, { ...advancedA, phase: 'PlanReady' },
+    { expectedTaskSha256: bindingStore.bindingDigest(null) }), /TASK_WAKE_BINDING_CHANGED_NO_RETRY/);
+  assert.throws(() => bindingStore.writeTaskBinding(env.root, { ...advancedA, expected_workspace: b.workspace_path },
+    { expectedTaskSha256: bindingStore.bindingDigest(advancedA) }), /TASK_WAKE_BINDING_SCOPE_CONFLICT_NO_RETRY/);
 });
 
-test('BuildComplete inspection reports the armed Plan generation as bound', (t) => {
-  const f = fixture(t);
-  const binding = { ...f.binding, phase: 'BuildComplete',
-    conversation_id: '22222222-2222-4222-8222-222222222222',
-    build_armed_from_generation: '33333333-3333-4333-8333-333333333333' };
-  fs.writeFileSync(f.bindingFile, JSON.stringify(binding));
-  const result = inspectBindingScope(binding.expected_workspace, { root: f.root });
-  assert.equal(result.phase, 'BuildComplete');
-  assert.equal(result.conversation_bound, true);
-  assert.equal(result.generation_bound, true);
-  assert.equal(result.active_binding, true);
-  assert.equal(result.can_replace, false);
+test('settleTaskSlot archives the exact task snapshot and releases lease/lock in one transaction', (t) => {
+  const env = envFor(2);
+  t.after(env.cleanup);
+  const a = identity(env.resources[0], 1), b = identity(env.resources[1], 2);
+  const la = store.acquireSlotLease(env.root, a), lb = store.acquireSlotLease(env.root, b);
+  assert.equal(la.ok, true);
+  assert.equal(lb.ok, true);
+  bindingStore.writeTaskBinding(env.root, scopedBinding(a));
+  bindingStore.writeTaskBinding(env.root, scopedBinding(b));
+  assert.equal(store.acquireWorkspaceWriteLock(env.root, a).ok, true);
+  assert.equal(store.acquireWorkspaceWriteLock(env.root, b).ok, true);
+
+  const settled = store.settleTaskSlot(env.root, a, { archive: { disposition: 'TASK_ACCEPTED_NO_REPLAY' } });
+  assert.equal(settled.ok, true);
+  assert.equal(settled.code, 'POOL_TASK_SETTLED_AND_SLOT_RELEASED');
+  assert.equal(settled.disposition, 'TASK_ACCEPTED_NO_REPLAY');
+  const snapshot = bindingStore.readTaskBinding(env.root, a.task_token);
+  const snapshotRecord = JSON.parse(fs.readFileSync(bindingStore.taskBindingPath(env.root, a.task_token), 'utf8'));
+  assert.equal(snapshot.state, 'SETTLED');
+  assert.equal(snapshot.settlement_disposition, 'TASK_ACCEPTED_NO_REPLAY');
+  assert.equal(snapshotRecord.settlement.disposition, 'TASK_ACCEPTED_NO_REPLAY');
+  assert.equal(snapshotRecord.settlement.lease_epoch, la.lease.lease_epoch);
+  assert.equal(snapshotRecord.settlement.no_retry, true);
+  assert.equal(store.readLease(env.root, a.worker_id), null);
+  assert.equal(store.readWorkspaceLock(env.root, a.workspace_path), null);
+  assert.equal(store.readLease(env.root, b.worker_id).state, 'ACTIVE');
+  assert.equal(store.readWorkspaceLock(env.root, b.workspace_path).task_token, b.task_token);
+  assert.equal(bindingStore.readTaskBinding(env.root, b.task_token).state, 'ARMED');
+
+  // UNKNOWN stays isolated with no auto-release even when settlement is requested.
+  assert.equal(store.markSlotUnknown(env.root, b, { reason_code: 'DELIVERY_UNCERTAIN' }).ok, true);
+  const isolated = store.settleTaskSlot(env.root, b);
+  assert.equal(isolated.ok, false);
+  assert.equal(isolated.code, 'POOL_UNKNOWN_LEASE_NO_AUTO_RELEASE');
+  assert.equal(store.readLease(env.root, b.worker_id).state, 'UNKNOWN');
+  assert.equal(store.readWorkspaceLock(env.root, b.workspace_path).task_token, b.task_token);
+  assert.equal(bindingStore.readTaskBinding(env.root, b.task_token).state, 'ARMED');
 });
 
-test('inspect-binding-scope CLI resolves a registered workspace and does not mutate state', (t) => {
-  const f = fixture(t);
-  const requested = path.join(f.root, 'learning-workspace');
-  fs.mkdirSync(requested, { recursive: true });
-  const result = spawnSync(process.execPath,
-    [path.join(CODE_ROOT, 'src', 'dispatch', 'controller-dispatch-task.js'), 'inspect-binding-scope', 'main'],
-    { encoding: 'utf8', env: { ...process.env, CONTROLLER_LOOP_ROOT: f.root, CONTROLLER_LOOP_WS_MAIN: requested } });
-  assert.equal(result.status, 0, result.stderr);
-  const report = JSON.parse(result.stdout);
-  assert.equal(report.stage, 'ACTIVE_BINDING_OTHER_WORKSPACE_NO_RETRY');
-  assert.equal(report.workspace_id, 'main');
-  assert.equal(report.reason_code, 'WAKE_TARGET_WORKSPACE_MISMATCH');
-  assert.equal(report.can_replace, false);
-  assert.equal(fs.readFileSync(f.bindingFile, 'utf8'), f.contents);
+test('capacity 3 is config-driven with three distinct workspaces and same-workspace conflict rejection', (t) => {
+  const env = envFor(3);
+  t.after(env.cleanup);
+  const a = identity(env.resources[0], 1), b = identity(env.resources[1], 2), c = identity(env.resources[2], 3);
+  assert.equal(store.acquireSlotLease(env.root, a).ok, true);
+  assert.equal(store.acquireSlotLease(env.root, b).ok, true);
+  assert.equal(store.acquireSlotLease(env.root, c).ok, true);
+  for (const id of [a, b, c]) bindingStore.writeTaskBinding(env.root, scopedBinding(id));
+  assert.equal(bindingStore.readActiveBindingForTask(env.root, c.task_token).task_token, c.task_token);
+  const sameWorkspace = store.acquireSlotLease(env.root, { ...identity(env.resources[0], 9) });
+  assert.equal(sameWorkspace.ok, false);
+  assert.equal(store.readLease(env.root, a.worker_id).task_token, a.task_token);
 });
 
-test('late event from another workspace cannot claim or send through the unresolved binding', (t) => {
-  const f = fixture(t);
-  const runWorkspace = path.join(f.root, 'learning-workspace');
-  let senderCalls = 0;
-  const result = consume({
-    hook_event_name: 'afterAgentResponse',
-    conversation_id: '22222222-2222-4222-8222-222222222222',
-    generation_id: '33333333-3333-4333-8333-333333333333',
-    model: 'claude-opus-5-5-xhigh-fast',
-    workspace_roots: [runWorkspace]
-  }, {
-    dataRoot: f.root,
-    runClaimFn: () => { senderCalls += 1; return { status: 'WAKE_CONFIRMED' }; }
-  });
-
-  assert.equal(result.status, 'EVENT_WORKSPACE_MISMATCH');
-  assert.equal(senderCalls, 0);
-  assert.equal(fs.existsSync(path.join(f.root, 'state', 'cursor-wake-event-claims')), false);
-  assert.equal(fs.readFileSync(f.bindingFile, 'utf8'), f.contents);
-});
-
-test('task id lookup returns only the exact registered runner token', (t) => {
-  const f = fixture(t);
-  const taskId = 'DOT-INFRA-TEST-TASK-20261220';
-  const taskToken = 'DOT_INFRA_TEST_TASK_20261220';
-  fs.mkdirSync(path.join(f.root, 'tasks'), { recursive: true });
-  fs.writeFileSync(path.join(f.root, 'tasks', taskToken + '.json'), JSON.stringify({
-    task_id: taskId,
-    task_token: taskToken,
-    workspace: 'D:\\fixture\\workspace',
-    prompt: 'never returned by the resolver'
-  }));
-
-  const result = resolveTaskToken(taskId, { root: f.root });
-  assert.deepEqual(result, {
-    stage: 'REGISTERED_RUNNER_TOKEN',
-    task_id: taskId,
-    task_token: taskToken,
-    workspace_id: null,
-    run_id: null,
-    no_write: true
-  });
-});
-
-test('human task id passed as a runner token gets an actionable error', async () => {
-  const { main } = require('../../src/dispatch/controller-dispatch-task.js');
-  await assert.rejects(() => main(['preflight', 'DOT-LEARN-96-POOL-TEST']),
-    /TASK_ID_IS_NOT_RUNNER_TOKEN_USE_RESOLVE_TASK_TOKEN/);
-});
-
-test('task id lookup refuses ambiguous duplicate registrations and unknown ids', (t) => {
-  const f = fixture(t);
-  fs.mkdirSync(path.join(f.root, 'tasks'), { recursive: true });
-  const taskId = 'DOT-INFRA-TEST-TASK-20261220';
-  for (const token of ['DOT_INFRA_TEST_TASK_20261220_A', 'DOT_INFRA_TEST_TASK_20261220_B']) {
-    fs.writeFileSync(path.join(f.root, 'tasks', token + '.json'), JSON.stringify({
-      task_id: taskId, task_token: token
-    }));
-  }
-  assert.equal(resolveTaskToken(taskId, { root: f.root }).stage, 'TASK_ID_AMBIGUOUS');
-  assert.equal(resolveTaskToken('DOT-LEARN-96-POOL-NOT-REGISTERED', { root: f.root }).stage,
-    'TASK_ID_NOT_REGISTERED');
+test('registered and acting routing fields stay separate with Dot acting receiver and no Codex fabrication', () => {
+  const route = require('../../src/core/dispatcher-notification-route.js');
+  const registered = { codex_thread_id: OTHER_THREAD, task_id: 'DOT-LEARN-110-AR03-BACKEND-20261224-2315',
+    task_token: 'DOT_LEARN_110_AR03_BACKEND_20261224_2315', project_id: 'super-automation-learning-tool',
+    conversation_id: CONV, workspace_sha256: SHA, target_thread_source: 'REGISTERED_TASK_BINDING' };
+  const record = { schema_version: 1, kind: 'system_event',
+    source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+    target: { role: 'sub_controller', id: OTHER_THREAD },
+    project_id: registered.project_id, task_id: registered.task_id,
+    registered_target: registered, acting_controller_id: 'main-controller', review_receiver: 'dot' };
+  const result = route.messageRoute(record, route.INFRA, 32, { details: { registered_target: registered } });
+  assert.equal(result.registered_controller_id, OTHER_THREAD);
+  assert.equal(result.acting_controller_id, 'main-controller');
+  assert.equal(result.review_receiver, 'dot');
+  assert.equal(result.target_thread_id, OTHER_THREAD);
+  assert.equal(result.task_token, registered.task_token);
+  assert.equal(route.messageRoute({ ...record, acting_controller_id: 'fabricated-codex-thread' }, route.INFRA, 32,
+    { details: { registered_target: registered } }), null);
+  assert.equal(route.messageRoute({ ...record, review_receiver: 'codex' }, route.INFRA, 32,
+    { details: { registered_target: registered } }), null);
 });

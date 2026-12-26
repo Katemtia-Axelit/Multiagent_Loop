@@ -21,14 +21,14 @@ const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox
 const { readRunSummaries } = require('../../src/viz/gui/control-run-summary.js');
 
 const UUID = n => String(n).padStart(8, '0') + '-1111-4111-8111-' + String(n).padStart(12, '0');
-const ENV_KEYS = ['CONTROLLER_LOOP_WS_MAIN', 'CONTROLLER_LOOP_WS_TRAINING', 'CONTROLLER_LOOP_ROOT'];
+const ENV_KEYS = ['CONTROLLER_LOOP_WS_MAIN', 'CONTROLLER_LOOP_WS_TRAINING', 'CONTROLLER_LOOP_WS_AR03', 'CONTROLLER_LOOP_ROOT'];
 
 function envFor(count = 2) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-routing-'));
   const root = path.join(base, 'data-root');
   fs.mkdirSync(root, { recursive: true });
   const saved = Object.fromEntries(ENV_KEYS.map(k => [k, process.env[k]]));
-  const ids = ['main', 'training'].slice(0, count);
+  const ids = ['main', 'training', 'ar03'].slice(0, count);
   const dirs = ids.map(id => fs.mkdtempSync(path.join(base, id + '-')));
   for (let i = 0; i < ids.length; i++)
     process.env['CONTROLLER_LOOP_WS_' + ids[i].toUpperCase()] = dirs[i];
@@ -36,9 +36,9 @@ function envFor(count = 2) {
   const resources = dirs.map((dir, i) => ({
     worker_id: 'worker-' + (i + 1), project_id: 'project-' + (i + 1),
     workspace_id: ids[i], workspace_path: dir,
-    controller_id: 'sub-controller-' + (i + 1),
+    controller_id: '00000000-0000-4000-8000-' + String(i + 1).padStart(12, '0'),
     source_controller_id: 'main-controller',
-    target_controller_id: 'sub-controller-' + (i + 1),
+    target_controller_id: '00000000-0000-4000-8000-' + String(i + 1).padStart(12, '0'),
     session_scope: 'isolated', status: 'REGISTERED'
   }));
   store.writeConfig(root, { schema_version: 1, capacity: resources.length, resources });

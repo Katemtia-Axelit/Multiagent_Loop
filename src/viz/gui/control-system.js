@@ -31,10 +31,10 @@ function ms(value) {
   return typeof value === 'string' ? Date.parse(value) : NaN;
 }
 
-function timed(state, at, source, reason) {
+function timed(state, at, source, reason, extra = null) {
   const t = ms(at);
   return { state, observed_at: Number.isFinite(t) ? new Date(t).toISOString() : null,
-    source: source || 'UNKNOWN', reason: reason || null };
+    source: source || 'UNKNOWN', reason: reason || null, ...(extra || {}) };
 }
 
 function freshEvidence(at, now) {
@@ -173,6 +173,70 @@ function resourcesView(dataRoot, now, osProvider, statfsProvider) {
   return { observed_at: observedAt, memory, cpu, uptime, data_volume: dataVolume };
 }
 
+function json(file) {
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 256 * 1024) return null;
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch { return null; }
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const TOKEN = /^[A-Z0-9][A-Z0-9_-]{2,127}$/;
+const RECEIVER = /^(?:dot|sub_controller|main_controller|codex)$/;
+const ACTOR = /^[A-Za-z0-9_.-]{1,96}$/;
+
+function activeTaskRoutes(dataRoot, now) {
+  const dir = path.join(dataRoot, 'state', 'cursor-wake-bindings');
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort(); }
+  catch { return { state: 'UNKNOWN', reason: 'NO_TASK_SCOPED_BINDINGS', observed_at: null, count: 0, tasks: [] }; }
+  const leases = new Map();
+  try {
+    for (const name of fs.readdirSync(path.join(dataRoot, 'state', 'worker-pool', 'leases')).filter((n) => n.endsWith('.json'))) {
+      const lease = json(path.join(dataRoot, 'state', 'worker-pool', 'leases', name));
+      if (lease?.task_token && ['ACTIVE', 'RESERVED'].includes(lease.state)) leases.set(lease.task_token, lease);
+    }
+  } catch { /* no pool leases */ }
+  const tasks = [];
+  for (const name of names) {
+    const record = json(path.join(dir, name));
+    const binding = record?.binding || (record?.task_token ? record : null);
+    const token = TOKEN.test(binding?.task_token || '') ? binding.task_token : null;
+    if (!token || binding.task_token !== name.replace(/\.json$/, '')) continue;
+    const lease = leases.get(token) || null;
+    const active = binding.state === 'ARMED' && (!lease || ['ACTIVE', 'RESERVED'].includes(lease.state));
+    if (!active) continue;
+    const registered = binding.registered_target && UUID.test(binding.registered_target.codex_thread_id || '')
+      && TOKEN.test(binding.registered_target.task_token || '') &&
+      binding.registered_target.task_token === token ? {
+        codex_thread_id: binding.registered_target.codex_thread_id,
+        task_token: binding.registered_target.task_token,
+        task_id: safeLabel(binding.registered_target.task_id),
+        project_id: safeLabel(binding.registered_target.project_id),
+        conversation_id: safeLabel(binding.registered_target.conversation_id),
+        workspace_sha256: safeLabel(binding.registered_target.workspace_sha256)
+      } : null;
+    const acting = typeof binding.acting_controller_id === 'string' && ACTOR.test(binding.acting_controller_id)
+      ? binding.acting_controller_id : null;
+    const receiver = typeof binding.review_receiver === 'string' && RECEIVER.test(binding.review_receiver)
+      ? binding.review_receiver : null;
+    tasks.push({
+      task_token: token, task_id: safeLabel(binding.task_id), phase: safeLabel(binding.phase),
+      worker_id: safeLabel(lease?.worker_id), project_id: safeLabel(binding.project_id || binding.registered_target?.project_id),
+      binding_scope: 'TASK_SCOPED', binding_file: 'state/cursor-wake-bindings/' + name,
+      registered_controller_id: registered?.codex_thread_id || (UUID.test(lease?.controller_id || '') ? lease.controller_id : null),
+      registered_target: registered, acting_controller_id: acting, review_receiver: receiver,
+      route_source: registered || acting || receiver ? 'TASK_SCOPED_BINDING' : null,
+      source_at: safeTimestamp(record.updated_at || binding.updated_at),
+      freshness: freshEvidence(record.updated_at || binding.updated_at, now) ? 'FRESH' : 'STALE'
+    });
+  }
+  tasks.sort((a, b) => (Date.parse(b.source_at || '') || 0) - (Date.parse(a.source_at || '') || 0));
+  return { state: tasks.length ? 'OBSERVED' : 'UNKNOWN', observed_at: iso(now),
+    reason: tasks.length ? null : 'NO_ACTIVE_TASK_SCOPED_BINDINGS', count: tasks.length, tasks };
+}
+
 function readControlSystem(options = {}) {
   const dataRoot = options.dataRoot;
   if (typeof dataRoot !== 'string' || !dataRoot) throw new TypeError('CONTROL_SYSTEM_DATA_ROOT_REQUIRED');
@@ -184,6 +248,7 @@ function readControlSystem(options = {}) {
   return {
     observed_at: iso(now),
     basis: 'READ_ONLY_METADATA_AND_LOCAL_COUNTERS_NOT_LIVENESS_OR_CONTINUOUS_TIME',
+    active_task_routes: activeTaskRoutes(dataRoot, now),
     network: networkView(status.proxy, now),
     connectivity: connectivityView(status, now),
     resources: resourcesView(dataRoot, now, osProvider, statfsProvider)

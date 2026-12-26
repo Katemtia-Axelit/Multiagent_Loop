@@ -44,8 +44,9 @@ const poolContract=require('../core/worker-resource-pool.js');
 const targetContract=require('../core/worker-resource-target.js');
 const registry=require('../core/workspace-registry.js');
 const {observedBuildDeviationEvidence,verifyReviewedBuildSettlement}=require('../core/reviewed-build-evidence.js');
-const {activeBindingPath,forceArchivePath,readActiveBinding,writeActiveBinding,
- archiveActiveBinding,bindingDigest}=require('../core/cursor-wake-binding-store.js');
+const {activeBindingPath,taskBindingPath,forceArchivePath,readActiveBinding,readTaskBinding,
+ readActiveBindingForTask,writeTaskBinding,writeActiveBinding,
+ archiveActiveBinding,bindingDigest,scopedBinding,legacyActiveBinding,readCompatibilityPointer}=require('../core/cursor-wake-binding-store.js');
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const BATCH=/^[A-Z0-9_]{10,110}$/;
 const TASK_ID=/^[A-Z0-9-]{10,110}$/;
@@ -425,6 +426,52 @@ function writeRuntime(file,obj){
  fs.writeFileSync(tmp,JSON.stringify(obj,null,2)+'\n','utf8');
  fs.renameSync(tmp,file);
 }
+function bindingForTask(root,token,expectedWorkspace=null){
+ const scoped=scopedBinding(root,token),compat=readCompatibilityPointer(root);
+ if(poolEnabled(root))return scoped;
+ if(compat&&compat.task_token===token){
+  if(scoped){
+   const strip=v=>{const c={...v};delete c.binding_scope_version;return JSON.stringify(c)};
+   if(strip(compat)!==strip(scoped))throw Error('ACTIVE_WAKE_BINDING_SCOPE_MISMATCH');
+  }
+  if(expectedWorkspace&&
+   path.resolve(compat.expected_workspace||'').toLowerCase()!==path.resolve(expectedWorkspace).toLowerCase())
+   throw Error('ACTIVE_WAKE_BINDING_SCOPE_MISMATCH');
+  return compat;
+ }
+ return scoped;
+}
+function activeBindingFileForTask(root,token){
+ return poolEnabled(root)||fs.existsSync(taskBindingPath(root,token))
+  ?taskBindingPath(root,token):activeBindingPath(root);
+}
+function taskShaForCAS(root,token){
+ const scoped=readTaskBinding(root,token);
+ if(scoped||poolEnabled(root))return bindingDigest(scoped);
+ const compat=readCompatibilityPointer(root);
+ return bindingDigest(compat?.task_token===token?compat:legacyActiveBinding(root,token));
+}
+function writeBindingForTask(root,binding,{expectedSha}={}){
+ if(!poolEnabled(root))return writeActiveBinding(root,binding,{expectedActiveSha256:expectedSha});
+ const scoped=readTaskBinding(root,binding.task_token);
+ if(!scoped){
+  const compat=readCompatibilityPointer(root);
+  const legacyBootstrap=compat&&compat.task_token!==binding.task_token&&
+   expectedSha===bindingDigest(compat);
+  return writeTaskBinding(root,binding,{expectedTaskSha256:legacyBootstrap?undefined:expectedSha});
+ }
+ return writeTaskBinding(root,binding,{expectedTaskSha256:expectedSha});
+}
+function atomicallySettleTaskSlot(root,m,e,{disposition='TASK_SETTLED_SLOT_RELEASED',state='SETTLED'}={}){
+ if(!poolEnabled(root))return {ok:true,code:'SINGLE_SLOT_NO_POOL_RELEASE'};
+ const resource=selectPoolResource(root,e);
+ if(!resource)return {ok:true,code:'POOL_RESOURCE_NOT_REGISTERED'};
+ return poolStore.settleTaskSlot(root,poolIdentityFromManifest(root,e,resource),{archive:{disposition,state}});
+}
+function previousBindingSettledSha(root,binding){
+ const target=poolEnabled(root)?(readCompatibilityPointer(root)?.task_token===binding.task_token?readCompatibilityPointer(root):null):null;
+ return bindingDigest(target||binding);
+}
 function poolEnabled(root){return fs.existsSync(poolStore.configPath(root))}
 function selectPoolResource(root,e){
  if(!poolEnabled(root))return null;
@@ -549,7 +596,7 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
 // Preserve the failed runtime; never use this for an uncertain or started send.
 function resumeUnstartedPlan(m,e,expectedSha,{root=ROOT}={}){
  return runtimeQuiescence.withAdmission(root,'resume-unstarted-plan',()=>{
-  const token=m.task_token,b=readActiveBinding(root),resource=selectPoolResource(root,e);
+ const token=m.task_token,b=bindingForTask(root,m.task_token,e.workspace),resource=selectPoolResource(root,e);
   const file=(dir)=>path.join(root,'state',dir,token+'.json');
   const runtimeFile=file('dispatch-auto-runtime'),runtime=readMaybe(runtimeFile),intent=readMaybe(file('dispatch-auto'));
   const envelopeFile=path.join(root,'envelopes',token+'.json'),lease=resource&&poolStore.readLease(root,resource.worker_id);
@@ -606,7 +653,7 @@ function recoverConfirmedPlan(m,e,{root=ROOT,inspectOnly=false}={}){
   const receiptFile=file('dispatches'),runtime=read(file('state','dispatch-auto-runtime'));
   const j=read(journalFile),intent=read(intentFile),task=read(file('tasks'));
   const envelopeFile=file('envelopes'),digest=shaFile(envelopeFile);
-  const binding=readActiveBinding(root),resource=selectPoolResource(root,e);
+  const binding=bindingForTask(root,m.task_token,e.workspace),resource=selectPoolResource(root,e);
   const picker=j.first_hook_picker_proof,profile=planProfile(m);
   assert(!fs.existsSync(receiptFile)&&!fs.existsSync(file('collections'))&&
    runtime.status==='CHILD_EXITED_WITHOUT_RECEIPT'&&runtime.no_retry===true&&
@@ -883,7 +930,41 @@ function bindingClaimRows(root,binding){
  return binding.plan_ready_claim_selection?selectPlanReadyClaims(claims,binding).claims:claims;
 }
 function acceptedPlanWithoutWake(root,m,e,binding,claims,model){
- // Never bypass an existing, uncertain or conflicting wake claim.
+ // The acting Dot may actually receive the authenticated Dispatcher failure
+ // event and review the exact collected Plan. Preserve the original failed
+ // Codex claim and the no-retry semantics; this is not a Codex receipt.
+ if(claims.length===1){
+  const c=claims[0],d=c.dispatcher_escalation;
+  if(c.phase==='PlanReady'&&c.status==='TARGET_THREAD_OR_MODE_MISMATCH'&&
+   c.receiver_exit_code===4&&c.receiver_send_attempted!==true&&c.no_retry===true&&
+   c.receiver_diagnostics?.observed_title==='dot'&&c.receiver_diagnostics?.observed_mode==='ChatGPT'&&
+   c.task_id===m.task_id&&c.task_token===m.task_token&&c.model===model&&
+   canonicalWorkspacePath(c.workspace)===canonicalWorkspacePath(e.workspace)&&
+   c.binding?.codex_thread_id===binding.codex_thread_id&&UUID.test(d?.system_event_message_id||'')){
+   const {readMessage}=require('../dispatcher/message-store.js');
+   const event=readMessage(d.system_event_message_id,{dataRoot:root}).record;
+   const source=readMessage(d.event_message_id,{dataRoot:root}).record;
+   const review=readMaybe(path.join(root,'reviews',m.task_token+'.json'));
+   const receipt=event?.recipient_receipts?.find(x=>x.confirmed_by==='dot'&&x.comment_id===d.comment_id);
+   const body=source&&JSON.parse(source.original_body);
+   if(event?.delivery_state==='DOT_READBACK_CONFIRMED'&&event.source?.role==='dispatcher'&&
+    event.target?.role==='dot'&&event.task_id===m.task_id&&
+    event.event_source_message_id===source?.message_id&&receipt&&
+    event.system_event_delivery?.comment_id===d.comment_id&&
+    event.system_event_delivery?.record_sha256===source?.system_event_delivery?.record_sha256&&
+    source?.source?.role==='runner'&&source.target?.role==='dot'&&
+    body?.event_type==='runner-wake-failure'&&body.task_token===m.task_token&&
+    body.phase==='PlanReady'&&body.conversation_id===c.conversation_id&&body.generation_id===c.generation_id&&
+    body.target_thread_id===binding.codex_thread_id&&body.claim_status===c.status&&
+    review?.note?.startsWith('Dot acting controller:')&&review.note.endsWith('Source Dispatcher event '+d.comment_id+'.')){
+    const proven=reviewedPlan({root,m,e,binding,expectedModel:model});
+    assert(proven.conversation_id===c.conversation_id&&proven.generation_id===c.generation_id,'DOT_PLAN_REVIEW_IDENTITY_MISMATCH');
+    return {...proven,source:'COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT',dot_receipt_id:receipt.receipt_id};
+   }
+  }
+  return null;
+ }
+ // Other existing, uncertain, or conflicting wake claims remain unchanged.
  if(claims.length||!m.first_hook_observation?.includes('PlanReady')||
     (binding.expected_model!==firstHook.PENDING&&binding.plan_ready_confirmation!=='REVIEWED_COMMITTED_PLAN_NO_WAKE'))
   return null;
@@ -896,7 +977,7 @@ function settleObservedBuild(m,options={}){
  return runtimeQuiescence.withAdmission(root,'controller-dispatch-task:settle-observed-build',()=>settleObservedBuildUnlocked(m,options));
 }
 function settleObservedBuildUnlocked(m,{root=ROOT,traceRoot,projectsRoot,threadId,turnId,decision,controllerConfirmed=false}={}){
- const b=readActiveBinding(root);
+const b=bindingForTask(root,m.task_token);
  assert(controllerConfirmed&&UUID.test(turnId||'')&&threadId===b?.codex_thread_id&&
   ['ACCEPTED','NEEDS_FOLLOWUP'].includes(decision)&&b.task_token===m.task_token&&b.task_id===m.task_id,
   'OBSERVED_BUILD_REVIEW_REQUIRED');
@@ -1047,7 +1128,7 @@ function terminalBuildModelMismatchEvidence(root,prior){
 }
 function inspectFailedBuild(m,e,{root=ROOT,workspace=e.workspace}={}){
  assert(e.mode==='Plan','BUILD_FAILURE_MODE_INVALID');
- const binding=readActiveBinding(root);
+ const binding=bindingForTask(root,m.task_token,workspace);
  assert(binding?.task_token===m.task_token&&binding.task_id===m.task_id&&
   binding.plan_token===m.plan_token&&
   path.resolve(binding.expected_workspace||'').toLowerCase()===path.resolve(workspace).toLowerCase()&&
@@ -1072,7 +1153,7 @@ function settleFailedBuild(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date
  const existing=readMaybe(file);
  if(existing)return {...inspected,stage:'TERMINAL_BUILD_FAILURE_ALREADY_SETTLED'};
  fs.mkdirSync(path.dirname(file),{recursive:true});
- const binding=readActiveBinding(root);
+ const binding=bindingForTask(root,m.task_token,workspace);
  const evidence=terminalBuildModelMismatchEvidence(root,binding);
  const record={schema_version:1,status:'TERMINAL_BUILD_FAILED_MODEL_MISMATCH',no_retry:true,
   settled_at:now().toISOString(),evidence:evidence.proof,evidence_sha256:evidence.evidence_sha256};
@@ -1195,7 +1276,7 @@ function preSubmitDispatchFailureEvidence(root,binding){
 }
 function inspectPreSubmitFailure(m,e,{root=ROOT,workspace=e.workspace}={}){
  assert(e.mode==='Plan','PRE_SUBMIT_FAILURE_MODE_INVALID');
- const binding=readActiveBinding(root);
+ const binding=bindingForTask(root,m.task_token,workspace);
  assert(binding?.task_token===m.task_token&&binding.task_id===m.task_id&&
   binding.plan_token===m.plan_token&&path.resolve(binding.expected_workspace||'').toLowerCase()===
   path.resolve(workspace).toLowerCase()&&hookFor(m,'PlanReady',root,true)===
@@ -1218,7 +1299,7 @@ function settlePreSubmitFailure(m,e,{root=ROOT,workspace=e.workspace,now=()=>new
  assert(inspected.stage!=='PRE_SUBMIT_FAILURE_BATCH_OPEN','PRE_SUBMIT_FAILURE_BATCH_MUST_BE_CLOSED');
  const file=path.join(root,'state','dispatch-failure-settlements',m.task_token+'.PreSubmit.json');
  if(inspected.stage==='PRE_SUBMIT_FAILURE_ALREADY_SETTLED')return inspected;
- const binding=readActiveBinding(root);
+ const binding=bindingForTask(root,m.task_token,workspace);
  const evidence=preSubmitDispatchFailureEvidence(root,binding);
  const record={schema_version:1,status:'PRE_SUBMIT_DISPATCH_FAILURE_SETTLED',no_retry:true,
   settled_at:now().toISOString(),evidence:evidence.proof,evidence_sha256:evidence.evidence_sha256};
@@ -1324,7 +1405,7 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
  assert(requestedWorkspace&&workspaceIdFor(requestedWorkspace)===workspaceId&&
   path.resolve(e.workspace).toLowerCase()===path.resolve(requestedWorkspace).toLowerCase(),
   'OPERATOR_ARCHIVE_WORKSPACE_MISMATCH');
- const binding=readActiveBinding(root);
+  const binding=bindingForTask(root,m.task_token,requestedWorkspace);
  assert(binding?.task_id===m.task_id&&binding.task_token===m.task_token&&binding.no_retry===true&&
   path.resolve(binding.expected_workspace||'').toLowerCase()===
   path.resolve(requestedWorkspace).toLowerCase(),'OPERATOR_ARCHIVE_ACTIVE_BINDING_MISMATCH');
@@ -1494,7 +1575,7 @@ function recordManualPlanReadyAck(m,e,{root=ROOT,workspace=e.workspace,conversat
  assert(e.mode==='Plan','MANUAL_PLAN_ACK_MODE_REQUIRED');
  assert(UUID.test(conversationId||'')&&UUID.test(generationId||''),'MANUAL_PLAN_ACK_EVENT_ID_REQUIRED');
  const normalizedWorkspace=path.resolve(workspace),expectedModel=hookFor(m,'PlanReady',root);
- const binding=readActiveBinding(root);
+ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
  assert(binding&&binding.state==='ARMED'&&binding.no_retry===true&&binding.phase==='PlanReady'&&
   binding.task_id===m.task_id&&binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
   binding.expected_model===expectedModel&&path.resolve(binding.expected_workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&
@@ -1560,7 +1641,7 @@ function recordRecipientWakeReceipt(m,e,{root=ROOT,workspace=e.workspace,phase,c
  assert(Number.isFinite(started)&&new Date(started).toISOString()===turnStartedAt,
   'RECIPIENT_WAKE_TIMESTAMP_INVALID');
  const normalizedWorkspace=path.resolve(workspace),expectedModel=hookFor(m,phase,root);
- const binding=readActiveBinding(root);
+ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
  assert(binding&&binding.state==='ARMED'&&binding.no_retry===true&&binding.phase===phase&&
   binding.task_id===m.task_id&&binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
   binding.expected_model===expectedModel&&path.resolve(binding.expected_workspace||'').toLowerCase()===normalizedWorkspace.toLowerCase()&&
@@ -2009,12 +2090,44 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken,successorToken
  ])assert(!fs.existsSync(path.join(root,relative)),'PRIOR_TASK_OUTCOME_UNKNOWN_NO_RETRY');
  return 'PREVIOUS_BINDING_UNSTARTED';
 }
+function activeScopeBindings(root,{taskToken=null,workspace=null}={}){
+ if(!poolEnabled(root))return [];
+ const leases=poolStore.readLeases(root).filter(l=>['RESERVED','ACTIVE'].includes(l.state));
+ const matches=leases.filter(l=>(!taskToken||l.task_token===taskToken)&&
+  (!workspace||poolContract.normalizeWorkspace(l.workspace_path)===poolContract.normalizeWorkspace(workspace)));
+ if(!matches.length)return [];
+ const bindings=[];
+ for(const lease of matches){
+  const b=scopedBinding(root,lease.task_token);
+  if(b&&(!workspace||canonicalWorkspacePath(b.expected_workspace)===canonicalWorkspacePath(workspace)))
+   bindings.push(b);
+ }
+ return bindings;
+}
+function bindingTaskFromScope(requested){
+ const leases=poolStore.readLeases(ROOT).filter(l=>['RESERVED','ACTIVE'].includes(l.state)&&
+  poolContract.normalizeWorkspace(l.workspace_path)===poolContract.normalizeWorkspace(requested));
+ if(leases.length===1)return leases[0].task_token;
+ const scoped=fs.readdirSync(path.join(ROOT,'state','cursor-wake-bindings')).filter(x=>x.endsWith('.json'))
+  .map(name=>readTaskBinding(ROOT,name.replace(/\.json$/,'')))
+  .filter(b=>b&&canonicalWorkspacePath(b.expected_workspace)===canonicalWorkspacePath(requested)&&
+   ['ARMED','OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'].includes(b.state));
+ if(scoped.length===1)return scoped[0].task_token;
+ const active=readActiveBinding(ROOT);
+ return active&&canonicalWorkspacePath(active.expected_workspace)===canonicalWorkspacePath(requested)
+  ?active.task_token:null;
+}
 function inspectBindingScope(workspace,{root=ROOT}={}){
  const requested=path.resolve(workspace||'');
- const bindingFile=activeBindingPath(root);
- if(!fs.existsSync(bindingFile))return {stage:'NO_ACTIVE_BINDING',requested_workspace_id:workspaceIdFor(requested),
+ const leases=poolEnabled(root)?poolStore.readLeases(root).filter(l=>['RESERVED','ACTIVE'].includes(l.state)&&
+  poolContract.normalizeWorkspace(l.workspace_path)===poolContract.normalizeWorkspace(requested)):[];
+ const scoped=leases.length?leases.map(l=>scopedBinding(root,l.task_token)).filter(Boolean):
+  activeScopeBindings(root,{workspace:requested});
+ const legacy=!poolEnabled(root)?legacyActiveBinding(root,null):null;
+ const binding=scoped.length===1?scoped[0]:(scoped.length===0&&legacy?legacy:null);
+ const bindingFile=binding?activeBindingFileForTask(root,binding.task_token):activeBindingPath(root);
+ if(!binding&&!fs.existsSync(bindingFile))return {stage:'NO_ACTIVE_BINDING',requested_workspace_id:workspaceIdFor(requested),
   binding_present:false,can_replace:false,no_write:true};
- const binding=readActiveBinding(root);
  if(!binding||binding.schema_version!==1||binding.no_retry!==true||typeof binding.task_token!=='string')
   return {stage:'BINDING_RECORD_UNREADABLE_NO_RETRY',requested_workspace_id:workspaceIdFor(requested),
    binding_present:true,can_replace:false,no_retry:true,no_write:true};
@@ -2067,6 +2180,29 @@ function resolveTaskToken(taskId,{root=ROOT}={}){
  return {stage:'REGISTERED_RUNNER_TOKEN',task_id:taskId,task_token:matches[0].task_token,
   workspace_id:workspaceIdFor(matches[0].workspace),run_id:matches[0].run_id||null,no_write:true};
 }
+function activePredecessorBinding(root,m,e){
+ const own=bindingForTask(root,m.task_token,e.workspace);
+ if(own)return own;
+ if(!poolEnabled(root))return legacyActiveBinding(root,m.resolves_prior_task_token);
+ const leases=poolStore.readLeases(root).filter(l=>['RESERVED','ACTIVE'].includes(l.state));
+ const explicit=m.resolves_prior_task_token&&leases.find(l=>l.task_token===m.resolves_prior_task_token);
+ const candidate=explicit||(leases.length===1?leases[0]:null);
+ if(!candidate)return null;
+ if(candidate.task_token===m.task_token)return null;
+ return scopedBinding(root,candidate.task_token);
+}
+function activePoolScopeBinding(root,m,e){
+ if(!poolEnabled(root))return null;
+ const leases=poolStore.readLeases(root).filter(l=>['RESERVED','ACTIVE'].includes(l.state));
+ const caller=leases.find(l=>l.task_token===m.task_token&&l.task_id===m.task_id);
+ if(!caller)return null;
+ const others=leases.filter(l=>l!==caller&&poolContract.normalizeWorkspace(l.workspace_path)!==poolContract.normalizeWorkspace(e.workspace));
+ if(others.length)return null;
+  const pointer=readCompatibilityPointer(root);
+  const priorToken=m.resolves_prior_task_token||(pointer?.task_token!==m.task_token?pointer?.task_token:null);
+  if(!priorToken||priorToken===m.task_token)return null;
+  return scopedBinding(root,priorToken)||(pointer?.task_token===priorToken?pointer:null);
+}
 function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CODE_ROOT,now=()=>new Date(),
  workspaceIdForFn=workspaceIdFor,cursorPlansDirectory=path.join(os.homedir(),'.cursor','plans')}={}){
  assert(e.mode==='Plan','WAKE_BINDING_PLAN_MODE_REQUIRED');
@@ -2080,9 +2216,10 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  const wakeDisposition=codexWakeDisposition(m,hasCodexThreadId);
  const normalizedWorkspace=path.resolve(workspace);
  const hook=verifyWakeHook(normalizedWorkspace,codeRoot);
- const bindingFile=activeBindingPath(root);
- const prior=readActiveBinding(root);
- assert(prior&&prior.schema_version===1&&
+ const bindingFile=activeBindingFileForTask(root,m.task_token);
+  const prior=activePredecessorBinding(root,m,e)||activePoolScopeBinding(root,m,e);
+  if(!prior&&poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
+  assert(prior&&prior.schema_version===1&&
   ['ARMED','OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'].includes(prior.state)&&prior.no_retry===true&&
   ['BuildComplete','PlanReady'].includes(prior.phase)&&
   (prior.conversation_id==null||UUID.test(prior.conversation_id))&&
@@ -2134,13 +2271,13 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  fs.mkdirSync(path.dirname(bindingFile),{recursive:true});
  if(['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
     .includes(priorDisposition))archiveSettledBinding(root,prior);
- writeActiveBinding(root,next,{expectedActiveSha256:bindingDigest(prior)});
+ writeBindingForTask(root,next,{expectedSha:previousBindingSettledSha(root,prior)});
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
 }
 function derivedPlanEvidence(root,m,e,binding){
  const manual=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
- const conversation=binding?.conversation_id||manual?.conversation_id;
+ const dotClaims=claimRows(root,m.task_token); const dotAccepted=acceptedPlanWithoutWake(root,m,e,binding,dotClaims,hookFor(m,'PlanReady',root)); const conversation=binding?.conversation_id||manual?.conversation_id||dotAccepted?.conversation_id;
  assert(m.build_scope_policy&&e.derived_build_scope&&binding?.state==='ARMED'&&binding.no_retry===true&&
   ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.task_id===m.task_id&&
   binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
@@ -2178,7 +2315,7 @@ function derivedPlanEvidence(root,m,e,binding){
     controllerReviewedComposerDispositionMatches(claim,manual)&&manual.auto_receiver_status===claim.status&&
     manual.auto_receiver_exit_code===claim.receiver_exit_code));
  const recipient=recipientReceiptMatches(root,m.task_token,'PlanReady',claim,binding,path.resolve(e.workspace),model);
- assert((binding.conversation_id||reviewed)&&(accepted||automatic||reviewed||recipient),'DERIVED_SCOPE_PLAN_HANDOFF_UNCONFIRMED');
+ assert((binding.conversation_id||reviewed||accepted)&&(accepted||automatic||reviewed||recipient),'DERIVED_SCOPE_PLAN_HANDOFF_UNCONFIRMED');
  const candidates=fs.readdirSync(binding.plans_directory).filter(n=>n.endsWith('.plan.md')).flatMap(n=>{
   const file=path.join(binding.plans_directory,n),stat=fs.lstatSync(file);
   if(!stat.isFile()||stat.isSymbolicLink()||stat.size>200000)return [];
@@ -2195,7 +2332,7 @@ function derivedPlanEvidence(root,m,e,binding){
 }
 function freezeBuildScope(m,e,reviewSha,{root=ROOT,bootstrapHead=null}={}){
  return runtimeQuiescence.withAdmission(root,'controller-dispatch-task:freeze-build-scope',()=>{
-  const binding=readActiveBinding(root);
+ const binding=bindingForTask(root,m.task_token,e.workspace);
   assert(binding?.phase==='PlanReady','DERIVED_SCOPE_FREEZE_PHASE_INVALID');
   assert(!fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json')),
    'DERIVED_SCOPE_BUILD_ALREADY_CLAIMED');
@@ -2227,8 +2364,8 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const normalizedWorkspace=path.resolve(workspace);
  const planExpectedModel=hookFor(m,'PlanReady',root),buildExpectedModel=hookFor(m,'BuildComplete',root,true);
- const bindingFile=activeBindingPath(root);
- const binding=readActiveBinding(root);
+const bindingFile=activeBindingFileForTask(root,m.task_token);
+const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
  assert(binding&&binding.schema_version===1&&binding.state==='ARMED'&&binding.no_retry===true&&
   ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.task_id===m.task_id&&binding.task_token===m.task_token&&
   binding.plan_token===m.plan_token&&typeof binding.expected_workspace==='string'&&
@@ -2312,7 +2449,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
    conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,binding_file:bindingFile,
    plan_sha256:binding.build_plan_sha256||null,plan_sha256_verified:binding.build_plan_sha256===planSha256};
  }
- assert(claims.length===(accepted?0:1),'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
+ assert(claims.length===(accepted&&accepted.source!=='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?0:1),'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
  const armedAt=now().toISOString();
  const next={...binding,phase:'BuildComplete',conversation_id:claim.conversation_id,
   ...(derived?{frozen_build_scope_sha256:derived.frozen_sha256}:{}),
@@ -2323,15 +2460,15 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   first_hook_profile_sha256:buildExpectedModel===firstHook.PENDING?firstHook.profileHash(buildProfile(m)):null,
   task_started_utc:armedAt,build_armed_from_generation:claim.generation_id,build_armed_at:armedAt,
   build_plan_file:plans[0],build_plan_sha256:planSha256,
-  plan_ready_confirmation:accepted?'REVIEWED_COMMITTED_PLAN_NO_WAKE':autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+  plan_ready_confirmation:accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
   preflight:{...(binding.preflight||{}),plan_ready_generation:claim.generation_id,build_armed_at:armedAt,
-   plan_ready_confirmation:accepted?'REVIEWED_COMMITTED_PLAN_NO_WAKE':autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+   plan_ready_confirmation:accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
    manual_receipt_file:manualConfirmed?manualReceiptFile:null,
    recipient_receipt_file:recipientConfirmed?path.join(root,'state','cursor-wake-recipient-receipts',
     m.task_token+'.PlanReady.json'):null}};
- writeActiveBinding(root,next,{expectedActiveSha256:bindingDigest(binding)});
+    writeBindingForTask(root,next,{expectedSha:taskShaForCAS(root,m.task_token)});
  assertPoolLease(root,e,{requireActive:true});
  return {stage:'BUILD_WAKE_ARMED',task_token:m.task_token,conversation_id:claim.conversation_id,
   plan_generation_id:claim.generation_id,binding_file:bindingFile,build_started_utc:armedAt,
@@ -2359,7 +2496,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   Array.isArray(writeProfiles.build.write_scope),'BUILD_WRITE_PROFILE_MISSING_NO_RETRY');
  const normalizedWorkspace=path.resolve(workspace),planExpectedModel=hookFor(m,'PlanReady',root),
   expectedModel=hookFor(m,'BuildComplete',root,true);
- const bindingFile=activeBindingPath(root),binding=readActiveBinding(root);
+  const bindingFile=activeBindingFileForTask(root,m.task_token),binding=bindingForTask(root,m.task_token,normalizedWorkspace);
  const armedGeneration=binding?.build_armed_from_generation||binding?.preflight?.build_armed_from_generation;
  assert(binding&&binding.schema_version===1&&binding.state==='ARMED'&&binding.no_retry===true&&
   binding.phase==='BuildComplete'&&binding.task_id===m.task_id&&binding.task_token===m.task_token&&
@@ -2398,7 +2535,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   claim.event.conversation_id===claim.conversation_id&&claim.event.generation_id===claim.generation_id))&&
   claim.conversation_id===binding.conversation_id&&claim.generation_id===armedGeneration&&
   (accepted||autoConfirmed||manualConfirmed||recipientConfirmed)&&binding.plan_ready_confirmation===
-   (accepted?'REVIEWED_COMMITTED_PLAN_NO_WAKE':autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+   (accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN'),
   'BUILD_PLAN_READY_EVENT_MISMATCH_NO_RETRY');
  const planFiles=[];
@@ -2521,7 +2658,7 @@ function consumeReviewedHook(event,{dataRoot,traceRoot}){
 function reviewFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generationId,threadId,turnId,candidateSha,controllerConfirmed,
  consumeFn=consumeReviewedHook,reviewOnly=false}){
  const prepared=runtimeQuiescence.withAdmission(root,'controller-dispatch-task:review-first-hook',()=>{
-  const b=readActiveBinding(root);
+ const b=bindingForTask(root,m.task_token);
   assert(b?.codex_thread_id===threadId&&m.first_hook_observation?.includes(phase),'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
   assert(claimRows(root,m.task_token).filter(c=>c.phase===phase).length===0,'FIRST_HOOK_CLAIM_EXISTS_NO_RETRY');
   const proof=firstHook.reviewEvidence({root,traceRoot,m,e,b,phase,conversationId,generationId,
@@ -2551,7 +2688,7 @@ function reviewFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generatio
   const expected={...b,expected_model:proof.model,first_hook_pending:false,first_hook_profile_sha256:null,
    ...(reviewOnly?{conversation_id:conversationId,plan_ready_confirmation:'REVIEWED_COMMITTED_PLAN_NO_WAKE'}:{}),
    ...(phase==='PlanReady'?{plan_expected_model:proof.model}:{build_expected_model:proof.model})};
-  writeActiveBinding(root,expected,{expectedActiveSha256:bindingDigest(b)});
+   writeBindingForTask(root,expected,{expectedSha:taskShaForCAS(root,m.task_token)});
   if(reviewOnly)return {reviewOnly:true,model:proof.model,evidence_sha256:proof.evidence_sha256};
   const intentFile=firstHook.file(root,'replay-intents',m.task_token,phase);
   try{firstHook.once(intentFile,{status:'SAME_EVENT_REVIEW_REPLAY_INTENT_NO_RETRY',
@@ -2567,7 +2704,7 @@ function reviewFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generatio
 function continueFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generationId,threadId,turnId,
  controllerConfirmed,consumeFn=consumeReviewedHook}){
  const prepared=runtimeQuiescence.withAdmission(root,'controller-dispatch-task:continue-first-hook',()=>{
-  const b=readActiveBinding(root),profile=phase==='PlanReady'?planProfile(m):buildProfile(m);
+ const b=bindingForTask(root,m.task_token),profile=phase==='PlanReady'?planProfile(m):buildProfile(m);
   assert(controllerConfirmed===true&&UUID.test(turnId||'')&&b?.codex_thread_id===threadId&&
    m.first_hook_observation?.includes(phase)&&b.phase===phase&&b.task_token===m.task_token,
    'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
@@ -2588,8 +2725,8 @@ function continueFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generat
    conversation_id:conversationId,generation_id:generationId,review_turn_id:turnId});}
   catch(error){if(error.code==='EEXIST')throw Error('FIRST_HOOK_RECOVERY_ALREADY_CLAIMED_NO_RETRY');throw error}
   if(b.expected_model===firstHook.PENDING){
-   writeActiveBinding(root,{...b,expected_model:model,first_hook_pending:false,first_hook_profile_sha256:null,
-    ...(phase==='PlanReady'?{plan_expected_model:model}:{build_expected_model:model})},{expectedActiveSha256:bindingDigest(b)});
+  writeBindingForTask(root,{...b,expected_model:model,first_hook_pending:false,first_hook_profile_sha256:null,
+   ...(phase==='PlanReady'?{plan_expected_model:model}:{build_expected_model:model})},{expectedSha:taskShaForCAS(root,m.task_token)});
   }
   return proof.candidate.event;
  });
@@ -2634,7 +2771,7 @@ async function main(argv){
   assert(TOKEN.test(token||'')&&argv.length===5&&/^[0-9a-f]{40}$/.test(argv[2]||'')&&
    /^[0-9a-f]{64}$/i.test(argv[3]||'')&&argv[4]==='CONTROLLER_REVIEWED_DRIVER_BOOTSTRAP',
    'USAGE: review-frozen-driver-bootstrap TOKEN HEAD FROZEN_SHA CONTROLLER_REVIEWED_DRIVER_BOOTSTRAP');
-  const {m}=load(token),binding=readActiveBinding(ROOT);
+   const {m}=load(token),binding=bindingForTask(ROOT,token);
   assert(binding?.task_token===token&&binding.task_id===m.task_id&&binding.phase==='BuildComplete','BOOTSTRAP_BINDING_MISMATCH');
   return {ok:true,proof:derivedScope.approveDriverBootstrap(ROOT,token,binding,argv[2],argv[3])};
  }
@@ -2656,7 +2793,7 @@ async function main(argv){
  if(action==='notify-first-hook'){
   assert(argv.length===5&&TOKEN.test(token||'')&&['PlanReady','BuildComplete'].includes(argv[2]),
    'USAGE: notify-first-hook TOKEN PHASE CONVERSATION GENERATION');
-  const {m}=load(token),b=readActiveBinding(ROOT);
+   const {m}=load(token),b=bindingForTask(ROOT,token);
   assert(b?.task_token===token&&b.task_id===m.task_id&&b.phase===argv[2]&&
    m.first_hook_observation?.includes(argv[2]),'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
   return {ok:true,...require('../dispatcher/first-hook-notice.js').notifyFirstHook(ROOT,b,argv[2],argv[3],argv[4])};
@@ -2664,7 +2801,7 @@ async function main(argv){
  if(action==='inspect-first-hook'){
   assert(argv.length===5&&TOKEN.test(token||'')&&['PlanReady','BuildComplete'].includes(argv[2]),
    'USAGE: inspect-first-hook TOKEN PHASE CONVERSATION GENERATION');
-  const {m,e}=load(token),b=readActiveBinding(ROOT);
+   const {m,e}=load(token),b=bindingForTask(ROOT,token);
   assert(m.first_hook_observation?.includes(argv[2]),'FIRST_HOOK_OPT_IN_REQUIRED');
   const p=firstHook.reviewEvidence({root:ROOT,m,e,b,phase:argv[2],conversationId:argv[3],generationId:argv[4],inspectOnly:true});
   return {ok:true,stage:'FIRST_HOOK_REVIEW_REQUIRED_NO_SEND',model:p.model,profile:p.profile,
@@ -2733,7 +2870,7 @@ async function main(argv){
  if(action==='recover-confirmed-plan')return {ok:true,token,...recoverConfirmedPlan(m,e)};
  if(action==='inspect-observed-build'){
   assert(argv.length===2,'USAGE: inspect-observed-build TOKEN');
-  const b=readActiveBinding(ROOT);
+  const b=bindingForTask(ROOT,m.task_token);
   assert(b?.task_token===m.task_token&&b.task_id===m.task_id,'OBSERVED_BUILD_BINDING_MISMATCH');
   const p=observedBuildDeviationEvidence(ROOT,b);
   return {ok:true,stage:'OBSERVED_BUILD_REVIEW_REQUIRED_NO_SEND',...p,no_retry:true};

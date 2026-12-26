@@ -367,6 +367,55 @@ function durableNew(file, value) {
   finally { fs.closeSync(fd); }
 }
 
+function settleTaskSlot(root, request, { now = () => new Date(), archive = null } = {}) {
+  return withPoolTransaction(root, { operation: 'SETTLE_TASK_SLOT', task_token: request?.task_token, worker_id: request?.worker_id }, () => {
+    const verified = verifyIdentity(root, request);
+    if (!verified.ok) return verified;
+    const lease = verified.lease;
+    const at = now().toISOString();
+    const bindingStore = require('./cursor-wake-binding-store.js');
+    const current = bindingStore.readTaskBinding(root, lease.task_token);
+    if (!current || current.task_token !== lease.task_token || current.task_id !== lease.task_id ||
+        pool.normalizeWorkspace(current.expected_workspace) !== pool.normalizeWorkspace(lease.workspace_path))
+      return { ok: false, code: 'TASK_BINDING_NOT_FOUND_NO_RELEASE', no_retry: true };
+    const snapshotPath = bindingStore.taskBindingPath(root, lease.task_token);
+    const snapshotSha = crypto.createHash('sha256').update(fs.readFileSync(snapshotPath)).digest('hex').toUpperCase();
+    const disposition = String(archive?.disposition || 'TASK_SETTLED_SLOT_RELEASED')
+      .replace(/[^A-Z0-9_]/g, '').slice(0, 64) || 'TASK_SETTLED_SLOT_RELEASED';
+    if (lease.state === 'UNKNOWN') {
+      return { ok: false, code: 'POOL_UNKNOWN_LEASE_NO_AUTO_RELEASE', no_retry: true,
+        task_token: lease.task_token, worker_id: lease.worker_id, snapshot_sha256: snapshotSha };
+    }
+    const lock = readWorkspaceLock(root, lease.workspace_path);
+    if (lock && (lock.worker_id !== lease.worker_id || lock.task_token !== lease.task_token))
+      return { ok: false, code: 'WORKSPACE_WRITE_CONFLICT', no_retry: true };
+    const settled = { ...current, state: String(archive?.state || 'SETTLED'), no_retry: true,
+      settlement_disposition: disposition, settled_at: at };
+    const settledRecord = { schema_version: 1, scope_version: 1, record_kind: 'BINDING_SNAPSHOT',
+      task_id: settled.task_id, task_token: settled.task_token, run_id: settled.run_id || null,
+      workspace: settled.expected_workspace, phase: settled.phase,
+      conversation_id: settled.conversation_id || null, generation_id: settled.generation_id || null,
+      updated_at: at, binding: settled,
+      settlement: { disposition, lease_epoch: lease.lease_epoch, worker_id: lease.worker_id,
+        snapshot_sha256: snapshotSha, settled_at: at, no_retry: true } };
+    writeAtomic(snapshotPath, settledRecord);
+    const compat = (() => {
+      try {
+        const stat = fs.lstatSync(bindingStore.activeBindingPath(root));
+        return stat.isFile() && stat.size <= 16 * 1024
+          ? JSON.parse(fs.readFileSync(bindingStore.activeBindingPath(root), 'utf8')) : null;
+      } catch { return null; }
+    })();
+    if (compat?.task_token === lease.task_token) {
+      writeAtomic(bindingStore.activeBindingPath(root), { ...settled, binding_scope_version: 1 });
+    }
+    fs.unlinkSync(leasePath(root, lease.worker_id));
+    if (lock) fs.unlinkSync(workspaceLockPath(root, lease.workspace_path));
+    return { ok: true, code: 'POOL_TASK_SETTLED_AND_SLOT_RELEASED', task_token: lease.task_token,
+      worker_id: lease.worker_id, disposition, snapshot_sha256: snapshotSha, released_at: at };
+  });
+}
+
 function drainAndRecover(root, { maintenanceId, confirmation, archiveLease, now = () => new Date() } = {}) {
   if (confirmation !== 'POOL_DRAIN_RECOVERY_CONFIRMED') throw Error('POOL_DRAIN_CONFIRMATION_REQUIRED');
   return withPoolTransaction(root, { operation: 'DRAIN_AND_RECOVER' }, () => {
@@ -409,6 +458,6 @@ module.exports = {
   poolDir, configPath, poolLockPath, leasePath, workspaceLockPath, workspaceKey,
   readConfig, writeConfig, readLeases, readLease, readWorkspaceLocks, readWorkspaceLock,
   withPoolLock, withPoolTransaction, acquireSlotLease, verifyIdentity, renewSlotLease,
-  releaseSlotLease, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,
+  releaseSlotLease, settleTaskSlot, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,
   inspectPool, readBindingForTask, drainAndRecover
 };

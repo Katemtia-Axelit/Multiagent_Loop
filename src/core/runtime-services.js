@@ -90,6 +90,15 @@ const SERVICES = [
           evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/integration/wake-continuation-outbox.test.js; TASK_TOKEN: DOT_INFRA_32_WAKE_SCOPE_CORRECTIVE_20261225_0853'
         },
         {
+          id: 'WATCHDOG_TASK_SCOPED_DYNAMIC_BINDINGS',
+          covers: 'ALL',
+          legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
+          current_sha256: '6621912A6D6024F86B3A64EEC38DF16BAD498732A84D3C72D70C06BCC23CEE76',
+          handoff_evidence: 'DOT-INFRA-1-2-DYNAMIC-BINDINGS-20261225-2304; tests/unit/controller-activity-watchdog.test.js; tests/integration/wake-continuation-outbox.test.js',
+          reason: 'The repository watchdog resolves conversation binding CAS and continuation assessment per exact task token from authoritative task-scoped bindings and active pool leases, instead of a single global pointer or a >1 active lease global rejection.',
+          evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/integration/wake-continuation-outbox.test.js; TASK_TOKEN: DOT_INFRA_1_2_DYNAMIC_BINDINGS_20261225_2304'
+        },
+        {
           id: 'WATCHDOG_PINNED_TRACE_SAMPLING_LATE_PLAN_AND_NATIVE_INTERACTION',
           covers: 'ALL',
           legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',

@@ -134,6 +134,10 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
         else if ((label === 'review_turn_id' || label === 'claim_id') && value === null)
           lines.push(`${label}: UNKNOWN`);
       }
+      if (typeof details.acting_controller_id === 'string' && /^[A-Za-z0-9_.-]{1,96}$/.test(details.acting_controller_id))
+        lines.push('acting_controller_id: ' + details.acting_controller_id);
+      if (typeof details.review_receiver === 'string' && /^(?:dot|sub_controller|main_controller|codex)$/.test(details.review_receiver))
+        lines.push('review_receiver: ' + details.review_receiver);
       const source = details.composer_diagnostics;
       if (source && typeof source === 'object' && !Array.isArray(source)) {
         const composer = {};
