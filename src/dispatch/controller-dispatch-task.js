@@ -813,8 +813,14 @@ const HOOK_MODEL_PREFIX={
 // #1216: verified picker label, 300K/nonfast, and native afterAgentResponse
 // agreed on this exact profile. Other efforts/contexts need their own evidence.
 const SONNET_56_LOW_PROFILE_SHA256='E4DC88987FE07B7090125BA681AA0B92F74DA2A766B8C06D7BFC53BD9C72AF5F';
+// #0105: the verified Sol High 272K nonfast picker and native response
+// agreed on this exact ID. Other tuples require independent evidence.
+const SOL_62_HIGH_PROFILE_SHA256='26EFBAB76B9DA9C9B1D30CDA6BBAA756562B19D5DF0C25E6E63047A8EDD534E9';
 function exactReviewedHookModelId(profile){
- return firstHook.profileHash(profile)===SONNET_56_LOW_PROFILE_SHA256?'claude-sonnet-5-6-low':null;
+ const hash=firstHook.profileHash(profile);
+ if(hash===SONNET_56_LOW_PROFILE_SHA256)return 'claude-sonnet-5-6-low';
+ if(hash===SOL_62_HIGH_PROFILE_SHA256)return 'gpt-6.2-sol-high';
+ return null;
 }
 function hookModelId(profile){
  checkProfile(profile);
