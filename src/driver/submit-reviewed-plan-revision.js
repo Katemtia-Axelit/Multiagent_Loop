@@ -32,6 +32,12 @@ function revisionPrompt(marker,token,taskId,planToken,request){
   'Revise only the existing Plan in this conversation. Remain in Plan mode. Do not Build or edit the workspace.\n'+
   'Preserve the original task. End the revised Plan with this exact line:\nPLAN_TOKEN: '+planToken+'\n'+request.trim();
 }
+// A committed reviewed Plan can retain a pending dispatch conversation.
+// reviewedPlan has already verified its task, model, artifact and commit identity.
+function revisionPlanMatchesBinding(proof,binding,originalSha){
+ return UUID.test(proof?.conversation_id||'')&&proof.plan_sha256===originalSha&&
+  (binding.conversation_id===null||binding.conversation_id===proof.conversation_id);
+}
 function prove(token,originalSha){
  check(/^[A-Z0-9_]{12,110}$/.test(token||'')&&/^[A-F0-9]{64}$/.test(originalSha||''),'REVISION_ID_INVALID');
  const file=(dir)=>path.join(root,dir,token+'.json');
@@ -42,7 +48,7 @@ function prove(token,originalSha){
  const profile=e.phase_model_profiles?.plan||e.model_profile;
  const proof=reviewedPlan({root,m,e,binding,expectedModel:binding.plan_expected_model||binding.expected_model,
   expectedDecision:'NEEDS_FOLLOWUP'});
- check(proof.plan_sha256===originalSha&&proof.conversation_id===binding.conversation_id,
+ check(revisionPlanMatchesBinding(proof,binding,originalSha),
   'REVISION_PLAN_ID_MISMATCH');
  const leases=pool.readLeases(root).filter(l=>l.task_token===token||norm(l.workspace_path)===norm(e.workspace));
  const locks=pool.readWorkspaceLocks(root).filter(l=>l.task_token===token||norm(l.workspace_path)===norm(e.workspace));
@@ -142,4 +148,4 @@ if(require.main===module){
  }).then(result=>{console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1})
   .catch(error=>{console.error(JSON.stringify({ok:false,error:String(error.message||error),no_retry:true}));process.exitCode=1});
 }
-module.exports={revisionPrompt,prove,submitRevision};
+module.exports={revisionPrompt,revisionPlanMatchesBinding,prove,submitRevision};
