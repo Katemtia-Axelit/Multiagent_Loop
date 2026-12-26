@@ -246,6 +246,29 @@ async function run(){
   await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
    driverFactory:makeDriver(f,{})}),/BUILD_ENVELOPE_BINDING_MISMATCH_NO_RETRY/);
  });
+ await test('reacquires only the bound page for a detached read without another click',async()=>{
+  const {PrimaryCursorCDPDriver}=require('../../src/driver/cursor-primary-cdp-driver.js');
+  const driver=Object.create(PrimaryCursorCDPDriver.prototype);let reads=0,guards=0,selections=0;
+  driver.cdpPageId='bound-page';driver.osGuard=()=>{guards++};
+  driver.getPage=async()=>({evaluate:async()=>{reads++;throw Error('Attempted to use detached Frame')}});
+  driver.browser={pages:async()=>['same-bound-page']};
+  driver.selectTargetPage=async pages=>{assert.deepEqual(pages,['same-bound-page']);selections++;
+   return {evaluate:async()=>{reads++;return {stop_generating_count:0,selected_conversation_ids:[],observed_at:new Date().toISOString()}}}};
+  assert.equal(await driver.readBuildGenerationEvidence({conversationId:conversation}),null);
+  assert.equal(reads,2);assert.equal(selections,1);assert.equal(guards,2);
+ });
+ await test('awaits generation evidence and preserves returned click if observation fails',async f=>{
+  const behavior={};const base=makeDriver(f,behavior);let observed=false;
+  const factory=()=>{const driver=base();delete driver.invokePlanBuild;
+   driver.invokePlanBuild=async()=>({clicked:true,conversation_id:conversation});
+   driver.readBuildGenerationMarker=async()=>{observed=true;await new Promise(r=>setTimeout(r,10));throw Error('detached frame')};
+   return driver};
+  await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,driverFactory:factory}),/BUILD_CLICK_UNCERTAIN_NO_RETRY/);
+  assert.equal(observed,true);
+  const record=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')));
+  assert.equal(record.click_evidence.clicked,true);assert.equal(record.error,'detached frame');
+  assert.equal(record.no_retry,true);
+ });
  await test('no generation-start proof is recorded as one uncertain non-retryable intent',async f=>{
   const behavior={generation_unverified:true};
   await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,

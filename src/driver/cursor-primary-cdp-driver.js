@@ -631,8 +631,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,taskToken,planToken,click:true});
   }
   async readBuildGenerationEvidence({conversationId,planGenerationId,intentAt}={}){
-   const page=await this.getPage();
-   const observed=await page.evaluate(()=>{
+   const read=page=>page.evaluate(()=>{
     const visible=x=>{const r=x.getBoundingClientRect();return r.width>0&&r.height>0};
     const stop=[...document.querySelectorAll('[aria-label="Stop generating"],[title="Stop generating"]')].filter(visible);
     const chat=[...document.querySelectorAll('[role="tab"][data-resource-name]')]
@@ -642,6 +641,16 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
     return {stop_generating_count:stop.length,selected_conversation_ids:chat,
      observed_at:new Date().toISOString()};
    });
+   let observed;
+   try{observed=await read(await this.getPage())}catch(error){
+    // Only re-read the same explicitly bound target after a detached frame.
+    // Never repeat the Build action.
+    if(!this.cdpPageId||!/detached frame|frame was detached|execution context was destroyed/i.test(String(error?.message||error)))throw error;
+    this.osGuard();
+    this.page=await this.selectTargetPage(await this.browser.pages(),this.workspace);
+    observed=await read(this.page);
+    this.osGuard();
+   }
    const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
    if(observed.stop_generating_count!==1||observed.selected_conversation_ids.length!==1||
       (conversationId&&observed.selected_conversation_ids[0]!==conversationId)||

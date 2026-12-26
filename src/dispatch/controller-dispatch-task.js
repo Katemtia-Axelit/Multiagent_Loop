@@ -2792,8 +2792,12 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   try{
    const result=await driver.invokePlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
     planSha256,taskId:m.task_id,taskToken:m.task_token,planToken:m.plan_token});
+   // The adapter returned from the single click attempt; this is not submission proof.
+   writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_RETURNED_NO_RETRY',
+    outcome:'GENERATION_START_UNVERIFIED',click_returned_at:now().toISOString(),
+    target_check:targetCheck,click_evidence:result});
    const generationEvidence=buildGenerationEvidence||
-    readBuildGenerationEvidence(driver,result,{conversationId:claim.conversation_id,
+    await readBuildGenerationEvidence(driver,result,{conversationId:claim.conversation_id,
      planGenerationId:claim.generation_id,intentAt:intentCreatedAt});
    const generationStarted=generationEvidence?.generation_started===true&&
     generationEvidence.conversation_id===claim.conversation_id&&
@@ -2827,8 +2831,9 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
     {reason_code:'BUILD_CLICK_UNCERTAIN'});
   }
    const current=readMaybe(intentFile);
-   writeRuntime(intentFile,{...intent,...(current?.outcome?{outcome:current.outcome,
-    generation_evidence:current.generation_evidence}:{}),
+   writeRuntime(intentFile,{...intent,...(current?.click_evidence?{click_evidence:current.click_evidence,
+    target_check:current.target_check,click_returned_at:current.click_returned_at}:{}),
+    ...(current?.outcome?{outcome:current.outcome,generation_evidence:current.generation_evidence}:{}),
     status:'BUILD_CLICK_UNCERTAIN_NO_RETRY',outcome:current?.outcome||'UNKNOWN_NO_RETRY',
     failed_at:now().toISOString(),error:String(error?.message||error).slice(0,240)});
   throw Error('BUILD_CLICK_UNCERTAIN_NO_RETRY');
