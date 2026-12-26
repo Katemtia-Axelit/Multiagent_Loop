@@ -453,13 +453,6 @@ function taskShaForCAS(root,token){
 }
 function writeBindingForTask(root,binding,{expectedSha}={}){
  if(!poolEnabled(root))return writeActiveBinding(root,binding,{expectedActiveSha256:expectedSha});
- const scoped=readTaskBinding(root,binding.task_token);
- if(!scoped){
-  const compat=readCompatibilityPointer(root);
-  const legacyBootstrap=compat&&compat.task_token!==binding.task_token&&
-   expectedSha===bindingDigest(compat);
-  return writeTaskBinding(root,binding,{expectedTaskSha256:legacyBootstrap?undefined:expectedSha});
- }
  return writeTaskBinding(root,binding,{expectedTaskSha256:expectedSha});
 }
 function atomicallySettleTaskSlot(root,m,e,{disposition='TASK_SETTLED_SLOT_RELEASED',state='SETTLED'}={}){
@@ -467,6 +460,16 @@ function atomicallySettleTaskSlot(root,m,e,{disposition='TASK_SETTLED_SLOT_RELEA
  const resource=selectPoolResource(root,e);
  if(!resource)return {ok:true,code:'POOL_RESOURCE_NOT_REGISTERED'};
  return poolStore.settleTaskSlot(root,poolIdentityFromManifest(root,e,resource),{archive:{disposition,state}});
+}
+function bindingRotationTargetSha(root,prior,targetToken){
+ if(!poolEnabled(root))return previousBindingSettledSha(root,prior);
+ const scoped=readTaskBinding(root,prior.task_token);
+ const pointer=readCompatibilityPointer(root);
+ const current=scoped||(pointer?.task_token===prior.task_token?pointer:null);
+ assert(current&&bindingDigest(current)===bindingDigest(prior),'PRIOR_WAKE_BINDING_CHANGED_NO_RETRY');
+ // The new task has its own CAS domain. A different task's digest cannot
+ // authorize creation, and a concurrent creation must fail inside the lock.
+ return bindingDigest(prior.task_token===targetToken?prior:null);
 }
 function previousBindingSettledSha(root,binding){
  const target=poolEnabled(root)?(readCompatibilityPointer(root)?.task_token===binding.task_token?readCompatibilityPointer(root):null):null;
@@ -2275,7 +2278,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  fs.mkdirSync(path.dirname(bindingFile),{recursive:true});
  if(['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
     .includes(priorDisposition))archiveSettledBinding(root,prior);
- writeBindingForTask(root,next,{expectedSha:previousBindingSettledSha(root,prior)});
+ writeBindingForTask(root,next,{expectedSha:bindingRotationTargetSha(root,prior,m.task_token)});
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
 }
@@ -2916,4 +2919,4 @@ module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startS
  inspectBindingScope,hookFor,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
- probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,continuationDecision};
+ probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,continuationDecision};
