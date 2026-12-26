@@ -3,6 +3,8 @@
 // Classifies exact persisted wake claims and real terminal evidence without
 // ever inventing a claim, a receipt, or a native handoff.
 const crypto = require('node:crypto');
+const path = require('node:path');
+const firstHook = require('./first-hook-profile.js');
 
 const TOKEN = /^[A-Z0-9_]{12,110}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -236,6 +238,25 @@ function selectActualWorkGeneration({binding, responses = [], handoffs = [], set
   const planTokenInText = text => typeof text === 'string' && !!expectedPlanToken && text.includes(expectedPlanToken);
   const normWorkspace = value => typeof value === 'string'
     ? value.trim().replace(/^\/([a-z]):\//i, '$1:/').replace(/\//g, '\\').replace(/[\\/]+$/, '').toLowerCase() : null;
+  const fs = require('node:fs');
+  const intentAt = Number.isFinite(Date.parse(binding.build_intent_at || ''))
+    ? Date.parse(binding.build_intent_at) : null;
+  const intentFile = typeof binding.build_intent_file === 'string' ? binding.build_intent_file : null;
+  const intentRoot = typeof binding.intent_data_root === 'string' ? binding.intent_data_root : null;
+  let intentRecord = null;
+  if (intentFile) {
+    const resolved = intentRoot ? path.join(intentRoot, intentFile)
+      : (path.isAbsolute(intentFile) ? intentFile : null);
+    if (resolved) { try { intentRecord = JSON.parse(fs.readFileSync(resolved, 'utf8')); } catch {} }
+  }
+  const intentAtFromRecord = Number.isFinite(Date.parse(intentRecord?.created_at || ''))
+    ? Date.parse(intentRecord.created_at) : null;
+  const startedAt = Math.max(...[intentAt, intentAtFromRecord].filter(Number.isFinite), -Infinity);
+  const afterIntent = row => !Number.isFinite(startedAt) ||
+    (Number.isFinite(Date.parse(row.timestamp || '')) && Date.parse(row.timestamp) >= startedAt);
+  const expectedBuildModel = binding.expected_model || binding.build_expected_model || null;
+  const buildModelMatches = row => !expectedBuildModel || expectedBuildModel === firstHook.PENDING ||
+    !row.model || row.model === expectedBuildModel;
   const dispatchEvidence = Boolean(dispatch && dispatch.task_token === expectedToken &&
     (!dispatch.task_id || dispatch.task_id === binding.task_id) &&
     dispatch.status === 'SUBMITTED' &&
@@ -248,6 +269,7 @@ function selectActualWorkGeneration({binding, responses = [], handoffs = [], set
   const confirmedDispatch = Boolean(dispatchEvidence && !binding.plan_token && !binding.preflight?.manual_receipt);
   const candidates = [];
   for (const row of rows) {
+    if (!afterIntent(row) || !buildModelMatches(row)) continue;
     const handoff = handoffRows.find(h => h.conversation_id === conversationId &&
       h.generation_id === row.generation_id);
     const text = typeof row.text === 'string' ? row.text : '';

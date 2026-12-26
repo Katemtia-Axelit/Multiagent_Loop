@@ -94,7 +94,10 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
   new Set(exact.map(x=>x.generation_id)).size===exact.length&&
   exact.every((x,i)=>i===0||Date.parse(x.timestamp)>Date.parse(exact[i-1].timestamp)):
   exact.length===1,'RESPONSE_NOT_UNIQUE');
- const r=exact.at(-1);
+ // Prefer the unique actual task handoff over later tokenless background summaries.
+ const work=exact.filter(x=>x.text.trimEnd().split(/\r?\n/).at(-1)?.replace(/`/g,'')==='TASK_TOKEN: '+token);
+ check(work.length===1||(work.length===0&&exact.length===1),'RESPONSE_WORK_GENERATION_AMBIGUOUS');
+ const r=work[0]||exact[0];
  check(firstHook.validModel(r.model)&&(acceptedNoWake||r.model!==b.build_expected_model)&&typeof r.transcript_path==='string'&&
   path.win32.basename(r.transcript_path).toLowerCase()===b.conversation_id.toLowerCase()+'.jsonl'&&
   path.win32.basename(path.win32.dirname(r.transcript_path)).toLowerCase()===b.conversation_id.toLowerCase(),'MODEL_OR_TRANSCRIPT_INVALID');

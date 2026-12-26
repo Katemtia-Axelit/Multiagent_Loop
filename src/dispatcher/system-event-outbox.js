@@ -9,6 +9,8 @@ const continuationContract = require('../core/wake-continuation-contract.js');
 const { readMessage, recordPath } = require('./message-store.js');
 const { verifyPullRequestTarget, postIssueComment } = require('../transport/github-issue-comment.js');
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 function sha256(text) { return crypto.createHash('sha256').update(text).digest('hex').toUpperCase(); }
 
 function observedEvidenceMatches(details, dataRoot) {
@@ -22,6 +24,8 @@ function observedEvidenceMatches(details, dataRoot) {
       details.registered_target.conversation_id !== details.conversation_id ||
       details.registered_target.workspace_sha256 !== details.workspace_sha256 ||
       details.registered_target.project_id !== details.project_id ||
+      !UUID.test(details.registered_target.generation_id || '') ||
+      details.registered_target.generation_id !== details.generation_id ||
       continuationContract.observedEventMessageId(details) !== details.observed_event_message_id) return false;
   try {
     const claimDir = path.join(dataRoot, 'state', 'cursor-wake-event-claims');

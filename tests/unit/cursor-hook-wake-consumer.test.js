@@ -287,6 +287,49 @@ function run(){
     assert.equal(result.status,0);assert.equal(JSON.parse(result.stdout).status,'EVENT_CONVERSATION_MISMATCH');
     assert.equal(countClaims(dataRoot),0);
   });
+  check('hook entry, rejected input and unbound ingress are separate durable records',()=>{
+    const dataRoot=setup(),fake=fakeReceiver();
+    const wrongModelResult=consume({...event,model:'gemini-4-neon-high'},{dataRoot,wakerPath:waker,
+      runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}});
+    assert.equal(wrongModelResult.status,'EVENT_MODEL_MISMATCH');
+    assert.equal(wrongModelResult.hook_entry_recorded,true);
+    assert.equal(wrongModelResult.record_kind,'REJECTED_INPUT');
+    assert.equal(wrongModelResult.no_retry,true);
+    const rejection=JSON.parse(fs.readFileSync(wrongModelResult.rejection_file,'utf8'));
+    assert.equal(rejection.record_kind,'REJECTED_INPUT');
+    assert.equal(rejection.outcome,'EXPLICIT_REJECTION');
+    assert.equal(rejection.reason_code,'EVENT_MODEL_MISMATCH');
+    assert.equal(rejection.task_token,baseBinding.task_token);
+    assert.equal(fake.calls.length,0);assert.equal(countClaims(dataRoot),0);
+    const ingressDir=path.join(dataRoot,'state','cursor-hook-ingress');
+    const ingressFiles=fs.readdirSync(ingressDir).filter(x=>x.endsWith('.json'));
+    assert.equal(ingressFiles.length,1);
+    const ingress=JSON.parse(fs.readFileSync(path.join(ingressDir,ingressFiles[0]),'utf8'));
+    assert.equal(ingress.record_kind,'HOOK_ENTRY');
+    assert.equal(ingress.outcome,'UNKNOWN');
+    assert.equal(ingress.reason_code,'HOOK_ENTRY_AFTER_AGENT_RESPONSE');
+    assert.equal(ingress.event_name,'afterAgentResponse');
+    assert.equal(ingress.task_token,null);
+    assert.equal(JSON.stringify(ingress).includes(event.text),false);
+    assert.notEqual(path.resolve(wrongModelResult.rejection_file),path.resolve(path.join(ingressDir,ingressFiles[0])));
+
+    const unboundRoot=fs.mkdtempSync(path.join(root,'unbound-'));
+    try{
+      const unbound=consume(event,{dataRoot:unboundRoot,wakerPath:waker,
+        runClaimOptions:{spawnSyncFn:fake.spawnSyncFn}});
+      assert.equal(unbound.status,'NO_ACTIVE_WAKE_BINDING');
+      assert.equal(unbound.hook_entry_recorded,true);
+      assert.equal(unbound.ingress_recorded,true);
+      assert.equal(unbound.no_retry,true);
+      const unboundIngress=path.join(unboundRoot,'state','cursor-hook-ingress');
+      const unboundFiles=fs.readdirSync(unboundIngress).filter(x=>x.endsWith('.json'));
+      assert.equal(unboundFiles.length,1);
+      const unboundEntry=JSON.parse(fs.readFileSync(path.join(unboundIngress,unboundFiles[0]),'utf8'));
+      assert.equal(unboundEntry.record_kind,'HOOK_ENTRY');
+      assert.equal(unboundEntry.outcome,'UNKNOWN');
+      assert.equal(unboundEntry.task_token,null);
+    }finally{fs.rmSync(unboundRoot,{recursive:true,force:true})}
+  });
   check('real runClaim trigger emits one bounded continuation only for proven pre-send refusal',()=>{
     const key=require('node:crypto').createHash('sha256').update(['DOT_INFRA_HOOK_TEST_20261218','PlanReady',uuidA,uuidC].join('\n')).digest('hex');
     const claimFile=path.join(root,key+'.json');

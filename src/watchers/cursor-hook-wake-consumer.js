@@ -71,7 +71,7 @@ function recordRejectedOutcome(root,binding,event,checked,now=()=>new Date()){
         observed_at:now().toISOString(),no_retry:true});
       return {recorded:false,status:'REJECTION_AUDIT_CAP_REACHED_NO_SEND'};
     }
-    const record={schema_version:1,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
+    const record={schema_version:1,record_kind:'REJECTED_INPUT',task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
       outcome:'EXPLICIT_REJECTION',reason_code:checked.status,model_match:event.model===binding.expected_model,
       workspace_match:Array.isArray(event.workspace_roots)&&event.workspace_roots.length===1&&
         normalizeWorkspace(event.workspace_roots[0])===normalizeWorkspace(binding.expected_workspace),
@@ -114,7 +114,7 @@ function recordUnboundHookEntry(root,event,now=()=>new Date(),reason='NO_ACTIVE_
       return {recorded:false,status:'UNBOUND_EVENT_AUDIT_CAP_REACHED_NO_SEND'};
     }
     const workspaceMatch=binding?Array.isArray(event.workspace_roots)&&event.workspace_roots.length===1&&normalizeWorkspace(event.workspace_roots[0])===normalizeWorkspace(binding.expected_workspace):null;
-    const record={schema_version:1,outcome:'UNKNOWN',reason_code:reason,binding_present:Boolean(binding),
+    const record={schema_version:1,record_kind:'HOOK_ENTRY',outcome:'UNKNOWN',reason_code:reason,binding_present:Boolean(binding),
       binding_phase:binding?.phase||null,model_match:binding?event.model===binding.expected_model:null,
       workspace_match:workspaceMatch,...safe,event_fingerprint:fingerprint,observed_at:now().toISOString(),no_retry:true};
     try{writeExclusive(file,record);return {recorded:true,duplicate:false,file}}
@@ -654,21 +654,47 @@ function runClaim(claimFile,options={}){
   }
   return completed;
 }
+function recordHookIngress(root,event,reason,binding,now=()=>new Date()){
+  const dir=path.join(root,'state','cursor-hook-ingress');
+  fs.mkdirSync(dir,{recursive:true});
+  const hash=value=>crypto.createHash('sha256').update(String(value||'').slice(0,2048)).digest('hex');
+  const safe={event_name:event?.hook_event_name==='afterAgentResponse'?'afterAgentResponse':null,
+    reason_code:reason,conversation_hash:event?.conversation_id?hash(event.conversation_id):null,
+    generation_hash:event?.generation_id?hash(event.generation_id):null,
+    model_hash:event?.model?hash(event.model):null,
+    workspace_hashes:Array.isArray(event?.workspace_roots)?event.workspace_roots.slice(0,8).map(hash):[],
+    task_token:binding?.task_token||null};
+  const fingerprint=crypto.createHash('sha256').update(JSON.stringify(safe)).digest('hex');
+  const file=path.join(dir,fingerprint+'.json');
+  const record={schema_version:1,record_kind:'HOOK_ENTRY',outcome:'UNKNOWN',
+    reason_code:reason,observed_at:now().toISOString(),no_retry:true,
+    ...safe,ingress_sha256:fingerprint};
+  try{
+    const fd=fs.openSync(file,'wx');
+    try{fs.writeFileSync(fd,JSON.stringify(record,null,2)+'\n','utf8')}finally{fs.closeSync(fd)}
+    return {recorded:true,duplicate:false,file};
+  }catch(error){
+    if(error.code==='EEXIST')return {recorded:false,duplicate:true,file};
+    return {recorded:false,status:'HOOK_INGRESS_WRITE_FAILED_NO_SEND'};
+  }
+}
 function consumeUnlocked(raw,options={}){
   const root=options.dataRoot||DATA_ROOT;
   const event=parseEvent(raw);
+  const hookEntry=recordHookIngress(root,event,event.hook_event_name==='afterAgentResponse'?'HOOK_ENTRY_AFTER_AGENT_RESPONSE':'HOOK_ENTRY_IGNORED',null,options.now);
   const selected=loadBindingForEvent(root,event);
  const binding=selected.binding;
   if(!binding){
-    if(event.hook_event_name!=='afterAgentResponse')return {status:'IGNORED_EVENT'};
+    if(event.hook_event_name!=='afterAgentResponse')return {status:'IGNORED_EVENT',hook_entry_recorded:hookEntry.recorded};
     const reason=selected.pool_isolated?
       (selected.ambiguous?'POOL_TARGET_AMBIGUOUS_NO_SEND':'POOL_TARGET_NOT_BOUND_NO_SEND'):
       'NO_ACTIVE_WAKE_BINDING';
-    if(options.validateOnly)return {status:reason,no_retry:true};
+    if(options.validateOnly)return {status:reason,no_retry:true,hook_entry_recorded:hookEntry.recorded};
     try{const ingress=recordUnboundHookEntry(root,event,options.now,reason,null);
       if(ingress.status)return {status:ingress.status,no_retry:true};
       return {status:reason,ingress_recorded:ingress.recorded,
-        duplicate_ingress:ingress.duplicate===true,binding_present:false,no_retry:true};
+        duplicate_ingress:ingress.duplicate===true,hook_entry_recorded:hookEntry.recorded,
+        binding_present:false,no_retry:true};
     }catch(error){return {status:'UNBOUND_EVENT_AUDIT_WRITE_FAILED_NO_SEND',no_retry:true,
       error_code:String(error.code||'WRITE_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,40)||'WRITE_FAILED'};}
   }
@@ -706,7 +732,8 @@ function consumeUnlocked(raw,options={}){
     try{const outcome=recordRejectedOutcome(root,binding,event,checked,options.now);
       if(outcome.status)return {status:outcome.status,task_token:binding.task_token,phase:binding.phase,no_retry:true};
       return {...checked,task_token:binding.task_token,phase:binding.phase,rejection_recorded:outcome.recorded,
-        duplicate_rejection:outcome.duplicate===true};
+        duplicate_rejection:outcome.duplicate===true,hook_entry_recorded:hookEntry.recorded,
+        rejection_file:outcome.file,record_kind:'REJECTED_INPUT',no_retry:true};
     }catch(error){return {status:'REJECTION_AUDIT_WRITE_FAILED_NO_SEND',task_token:binding.task_token,
       phase:binding.phase,no_retry:true,error_code:String(error.code||'WRITE_FAILED').replace(/[^A-Z0-9_]/g,'').slice(0,40)||'WRITE_FAILED'};}
   }

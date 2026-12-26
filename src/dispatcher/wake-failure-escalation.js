@@ -140,6 +140,14 @@ function escalateRunnerPhaseTerminal(claim, claimFile, options = {}) {
   return publishRunnerPhaseEvent(claim, claimFile, 'runner-phase-terminal', options);
 }
 
+function detailsPreSendRefusalGuard(claim, claimId, decision, options = {}) {
+  if (!claimId || decision.send_state !== 'NOT_SENT' ||
+      continuationContract.unconfirmedSend(claim) ||
+      !continuationContract.provenPreSendRefusal(claim)) return false;
+  const matchesFile = (options.claimMatchesFile || claimMatchesFile)(claim, options.claimFile || claim.claim_file, options.dataRoot || DATA_ROOT);
+  return matchesFile === true;
+}
+
 function escalateContinuationRequired(claim, claimFile, options = {}) {
   const dataRoot = options.dataRoot || DATA_ROOT;
   const repo = 'Katemtia-Axelit/Multiagent_Loop';
@@ -206,6 +214,9 @@ function escalateContinuationRequired(claim, claimFile, options = {}) {
   if (!['CONTINUATION_PRE_SEND_REFUSAL', 'CONTINUATION_UNCLAIMED_REAL_TERMINAL'].includes(decision.status))
     return { ok: false, code: decision.status || 'CONTINUATION_NOT_ELIGIBLE_NO_SEND', no_retry: true };
   const claimId = continuationContract.claimIdFor(claim);
+  if (decision.status === 'CONTINUATION_PRE_SEND_REFUSAL' &&
+      !(detailsPreSendRefusalGuard(claim, claimId, decision, {...options, claimFile}))) return { ok: false,
+        code: 'CONTINUATION_PRE_SEND_REFUSAL_UNVERIFIED_NO_SEND', no_retry: true };
   const details = continuationContract.buildContinuationDetails({
     claim, claimId, evidence: {
       continuation_class: decision.continuation_class,

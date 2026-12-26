@@ -45,7 +45,24 @@ function atomicCreate(file, record) {
     return { created: false, duplicate: true };
   }
 }
-function validateTerminalEvent(event, binding) {
+function intentStartFor(binding, root) {
+  if (!binding) return null;
+  const candidates = [];
+  const at = Date.parse(binding.build_intent_at || '');
+  if (Number.isFinite(at)) candidates.push(at);
+  const intentFile = typeof binding.build_intent_file === 'string' ? binding.build_intent_file : null;
+  if (intentFile) {
+    const resolved = path.isAbsolute(intentFile) ? intentFile : (root ? path.join(root, intentFile) : null);
+    if (resolved) {
+      let record = null;
+      try { record = JSON.parse(fs.readFileSync(resolved, 'utf8')); } catch {}
+      const recordAt = Date.parse(record?.created_at || '');
+      if (Number.isFinite(recordAt)) candidates.push(recordAt);
+    }
+  }
+  return candidates.length ? Math.max(...candidates) : null;
+}
+function validateTerminalEvent(event, binding, root) {
   if (!event || !TERMINAL_HOOKS.has(event.hook_event_name)) return 'TERMINAL_HOOK_UNSUPPORTED';
   if (!UUID.test(event.conversation_id || '') || !UUID.test(event.generation_id || '')) return 'TERMINAL_IDENTITY_MISSING';
   if (!TERMINAL_STATUS.has(event.status)) return 'TERMINAL_STATUS_UNVERIFIED';
@@ -56,7 +73,9 @@ function validateTerminalEvent(event, binding) {
   if (!binding.conversation_id || event.conversation_id !== binding.conversation_id) return 'TERMINAL_CONVERSATION_MISMATCH';
   const eventTime = Date.parse(event.timestamp || '');
   const bindingStart = Date.parse(binding.task_started_utc || binding.build_armed_at || '');
-  if (!Number.isFinite(eventTime) || !Number.isFinite(bindingStart) || eventTime < bindingStart) {
+  const minimumStart = intentStartFor(binding, root);
+  if (!Number.isFinite(eventTime) || !Number.isFinite(bindingStart) || eventTime < bindingStart ||
+      (Number.isFinite(minimumStart) && eventTime < minimumStart)) {
     return 'TERMINAL_TIME_BINDING_UNVERIFIED';
   }
   if (event.model !== binding.expected_model) return 'TERMINAL_MODEL_MISMATCH';
@@ -85,7 +104,7 @@ function recordTerminal(root, raw, { now = () => new Date(), binding: suppliedBi
   const options=suppliedBinding?[suppliedBinding]:bindingsForEvent(root,event).map(x=>x.binding);
   let reason='TERMINAL_TASK_BINDING_INVALID',binding=null;
   for(const candidate of options){
-   const r=validateTerminalEvent(event,candidate);
+   const r=validateTerminalEvent(event,candidate,root);
    if(!r){binding=candidate;reason=null;break}
    if(reason==='TERMINAL_TASK_BINDING_INVALID')reason=r;
   }
@@ -218,7 +237,9 @@ function findBuildCompleteResponseProof(root, binding) {
       const event = claim.event || {}, source = claim.binding || {};
       const stages = new Set(Array.isArray(claim.receiver_stages) ? claim.receiver_stages : []);
       const start = Date.parse(binding.task_started_utc || binding.build_armed_at || '');
+      const eventTime = Date.parse(event.timestamp || '');
       const claimed = Date.parse(claim.claimed_at || ''), completed = Date.parse(claim.completed_at || '');
+      const intentFloor = intentStartFor(binding, root);
       const eventRoot = Array.isArray(event.workspace_roots) && event.workspace_roots.length === 1
         ? normalizeWorkspace(event.workspace_roots[0]) : '';
       const valid = claim.no_retry === true && source.state === 'ARMED' && source.no_retry === true &&
@@ -232,6 +253,7 @@ function findBuildCompleteResponseProof(root, binding) {
         event.conversation_id === binding.conversation_id && event.generation_id === claim.generation_id &&
         event.model === binding.expected_model && eventRoot === normalizeWorkspace(binding.expected_workspace) &&
         Number.isFinite(start) && Number.isFinite(claimed) && Number.isFinite(completed) && claimed >= start && completed >= claimed &&
+        (!Number.isFinite(intentFloor) || (Number.isFinite(eventTime) && eventTime >= intentFloor)) &&
         ['session_binding_verified', 'expected_generation_found', 'transcript_success_verified',
           'plan_binding_verified', 'bound_generation_validated'].every(stage => stages.has(stage));
       if (valid) matching.push({ claim, file });

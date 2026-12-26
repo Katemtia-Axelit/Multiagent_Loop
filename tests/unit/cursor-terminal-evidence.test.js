@@ -137,3 +137,31 @@ test('BuildComplete generation stop proof fails closed on scope mismatch or dupl
   assert.equal(duplicate.all_active_generations_quiescent, false);
   assert.equal(duplicate.tasks[0].status, 'MULTIPLE_BUILD_COMPLETE_STOP_PROOFS');
 });
+
+test('terminal evidence recorded before durable build intent cannot be accepted as stop proof', t => {
+  const root = fixture(t);
+  const intentAt = '2026-12-22T12:01:30.000Z';
+  const intentFile = path.join(root, 'state', 'cursor-build-invocations', binding.task_token + '.json');
+  fs.mkdirSync(path.dirname(intentFile), { recursive: true });
+  fs.writeFileSync(intentFile, JSON.stringify({
+    schema_version: 1, status: 'BUILD_CLICK_INTENT_NO_RETRY', created_at: intentAt
+  }));
+  const claim = buildCompleteClaim({
+    event: { ...buildCompleteClaim().event, timestamp: '2026-12-22T12:01:00.000Z' },
+    binding: { ...buildCompleteClaim().binding, build_intent_at: intentAt,
+      build_intent_file: 'state/cursor-build-invocations/' + binding.task_token + '.json' }
+  });
+  bindings.writeActiveBinding(root, claim.binding);
+  writeBuildCompleteClaim(root, claim);
+  const proof = evidence.inspectActiveTaskProofs(root, { count: 0, errors: [], tasks: [] });
+  assert.equal(proof.all_active_generations_quiescent, false);
+  assert.equal(evidence.findBuildCompleteResponseProof(root, claim.binding).status, 'NO_STOP_PROOF');
+
+  const postIntent = { ...claim, generation_id: 'f6666666-6666-4666-8666-666666666666',
+    event: { ...claim.event, generation_id: 'f6666666-6666-4666-8666-666666666666',
+      timestamp: '2026-12-22T12:02:00.000Z' } };
+  writeBuildCompleteClaim(root, postIntent);
+  const valid = evidence.inspectActiveTaskProofs(root, { count: 0, errors: [], tasks: [] });
+  assert.equal(valid.all_active_generations_quiescent, true);
+  assert.equal(evidence.isFenced(root, postIntent.event), true);
+});
