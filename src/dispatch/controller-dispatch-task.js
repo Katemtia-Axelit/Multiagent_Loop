@@ -28,7 +28,7 @@ const { DATA_ROOT: ROOT, CODE_ROOT, TRACE_ROOT, PROJECTS_ROOT } = require('../co
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
 const firstHook=require('../core/first-hook-profile.js');
-const {reviewedPlan}=require('../core/reviewed-plan-evidence.js');
+const {reviewedPlan,reviewedRevisionForBinding}=require('../core/reviewed-plan-evidence.js');
 const continuationContract=require('../core/wake-continuation-contract.js');
 const phasePaths=require('../core/phase-result-paths.js');
 const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
@@ -2644,6 +2644,9 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  const accepted=acceptedPlanWithoutWake(root,m,e,binding,claims,planExpectedModel);
  assert((planClaims.length===1&&claims.length===1)||accepted,'BUILD_EVENT_ALREADY_EXISTS_NO_RETRY');
  const claim=accepted||planClaims[0];
+ const revisionCollection=readMaybe(path.join(root,'collections',m.task_token+'.json'));
+ const revision=revisionCollection?.revision_evidence?reviewedRevisionForBinding({root,m,e,binding,
+  expectedModel:planExpectedModel,claims:claimRows(root,m.task_token)}):null;
  const manualReceipt=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
  const autoConfirmed=claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED';
@@ -2680,7 +2683,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   if(text.includes(m.task_id)&&text.includes(m.task_token)&&
    text.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token)planFiles.push(file);
  }
- const selectedPlan=accepted?planFiles.find(f=>path.resolve(f)===path.resolve(accepted.plan_file)):
+ const selectedPlan=(accepted||revision)?planFiles.find(f=>path.resolve(f)===path.resolve((accepted||revision).plan_file)):
   selectBoundPlan(planFiles,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
   generationId:claim.generation_id,token:m.task_token});
  if(accepted)assert(selectedPlan&&shaFile(selectedPlan)===accepted.plan_sha256,'REVIEWED_PLAN_ARTIFACT_CHANGED');
@@ -2700,11 +2703,9 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   'BUILD_MANUAL_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
  if(recipientConfirmed)assert(recipientReceipt.phase==='PlanReady'&&recipientReceipt.plan_token===m.plan_token,
   'BUILD_RECIPIENT_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
- const revisionCollection=readMaybe(path.join(root,'collections',m.task_token+'.json'));
  let revisionMarker=null;
- if(revisionCollection?.revision_evidence){
-  const revision=reviewedPlan({root,m,e,binding,expectedModel:planExpectedModel});
-  assert(revision.conversation_id===claim.conversation_id&&revision.generation_id===claim.generation_id&&
+ if(revision){
+  assert(revision.conversation_id===claim.conversation_id&&claim.generation_id===armedGeneration&&
    revision.plan_sha256===planSha256&&path.resolve(revision.plan_file)===path.resolve(planFiles[0])&&
    revision.revision_marker,'BUILD_REVIEWED_REVISION_IDENTITY_MISMATCH');
   revisionMarker=revision.revision_marker;
@@ -2789,6 +2790,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
    ...(firstPickerProof?{first_hook_picker_proof:firstPickerProof,
     first_hook_profile_sha256:firstHook.profileHash(buildProfile(m))}:{}),
    conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
+   ...(revision?{reviewed_plan_generation_id:revision.generation_id}:{}),
    plan_expected_model:planExpectedModel,expected_model:expectedModel,expected_build_model_label:expectedToolbar,
    observed_build_model_label:targetCheck.build_model,
    build_mutation:writeProfiles.build.mutation,build_write_scope:writeProfiles.build.write_scope,
@@ -2817,11 +2819,12 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
     target_check:targetCheck,click_evidence:result});
    const generationEvidence=buildGenerationEvidence||
     await readBuildGenerationEvidence(driver,result,{conversationId:claim.conversation_id,
-     planGenerationId:claim.generation_id,intentAt:intentCreatedAt});
+     planGenerationId:revision?.generation_id||claim.generation_id,intentAt:intentCreatedAt});
    const generationStarted=generationEvidence?.generation_started===true&&
     generationEvidence.conversation_id===claim.conversation_id&&
     UUID.test(generationEvidence.generation_id||'')&&
     generationEvidence.generation_id!==claim.generation_id&&
+    generationEvidence.generation_id!==revision?.generation_id&&
     Number.isFinite(Date.parse(generationEvidence.observed_at||''))&&
     Date.parse(generationEvidence.observed_at)>=Date.parse(intentCreatedAt);
    if(!generationStarted){
