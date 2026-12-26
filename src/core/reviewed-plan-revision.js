@@ -13,7 +13,7 @@ const norm=x=>path.win32.normalize((x||'').replace(/^\/(?=[A-Za-z]:)/,'')).toLow
 const text=x=>(x.message?.content||[]).filter(i=>i.type==='text').map(i=>i.text||'').join('');
 const unwrap=x=>x.match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/)?.[1]||x;
 const compact=x=>x.replace(/\s+/g,'');
-function verifyRevisionSegment(transcript,{originalPrompt,marker,promptSha,responseText,planSha,planFile=null,originalPlan=null,originalPlanFile=null}){
+function verifyRevisionSegment(transcript,{originalPrompt,marker,promptSha,responseText,planSha,planFile=null,originalPlan=null,originalPlanFile=null,nativeWrites=null}){
  const users=transcript.map((x,i)=>x.role==='user'&&unwrap(text(x)).includes(marker)?i:-1).filter(i=>i>=0);
  const original=transcript.find(x=>x.role==='user');
  check(original&&compact(unwrap(text(original)))===compact(originalPrompt)&&users.length===1&&users[0]>transcript.indexOf(original),
@@ -41,7 +41,34 @@ function verifyRevisionSegment(transcript,{originalPrompt,marker,promptSha,respo
     typeof old==='string'&&old.length>0&&typeof replacement==='string'&&
     (input.replace_all===undefined||input.replace_all===false),'REVISION_REPLACE_INPUT_INVALID');
    const at=body.indexOf(old);
-   check(at>=0&&at===body.lastIndexOf(old),'REVISION_REPLACE_NOT_UNIQUE');
+   if(at<0){
+    // A failed native replacement can leave the file unchanged. Accept it
+    // only when the complete ordered successful write trace proves every
+    // actual state transition and the final reviewed digest still matches.
+    check(Array.isArray(nativeWrites),'REVISION_REPLACE_NOT_UNIQUE');
+    let replay=originalPlan.toString('utf8'), wi=0, skipped=0;
+    for(const op of edits){
+     const v=op.input||{},o=v.old_string,n=v.new_string;
+     check(typeof v.path==='string'&&norm(v.path)===norm(originalPlanFile)&&
+      typeof o==='string'&&o.length>0&&typeof n==='string'&&
+      (v.replace_all===undefined||v.replace_all===false),'REVISION_REPLACE_INPUT_INVALID');
+     const pos=replay.indexOf(o);
+     if(pos<0){skipped++;continue}
+     check(pos===replay.lastIndexOf(o),'REVISION_REPLACE_NOT_UNIQUE');
+     const next=replay.slice(0,pos)+n+replay.slice(pos+o.length);
+     if(next!==replay){
+      const w=nativeWrites[wi++];
+      check(w?.tool_name==='Write'&&w.tool_output?.success===true&&
+       norm(w.tool_input?.file_path)===norm(originalPlanFile)&&
+       norm(w.tool_output?.file_path)===norm(originalPlanFile)&&w.tool_input?.content===next,
+       'REVISION_NATIVE_WRITE_NOT_PROVEN');
+     }
+     replay=next;
+    }
+    check(skipped>0&&wi===nativeWrites.length&&sha(replay)===planSha,'REVISION_REPLACE_HASH_MISMATCH');
+    return originalPlanFile;
+   }
+   check(at===body.lastIndexOf(old),'REVISION_REPLACE_NOT_UNIQUE');
    body=body.slice(0,at)+replacement+body.slice(at+old.length);
   }
   check(sha(body)===planSha,'REVISION_REPLACE_HASH_MISMATCH');
@@ -115,7 +142,9 @@ function probeReviewedRevision(token,{conversation,generation,marker,planSha,rev
   typeof originalCollection.plan_artifact.path==='string','REVISION_ORIGINAL_COLLECTION_MISMATCH');
  const writePath=verifyRevisionSegment(rows(tx),{originalPrompt:task.prompt,marker,promptSha:intent.prompt_sha256,
   responseText:r.text,planSha,planFile:matchingFiles[0]||null,
-  originalPlan:read(path.join(dir,backup[0]),200000),originalPlanFile:originalCollection.plan_artifact.path});
+  originalPlan:read(path.join(dir,backup[0]),200000),originalPlanFile:originalCollection.plan_artifact.path,
+  nativeWrites:rows(path.join(trace,'tools.jsonl')).filter(w=>w.conversation_id===conversation&&
+   w.generation_id===generation&&w.tool_name==='Write')});
  const file=path.resolve(writePath);
  check(norm(path.dirname(file))===norm(plans)&&file.endsWith('.plan.md')&&sha(read(file,200000))===planSha,
   'REVISION_ARTIFACT_MISMATCH');
