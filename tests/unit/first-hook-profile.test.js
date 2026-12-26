@@ -221,7 +221,7 @@ test('model lookup reuses the exact reviewed profile across controllers without 
   const sonnet={model:'Claude Sonnet 5.6',context:'picker',reasoning:'Low',fast:false};
   assert.equal(first.approvedModel(f.root,sonnet),null);
   assert.equal(hookFor({model_profile:sonnet,first_hook_observation:['PlanReady']},'PlanReady',f.root,true),'claude-sonnet-5-6-low');
-  const other={model:'GPT-6.2 Sol',context:'272K',reasoning:'High',fast:false};
+  const other={model:'GPT-6.2 Sol',context:'272K',reasoning:'Medium',fast:false};
   assert.equal(first.approvedModel(f.root,other),null);
   assert.equal(hookFor({model_profile:other,first_hook_observation:['PlanReady']},'PlanReady',f.root,true),first.PENDING);
  }finally{f.cleanup()}
