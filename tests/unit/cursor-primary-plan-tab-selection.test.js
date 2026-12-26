@@ -10,6 +10,7 @@ const {PrimaryCursorCDPDriver,classifyPlanBuildTabs,classifyNativeInteractionEvi
 const conversationId='11111111-1111-4111-8111-111111111111';
 const planName='exact-plan.plan.md';
 const taskId='DOT-TEST-PLAN-TAB';
+const taskToken='DOT_TEST_PLAN_TAB';
 const planToken='DOT_TEST_PLAN_TAB_PLAN';
 const expectedModel='Claude Sonnet 5.6 Low';
 function tabs(planSelected=false,duplicatePlan=false){
@@ -101,12 +102,26 @@ async function run(){
  equal(strictPlanBuildPageProbe.name,'strictPlanBuildPageProbe');
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'primary-plan-tab-'));
  try{
-  const planFile=path.join(root,planName),planText='TASK_ID: '+taskId+'\nTASK_TOKEN: '+taskId+'\nPLAN_TOKEN: '+planToken+'\n';
+  const planFile=path.join(root,planName),planText='TASK_ID: '+taskToken+'\nTASK_TOKEN: '+taskToken+'\nPLAN_TOKEN: '+planToken+'\n';
   fs.writeFileSync(planFile,planText);
   const planSha256=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
-  const args={conversationId,planFile,planSha256,taskId};
+  const args={conversationId,planFile,planSha256,taskId,taskToken,planToken};
   const actions={build:0,modelMenu:0},tabRows=tabs(false);
   const driver=makeDriver(tabRows,actions);
+  // Native Cursor format uses the canonical token for TASK_ID and a distinct PLAN_TOKEN.
+  const nativeTask='DOT_LEARN_110_124_125_MODULAR_CI_FOLLOWUP_20261224_2315';
+  const nativePlan='DOT_LEARN_110_124_125_MODULAR_CI_FOLLOWUP_PLAN_20261224_2315';
+  const nativeText='TASK_ID: '+nativeTask+'\nTASK_TOKEN: '+nativeTask+'\nPLAN_TOKEN: '+nativePlan+'\n';
+  fs.writeFileSync(planFile,nativeText);
+  const nativeArgs={...args,taskId:nativeTask.replace(/_/g,'-'),taskToken:nativeTask,planToken:nativePlan,
+   planSha256:crypto.createHash('sha256').update(nativeText).digest('hex').toUpperCase()};
+  equal((await driver.inspectPlanBuild(nativeArgs)).requires_plan_selection,true);
+  await assert.rejects(driver.inspectPlanBuild({...nativeArgs,planToken:'DOT_OTHER_PLAN_TOKEN'}),
+   /BUILD_PLAN_TASK_IDENTITY_MISMATCH/);checks++;
+  await assert.rejects(driver.inspectPlanBuild({...nativeArgs,taskId:'DOT-OTHER-TASK'}),
+   /BUILD_TARGET_IDENTITY_REQUIRED/);checks++;
+  fs.writeFileSync(planFile,planText);
+
   const inspected=await driver.inspectPlanBuild(args);
   equal(inspected.ready,true);equal(inspected.clicked,false);equal(inspected.requires_plan_selection,true);
   equal(tabRows[1].selected,false);equal(actions.build,0);
@@ -157,7 +172,7 @@ async function run(){
   await assert.rejects(wrongConversation.invokePlanBuild({...args,
    conversationId:'22222222-2222-4222-8222-222222222222'}),/BUILD_CONVERSATION_TAB_NOT_UNIQUE/);checks++;
   equal(actions.build,1);
-  fs.writeFileSync(planFile,planText.replace(taskId,'DOT-OTHER-PLAN-TASK'));
+  fs.writeFileSync(planFile,planText.replace(taskToken,'DOT_OTHER_PLAN_TASK'));
   await assert.rejects(driver.invokePlanBuild(args),/BUILD_PLAN_TASK_IDENTITY_MISMATCH|BUILD_PLAN_TASK_TOKEN_MISMATCH/);checks++;
   equal(actions.build,1);
   fs.writeFileSync(planFile,planText);

@@ -2664,7 +2664,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   try{
   // Select only the exact reviewed Plan before inspecting or configuring its toolbar.
   if(typeof driver.selectPlanBuildTab==='function'){
-   const selection=await driver.selectPlanBuildTab({conversationId:claim.conversation_id,planFile:planFiles[0],planSha256,taskId:m.task_id});
+   const selection=await driver.selectPlanBuildTab({conversationId:claim.conversation_id,planFile:planFiles[0],planSha256,taskId:m.task_id,taskToken:m.task_token,planToken:m.plan_token});
    earlySelection=selection;
    assert(selection?.selected===true&&selection.conversation_id===claim.conversation_id&&selection.plan_name===path.basename(planFiles[0]),'BUILD_PLAN_TAB_SELECTION_UNCONFIRMED');
   }
@@ -2681,17 +2681,17 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
     firstHook.pickerProof(buildProfile(m),await driver.verifyTaskModel('plan-build')));
   }
   targetCheck=await driver.inspectPlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
-   planSha256,taskId:m.task_id});
+   planSha256,taskId:m.task_id,taskToken:m.task_token,planToken:m.plan_token});
   assert(targetCheck?.ready===true&&targetCheck.clicked===false,'BUILD_TARGET_NOT_READY');
   if(earlySelection?.selection_changed)targetCheck={...targetCheck,initial_plan_tab_selected:false,plan_tab_selection:earlySelection};
   if(targetCheck.requires_plan_selection===true){
    assert(typeof driver.selectPlanBuildTab==='function','BUILD_PLAN_TAB_SELECTION_UNSUPPORTED');
     const selection=await driver.selectPlanBuildTab({conversationId:claim.conversation_id,
-     planFile:planFiles[0],planSha256,taskId:m.task_id});
+     planFile:planFiles[0],planSha256,taskId:m.task_id,taskToken:m.task_token,planToken:m.plan_token});
    assert(selection?.selected===true&&selection.conversation_id===claim.conversation_id&&
     selection.plan_name===path.basename(planFiles[0]),'BUILD_PLAN_TAB_SELECTION_UNCONFIRMED');
    targetCheck=await driver.inspectPlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
-    planSha256,taskId:m.task_id});
+    planSha256,taskId:m.task_id,taskToken:m.task_token,planToken:m.plan_token});
    assert(targetCheck?.ready===true&&targetCheck.clicked===false&&targetCheck.plan_tab_selected===true,
     'BUILD_PLAN_TAB_NOT_SELECTED');
    targetCheck={...targetCheck,initial_plan_tab_selected:false,plan_tab_selection:selection};
@@ -2758,7 +2758,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   }
   try{
    const result=await driver.invokePlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
-    planSha256,taskId:m.task_id});
+    planSha256,taskId:m.task_id,taskToken:m.task_token,planToken:m.plan_token});
    const generationEvidence=buildGenerationEvidence||
     readBuildGenerationEvidence(driver,result,{conversationId:claim.conversation_id,
      planGenerationId:claim.generation_id,intentAt:intentCreatedAt});

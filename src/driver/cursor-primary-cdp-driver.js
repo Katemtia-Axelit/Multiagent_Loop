@@ -8,29 +8,29 @@ const {label,CursorModelProfileController}=require('../core/cursor-model-profile
 const firstHook=require('../core/first-hook-profile.js');
 const {DATA_ROOT,TRACE_ROOT}=require('../core/paths.js');
  const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-function requireExactPlanIdentity(planFile,planSha256,taskId,conversationId){
+function requireExactPlanIdentity(planFile,planSha256,taskId,conversationId,taskToken,planToken){
  if(typeof conversationId!=='string'||!UUID.test(conversationId)||
     typeof planFile!=='string'||!planFile.endsWith('.plan.md')||
     typeof planSha256!=='string'||!/^[A-Fa-f0-9]{64}$/.test(planSha256)||
-    typeof taskId!=='string'||!taskId.trim()||!/^[A-Za-z0-9_.:-]{8,160}$/.test(taskId))
+    typeof taskId!=='string'||!/^[A-Z0-9][A-Z0-9_-]{7,110}$/.test(taskId)||
+    typeof taskToken!=='string'||!/^[A-Z0-9_]{12,110}$/.test(taskToken)||
+    typeof planToken!=='string'||!/^[A-Z0-9_]{12,110}$/.test(planToken)||
+    taskToken===planToken||taskToken.replace(/_/g,'-')!==taskId)
   throw Error('BUILD_TARGET_IDENTITY_REQUIRED');
  const planName=path.basename(planFile);
  const text=fs.readFileSync(planFile,'utf8');
+ const fields=name=>[...text.matchAll(new RegExp('^'+name+': ([A-Z0-9_-]+)\\r?$','gm'))].map(x=>x[1]);
+ const ids=fields('TASK_ID'),tasks=fields('TASK_TOKEN'),plans=fields('PLAN_TOKEN');
  const lastLine=text.trimEnd().split(/\r?\n/).at(-1)||'';
- const tokenLine=lastLine.match(/^PLAN_TOKEN: ([A-Z0-9_]{12,110})$/);
- if(!text.includes('TASK_ID: '+taskId)||!tokenLine)
+ if(ids.length!==1||![taskId,taskToken].includes(ids[0])||
+    tasks.length!==1||tasks[0]!==taskToken||plans.length!==1||plans[0]!==planToken||
+    lastLine!=='PLAN_TOKEN: '+planToken)
   throw Error('BUILD_PLAN_TASK_IDENTITY_MISMATCH');
- const token=tokenLine[1],taskToken=token.replace(/_/g,'-');
- if(!taskToken.startsWith(taskId+'-')&&taskToken!==taskId)
-  throw Error('BUILD_PLAN_TASK_TOKEN_MISMATCH');
-  const tokenFromBody=text.match(/^TASK_TOKEN: ([A-Z0-9_]{12,110})$/m);
-  if(tokenFromBody&&tokenFromBody[1]!==token)
-   throw Error('BUILD_PLAN_TASK_TOKEN_MISMATCH');
  const actualPlanSha256=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
  if(actualPlanSha256!==planSha256.toUpperCase())throw Error('BUILD_PLAN_CHANGED_BEFORE_CLICK');
- return {planName,planSha256:actualPlanSha256,planToken:token};
+ return {planName,planSha256:actualPlanSha256,planToken};
 }
-function strictPlanBuildPageProbe({conversationId,planName,taskId,planSha256,planToken,expectedModel,click}){
+function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,planSha256,planToken,expectedModel,click}){
  const all=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
  const chatTabs=all.filter(x=>x.getAttribute('data-resource-name')===conversationId);
  const planTabs=all.filter(x=>x.getAttribute('data-resource-name')===planName);
@@ -46,7 +46,7 @@ function strictPlanBuildPageProbe({conversationId,planName,taskId,planSha256,pla
  if(modelControls.length!==1||modelNames[0]!==expectedModel)throw Error('BUILD_PLAN_MODEL_MISMATCH');
  const modelButton=modelControls[0];
  const cards=[...document.querySelectorAll('.composer-rendered-message')]
-  .filter(x=>(x.textContent||'').includes(taskId)&&(x.textContent||'').includes(planToken));
+  .filter(x=>((x.textContent||'').includes(taskId)||(x.textContent||'').includes(taskToken))&&(x.textContent||'').includes(planToken));
  if(cards.length>1)throw Error('BUILD_TASK_PLAN_CARD_NOT_UNIQUE');
  const virtualized=cards.length===0;
  if(virtualized&&click)throw Error('NO_MATCHING_TASK_CARD_VIRTUALIZED');
@@ -566,12 +566,12 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   this.osGuard();
   if(await this.readPrompt()!==value)throw Error('PROMPT_CHANGED_AFTER_STABILITY');
  }
- async inspectPlanBuild({conversationId,planFile,planSha256,taskId}){
-  return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,click:false});
+ async inspectPlanBuild({conversationId,planFile,planSha256,taskId,taskToken,planToken}){
+  return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,taskToken,planToken,click:false});
  }
- async selectPlanBuildTab({conversationId,planFile,planSha256,taskId}){
+ async selectPlanBuildTab({conversationId,planFile,planSha256,taskId,taskToken,planToken}){
   const before=this.assertStealthWindow();
-  const identity=requireExactPlanIdentity(planFile,planSha256,taskId,conversationId);
+  const identity=requireExactPlanIdentity(planFile,planSha256,taskId,conversationId,taskToken,planToken);
   const {planName}=identity,page=await this.getPage();
   let state=classifyPlanBuildTabs(await page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
    .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'}))),
@@ -620,8 +620,8 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    plan_sha256:identity.planSha256,plan_token:identity.planToken,
    unique_plan_count:state.plan_match_count,selection_changed:selectionChanged,focus_state_unchanged:true};
  }
-  async invokePlanBuild({conversationId,planFile,planSha256,taskId}){
-   return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,click:true});
+  async invokePlanBuild({conversationId,planFile,planSha256,taskId,taskToken,planToken}){
+   return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,taskToken,planToken,click:true});
   }
   async readBuildGenerationEvidence({conversationId,planGenerationId,intentAt}={}){
    const page=await this.getPage();
@@ -665,10 +665,10 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    const observed=await this.readBuildGenerationEvidence({conversationId,planGenerationId,intentAt});
    return observed?.generation_id?observed:null;
   }
- async checkPlanBuild({conversationId,planFile,planSha256,taskId,click}){
+ async checkPlanBuild({conversationId,planFile,planSha256,taskId,taskToken,planToken,click}){
   const before=this.assertStealthWindow();await this.guardPlanBuildModel();
-  const identity=requireExactPlanIdentity(planFile,planSha256,taskId,conversationId);
-  const {planName,planSha256:actualPlanSha256,planToken}=identity;
+  const identity=requireExactPlanIdentity(planFile,planSha256,taskId,conversationId,taskToken,planToken);
+  const {planName,planSha256:actualPlanSha256}=identity;
   const page=await this.getPage();
   const readTabs=()=>page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
    .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'})));
@@ -683,7 +683,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
     plan_tab_selected:false,requires_plan_selection:true,tab_match_count:tabState.plan_match_count};
   }
   if(!tabState.plan_selected)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
-  const result=await page.evaluate(strictPlanBuildPageProbe,{conversationId,planName,taskId,
+  const result=await page.evaluate(strictPlanBuildPageProbe,{conversationId,planName,taskId,taskToken,
    planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click});
   const after=this.osGuard();
   if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
