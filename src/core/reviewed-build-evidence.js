@@ -1,6 +1,7 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const {TRACE_ROOT,PROJECTS_ROOT}=require('./paths.js');
+const {resolveObservedBuildRecovery}=require('./observed-build-recovery.js');
 const firstHook=require('./first-hook-profile.js');
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -28,7 +29,23 @@ function claimRows(root,taskToken){
   }catch{return []}
  });
 }
-function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoot=PROJECTS_ROOT}={}){
+function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoot=PROJECTS_ROOT,allowSettled=false}={}){
+ // The operator-archived UNKNOWN recovery path is strictly narrower than the
+ // ARMED / BUILD_CLICK_SUBMITTED model-deviation path: exact observed terminal
+ // work generation, never a blanket acceptance of missing generation proof.
+ if(b?.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'){
+   const token=b?.task_token;
+   const check=(v,c)=>assert(v,'OBSERVED_BUILD_'+c);
+   check(TOKEN.test(token||'')&&UUID.test(b.conversation_id||'')&&UUID.test(b.codex_thread_id||'')&&
+     b.phase==='BuildComplete'&&b.no_retry===true,'BINDING_INVALID');
+   const inv=readMaybe(path.join(root,'state','cursor-build-invocations',token+'.json'));
+   check(inv?.status==='BUILD_CLICK_UNCERTAIN_NO_RETRY'&&
+     inv.outcome==='UNKNOWN_NO_GENERATION_START_PROOF'&&inv.no_retry===true,'INVOCATION_NOT_UNKNOWN');
+   if(!allowSettled)
+     check(!readMaybe(path.join(root,'state','cursor-wake-failure-settlements',token+'.BuildComplete.json')),
+       'SETTLEMENT_EXISTS');
+   return resolveObservedBuildRecovery(root,b,{traceRoot,projectsRoot});
+ }
  const check=(v,c)=>assert(v,'OBSERVED_BUILD_'+c);
  const read=f=>{const st=fs.lstatSync(f);check(st.isFile()&&!st.isSymbolicLink()&&st.size<=32*1024*1024,'FILE_INVALID');
   return fs.readFileSync(f,'utf8')};
@@ -134,17 +151,19 @@ function matchesReviewedEvidence(record,current){
  // Earlier records predate this nullable field. Preserve their original key
  // order and require every other byte and the original digest to match.
  if(Object.hasOwn(record.evidence,'reviewed_plan_collection_sha256')||
-    current.proof.reviewed_plan_collection_sha256!==null)return false;
+    (Object.hasOwn(current.proof,'reviewed_plan_collection_sha256')&&
+     current.proof.reviewed_plan_collection_sha256!==null))return false;
  const legacy={...current.proof};delete legacy.reviewed_plan_collection_sha256;
  return serialized===JSON.stringify(legacy)&&record.evidence_sha256===sha(JSON.stringify(legacy));
 }
-function verifyReviewedBuildSettlement(root,b,record){
+function verifyReviewedBuildSettlement(root,b,record,{traceRoot=TRACE_ROOT,projectsRoot=PROJECTS_ROOT}={}){
  assert(record?.schema_version===1&&record.status==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY'&&
   record.no_retry===true&&record.review?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
   record.review.codex_thread_id===b.codex_thread_id&&UUID.test(record.review.turn_id||'')&&
   ['ACCEPTED','NEEDS_FOLLOWUP'].includes(record.review.decision),'OBSERVED_BUILD_REVIEW_INVALID');
- const current=observedBuildDeviationEvidence(root,b);
+ const current=observedBuildDeviationEvidence(root,b,{traceRoot,projectsRoot,allowSettled:true});
  assert(matchesReviewedEvidence(record,current),'OBSERVED_BUILD_EVIDENCE_CHANGED');
- return 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED';
+ return b.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'?
+  'REVIEWED_OBSERVED_BUILD_RECOVERY_SETTLED':'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED';
 }
 module.exports={observedBuildDeviationEvidence,verifyReviewedBuildSettlement,matchesReviewedEvidence};

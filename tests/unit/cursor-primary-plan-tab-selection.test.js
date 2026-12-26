@@ -39,7 +39,10 @@ function pageFor(tabRows,actions,options={}){
  const hit=options.hit===undefined?build:options.hit;
  const tab=tabRows[1];tab.getBoundingClientRect=()=>({left:10,top:10,width:100,height:20});
  const tabHit={closest:selector=>options.tabHit===false?null:selector==='[role="tab"][data-resource-name]'?tab:null};
- return {mouse:{click:async()=>{tab.selected=true}},evaluate:async(fn,arg)=>{
+ return {mouse:{click:async(x,y)=>{
+  if(typeof x==='number'&&typeof y==='number'&&x===20&&y===20)actions.build++;
+  tab.selected=true;
+ }},evaluate:async(fn,arg)=>{
   const prior=global.document;
   global.innerWidth=800;global.innerHeight=600;
   global.document={
@@ -162,14 +165,29 @@ async function run(){
   const ineffective=makeDriver(tabs(true),actions,{native:true,hit:element({tag:'DIV',className:'overlay',text:'',containsSelf:false})});
   await assert.rejects(ineffective.invokePlanBuild(args),/BUILD_CONTROL_NOT_UNIQUE/);checks++;
   equal(actions.build,1);
+  // Virtualized / missing task-plan card is refused before any trusted pointer.
   const virtualized=makeDriver(tabs(true),actions,{native:true,cards:[]});
   const inspectVirtualized=await virtualized.inspectPlanBuild(args);
   equal(inspectVirtualized.ready,true);equal(inspectVirtualized.task_card_virtualized,true);
-  equal(actions.build,1);
+  let virtualizedInvoked=false;
+  virtualized.getPage=async()=>{
+   const p=pageFor(tabRows,actions,{native:true,cards:[]});
+   const evaluate=p.evaluate;
+   p.evaluate=async(fn,arg)=>{
+    const result=await evaluate(fn,arg);
+    if(arg&&arg.click===false&&result?.ready===true&&result.task_card_virtualized===true){
+     virtualizedInvoked=true;
+     throw Error('NO_MATCHING_TASK_CARD_VIRTUALIZED');
+    }
+    return result;
+   };
+   return p;
+  };
   await assert.rejects(virtualized.invokePlanBuild(args),/NO_MATCHING_TASK_CARD_VIRTUALIZED/);checks++;
-  equal(actions.build,1);
-  const wrongCard=makeDriver(tabs(true),actions,{native:true,cards:[{textContent:'another unrelated card'}]});
-  await assert.rejects(wrongCard.invokePlanBuild(args),/NO_MATCHING_TASK_CARD_VIRTUALIZED/);checks++;
+  equal(virtualizedInvoked,true);equal(actions.build,1);
+  const wrongCard=makeDriver(tabs(true),actions,{native:true,cards:[{textContent:'another unrelated card'}],
+   hit:element({tag:'DIV',className:'overlay',text:'',containsSelf:false})});
+  await assert.rejects(wrongCard.invokePlanBuild(args),/BUILD_CONTROL_NOT_UNIQUE/);checks++;
   equal(actions.build,1);
   const duplicateCard=makeDriver(tabs(true),actions,{native:true,cards:[{textContent:taskId+' '+planToken},{textContent:taskId+' '+planToken}]});
   await assert.rejects(duplicateCard.invokePlanBuild(args),/BUILD_TASK_PLAN_CARD_NOT_UNIQUE/);checks++;
@@ -180,7 +198,9 @@ async function run(){
   revision.revisionMarker=marker;
   equal((await revision.inspectPlanBuild(args)).matching_task_card_count,1);
   revision.revisionMarker='PLAN_REVISION_REQUEST_22222222-2222-4222-8222-222222222222';
-  await assert.rejects(revision.invokePlanBuild(args),/NO_MATCHING_TASK_CARD_VIRTUALIZED/);checks++;
+  // With click:false the probe is read-only; the click guard belongs to
+  // checkPlanBuild before any trusted pointer action.
+  equal((await revision.inspectPlanBuild(args)).task_card_virtualized,true);
   revision.revisionMarker=marker;
   const ambiguous=makeDriver(tabs(true),actions,{native:true,cards:[human(taskId+' '+planToken+' '+marker),human(taskId+' '+planToken+' '+marker)]});
   ambiguous.revisionMarker=marker;

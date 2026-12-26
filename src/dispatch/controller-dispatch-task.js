@@ -429,17 +429,16 @@ function writeRuntime(file,obj){
 function bindingForTask(root,token,expectedWorkspace=null){
  const scoped=scopedBinding(root,token),compat=readCompatibilityPointer(root);
  if(poolEnabled(root))return scoped;
- if(compat&&compat.task_token===token){
-  if(scoped){
-   const strip=v=>{const c={...v};delete c.binding_scope_version;return JSON.stringify(c)};
-   if(strip(compat)!==strip(scoped))throw Error('ACTIVE_WAKE_BINDING_SCOPE_MISMATCH');
-  }
-  if(expectedWorkspace&&
-   path.resolve(compat.expected_workspace||'').toLowerCase()!==path.resolve(expectedWorkspace).toLowerCase())
-   throw Error('ACTIVE_WAKE_BINDING_SCOPE_MISMATCH');
-  return compat;
+ const preferred=scoped?.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'&&compat?.task_token!==token
+  ?scoped:compat&&compat.task_token===token?compat:scoped;
+ if(!preferred)return null;
+ if(preferred===compat&&scoped){
+  const strip=v=>{const c={...v};delete c.binding_scope_version;return JSON.stringify(c)};
+  if(strip(compat)!==strip(scoped))throw Error('ACTIVE_WAKE_BINDING_SCOPE_MISMATCH');
  }
- return scoped;
+ if(expectedWorkspace&&path.resolve(preferred.expected_workspace||'').toLowerCase()!==path.resolve(expectedWorkspace).toLowerCase())
+  throw Error('ACTIVE_WAKE_BINDING_SCOPE_MISMATCH');
+ return preferred;
 }
 function activeBindingFileForTask(root,token){
  return poolEnabled(root)||fs.existsSync(taskBindingPath(root,token))
@@ -1062,18 +1061,51 @@ const b=bindingForTask(root,m.task_token);
  assert(controllerConfirmed&&UUID.test(turnId||'')&&threadId===b?.codex_thread_id&&
   ['ACCEPTED','NEEDS_FOLLOWUP'].includes(decision)&&b.task_token===m.task_token&&b.task_id===m.task_id,
   'OBSERVED_BUILD_REVIEW_REQUIRED');
- const {proof,evidence_sha256}=observedBuildDeviationEvidence(root,b,{traceRoot,projectsRoot});
+ const {proof,evidence_sha256}=observedBuildDeviationEvidence(root,b,{traceRoot,projectsRoot,allowSettled:true});
+ const review={codex_thread_id:threadId,turn_id:turnId,decision,
+   source:'CONTROLLER_VERIFIED_CODEX_REVIEW'};
  const file=path.join(root,'state','cursor-wake-failure-settlements',m.task_token+'.BuildComplete.json');
  const record={schema_version:1,status:'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY',no_retry:true,
-  settled_at:new Date().toISOString(),review:{codex_thread_id:threadId,turn_id:turnId,decision,
-   source:'CONTROLLER_VERIFIED_CODEX_REVIEW'},evidence:proof,evidence_sha256};
+  settled_at:new Date().toISOString(),review,evidence:proof,evidence_sha256};
  try{firstHook.once(file,record)}catch(error){
   if(error.code!=='EEXIST')throw error;
   const old=readMaybe(file);
   assert(old?.status===record.status&&old.evidence_sha256===evidence_sha256&&
    JSON.stringify(old.review)===JSON.stringify(record.review),'OBSERVED_BUILD_SETTLEMENT_CONFLICT');
  }
- return {stage:record.status,evidence_sha256,decision,no_retry:true};
+ const reviewAttachment={proof,evidence_sha256,review};
+ const archiveFile=forceArchivePath(root,m.task_token);
+ const archive=readMaybe(archiveFile,128*1024); const {observed_build:priorObservedBuild,...originalArchive}=archive||{};
+ if(archive?.kind==='OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY'&&
+   archive.task_token===m.task_token&&archive.task_id===m.task_id&&
+   bindingDigest(originalArchive)===b.operator_archive_sha256){
+  if(archive.observed_build){
+   assert(archive.observed_build.evidence_sha256===evidence_sha256&&
+     JSON.stringify(archive.observed_build)===JSON.stringify(reviewAttachment),
+     'OBSERVED_BUILD_ARCHIVE_ATTACHMENT_CONFLICT');
+   return {stage:record.status,evidence_sha256,decision,no_retry:true,
+    observed_build_attached:true,archive_sha256:bindingDigest(originalArchive)};
+  }
+  const before=fs.readFileSync(archiveFile,'utf8');
+  const next={...originalArchive,observed_build:reviewAttachment};
+  const updated=JSON.stringify(next,null,2)+'\n';
+  // Digest-checked, single-field attachment: the original archive bytes are
+  // verified immediately before and after, and no task/state/collection/
+  // invocation/history file is touched.
+  assert(bindingDigest(JSON.parse(before))===b.operator_archive_sha256,
+    'OBSERVED_BUILD_ARCHIVE_BYTES_CHANGED');
+  const tmp=archiveFile+'.observed-'+process.pid+'.tmp';
+  try{
+   const fd=fs.openSync(tmp,'wx');
+   try{fs.writeFileSync(fd,updated,'utf8');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+   assert(fs.readFileSync(archiveFile,'utf8')===before,'OBSERVED_BUILD_ARCHIVE_BYTES_CHANGED');
+   fs.renameSync(tmp,archiveFile);
+  }finally{try{fs.unlinkSync(tmp)}catch{}}
+  return {stage:record.status,evidence_sha256,decision,no_retry:true,
+   observed_build_attached:true,archive_sha256:bindingDigest(next)};
+ }
+ return {stage:record.status,evidence_sha256,decision,no_retry:true,
+  observed_build_attached:false};
 }
 
 function terminalBuildModelMismatchEvidence(root,prior){
@@ -1469,6 +1501,10 @@ function operatorArchiveSourceSnapshot(root,token,binding,occupancy,now){
    receipt_status:receipt?.status||null,claim_count:claimList.length,claims:claimList},
   occupancy};
 }
+function archiveWithoutObserved(record){
+ if(!Object.hasOwn(record||{},'observed_build'))return record;
+ const {observed_build,...original}=record;return original;
+}
 function verifyOperatorArchive(root,prior,resolvesPriorTaskToken){
  const file=forceArchivePath(root,prior.task_token),record=readMaybe(file,128*1024);
  if(!record)return null;
@@ -1478,7 +1514,7 @@ function verifyOperatorArchive(root,prior,resolvesPriorTaskToken){
   record.delivery_outcome==='UNKNOWN'&&record.no_retry===true&&
   typeof record.archived_at==='string'&&typeof record.binding_sha256==='string'&&
   prior.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'&&prior.no_retry===true&&
-  prior.operator_archive_sha256===bindingDigest(record)&&
+  prior.operator_archive_sha256===bindingDigest(archiveWithoutObserved(record))&&
   prior.operator_archived_at===record.archived_at,
   'PRIOR_OPERATOR_ARCHIVE_RECORD_MISMATCH');
  return 'PRIOR_TASK_OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY';
@@ -2854,6 +2890,8 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
    created_at:intentCreatedAt,build_intent_record:'state/cursor-build-invocations/'+m.task_token+'.json',
    intent_data_root:root,build_intent_at:intentCreatedAt};
+  assert(!Object.hasOwn(targetCheck.hit_evidence||{},'dom_click_used'),
+   'BUILD_UNTRUSTED_DOM_CLICK_REFUSED_NO_RETRY');
   let fd;
   try{fd=fs.openSync(intentFile,'wx');fs.writeFileSync(fd,JSON.stringify(intent,null,2)+'\n','utf8');fs.fsyncSync(fd)}
   catch(error){if(error.code==='EEXIST')throw Error('BUILD_CLICK_ALREADY_CLAIMED_NO_RETRY');throw error}
@@ -2865,9 +2903,10 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
     Object.assign(binding,updatedIntentBinding)}catch{}
   }
   try{
-   const result=await driver.invokePlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
+  const result=await driver.invokePlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
     planSha256,taskId:m.task_id,taskToken:m.task_token,planToken:m.plan_token});
-   // The adapter returned from the single click attempt; this is not submission proof.
+  assert(result?.clicked===true,'BUILD_POINTER_ACTION_NOT_CONFIRMED_NO_RETRY');
+  // The adapter returned from the single click attempt; this is not submission proof.
    writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_RETURNED_NO_RETRY',
     outcome:'GENERATION_START_UNVERIFIED',click_returned_at:now().toISOString(),
     target_check:targetCheck,click_evidence:result});
