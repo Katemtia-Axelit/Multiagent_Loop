@@ -58,7 +58,7 @@ function makeDriver(f,behavior={}){
     build_model:behavior.build_model||require('../../src/core/cursor-model-profile.js').label(profile),
     hit_evidence:behavior.hit_evidence||{candidate_count:1,unique_build_control:1,candidate_hits:[]}}},
   async selectPlanBuildTab(args){behavior.selections=(behavior.selections||[]).concat([args]);
-   behavior.selected=true;return {selected:true,conversation_id:args.conversationId,
+   const selection_changed=!!behavior.unselected&&!behavior.selected;behavior.selected=true;return {selected:true,selection_changed,conversation_id:args.conversationId,
     plan_name:path.basename(args.planFile)}},
   async invokePlanBuild(args){behavior.calls=(behavior.calls||[]).concat([args]);
    if(behavior.error)throw Error('fixture uncertain');
@@ -165,10 +165,9 @@ async function run(){
   const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
    driverFactory:makeDriver(f,behavior)});
   assert.equal(out.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');
-  assert.equal(behavior.inspections.length,2);
+  assert.equal(behavior.inspections.length,1);
   assert.equal(behavior.inspections[0].conversationId,conversation);
   assert.equal(behavior.selections.length,1);
-  assert.equal(behavior.inspections[1].conversationId,conversation);
   assert.equal(behavior.calls.length,1);
   const intent=JSON.parse(fs.readFileSync(out.intent_file,'utf8'));
   assert.equal(intent.status,'BUILD_CLICK_SUBMITTED');
@@ -195,6 +194,19 @@ async function run(){
     'draft_written','draft_readback_verified'],completed_at:'2026-12-23T12:14:43.535Z'};
   const oldFile=path.join(path.dirname(claimFile),'old.json');fs.writeFileSync(oldFile,JSON.stringify(old));
   const before=fs.readFileSync(oldFile,'utf8');
+  const {selectPlanReadyClaims}=require('../../src/dispatch/controller-dispatch-task');
+  const duplicate={...old,status:'DUPLICATE_NO_SEND',receiver_status:'DUPLICATE_NO_SEND',
+   receiver_exit_code:0,receiver_ok:true,claimed_at:'2026-12-23T12:15:00.000Z',
+   completed_at:'2026-12-23T12:15:01.000Z',
+   receiver_stages:['session_binding_verified','expected_generation_found','transcript_success_verified',
+    'plan_binding_verified','bound_generation_validated','target_sidebar_invoke_start',
+    'target_sidebar_invoke_returned','target_selection_readback_complete']};
+  const confirmed={...good,completed_at:'2026-12-23T12:14:57.000Z'};
+  assert.equal(selectPlanReadyClaims([confirmed,duplicate],binding).claims[0],confirmed);
+  for(const patch of [{receiver_send_attempted:true},{receiver_send_method:'UIA_INVOKE_NO_FOCUS'},
+   {receiver_stages:[...duplicate.receiver_stages,'draft_written']},
+   {claimed_at:'2026-12-23T12:14:56.000Z'},{model:'wrong-model'}])
+   assert.throws(()=>selectPlanReadyClaims([confirmed,{...duplicate,...patch}],binding),/PLAN_READY_CLAIM_SELECTION/);
   for(const patch of [
    {receiver_send_attempted:true}, {receiver_status:'SEND_UNCERTAIN_NO_RETRY'},
    {conversation_id:'d1b2c3d4-1234-4234-8234-123456789abc'}, {model:'wrong-model'},

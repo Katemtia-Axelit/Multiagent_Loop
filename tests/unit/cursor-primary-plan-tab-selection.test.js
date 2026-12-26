@@ -36,11 +36,13 @@ function pageFor(tabRows,actions,options={}){
   contains:(x)=>x===menu||x===options.menuHit}:null;
  const cards=options.cards===undefined?[{textContent:taskId+' '+planToken}]:options.cards;
  const hit=options.hit===undefined?build:options.hit;
- return {evaluate:async(fn,arg)=>{
+ const tab=tabRows[1];tab.getBoundingClientRect=()=>({left:10,top:10,width:100,height:20});
+ const tabHit={closest:selector=>options.tabHit===false?null:selector==='[role="tab"][data-resource-name]'?tab:null};
+ return {mouse:{click:async()=>{tab.selected=true}},evaluate:async(fn,arg)=>{
   const prior=global.document;
   global.innerWidth=800;global.innerHeight=600;
   global.document={
-   elementFromPoint:()=>hit,
+   elementFromPoint:()=>arg&&arg.name?tabHit:hit,
    querySelector(selector){
     if(selector==='[aria-label="Stop generating"],[title="Stop generating"]')return options.busy?{}:null;
     if(options.menuOpen&&/\[role="menu"\]/.test(selector))return menu;
@@ -108,6 +110,8 @@ async function run(){
   const inspected=await driver.inspectPlanBuild(args);
   equal(inspected.ready,true);equal(inspected.clicked,false);equal(inspected.requires_plan_selection,true);
   equal(tabRows[1].selected,false);equal(actions.build,0);
+  const unhit=makeDriver(tabs(false),actions,{tabHit:false});
+  await assert.rejects(unhit.selectPlanBuildTab(args),/BUILD_PLAN_TAB_HIT_UNPROVEN/);checks++;
   const selection=await driver.selectPlanBuildTab({...args,taskId});
   equal(selection.selected,true);equal(selection.conversation_id,conversationId);
   equal(selection.plan_sha256,planSha256);equal(selection.plan_token,planToken);

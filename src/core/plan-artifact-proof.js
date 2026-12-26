@@ -10,9 +10,9 @@ function hash(p){return crypto.createHash('sha256').update(fs.readFileSync(p)).d
 function table(md,field){const m=md.match(new RegExp('^\\|\\s*'+field+'\\s*\\|\\s*(.*?)\\s*\\|\\s*$','mi'));return m?.[1]?.trim()||null}
 // A preliminary Write can leave another token-bearing plan in the same window.
 // Only the exact body emitted by the unique CreatePlan call resolves ambiguity.
-function selectPlanArtifact(files,transcriptPath,token){
-  if(files.length===1)return files[0];
-  if(files.length<2||!transcriptPath)return null;
+function selectPlanArtifact(files,transcriptPath,token,{requireCreatePlan=false}={}){
+  if(files.length===1&&!requireCreatePlan)return files[0];
+  if(!files.length||!transcriptPath)return null;
   const calls=[];
   for(const row of rows(transcriptPath)){
     if(row.role!=='assistant'||!Array.isArray(row.message?.content))continue;
@@ -104,7 +104,7 @@ function probe(token,transcriptPath,{confirmedDispatch=null}={}){
       return md.includes(token)&&md.includes('isProject: false');
     }catch{return false}
   });
-  const plan=selectPlanArtifact(valid,transcriptPath,token);
+  const plan=selectPlanArtifact(valid,transcriptPath,token,{requireCreatePlan:true});
   if(!plan)return null;
   return {type:'CURSOR_PLAN_ARTIFACT',task_token:token,
     conversation_id:conv,generation_id:response.generation_id,project,

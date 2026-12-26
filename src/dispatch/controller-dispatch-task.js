@@ -907,6 +907,23 @@ function selectPlanReadyClaims(claims,binding){
  const success=successes[0],excluded=plans.filter(c=>c!==success);
  for(const c of excluded){
   const stages=c.receiver_stages;
+  // A later duplicate may select the target sidebar, but must never enter
+  // composer/draft/send processing. Preserve the original confirmed claim.
+  const duplicateNoSend=identity(c)&&c.generation_id!==success.generation_id&&
+   c.status==='DUPLICATE_NO_SEND'&&c.receiver_status===c.status&&
+   c.receiver_exit_code===0&&c.receiver_ok===true&&c.receiver_send_attempted===null&&
+   c.receiver_send_method===null&&Array.isArray(stages)&&
+   ['session_binding_verified','expected_generation_found','transcript_success_verified','plan_binding_verified',
+    'bound_generation_validated','target_selection_readback_complete'].every(s=>stages.includes(s))&&
+   stages.every(s=>['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+    'response_journal_read','expected_generation_found','transcript_success_verified','plan_binding_verified',
+    'bound_generation_validated','before_chatgpt_window_lookup','chatgpt_window_found',
+    'initial_control_tree_read','target_sidebar_invoke_start','target_sidebar_invoke_returned',
+    'target_selection_readback_complete'].includes(s))&&
+   Number.isFinite(Date.parse(success.completed_at))&&Number.isFinite(Date.parse(c.claimed_at))&&
+   Number.isFinite(Date.parse(c.completed_at))&&Date.parse(success.completed_at)<Date.parse(c.claimed_at)&&
+   Date.parse(c.claimed_at)<=Date.parse(c.completed_at);
+  if(duplicateNoSend)continue;
   assert(identity(c)&&c.generation_id!==success.generation_id&&
    c.status==='SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND'&&c.receiver_status===c.status&&
    c.receiver_exit_code===4&&c.receiver_ok===false&&c.receiver_send_attempted!==true&&
@@ -2380,38 +2397,14 @@ function resolveBuildToolbarModel(root,m,e,binding,{driverFactory=opts=>new Prim
  // instead of guessing an unsupported hook ID or bypassing the model check.
  return null;
 }
-function hookModelFromToolbarLabel(label,profile){
- if(typeof label!=='string'||!label.trim())return null;
- const expected=require('../core/cursor-model-profile.js').label(profile);
- const normalize=x=>String(x||'').toLowerCase().replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
- if(normalize(label)!==normalize(expected))return null;
- const family=normalize(String(profile.model||''));
- const effort=String(profile.reasoning||'').toLowerCase()==='extra high'?'xhigh':String(profile.reasoning||'').toLowerCase();
- return family+'-'+effort+(profile.fast?'-fast':'');
-}
 function buildExpectedModel(m,root,binding,targetCheck){
  const profile=buildProfile(m),approved=firstHook.approvedModel(root,profile);
  if(approved)return approved;
+ if(binding.expected_model&&binding.expected_model!==firstHook.PENDING)return binding.expected_model;
+ // A visible label is not a native Hook ID. Keep first-use pending until the
+ // existing Hook capture and independent review verify the actual response.
  const label=require('../core/cursor-model-profile.js').label(profile);
- const observed=hookModelFromToolbarLabel(targetCheck?.build_model,profile);
- if(!observed||!firstHook.matchesProfileFamily(profile,observed))return null;
- if(UUID.test(binding?.preflight?.build_review_turn_id||'')){
-  const mappingFile=firstHook.mappingFile(root,profile);
-  if(!fs.existsSync(mappingFile)){
-   const generation=binding.build_armed_from_generation||binding.preflight?.build_armed_from_generation||null;
-   if(UUID.test(generation||''))firstHook.once(mappingFile,{schema_version:1,
-    status:'CONTROLLER_REVIEWED_FIRST_HOOK',profile_sha256:firstHook.profileHash(profile),
-    model:observed,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
-    phase:'BuildComplete',conversation_id:binding.conversation_id,generation_id:generation,
-    codex_thread_id:binding.codex_thread_id,review_turn_id:binding.preflight.build_review_turn_id,
-    evidence_sha256:sha(JSON.stringify({conversation_id:binding.conversation_id,
-     generation_id:generation,plan_sha256:binding.build_plan_sha256,
-     build_model_profile_sha256:firstHook.profileHash(profile),toolbar_label:label})),
-    observed_context:binding.preflight.observed_context||'300K',
-    reviewed_at:new Date().toISOString()});
-  }
- }
- return firstHook.approvedModel(root,profile)||observed;
+ return targetCheck?.build_model===label&&binding.first_hook_pending===true?firstHook.PENDING:null;
 }
 function readBuildGenerationEvidence(driver,result,{conversationId,planGenerationId,intentAt}={}){
  const fromResult=result?.generation_started===true?result:null;
@@ -2667,8 +2660,14 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  const driver=driverFactory({workspace:normalizedWorkspace,root,modelProfile:buildProfile(m),
   traceRoot:TRACE_ROOT,
   ...(poolLease?{successorToken:m.task_token}:{})});
-  let targetCheck,firstPickerProof=null;
+  let targetCheck,firstPickerProof=null,earlySelection=null;
   try{
+  // Select only the exact reviewed Plan before inspecting or configuring its toolbar.
+  if(typeof driver.selectPlanBuildTab==='function'){
+   const selection=await driver.selectPlanBuildTab({conversationId:claim.conversation_id,planFile:planFiles[0],planSha256,taskId:m.task_id});
+   earlySelection=selection;
+   assert(selection?.selected===true&&selection.conversation_id===claim.conversation_id&&selection.plan_name===path.basename(planFiles[0]),'BUILD_PLAN_TAB_SELECTION_UNCONFIRMED');
+  }
   if(typeof driver.configurePlanBuildModelProfile==='function')await driver.configurePlanBuildModelProfile();
   else if(typeof driver.configureModelProfile==='function'){
    assert(JSON.stringify(buildProfile(m))===JSON.stringify(planProfile(m)),
@@ -2684,6 +2683,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   targetCheck=await driver.inspectPlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
    planSha256,taskId:m.task_id});
   assert(targetCheck?.ready===true&&targetCheck.clicked===false,'BUILD_TARGET_NOT_READY');
+  if(earlySelection?.selection_changed)targetCheck={...targetCheck,initial_plan_tab_selected:false,plan_tab_selection:earlySelection};
   if(targetCheck.requires_plan_selection===true){
    assert(typeof driver.selectPlanBuildTab==='function','BUILD_PLAN_TAB_SELECTION_UNSUPPORTED');
     const selection=await driver.selectPlanBuildTab({conversationId:claim.conversation_id,
@@ -2711,7 +2711,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
    try{await driver?.close?.()}catch{}
    throw Error('BUILD_MODEL_IDENTITY_UNVERIFIED_NO_RETRY');
   }
-  if(expectedModel===firstHook.PENDING||binding.expected_model!==resolvedModel){
+  if(resolvedModel!==firstHook.PENDING&&binding.expected_model!==resolvedModel){
    if(expectedModel!==resolvedModel&&!firstHook.approvedModel(root,buildProfile(m)))
     throw Error('BUILD_MODEL_IDENTITY_MISMATCH_NO_RETRY');
    const updated={...binding,expected_model:resolvedModel,build_expected_model:resolvedModel,
@@ -3063,7 +3063,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,

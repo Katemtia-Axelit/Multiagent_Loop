@@ -856,43 +856,10 @@ function findCompletedPlanArtifact(token) {
   // Later review chats can quote the token; require the original Plan producer.
   const proofs = located.matches.map(m => probePlanArtifact(token, m.path)).filter(Boolean);
   if (proofs.length !== 1) return null;
-  const proof = proofs[0];
-  const transcriptPath = proof.transcript_path;
-  const rows = parseJsonl(transcriptPath);
-  const last = rows[rows.length-1];
-  if (last?.type !== 'turn_ended' || last.status !== 'success') return null;
-  const toolUses = transcriptToolUses(transcriptPath);
-  const plans = toolUses.filter(t => t.tool_name === 'CreatePlan' &&
-    typeof t.tool_input?.plan === 'string' && t.tool_input.plan.includes(token));
-  if (plans.length !== 1) return null;
-  const convId = path.basename(path.dirname(transcriptPath));
-  const projectSegment = path.win32.basename(envelope.workspace || '');
-  if (!projectSegment) return null;
-  const convDir = path.join(TRACE_ROOT, projectSegment, convId);
-  const responsesPath = path.join(convDir, 'responses.jsonl');
-  const dispatchedAt = Date.parse(require('../core/plan-artifact-proof.js').submissionTime(dispatch,token,envelope) || '');
-  if (!Number.isFinite(dispatchedAt)) return null;
-  const responses = parseJsonl(responsesPath).filter(r => r?.conversation_id === convId &&
-    Date.parse(r.timestamp || '') >= dispatchedAt);
-  if (responses.length !== 1) return null;
-  const response = responses[0];
-  const planDir = path.join(HOME, '.cursor', 'plans');
-  const artifacts = [];
-  for (const name of fs.readdirSync(planDir).filter(n => n.endsWith('.plan.md'))) {
-    const full = path.join(planDir, name);
-    const st = fs.statSync(full);
-    if (st.mtimeMs < dispatchedAt) continue;
-    const content = fs.readFileSync(full, 'utf8');
-    if (!content.includes(token)) continue;
-    if (!content.includes('name: ' + String(plans[0].tool_input.name || ''))) continue;
-    artifacts.push({ path: full, sha256: sha256File(full), bytes: st.size, mtime_ms: st.mtimeMs });
-  }
-  if (artifacts.length !== 1) return null;
-  const subDir = path.join(path.dirname(transcriptPath),'subagents');
-  let subagents = [];
-  try { subagents = fs.readdirSync(subDir).filter(n => n.endsWith('.jsonl')); } catch {}
-  return { envelope, dispatch, dispatchFile, response, transcriptPath, convId,
-    responsesPath, artifact: artifacts[0], toolUses, subagents, proof };
+  // The artifact proof already binds the successful empty response,
+  // generation handoff and exact on-disk Plan. Later nonempty sidebar
+  // duplicate responses are not competing Plan artifacts.
+  return { envelope, dispatch, dispatchFile, proof: proofs[0] };
 }
 
 function collectPlan(token) {
@@ -2233,7 +2200,7 @@ if (require.main === module) {
 }
 module.exports = {
   TERMINAL_STATES, transitionAllowed, writeState, writeStateUnlocked,
-  collect, collectLocked, commitCollectionLocked, recoverPreparedCollectionLocked,
+  findCompletedPlanArtifact, collect, collectLocked, commitCollectionLocked, recoverPreparedCollectionLocked,
   markState, watch, findHandoffMatches, resolveResponseAndTranscript, detectPendingAskQuestion,
   dispatchFailureRecoveryEvidence, recoverDispatchReceiptLocked,
   reviewTask, writeLateCompletionReport
