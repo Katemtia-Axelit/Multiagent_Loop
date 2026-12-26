@@ -441,7 +441,7 @@ async function runUnlocked(action,token,observationId=null){
    binding=readTaskBinding(ROOT,token)}catch{return {ok:true,stage:'PENDING_CONVERSATION_OBSERVATION',status:'UNKNOWN',
     reason_code:'FORMAL_TASK_BINDING_UNAVAILABLE',task_token:token,observed_at:new Date().toISOString()}}
   const unbound=!receipt.conversation_id&&receipt.conversation_binding_pending===true&&!binding?.conversation_id;
-  const bound=binding?.phase==='PlanReady'&&typeof binding.conversation_id==='string'&&
+  const bound=['PlanReady','BuildComplete'].includes(binding?.phase)&&typeof binding.conversation_id==='string'&&
    receipt.conversation_id===binding.conversation_id&&receipt.conversation_binding_pending===false;
   if((!unbound&&!bound)||receipt?.task_token!==token||receipt.task_id!==e.task_id||receipt.status!=='SUBMITTED'||
      receipt.no_retry!==true||receipt.envelope_sha256!==digest||normWin(receipt.workspace)!==normWin(e.workspace)||
