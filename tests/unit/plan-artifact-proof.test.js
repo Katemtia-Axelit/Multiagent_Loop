@@ -15,8 +15,8 @@ test('multiple token-bearing plans require one exact CreatePlan body and name',(
   const call={type:'tool_use',name:'CreatePlan',input:{name:'Final',plan:body}};
   const writeCalls=calls=>fs.writeFileSync(transcript,JSON.stringify({role:'assistant',message:{content:calls}})+'\n');
   writeCalls([call]);
-  assert.equal(selectPlanArtifact([second],transcript,token),second);
-  assert.equal(selectPlanArtifact([first],transcript,token),null);
+  assert.equal(selectPlanArtifact([second],transcript,token,{requireCreatePlan:true}),second);
+  assert.equal(selectPlanArtifact([first],transcript,token,{requireCreatePlan:true}),null);
   assert.equal(selectPlanArtifact([first,second],transcript,token),second);
   const duplicate=path.join(dir,'duplicate.plan.md');fs.copyFileSync(second,duplicate);
   assert.equal(selectPlanArtifact([first,second,duplicate],transcript,token),null);
