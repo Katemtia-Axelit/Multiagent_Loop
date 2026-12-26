@@ -100,3 +100,130 @@ test('real runClaim -> one bounded runner-continuation-required Dot route event'
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+function buildObservedFixture(root, { intentAt = '2026-12-25T03:10:00.000Z' } = {}) {
+  const crypto = require('node:crypto');
+  const projectId = 'super-automation-learning-tool';
+  const ws = path.join(root, projectId);
+  fs.mkdirSync(ws, { recursive: true });
+  const planDir = path.join(root, 'plans');
+  fs.mkdirSync(planDir, { recursive: true });
+  const token = 'DOT_LEARN_32_OBS_INTEGRATION_20261225';
+  const taskId = 'DOT-LEARN-32-OBS-INTEGRATION-20261225';
+  const planToken = 'DOT_LEARN_32_OBS_PLAN_20261225';
+  const conv = '971a311e-f7aa-47d1-a3fb-39a9f1377734';
+  const gen = '8ad66825-99a4-432f-ba37-ec4761b92085';
+  const trailingGen = '11111111-1111-4111-8111-111111111111';
+  const planContent = '# Plan\nTASK_ID: ' + taskId + '\nTASK_TOKEN: ' + token + '\nPLAN_TOKEN: ' + planToken + '\n';
+  const planFile = path.join(planDir, 'observed_integration.plan.md');
+  fs.writeFileSync(planFile, planContent);
+  const planSha = crypto.createHash('sha256').update(planContent).digest('hex').toUpperCase();
+  const binding = {
+    schema_version: 1, state: 'ARMED', no_retry: true, task_id: taskId, task_token: token,
+    phase: 'BuildComplete', codex_thread_id: THREAD,
+    codex_wake_target_source: 'REGISTERED_TASK_BINDING', plan_token: planToken,
+    expected_workspace: ws, plans_directory: planDir, conversation_id: conv,
+    task_started_utc: '2026-12-25T03:00:00.000Z', expected_model: 'claude-opus-5-6-high',
+    build_intent_at: intentAt
+  };
+  const tx = path.join(root, 'transcript.jsonl');
+  fs.writeFileSync(tx, '{}\n');
+  const row = (generationId, text, timestamp) => ({
+    hook_event_name: 'afterAgentResponse', conversation_id: conv,
+    generation_id: generationId, transcript_path: tx, text, timestamp
+  });
+  return {
+    conv, gen, trailingGen, planSha, binding, planArtifact: {
+      content: planContent, path: planFile, sha256: planSha
+    },
+    lease: { state: 'ACTIVE', task_token: token, identity_sha256: 'A'.repeat(64) },
+    responses: [row(gen, '', '2026-12-25T03:11:12.000Z')],
+    handoffs: [{ generation_id: gen, conversation_id: conv,
+      timestamp: '2026-12-25T03:11:12.000Z', final_response_text: '' }],
+    dispatch: { task_token: token, task_id: taskId, status: 'SUBMITTED',
+      conversation_id: conv, plan_token: planToken, plan_sha256: planSha },
+    task: { task_token: token, task_id: taskId, workspace: ws },
+    transcript: [{ type: 'turn_ended', status: 'success' }],
+    projectId
+  };
+}
+
+test('verified post-intent terminal uses the authorized Dispatcher route once; trailing summaries and target mismatch post nothing', () => {
+  const { classifyObservedContinuation, buildObservedContinuationDetails, registeredTargetFromBinding,
+    observedEventMessageId } = require('../../src/core/wake-continuation-contract.js');
+  const { ingestEnvelope } = require('../../src/dispatcher/message-store.js');
+  const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wake-observed-outbox-'));
+  try {
+    const f = buildObservedFixture(root);
+    const decision = classifyObservedContinuation({
+      binding: f.binding, lease: f.lease, settlements: [], claimPresent: false,
+      poolBindings: [], responses: f.responses, handoffs: f.handoffs,
+      dispatch: f.dispatch, task: f.task, planArtifact: f.planArtifact,
+      transcript: f.transcript
+    });
+    assert.equal(decision.status, 'CONTINUATION_UNCLAIMED_REAL_TERMINAL');
+    assert.equal(decision.generation_id, f.gen);
+    const registeredTarget = registeredTargetFromBinding(f.binding, f.projectId,
+      { lease: f.lease, generation_id: decision.generation_id, plan_sha256: decision.plan_sha256 });
+    const details = buildObservedContinuationDetails({
+      binding: f.binding, decision, registeredTarget
+    });
+    assert.equal(observedEventMessageId(details), details.observed_event_message_id);
+    let posts = 0, postedBody;
+    const options = { dataRoot: root, verifyTarget: () => ({ ok: true }),
+      postComment: (repo, issue, body) => {
+        posts++; postedBody = body;
+        assert.equal(repo, 'Katemtia-Axelit/Multiagent_Loop');
+        assert.equal(issue, 32);
+        return { ok: true, comment_id: 4321,
+          url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/32#issuecomment-4321' };
+      } };
+    const first = escalateContinuationRequired(null, null, {
+      ...options, observedContinuation: details, registeredTarget
+    });
+    assert.equal(first.ok, true, String(first.code));
+    assert.equal(first.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(first.claim_id, null);
+    assert.equal(first.send_state, 'UNKNOWN');
+    assert.equal(posts, 1);
+    assert.match(postedBody, /continuation_class: UNCLAIMED_REAL_TERMINAL/);
+    assert.match(postedBody, /recipient_received: UNVERIFIED/);
+    const stored = readMessage(first.event_message_id, { dataRoot: root });
+    assert.equal(stored.ok, true);
+    assert.equal(stored.record.no_auto_send, true);
+    assert.equal(stored.record.delivery_state, 'ACCEPTED_LOCAL_NOT_SENT');
+    assert.equal(stored.record.system_event_delivery.state, 'GITHUB_COMMENT_CREATED_UNREAD');
+    const duplicate = escalateContinuationRequired(null, null, {
+      ...options, observedContinuation: details, registeredTarget
+    });
+    assert.equal(duplicate.ok, false);
+    assert.equal(posts, 1);
+
+    const trailing = classifyObservedContinuation({
+      binding: f.binding, lease: f.lease, settlements: [], claimPresent: false,
+      poolBindings: [],
+      responses: [...f.responses, {
+        hook_event_name: 'afterAgentResponse', conversation_id: f.conv,
+        generation_id: f.trailingGen, transcript_path: path.join(root, 'transcript.jsonl'),
+        text: 'tokenless trailing summary', timestamp: '2026-12-25T03:20:00.000Z'
+      }],
+      handoffs: f.handoffs, dispatch: f.dispatch, task: f.task,
+      planArtifact: f.planArtifact, transcript: f.transcript
+    });
+    assert.notEqual(trailing.status, 'CONTINUATION_UNCLAIMED_REAL_TERMINAL');
+
+    const tampered = { ...details,
+      registered_target: { ...details.registered_target, generation_id: f.trailingGen } };
+    const tamperedId = observedEventMessageId(tampered);
+    assert.equal(tamperedId, first.event_message_id);
+    const blocked = publishSystemEvent(tamperedId, 'Katemtia-Axelit/Multiagent_Loop', 32,
+      { ...options, postComment: () => { posts++; return { ok: true, comment_id: 1,
+        url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/issues/32#issuecomment-1' }; } });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY');
+    assert.equal(posts, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -6,6 +6,90 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const EXPECTED_MODEL='Muse Wonder High'; // Cursor 3.27 active picker baseline; formal tasks override via model_profile
 const {label,CursorModelProfileController}=require('../core/cursor-model-profile.js');
 const firstHook=require('../core/first-hook-profile.js');
+const {DATA_ROOT,TRACE_ROOT}=require('../core/paths.js');
+ const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function requireExactPlanIdentity(planFile,planSha256,taskId,conversationId){
+ if(typeof conversationId!=='string'||!UUID.test(conversationId)||
+    typeof planFile!=='string'||!planFile.endsWith('.plan.md')||
+    typeof planSha256!=='string'||!/^[A-Fa-f0-9]{64}$/.test(planSha256)||
+    typeof taskId!=='string'||!taskId.trim()||!/^[A-Za-z0-9_.:-]{8,160}$/.test(taskId))
+  throw Error('BUILD_TARGET_IDENTITY_REQUIRED');
+ const planName=path.basename(planFile);
+ const text=fs.readFileSync(planFile,'utf8');
+ const lastLine=text.trimEnd().split(/\r?\n/).at(-1)||'';
+ const tokenLine=lastLine.match(/^PLAN_TOKEN: ([A-Z0-9_]{12,110})$/);
+ if(!text.includes('TASK_ID: '+taskId)||!tokenLine)
+  throw Error('BUILD_PLAN_TASK_IDENTITY_MISMATCH');
+ const token=tokenLine[1],taskToken=token.replace(/_/g,'-');
+ if(!taskToken.startsWith(taskId+'-')&&taskToken!==taskId)
+  throw Error('BUILD_PLAN_TASK_TOKEN_MISMATCH');
+  const tokenFromBody=text.match(/^TASK_TOKEN: ([A-Z0-9_]{12,110})$/m);
+  if(tokenFromBody&&tokenFromBody[1]!==token)
+   throw Error('BUILD_PLAN_TASK_TOKEN_MISMATCH');
+ const actualPlanSha256=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
+ if(actualPlanSha256!==planSha256.toUpperCase())throw Error('BUILD_PLAN_CHANGED_BEFORE_CLICK');
+ return {planName,planSha256:actualPlanSha256,planToken:token};
+}
+function strictPlanBuildPageProbe({conversationId,planName,taskId,planSha256,planToken,expectedModel,click}){
+ const all=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
+ const chatTabs=all.filter(x=>x.getAttribute('data-resource-name')===conversationId);
+ const planTabs=all.filter(x=>x.getAttribute('data-resource-name')===planName);
+ if(chatTabs.length!==1)throw Error('BUILD_CONVERSATION_TAB_NOT_UNIQUE');
+ if(planTabs.length!==1)throw Error('BUILD_PLAN_TAB_NOT_UNIQUE');
+ if(chatTabs[0].getAttribute('aria-selected')!=='true')throw Error('BUILD_CONVERSATION_TAB_NOT_SELECTED');
+ if(planTabs[0].getAttribute('aria-selected')!=='true')throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
+ const visible=(x)=>{const r=x.getBoundingClientRect();return r.width>0&&r.height>0};
+ const modelControls=[...document.querySelectorAll('.plan-breadcrumb-controls button')]
+  .filter(x=>x.querySelector('.vscode-model-picker__trigger-text')&&visible(x));
+ const modelNames=modelControls.map(x=>(x.querySelector('.vscode-model-picker__trigger-text')?.innerText||'')
+  .replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').trim());
+ if(modelControls.length!==1||modelNames[0]!==expectedModel)throw Error('BUILD_PLAN_MODEL_MISMATCH');
+ const modelButton=modelControls[0];
+ const cards=[...document.querySelectorAll('.composer-rendered-message')]
+  .filter(x=>(x.textContent||'').includes(taskId)&&(x.textContent||'').includes(planToken));
+ if(cards.length>1)throw Error('BUILD_TASK_PLAN_CARD_NOT_UNIQUE');
+ const virtualized=cards.length===0;
+ if(virtualized&&click)throw Error('NO_MATCHING_TASK_CARD_VIRTUALIZED');
+ const menu=document.querySelector('[role="menu"],[role="listbox"],[aria-label*="model" i],[class*="model-picker"] [class*="menu"],[class*="model-picker"] [class*="dropdown"]');
+ const menuOpen=!!menu&&visible(menu)&&(menu.getAttribute('aria-hidden')!=='true');
+ const native=[...document.querySelectorAll('.plan-breadcrumb-controls .plan-build-button')];
+ const candidates=native.length===1?native:[...document.querySelectorAll('button')].filter(x=>{
+  const firstLine=(x.innerText||'').trim().split(/\r?\n/)[0].trim();
+  return firstLine==='Build';
+ });
+ const hits=[];
+ for(const x of candidates){
+  const r=x.getBoundingClientRect();
+  const cx=r.x+r.width/2,cy=r.y+r.height/2;
+  const inViewport=r.width>0&&r.height>0&&cx>=0&&cy>=0&&cx<innerWidth&&cy<innerHeight;
+  const hit=inViewport?document.elementFromPoint(cx,cy):null;
+  const hitOk=!!hit&&(hit===x||x.contains(hit));
+  const menuHit=!!hit&&(menu?.contains(hit)||hit.closest?.('[role="menu"],[role="listbox"]'));
+  const modelMenuHit=!!hit&&(hit===modelButton||modelButton.contains(hit)||menuHit);
+  hits.push({text:(x.innerText||'').trim().slice(0,80),first_line:(x.innerText||'').trim().split(/\r?\n/)[0].trim(),
+   disabled:x.disabled===true||x.getAttribute('aria-disabled')==='true',in_viewport:inViewport,
+   hit_ok:hitOk,model_menu_hit:modelMenuHit,
+   hit_tag:hit?.tagName||null,hit_class:typeof hit?.className==='string'?hit.className.slice(0,120):null});
+ }
+ const ready=[];
+ for(let i=0;i<candidates.length;i++){
+  const h=hits[i],x=candidates[i],firstLine=(x.innerText||'').trim().split(/\r?\n/)[0].trim();
+  if(firstLine==='Build'&&!h.disabled&&h.hit_ok&&!h.model_menu_hit)ready.push({index:i,element:x,hit:h});
+ }
+ const firstLineCount=ready.length;
+ const buildText=ready[0]?.hit.text||null;
+ if(menuOpen||candidates.some((_,i)=>hits[i].model_menu_hit&&hits[i].first_line==='Build'))
+  throw Error('BUILD_MODEL_MENU_NOT_BUILD:'+JSON.stringify({menu_open:menuOpen,candidate_hits:hits}));
+ if(ready.length!==1||firstLineCount!==1)throw Error('BUILD_CONTROL_NOT_UNIQUE:'+JSON.stringify({candidate_hits:hits}));
+ if(document.querySelector('[aria-label="Stop generating"],[title="Stop generating"]'))
+  throw Error('CURSOR_ALREADY_GENERATING_NO_RETRY');
+ if(click)ready[0].element.click();
+ return {ready:true,clicked:click,conversation_id:conversationId,plan_name:planName,task_id:taskId,
+  plan_sha256:planSha256,plan_token:planToken,plan_tab_selected:true,requires_plan_selection:false,
+  build_control_text:buildText,build_model:modelNames[0],matching_task_card_count:cards.length,
+  task_card_virtualized:virtualized,model_menu_open:false,
+  hit_evidence:{candidate_count:candidates.length,unique_build_control:ready.length,candidate_hits:hits}};
+}
 function classifyPlanBuildTabs(tabs,{conversationId,planName}){
  const all=Array.isArray(tabs)?tabs:[];
  const chats=all.filter(x=>x?.resourceName===conversationId);
@@ -53,10 +137,11 @@ function classifyPendingQuestionMetadata(value,{taskToken,processId,now=Date.now
 }
 class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  constructor({workspace,root,modelProfile=null,target=null,port=null,profilePath=null,
-  browserKey=null,targetKey=null,windowId=null,cdpPageId=null,successorToken=null}={}){
+  browserKey=null,targetKey=null,windowId=null,cdpPageId=null,successorToken=null,traceRoot=null}={}){
   super({workspace,root,port:port??target?.cdp_port??41383,
    profilePath:profilePath??target?.profile_path??path.join(process.env.APPDATA||'', 'Cursor')});
   this.primary=true;
+  this.traceRoot=traceRoot||process.env.CONTROLLER_LOOP_TRACE_ROOT||TRACE_ROOT;
   this.successorToken=successorToken;
   this.boundPhysical=null;
   this.modelProfile=modelProfile;
@@ -484,15 +569,13 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  async inspectPlanBuild({conversationId,planFile,planSha256,taskId}){
   return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,click:false});
  }
- async selectPlanBuildTab({conversationId,planFile,planSha256}){
+ async selectPlanBuildTab({conversationId,planFile,planSha256,taskId}){
   const before=this.assertStealthWindow();
-  if(typeof conversationId!=='string'||typeof planFile!=='string'||typeof planSha256!=='string')
-   throw Error('BUILD_TARGET_IDENTITY_REQUIRED');
-  const actual=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
-  if(actual!==planSha256)throw Error('BUILD_PLAN_CHANGED_BEFORE_SELECTION');
-  const planName=path.basename(planFile),identity={conversationId,planName},page=await this.getPage();
+  const identity=requireExactPlanIdentity(planFile,planSha256,taskId,conversationId);
+  const {planName}=identity,page=await this.getPage();
   let state=classifyPlanBuildTabs(await page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
-   .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'}))),identity);
+   .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'}))),
+   {conversationId,planName});
   if(!state.ok)throw Error(state.code);
   if(!state.plan_selected){
    const result=await page.evaluate(name=>{
@@ -507,7 +590,8 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    for(let attempt=0;attempt<20;attempt++){
     await wait(100);this.osGuard();
     state=classifyPlanBuildTabs(await page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
-     .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'}))),identity);
+     .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'}))),
+     {conversationId,planName});
     if(!state.ok)throw Error(state.code);
     if(state.plan_selected){confirmed=true;break;}
    }
@@ -516,70 +600,75 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   const after=this.osGuard();
   if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
    throw Error('BUILD_SELECTION_FOCUS_STATE_CHANGED');
-  return {selected:true,conversation_id:conversationId,plan_name:planName,
+  return {selected:true,conversation_id:conversationId,plan_name:planName,task_id:taskId,
+   plan_sha256:identity.planSha256,plan_token:identity.planToken,
    unique_plan_count:state.plan_match_count,focus_state_unchanged:true};
  }
- async invokePlanBuild({conversationId,planFile,planSha256,taskId}){
-  return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,click:true});
- }
+  async invokePlanBuild({conversationId,planFile,planSha256,taskId}){
+   return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,click:true});
+  }
+  async readBuildGenerationEvidence({conversationId,planGenerationId,intentAt}={}){
+   const page=await this.getPage();
+   const observed=await page.evaluate(()=>{
+    const visible=x=>{const r=x.getBoundingClientRect();return r.width>0&&r.height>0};
+    const stop=[...document.querySelectorAll('[aria-label="Stop generating"],[title="Stop generating"]')].filter(visible);
+    const chat=[...document.querySelectorAll('[role="tab"][data-resource-name]')]
+     .filter(x=>x.getAttribute('aria-selected')==='true'&&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(x.getAttribute('data-resource-name')||''))
+     .map(x=>x.getAttribute('data-resource-name'));
+    return {stop_generating_count:stop.length,selected_conversation_ids:chat,
+     observed_at:new Date().toISOString()};
+   });
+   const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+   if(observed.stop_generating_count!==1||observed.selected_conversation_ids.length!==1||
+      (conversationId&&observed.selected_conversation_ids[0]!==conversationId)||
+      !Number.isFinite(Date.parse(observed.observed_at))||
+      (intentAt&&Date.parse(observed.observed_at)<Date.parse(intentAt)))return null;
+   let generationId=null;
+   try{
+    const traceDir=path.join(this.traceRoot||DATA_ROOT,'trace','Cursor');
+    const dir=path.join(traceDir,path.basename(this.workspace),observed.selected_conversation_ids[0]);
+    const responseFile=path.join(dir,'responses.jsonl');
+    if(fs.existsSync(responseFile)){
+     const rows=fs.readFileSync(responseFile,'utf8').split(/\r?\n/).filter(Boolean).map(x=>{
+      try{return JSON.parse(x.replace(/^\uFEFF/,''))}catch{return null}}).filter(Boolean);
+     const later=rows.filter(r=>r.hook_event_name==='afterAgentResponse'&&
+      r.conversation_id===observed.selected_conversation_ids[0]&&
+      UUID.test(r.generation_id||'')&&r.generation_id!==planGenerationId&&
+      (!intentAt||Date.parse(r.timestamp||'')>=Date.parse(intentAt)));
+     if(later.length===1)generationId=later[0].generation_id;
+     else if(later.length>1)return null;
+    }
+   }catch{}
+   return {generation_started:true,generation_id:generationId,
+    conversation_id:observed.selected_conversation_ids[0],
+    observed_at:observed.observed_at,source:'CURSOR_DOM_GENERATION_START',
+    stop_generating_count:observed.stop_generating_count};
+  }
+  async readBuildGenerationMarker({conversationId,planGenerationId,intentAt}={}){
+   const observed=await this.readBuildGenerationEvidence({conversationId,planGenerationId,intentAt});
+   return observed?.generation_id?observed:null;
+  }
  async checkPlanBuild({conversationId,planFile,planSha256,taskId,click}){
   const before=this.assertStealthWindow();await this.guardPlanBuildModel();
-  if(typeof conversationId!=='string'||typeof planFile!=='string'||typeof planSha256!=='string'||typeof taskId!=='string')
-   throw Error('BUILD_TARGET_IDENTITY_REQUIRED');
-  const actualPlanSha256=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
-  if(actualPlanSha256!==planSha256)throw Error('BUILD_PLAN_CHANGED_BEFORE_CLICK');
+  const identity=requireExactPlanIdentity(planFile,planSha256,taskId,conversationId);
+  const {planName,planSha256:actualPlanSha256,planToken}=identity;
   const page=await this.getPage();
-  const planName=path.basename(planFile),identity={conversationId,planName};
   const readTabs=()=>page.evaluate(()=>[...document.querySelectorAll('[role="tab"][data-resource-name]')]
    .map(x=>({resourceName:x.getAttribute('data-resource-name'),selected:x.getAttribute('aria-selected')==='true'})));
-  let tabState=classifyPlanBuildTabs(await readTabs(),identity);
+  let tabState=classifyPlanBuildTabs(await readTabs(),{conversationId,planName});
   if(!tabState.ok)throw Error(tabState.code);
   if(!tabState.plan_selected&&!click){
    const after=this.osGuard();
    if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
     throw Error('BUILD_INSPECT_FOCUS_STATE_CHANGED');
    return {ready:true,clicked:false,conversation_id:conversationId,plan_name:planName,task_id:taskId,
+    plan_sha256:actualPlanSha256,plan_token:planToken,
     plan_tab_selected:false,requires_plan_selection:true,tab_match_count:tabState.plan_match_count};
   }
   if(!tabState.plan_selected)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
-  const result=await page.evaluate(({conversationId,planName,taskId,click,expectedModel})=>{
-   const all=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
-   const chatTabs=all.filter(x=>x.getAttribute('data-resource-name')===conversationId&&x.getAttribute('aria-selected')==='true');
-   const planTabs=all.filter(x=>x.getAttribute('data-resource-name')===planName&&x.getAttribute('aria-selected')==='true');
-   if(chatTabs.length!==1)throw Error('BUILD_CONVERSATION_TAB_NOT_SELECTED');
-   if(planTabs.length!==1)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
-   const cards=[...document.querySelectorAll('.composer-rendered-message')]
-    .filter(x=>(x.textContent||'').includes(taskId));
-   // Cursor may virtualize the chat card out of the DOM. The exact selected
-   // conversation and Plan tabs and the on-disk Plan hash are already checked.
-   // A duplicate matching card remains ambiguous.
-   if(cards.length>1)throw Error('BUILD_TASK_PLAN_CARD_NOT_UNIQUE');
-   const modelControls=[...document.querySelectorAll('.plan-breadcrumb-controls button')].filter(x=>
-    x.querySelector('.vscode-model-picker__trigger-text')&&x.getBoundingClientRect().width>0&&
-    x.getBoundingClientRect().height>0);
-   const modelNames=modelControls.map(x=>(x.querySelector('.vscode-model-picker__trigger-text')?.innerText||'')
-    .replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').trim());
-   if(modelControls.length!==1||modelNames[0]!==expectedModel)throw Error('BUILD_PLAN_MODEL_MISMATCH');
-   // Current Cursor renders the Plan Build control as a span inside its toolbar.
-   const native=[...document.querySelectorAll('.plan-breadcrumb-controls .plan-build-button')];
-   const controls=(native.length?native:[...document.querySelectorAll('button')]).filter(x=>{
-    const firstLine=(x.innerText||'').trim().split(/\r?\n/)[0].trim();
-    const r=x.getBoundingClientRect();
-    const hit=r.width>0&&r.height>0&&r.x+r.width/2>=0&&r.y+r.height/2>=0&&
-     r.x+r.width/2<innerWidth&&r.y+r.height/2<innerHeight
-     ?document.elementFromPoint(r.x+r.width/2,r.y+r.height/2):null;
-    return firstLine==='Build'&&!!hit&&(hit===x||x.contains(hit))&&
-     x.disabled!==true&&x.getAttribute('aria-disabled')!=='true';
-   });
-   if(controls.length!==1)throw Error('BUILD_CONTROL_NOT_UNIQUE');
-   if(document.querySelector('[aria-label="Stop generating"],[title="Stop generating"]'))
-    throw Error('CURSOR_ALREADY_GENERATING_NO_RETRY');
-   if(click)controls[0].click();
-   return {ready:true,clicked:click,conversation_id:conversationId,plan_name:planName,task_id:taskId,
-    plan_tab_selected:true,requires_plan_selection:false,
-    build_control_text:(controls[0].innerText||'').trim(),build_model:modelNames[0],
-    matching_task_card_count:cards.length};
-  },{conversationId,planName,taskId,click,expectedModel:this.expectedModel});
+  const result=await page.evaluate(strictPlanBuildPageProbe,{conversationId,planName,taskId,
+   planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click});
   const after=this.osGuard();
   if(before.main_is_foreground!==after.main_is_foreground||before.main_minimized!==after.main_minimized)
    throw Error('BUILD_CLICK_FOCUS_STATE_CHANGED_NO_RETRY');
@@ -594,4 +683,4 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  }
 }
 module.exports={PrimaryCursorCDPDriver,EXPECTED_MODEL,classifyPlanBuildTabs,classifyNativeInteractionEvidence,
- classifyPendingQuestionMetadata};
+ classifyPendingQuestionMetadata,strictPlanBuildPageProbe};

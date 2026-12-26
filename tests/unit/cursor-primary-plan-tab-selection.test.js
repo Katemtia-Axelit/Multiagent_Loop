@@ -5,11 +5,13 @@ const os=require('node:os');
 const path=require('node:path');
 const crypto=require('node:crypto');
 const {PrimaryCursorCDPDriver,classifyPlanBuildTabs,classifyNativeInteractionEvidence,
- classifyPendingQuestionMetadata}=require('../../src/driver/cursor-primary-cdp-driver.js');
+ classifyPendingQuestionMetadata,strictPlanBuildPageProbe}=require('../../src/driver/cursor-primary-cdp-driver.js');
 
 const conversationId='11111111-1111-4111-8111-111111111111';
 const planName='exact-plan.plan.md';
 const taskId='DOT-TEST-PLAN-TAB';
+const planToken='DOT_TEST_PLAN_TAB_PLAN';
+const expectedModel='Claude Sonnet 5.6 Low';
 function tabs(planSelected=false,duplicatePlan=false){
  const make=(resourceName,selected)=>({resourceName,selected,
   getAttribute(name){return name==='data-resource-name'?this.resourceName:name==='aria-selected'?(this.selected?'true':'false'):null},
@@ -18,26 +20,52 @@ function tabs(planSelected=false,duplicatePlan=false){
  if(duplicatePlan)result.push(make(planName,false));
  return result;
 }
-function pageFor(tabRows,actions,native=false){
- const model={innerText:'Gemini 4 Neon High'};
- const build={innerText:'Build',disabled:false,getAttribute:()=>null,getClientRects:()=>[{}],
+function element({tag='BUTTON',className='plan-build-button',text='Build',containsSelf=true,menu=false}={}){
+ return {tagName:tag,className,innerText:text,textContent:text,disabled:false,getAttribute:()=>null,
   getBoundingClientRect:()=>({x:10,y:10,width:20,height:20}),
-  click(){actions.build++}};
- const card={textContent:taskId};
+  closest:(sel)=>menu&&/\[role="menu"\]/.test(sel)?{}:null,
+  contains:(x)=>containsSelf&&x===element,click(){},querySelector(){return null}};
+}
+function pageFor(tabRows,actions,options={}){
+ const modelText={innerText:expectedModel};
+ const build=element({text:options.buildText||'Build\nCtrl+⏎'});
+ build.click=()=>{actions.build++};
+ const modelButton={querySelector:()=>modelText,getBoundingClientRect:()=>({x:100,y:10,width:80,height:20}),
+  contains:(x)=>x===modelButton,click:()=>{actions.modelMenu++}};
+ const menu=options.menuOpen?{getAttribute:()=>null,getBoundingClientRect:()=>({x:90,y:30,width:160,height:120}),
+  contains:(x)=>x===menu||x===options.menuHit}:null;
+ const cards=options.cards===undefined?[{textContent:taskId+' '+planToken}]:options.cards;
+ const hit=options.hit===undefined?build:options.hit;
  return {evaluate:async(fn,arg)=>{
   const prior=global.document;
   global.innerWidth=800;global.innerHeight=600;
-  global.document={elementFromPoint:()=>build,querySelectorAll(selector){
-   if(selector==='[role="tab"][data-resource-name]')return tabRows;
-   if(selector==='.composer-rendered-message')return [card];
-   if(selector==='.plan-breadcrumb-controls button')return [{
-    querySelector:()=>model,getBoundingClientRect:()=>({width:1,height:1})}];
-   if(selector==='.plan-breadcrumb-controls .plan-build-button')return native?[build]:[];
-   if(selector==='button')return native?[]:[build];
-   return [];
-  },querySelector:()=>null};
+  global.document={
+   elementFromPoint:()=>hit,
+   querySelector(selector){
+    if(selector==='[aria-label="Stop generating"],[title="Stop generating"]')return options.busy?{}:null;
+    if(options.menuOpen&&/\[role="menu"\]/.test(selector))return menu;
+    return null;
+   },
+   querySelectorAll(selector){
+    if(selector==='[role="tab"][data-resource-name]')return tabRows;
+    if(selector==='.composer-rendered-message')return cards;
+    if(selector==='.plan-breadcrumb-controls button')return [modelButton];
+    if(selector==='.plan-breadcrumb-controls .plan-build-button')return options.native?[build]:[];
+    if(selector==='button')return options.native?[]:[build];
+    return [];
+   }
+  };
   try{return await fn(arg)}finally{global.document=prior;}
  }};
+}
+function makeDriver(tabRows,actions,options={}){
+ const driver=Object.create(PrimaryCursorCDPDriver.prototype);
+ driver.workspace=options.workspace||process.cwd();driver.expectedModel=expectedModel;driver.boundInstance=null;
+ driver.assertStealthWindow=()=>({main_is_foreground:false,main_minimized:true});
+ driver.osGuard=()=>({main_is_foreground:false,main_minimized:true});
+ driver.guardPlanBuildModel=async()=>driver.expectedModel;
+ driver.getPage=async()=>pageFor(tabRows,actions,options);
+ return driver;
 }
 async function run(){
  let checks=0;
@@ -68,39 +96,82 @@ async function run(){
  equal(classifyPlanBuildTabs([tabs(false)[1]],{conversationId,planName}).code,'BUILD_CONVERSATION_TAB_NOT_UNIQUE');
  equal(classifyPlanBuildTabs([{resourceName:conversationId,selected:false},
   {resourceName:planName,selected:false}],{conversationId,planName}).code,'BUILD_CONVERSATION_TAB_NOT_SELECTED');
+ equal(strictPlanBuildPageProbe.name,'strictPlanBuildPageProbe');
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'primary-plan-tab-'));
  try{
-  const planFile=path.join(root,planName);fs.writeFileSync(planFile,`TASK_ID: ${taskId}\n`);
+  const planFile=path.join(root,planName),planText='TASK_ID: '+taskId+'\nTASK_TOKEN: '+taskId+'\nPLAN_TOKEN: '+planToken+'\n';
+  fs.writeFileSync(planFile,planText);
   const planSha256=crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
-  const actions={build:0},tabRows=tabs(false),driver=Object.create(PrimaryCursorCDPDriver.prototype);
-  driver.workspace=root;driver.expectedModel='Gemini 4 Neon High';driver.boundInstance=null;
-  driver.assertStealthWindow=()=>({main_is_foreground:false,main_minimized:true});
-  driver.osGuard=()=>({main_is_foreground:false,main_minimized:true});
-  driver.guardPlanBuildModel=async()=>driver.expectedModel;
-  driver.getPage=async()=>pageFor(tabRows,actions);
-  const inspected=await driver.inspectPlanBuild({conversationId,planFile,planSha256,taskId});
+  const args={conversationId,planFile,planSha256,taskId};
+  const actions={build:0,modelMenu:0},tabRows=tabs(false);
+  const driver=makeDriver(tabRows,actions);
+  const inspected=await driver.inspectPlanBuild(args);
   equal(inspected.ready,true);equal(inspected.clicked,false);equal(inspected.requires_plan_selection,true);
   equal(tabRows[1].selected,false);equal(actions.build,0);
-  const selection=await driver.selectPlanBuildTab({conversationId,planFile,planSha256});
+  const selection=await driver.selectPlanBuildTab({...args,taskId});
   equal(selection.selected,true);equal(selection.conversation_id,conversationId);
+  equal(selection.plan_sha256,planSha256);equal(selection.plan_token,planToken);
   equal(tabRows[1].selected,true);equal(actions.build,0);
-  driver.getPage=async()=>pageFor(tabRows,actions,true);
-  const reinspected=await driver.inspectPlanBuild({conversationId,planFile,planSha256,taskId});
+  driver.getPage=async()=>pageFor(tabRows,actions,{native:true});
+  const reinspected=await driver.inspectPlanBuild(args);
   equal(reinspected.ready,true);equal(reinspected.clicked,false);equal(reinspected.plan_tab_selected,true);
-  const invoked=await driver.invokePlanBuild({conversationId,planFile,planSha256,taskId});
+  equal(reinspected.plan_token,planToken);equal(reinspected.hit_evidence.unique_build_control,1);
+  const invoked=await driver.invokePlanBuild(args);
   equal(invoked.ready,true);equal(invoked.clicked,true);equal(invoked.plan_tab_selected,true);
-  equal(tabRows[1].selected,true);equal(actions.build,1);
-  const duplicate=Object.create(PrimaryCursorCDPDriver.prototype);
-  duplicate.workspace=root;duplicate.expectedModel=driver.expectedModel;
-  duplicate.assertStealthWindow=driver.assertStealthWindow;duplicate.osGuard=driver.osGuard;
-  duplicate.guardPlanBuildModel=driver.guardPlanBuildModel;
-  const duplicateRows=tabs(false,true);duplicate.getPage=async()=>pageFor(duplicateRows,actions);
-  await assert.rejects(duplicate.invokePlanBuild({conversationId,planFile,planSha256,taskId}),
-   /BUILD_PLAN_TAB_NOT_UNIQUE/);checks++;
+  equal(invoked.build_model,expectedModel);equal(invoked.plan_sha256,planSha256);
+  equal(invoked.hit_evidence.candidate_hits[0].hit_ok,true);
+  equal(tabRows[1].selected,true);equal(actions.build,1);equal(actions.modelMenu,0);
+  const duplicate=makeDriver(tabs(false,true),actions);
+  await assert.rejects(duplicate.invokePlanBuild(args),/BUILD_PLAN_TAB_NOT_UNIQUE/);checks++;
   equal(actions.build,1);
+
+  const menuHit=element({tag:'DIV',className:'model-menu-item',text:'Claude Sonnet 5.6 Low',menu:true});
+  const modelMenu=makeDriver(tabs(true),actions,{native:true,menuOpen:true,menuHit,hit:menuHit});
+  await assert.rejects(modelMenu.invokePlanBuild(args),/BUILD_MODEL_MENU_NOT_BUILD/);checks++;
+  equal(actions.build,1);equal(actions.modelMenu,0);
+  const menuButton=makeDriver(tabs(true),actions,{native:true,hit:element({tag:'BUTTON',className:'model-picker-trigger',text:'Model'})});
+  await assert.rejects(menuButton.invokePlanBuild(args),/BUILD_CONTROL_NOT_UNIQUE/);checks++;
+  equal(actions.build,1);
+  const ineffective=makeDriver(tabs(true),actions,{native:true,hit:element({tag:'DIV',className:'overlay',text:'',containsSelf:false})});
+  await assert.rejects(ineffective.invokePlanBuild(args),/BUILD_CONTROL_NOT_UNIQUE/);checks++;
+  equal(actions.build,1);
+  const virtualized=makeDriver(tabs(true),actions,{native:true,cards:[]});
+  const inspectVirtualized=await virtualized.inspectPlanBuild(args);
+  equal(inspectVirtualized.ready,true);equal(inspectVirtualized.task_card_virtualized,true);
+  equal(actions.build,1);
+  await assert.rejects(virtualized.invokePlanBuild(args),/NO_MATCHING_TASK_CARD_VIRTUALIZED/);checks++;
+  equal(actions.build,1);
+  const wrongCard=makeDriver(tabs(true),actions,{native:true,cards:[{textContent:'another unrelated card'}]});
+  await assert.rejects(wrongCard.invokePlanBuild(args),/NO_MATCHING_TASK_CARD_VIRTUALIZED/);checks++;
+  equal(actions.build,1);
+  const duplicateCard=makeDriver(tabs(true),actions,{native:true,cards:[{textContent:taskId+' '+planToken},{textContent:taskId+' '+planToken}]});
+  await assert.rejects(duplicateCard.invokePlanBuild(args),/BUILD_TASK_PLAN_CARD_NOT_UNIQUE/);checks++;
+  equal(actions.build,1);
+  const wrongConversation=makeDriver(tabs(true),actions,{native:true});
+  await assert.rejects(wrongConversation.invokePlanBuild({...args,conversationId:'not-a-uuid'}),
+   /BUILD_TARGET_IDENTITY_REQUIRED/);checks++;
+  await assert.rejects(wrongConversation.invokePlanBuild({...args,
+   conversationId:'22222222-2222-4222-8222-222222222222'}),/BUILD_CONVERSATION_TAB_NOT_UNIQUE/);checks++;
+  equal(actions.build,1);
+  fs.writeFileSync(planFile,planText.replace(taskId,'DOT-OTHER-PLAN-TASK'));
+  await assert.rejects(driver.invokePlanBuild(args),/BUILD_PLAN_TASK_IDENTITY_MISMATCH|BUILD_PLAN_TASK_TOKEN_MISMATCH/);checks++;
+  equal(actions.build,1);
+  fs.writeFileSync(planFile,planText);
+  await assert.rejects(driver.invokePlanBuild({...args,planSha256:'0'.repeat(64)}),/BUILD_PLAN_CHANGED_BEFORE_CLICK/);checks++;
+  equal(actions.build,1);
+  const wrongModel=makeDriver(tabs(true),actions,{native:true});
+  wrongModel.expectedModel='Claude Opus 5.6 High';
+  wrongModel.guardPlanBuildModel=async()=>wrongModel.expectedModel;
+  await assert.rejects(wrongModel.invokePlanBuild(args),/BUILD_PLAN_MODEL_MISMATCH/);checks++;
+  equal(actions.build,1);
+  const busy=makeDriver(tabs(true),actions,{native:true,busy:true});
+  await assert.rejects(busy.invokePlanBuild(args),/CURSOR_ALREADY_GENERATING_NO_RETRY/);checks++;
+  equal(actions.build,1);
+  equal(fs.readFileSync(planFile,'utf8'),planText);
  }finally{fs.rmSync(root,{recursive:true,force:true})}
  console.log(JSON.stringify({ok:true,checks,synthetic_only:true,
   unique_unselected_plan_is_read_only_until_invoke:true,invoke_selects_and_reads_back_before_single_build:true,
-  wrong_or_ambiguous_targets_rejected:true}));
+  exact_plan_identity_and_model_verified:true,model_menu_and_ineffective_hits_refused:true,
+  pre_click_refusal_performs_zero_build_clicks:true}));
 }
 run().catch(error=>{console.error(error.stack);process.exitCode=1});

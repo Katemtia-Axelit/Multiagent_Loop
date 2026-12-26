@@ -33,7 +33,7 @@ const continuationContract=require('../core/wake-continuation-contract.js');
 const phasePaths=require('../core/phase-result-paths.js');
 const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
-const {PrimaryCursorCDPDriver}=require('../driver/cursor-primary-cdp-driver.js');
+const {PrimaryCursorCDPDriver,strictPlanBuildPageProbe}=require('../driver/cursor-primary-cdp-driver.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
 const {checkProfile}=require('../core/cursor-model-profile.js');
 const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
@@ -2369,6 +2369,85 @@ function frozenBuildProfile(root,m,e,binding,expected,{checkBase=true}={}){
  return {mutation:'ALLOW',write_scope:frozen.proposal.files.map(x=>x.path),
   frozen_sha256:shaFile(derivedScope.frozenPath(root,m.task_token))};
 }
+function resolveBuildToolbarModel(root,m,e,binding,{driverFactory=opts=>new PrimaryCursorCDPDriver(opts)}={}){
+ const profile=buildProfile(m),expectedToolbar=require('../core/cursor-model-profile.js').label(profile);
+ const known=knownHookModelId(profile),approved=firstHook.approvedModel(root,profile);
+ const expectedModel=approved||known||(m.first_hook_observation?.includes('BuildComplete')?firstHook.PENDING:null);
+ if(expectedModel)return {expectedModel,expectedToolbar,modelProfileSha256:firstHook.profileHash(profile)};
+ if(!driverFactory)return {expectedModel:null,expectedToolbar,modelProfileSha256:firstHook.profileHash(profile)};
+ // The reviewed driver reads the actual Plan Build toolbar label before any click.
+ // A first-use model may be genuinely new: verify its profile and fingerprint
+ // instead of guessing an unsupported hook ID or bypassing the model check.
+ return null;
+}
+function hookModelFromToolbarLabel(label,profile){
+ if(typeof label!=='string'||!label.trim())return null;
+ const expected=require('../core/cursor-model-profile.js').label(profile);
+ const normalize=x=>String(x||'').toLowerCase().replace(/[\u200B-\u200D\u2060\uFEFF]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
+ if(normalize(label)!==normalize(expected))return null;
+ const family=normalize(String(profile.model||''));
+ const effort=String(profile.reasoning||'').toLowerCase()==='extra high'?'xhigh':String(profile.reasoning||'').toLowerCase();
+ return family+'-'+effort+(profile.fast?'-fast':'');
+}
+function buildExpectedModel(m,root,binding,targetCheck){
+ const profile=buildProfile(m),approved=firstHook.approvedModel(root,profile);
+ if(approved)return approved;
+ const label=require('../core/cursor-model-profile.js').label(profile);
+ const observed=hookModelFromToolbarLabel(targetCheck?.build_model,profile);
+ if(!observed||!firstHook.matchesProfileFamily(profile,observed))return null;
+ if(UUID.test(binding?.preflight?.build_review_turn_id||'')){
+  const mappingFile=firstHook.mappingFile(root,profile);
+  if(!fs.existsSync(mappingFile)){
+   const generation=binding.build_armed_from_generation||binding.preflight?.build_armed_from_generation||null;
+   if(UUID.test(generation||''))firstHook.once(mappingFile,{schema_version:1,
+    status:'CONTROLLER_REVIEWED_FIRST_HOOK',profile_sha256:firstHook.profileHash(profile),
+    model:observed,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
+    phase:'BuildComplete',conversation_id:binding.conversation_id,generation_id:generation,
+    codex_thread_id:binding.codex_thread_id,review_turn_id:binding.preflight.build_review_turn_id,
+    evidence_sha256:sha(JSON.stringify({conversation_id:binding.conversation_id,
+     generation_id:generation,plan_sha256:binding.build_plan_sha256,
+     build_model_profile_sha256:firstHook.profileHash(profile),toolbar_label:label})),
+    observed_context:binding.preflight.observed_context||'300K',
+    reviewed_at:new Date().toISOString()});
+  }
+ }
+ return firstHook.approvedModel(root,profile)||observed;
+}
+function readBuildGenerationEvidence(driver,result,{conversationId,planGenerationId,intentAt}={}){
+ const fromResult=result?.generation_started===true?result:null;
+ if(fromResult)return fromResult;
+ if(typeof driver?.readBuildGenerationMarker==='function')
+  return driver.readBuildGenerationMarker({conversationId,planGenerationId,intentAt});
+ if(typeof driver?.readBuildGenerationEvidence==='function')
+  return driver.readBuildGenerationEvidence({conversationId,planGenerationId,intentAt});
+ if(typeof driver?.getPage!=='function')return null;
+ return driver.getPage().then(page=>page.evaluate(()=>{
+  const stop=document.querySelector('[aria-label="Stop generating"],[title="Stop generating"]');
+  const busy=!!stop||!!document.querySelector('[aria-label="Generating"],[data-generating="true"]');
+  const now=new Date().toISOString();
+  return busy?{generation_started:true,generation_id:null,conversation_id:null,
+   observed_at:now,source:'CURSOR_DOM_GENERATION_CONTROL',signal:'STOP_GENERATING_CONTROL'}:null;
+ }).catch(()=>null));
+}
+function recordBuildRefusal({root,m,e,binding,claim,planFile,planSha256,targetCheck=null,
+ reasonCode,attempt='PRE_CLICK',now=()=>new Date()}={}){
+ const dir=path.join(root,'state','cursor-build-refusals');
+ fs.mkdirSync(dir,{recursive:true});
+ const file=path.join(dir,m.task_token+'.json');
+ if(fs.existsSync(file))return {recorded:false,duplicate:true,file};
+ const record={schema_version:1,record_kind:'PRE_CLICK_REFUSAL',task_id:m.task_id,
+  task_token:m.task_token,plan_token:m.plan_token,status:String(reasonCode).slice(0,160),
+  no_retry:true,attempt,conversation_id:claim?.conversation_id||binding?.conversation_id||null,
+  plan_generation_id:claim?.generation_id||binding?.build_armed_from_generation||null,
+  workspace:path.resolve(e.workspace),plan_file:planFile,plan_sha256:planSha256,
+  build_control_hit_evidence:targetCheck?.hit_evidence||null,
+  build_model:targetCheck?.build_model||null,
+  observed_at:now().toISOString()};
+ try{const fd=fs.openSync(file,'wx');
+  try{fs.writeFileSync(fd,JSON.stringify(record,null,2)+'\n','utf8');fs.fsyncSync(fd)}finally{fs.closeSync(fd)};
+  return {recorded:true,duplicate:false,file};
+ }catch(error){if(error.code==='EEXIST')return {recorded:false,duplicate:true,file};throw error}
+}
 function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
  assert(e.mode==='Plan','BUILD_WAKE_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
@@ -2477,8 +2556,14 @@ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
     'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
    manual_receipt_file:manualConfirmed?manualReceiptFile:null,
    recipient_receipt_file:recipientConfirmed?path.join(root,'state','cursor-wake-recipient-receipts',
-    m.task_token+'.PlanReady.json'):null}};
-    writeBindingForTask(root,next,{expectedSha:taskShaForCAS(root,m.task_token)});
+    m.task_token+'.PlanReady.json'):null},
+   build_model_resolved:false};
+  if(buildExpectedModel!==firstHook.PENDING){
+   const modelInfo=resolveBuildToolbarModel(root,m,e,binding);
+   if(modelInfo?.expectedModel){next.expected_model=modelInfo.expectedModel;
+    next.build_expected_model=modelInfo.expectedModel;next.build_model_resolved=true;}
+  }
+  writeBindingForTask(root,next,{expectedSha:taskShaForCAS(root,m.task_token)});
  assertPoolLease(root,e,{requireActive:true});
  return {stage:'BUILD_WAKE_ARMED',task_token:m.task_token,conversation_id:claim.conversation_id,
   plan_generation_id:claim.generation_id,binding_file:bindingFile,build_started_utc:armedAt,
@@ -2490,7 +2575,7 @@ function armBuildWakeBinding(m,e,options={}){
   ()=>armBuildWakeBindingUnlocked(m,e,options));
 }
 async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
- driverFactory=opts=>new PrimaryCursorCDPDriver(opts)}={}){
+ driverFactory=opts=>new PrimaryCursorCDPDriver(opts),buildGenerationEvidence=null}={}){
  assert(e.mode==='Plan','BUILD_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const envelopeFile=path.join(root,'envelopes',m.task_token+'.json');
@@ -2504,9 +2589,12 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  assert(writeProfiles.plan?.mutation==='READ_ONLY'&&Array.isArray(writeProfiles.plan.write_scope)&&
   !writeProfiles.plan.write_scope.length&&['ALLOW','READ_ONLY'].includes(writeProfiles.build?.mutation)&&
   Array.isArray(writeProfiles.build.write_scope),'BUILD_WRITE_PROFILE_MISSING_NO_RETRY');
- const normalizedWorkspace=path.resolve(workspace),planExpectedModel=hookFor(m,'PlanReady',root),
-  expectedModel=hookFor(m,'BuildComplete',root,true);
-  const bindingFile=activeBindingFileForTask(root,m.task_token),binding=bindingForTask(root,m.task_token,normalizedWorkspace);
+  const normalizedWorkspace=path.resolve(workspace),planExpectedModel=hookFor(m,'PlanReady',root),
+   hookExpectedModel=hookFor(m,'BuildComplete',root,true);
+   const bindingFile=activeBindingFileForTask(root,m.task_token),binding=bindingForTask(root,m.task_token,normalizedWorkspace);
+  let expectedModel=binding?.expected_model||hookExpectedModel;
+  assert(expectedModel&&(expectedModel===hookExpectedModel||binding?.build_model_resolved===true||
+    firstHook.approvedModel(root,buildProfile(m))===expectedModel),'BUILD_BINDING_MISMATCH_NO_RETRY');
  const armedGeneration=binding?.build_armed_from_generation||binding?.preflight?.build_armed_from_generation;
  assert(binding&&binding.schema_version===1&&binding.state==='ARMED'&&binding.no_retry===true&&
   binding.phase==='BuildComplete'&&binding.task_id===m.task_id&&binding.task_token===m.task_token&&
@@ -2577,9 +2665,10 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  if(recipientConfirmed)assert(recipientReceipt.phase==='PlanReady'&&recipientReceipt.plan_token===m.plan_token,
   'BUILD_RECIPIENT_RECEIPT_ARTIFACT_MISMATCH_NO_RETRY');
  const driver=driverFactory({workspace:normalizedWorkspace,root,modelProfile:buildProfile(m),
+  traceRoot:TRACE_ROOT,
   ...(poolLease?{successorToken:m.task_token}:{})});
- let targetCheck,firstPickerProof=null;
- try{
+  let targetCheck,firstPickerProof=null;
+  try{
   if(typeof driver.configurePlanBuildModelProfile==='function')await driver.configurePlanBuildModelProfile();
   else if(typeof driver.configureModelProfile==='function'){
    assert(JSON.stringify(buildProfile(m))===JSON.stringify(planProfile(m)),
@@ -2597,8 +2686,8 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   assert(targetCheck?.ready===true&&targetCheck.clicked===false,'BUILD_TARGET_NOT_READY');
   if(targetCheck.requires_plan_selection===true){
    assert(typeof driver.selectPlanBuildTab==='function','BUILD_PLAN_TAB_SELECTION_UNSUPPORTED');
-   const selection=await driver.selectPlanBuildTab({conversationId:claim.conversation_id,
-    planFile:planFiles[0],planSha256});
+    const selection=await driver.selectPlanBuildTab({conversationId:claim.conversation_id,
+     planFile:planFiles[0],planSha256,taskId:m.task_id});
    assert(selection?.selected===true&&selection.conversation_id===claim.conversation_id&&
     selection.plan_name===path.basename(planFiles[0]),'BUILD_PLAN_TAB_SELECTION_UNCONFIRMED');
    targetCheck=await driver.inspectPlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
@@ -2607,35 +2696,92 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
     'BUILD_PLAN_TAB_NOT_SELECTED');
    targetCheck={...targetCheck,initial_plan_tab_selected:false,plan_tab_selection:selection};
   }
- }catch(error){try{await driver?.close?.()}catch{};throw error}
- const intentFile=path.join(root,'state','cursor-build-invocations',m.task_token+'.json');
- fs.mkdirSync(path.dirname(intentFile),{recursive:true});
- const intent={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
-  status:'BUILD_CLICK_INTENT_NO_RETRY',no_retry:true,workspace:normalizedWorkspace,
-  ...(poolLease?{worker_id:poolLease.resource.worker_id,project_id:poolLease.resource.project_id,
-   controller_id:poolLease.resource.controller_id,identity_sha256:poolLease.lease.identity_sha256}:{}),
-  ...(firstPickerProof?{first_hook_picker_proof:firstPickerProof,
-   first_hook_profile_sha256:firstHook.profileHash(buildProfile(m))}:{}),
-  conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
-  plan_expected_model:planExpectedModel,expected_model:expectedModel,
-  build_mutation:writeProfiles.build.mutation,build_write_scope:writeProfiles.build.write_scope,
-  ...(writeProfiles.build.frozen_sha256?{frozen_build_scope_sha256:writeProfiles.build.frozen_sha256}:{}),
-  plan_file:planFiles[0],plan_sha256:planSha256,
-  plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
-   'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
-  created_at:now().toISOString()};
- let fd;
- try{fd=fs.openSync(intentFile,'wx');fs.writeFileSync(fd,JSON.stringify(intent,null,2)+'\n','utf8');fs.fsyncSync(fd)}
- catch(error){if(error.code==='EEXIST')throw Error('BUILD_CLICK_ALREADY_CLAIMED_NO_RETRY');throw error}
- finally{if(fd!==undefined)fs.closeSync(fd)}
- try{
-  const result=await driver.invokePlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
-   planSha256,taskId:m.task_id});
-  writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_SUBMITTED',submitted_at:now().toISOString(),
-   target_check:targetCheck,click_evidence:result});
-  return {stage:'BUILD_CLICK_SUBMITTED_NO_RETRY',task_token:m.task_token,
+  }catch(error){
+   const reason=String(error?.message||error).slice(0,240);
+   const refusal=recordBuildRefusal({root,m,e,binding,claim,planFile:planFiles[0],planSha256,
+    reasonCode:reason,attempt:'PRE_CLICK',now});
+   try{await driver?.close?.()}catch{}
+   throw Error(refusal.recorded||refusal.duplicate?reason:'BUILD_REFUSAL_AUDIT_WRITE_FAILED_NO_RETRY');
+  }
+  const expectedToolbar=require('../core/cursor-model-profile.js').label(buildProfile(m));
+  const resolvedModel=buildExpectedModel(m,root,binding,targetCheck);
+  if(!resolvedModel){
+   const refusal=recordBuildRefusal({root,m,e,binding,claim,planFile:planFiles[0],planSha256,
+    reasonCode:'BUILD_MODEL_IDENTITY_UNVERIFIED_NO_RETRY',attempt:'PRE_CLICK',targetCheck,now});
+   try{await driver?.close?.()}catch{}
+   throw Error('BUILD_MODEL_IDENTITY_UNVERIFIED_NO_RETRY');
+  }
+  if(expectedModel===firstHook.PENDING||binding.expected_model!==resolvedModel){
+   if(expectedModel!==resolvedModel&&!firstHook.approvedModel(root,buildProfile(m)))
+    throw Error('BUILD_MODEL_IDENTITY_MISMATCH_NO_RETRY');
+   const updated={...binding,expected_model:resolvedModel,build_expected_model:resolvedModel,
+    build_model_resolved:true,first_hook_pending:false,first_hook_profile_sha256:null};
+   if(expectedModel===firstHook.PENDING)updated.build_hook_pending=false;
+   writeBindingForTask(root,updated,{expectedSha:taskShaForCAS(root,m.task_token)});
+   Object.assign(binding,updated);
+   expectedModel=resolvedModel;
+  }
+  assert(targetCheck?.build_model===expectedToolbar,
+   'BUILD_MODEL_LABEL_MISMATCH:'+JSON.stringify({expected:expectedToolbar,observed:targetCheck?.build_model}));
+  assert(expectedModel===resolvedModel,
+   'BUILD_MODEL_IDENTITY_MISMATCH:'+JSON.stringify({expected:expectedModel,
+    approved:firstHook.approvedModel(root,buildProfile(m)),observed:resolvedModel,
+    toolbar:targetCheck?.build_model}));
+  const intentFile=path.join(root,'state','cursor-build-invocations',m.task_token+'.json');
+  fs.mkdirSync(path.dirname(intentFile),{recursive:true});
+  const intentCreatedAt=now().toISOString();
+  const intent={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
+   status:'BUILD_CLICK_INTENT_NO_RETRY',no_retry:true,workspace:normalizedWorkspace,
+   ...(poolLease?{worker_id:poolLease.resource.worker_id,project_id:poolLease.resource.project_id,
+    controller_id:poolLease.resource.controller_id,identity_sha256:poolLease.lease.identity_sha256}:{}),
+   ...(firstPickerProof?{first_hook_picker_proof:firstPickerProof,
+    first_hook_profile_sha256:firstHook.profileHash(buildProfile(m))}:{}),
    conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
-   build_event_pending:true,no_retry:true,intent_file:intentFile};
+   plan_expected_model:planExpectedModel,expected_model:expectedModel,expected_build_model_label:expectedToolbar,
+   observed_build_model_label:targetCheck.build_model,
+   build_mutation:writeProfiles.build.mutation,build_write_scope:writeProfiles.build.write_scope,
+   ...(writeProfiles.build.frozen_sha256?{frozen_build_scope_sha256:writeProfiles.build.frozen_sha256}:{}),
+   plan_file:planFiles[0],plan_sha256:planSha256,
+   plan_ready_confirmation:autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
+    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
+   created_at:intentCreatedAt,build_intent_record:'state/cursor-build-invocations/'+m.task_token+'.json',
+   intent_data_root:root,build_intent_at:intentCreatedAt};
+  let fd;
+  try{fd=fs.openSync(intentFile,'wx');fs.writeFileSync(fd,JSON.stringify(intent,null,2)+'\n','utf8');fs.fsyncSync(fd)}
+  catch(error){if(error.code==='EEXIST')throw Error('BUILD_CLICK_ALREADY_CLAIMED_NO_RETRY');throw error}
+  finally{if(fd!==undefined)fs.closeSync(fd)}
+  if(binding.build_intent_at!==intentCreatedAt||binding.build_intent_file!==intent.build_intent_record){
+   const updatedIntentBinding={...binding,build_intent_at:intentCreatedAt,
+    build_intent_file:intent.build_intent_record,intent_data_root:root};
+   try{writeBindingForTask(root,updatedIntentBinding,{expectedSha:taskShaForCAS(root,m.task_token)});
+    Object.assign(binding,updatedIntentBinding)}catch{}
+  }
+  try{
+   const result=await driver.invokePlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
+    planSha256,taskId:m.task_id});
+   const generationEvidence=buildGenerationEvidence||
+    readBuildGenerationEvidence(driver,result,{conversationId:claim.conversation_id,
+     planGenerationId:claim.generation_id,intentAt:intentCreatedAt});
+   const generationStarted=generationEvidence?.generation_started===true&&
+    generationEvidence.conversation_id===claim.conversation_id&&
+    UUID.test(generationEvidence.generation_id||'')&&
+    generationEvidence.generation_id!==claim.generation_id&&
+    Number.isFinite(Date.parse(generationEvidence.observed_at||''))&&
+    Date.parse(generationEvidence.observed_at)>=Date.parse(intentCreatedAt);
+   if(!generationStarted){
+    writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_UNCERTAIN_NO_RETRY',
+     outcome:'UNKNOWN_NO_GENERATION_START_PROOF',failed_at:now().toISOString(),
+     target_check:targetCheck,click_evidence:result,
+     generation_evidence:generationEvidence||{generation_started:false}});
+    throw Error('BUILD_CLICK_UNCERTAIN_NO_RETRY');
+   }
+   writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_SUBMITTED',outcome:'GENERATION_START_OBSERVED',
+    submitted_at:now().toISOString(),target_check:targetCheck,click_evidence:result,
+    generation_evidence:generationEvidence});
+   return {stage:'BUILD_CLICK_SUBMITTED_NO_RETRY',task_token:m.task_token,
+    conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
+    generation_id:generationEvidence.generation_id,
+    build_event_pending:true,no_retry:true,intent_file:intentFile};
  }catch(error){
   if(poolLease){
    if(poolLease.lease.browser_key||poolLease.lease.target_key||poolLease.lease.window_id||poolLease.lease.cdp_page_id){
@@ -2647,8 +2793,11 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
    poolStore.markSlotUnknown(root,poolIdentityFromManifest(root,e,poolLease.resource),
     {reason_code:'BUILD_CLICK_UNCERTAIN'});
   }
-  writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_UNCERTAIN_NO_RETRY',failed_at:now().toISOString(),
-   error:String(error?.message||error).slice(0,240)});
+   const current=readMaybe(intentFile);
+   writeRuntime(intentFile,{...intent,...(current?.outcome?{outcome:current.outcome,
+    generation_evidence:current.generation_evidence}:{}),
+    status:'BUILD_CLICK_UNCERTAIN_NO_RETRY',outcome:current?.outcome||'UNKNOWN_NO_RETRY',
+    failed_at:now().toISOString(),error:String(error?.message||error).slice(0,240)});
   throw Error('BUILD_CLICK_UNCERTAIN_NO_RETRY');
  }finally{try{await driver?.close?.()}catch{}}
 }

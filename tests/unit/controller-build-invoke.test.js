@@ -54,12 +54,18 @@ function makeDriver(f,behavior={}){
    if(behavior.notReady)throw Error('fixture target unavailable');return {ready:true,clicked:false,
     conversation_id:args.conversationId,plan_name:path.basename(args.planFile),task_id:args.taskId,
     plan_tab_selected:!behavior.unselected||behavior.selected===true,
-    requires_plan_selection:!!behavior.unselected&&behavior.selected!==true}},
+    requires_plan_selection:!!behavior.unselected&&behavior.selected!==true,
+    build_model:behavior.build_model||require('../../src/core/cursor-model-profile.js').label(profile),
+    hit_evidence:behavior.hit_evidence||{candidate_count:1,unique_build_control:1,candidate_hits:[]}}},
   async selectPlanBuildTab(args){behavior.selections=(behavior.selections||[]).concat([args]);
    behavior.selected=true;return {selected:true,conversation_id:args.conversationId,
     plan_name:path.basename(args.planFile)}},
   async invokePlanBuild(args){behavior.calls=(behavior.calls||[]).concat([args]);
-   if(behavior.error)throw Error('fixture uncertain');return {clicked:true,conversation_id:args.conversationId}},
+   if(behavior.error)throw Error('fixture uncertain');
+   return {clicked:true,conversation_id:args.conversationId,
+    generation_started:true,generation_id:behavior.generation_id||'c1b2c3d4-1234-4234-8234-123456789abc',
+    conversation_id:args.conversationId,observed_at:new Date().toISOString(),
+    source:'FIXTURE_GENERATION_START'}},
   async close(){behavior.closed=(behavior.closed||0)+1}
  });
 }
@@ -148,6 +154,11 @@ async function run(){
   const intent=JSON.parse(fs.readFileSync(out.intent_file,'utf8'));
   assert.equal(intent.status,'BUILD_CLICK_SUBMITTED');assert.equal(intent.plan_generation_id,generation);
   assert.equal(intent.build_mutation,'READ_ONLY');assert.deepEqual(intent.build_write_scope,[]);
+  assert.equal(intent.expected_build_model_label,'Claude Opus 5.5 1M Extra High Fast');
+  assert.equal(intent.observed_build_model_label,intent.expected_build_model_label);
+  assert.equal(intent.expected_model,'claude-opus-5-5-xhigh-fast');
+  assert.equal(intent.outcome,'GENERATION_START_OBSERVED');
+  assert.equal(intent.generation_evidence.generation_id,'c1b2c3d4-1234-4234-8234-123456789abc');
  });
  await test('a unique unselected exact Plan reaches the guarded single invocation',async f=>{
   const behavior={unselected:true};
@@ -222,6 +233,38 @@ async function run(){
   f.e.phase_write_profiles.build.write_scope.push('src/dispatch/controller-dispatch-task.js');
   await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
    driverFactory:makeDriver(f,{})}),/BUILD_ENVELOPE_BINDING_MISMATCH_NO_RETRY/);
+ });
+ await test('no generation-start proof is recorded as one uncertain non-retryable intent',async f=>{
+  const behavior={generation_unverified:true};
+  await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior),now:()=>new Date('2026-12-19T12:00:00.000Z'),
+   buildGenerationEvidence:{generation_started:false}}),/BUILD_CLICK_UNCERTAIN_NO_RETRY/);
+  assert.equal(behavior.calls.length,1);
+  const p=path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json');
+  const intent=JSON.parse(fs.readFileSync(p,'utf8'));
+  assert.equal(intent.status,'BUILD_CLICK_UNCERTAIN_NO_RETRY');
+  assert.equal(intent.outcome,'UNKNOWN_NO_GENERATION_START_PROOF');
+  assert.equal(intent.no_retry,true);
+  assert.equal(intent.generation_evidence.generation_started,false);
+  await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,{})}),/BUILD_CLICK_ALREADY_CLAIMED_NO_RETRY/);
+  assert.equal(behavior.calls.length,1);
+ });
+ await test('pre-click refusal persists exact identity and performs zero clicks',async f=>{
+  const behavior={notReady:true};
+  await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)}),/fixture target unavailable/);
+  assert.equal((behavior.calls||[]).length,0);
+  const p=path.join(f.root,'state','cursor-build-refusals',f.m.task_token+'.json');
+  assert.equal(fs.existsSync(p),true);
+  const refusal=JSON.parse(fs.readFileSync(p,'utf8'));
+  assert.equal(refusal.record_kind,'PRE_CLICK_REFUSAL');
+  assert.equal(refusal.status,'fixture target unavailable');
+  assert.equal(refusal.no_retry,true);
+  assert.equal(refusal.conversation_id,conversation);
+  assert.equal(refusal.plan_sha256,crypto.createHash('sha256').update(fs.readFileSync(f.planFile)).digest('hex').toUpperCase());
+  assert.equal(refusal.workspace,path.resolve(f.workspace));
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')),false);
  });
  await test('existing or uncertain click intent cannot be replayed',async f=>{
   const dir=path.join(f.root,'state','cursor-build-invocations');fs.mkdirSync(dir,{recursive:true});
