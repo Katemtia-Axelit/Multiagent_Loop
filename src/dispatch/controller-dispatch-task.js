@@ -2191,23 +2191,26 @@ function activePredecessorBinding(root,m,e){
  const own=bindingForTask(root,m.task_token,e.workspace);
  if(own)return own;
  if(!poolEnabled(root))return legacyActiveBinding(root,m.resolves_prior_task_token);
+ // A settled predecessor has no live lease. Resolve an explicit token only
+ // from its own snapshot; settlement and workspace authorization are checked
+ // by preparePlanWakeBinding before any new binding is written.
+ if(m.resolves_prior_task_token)return readTaskBinding(root,m.resolves_prior_task_token);
  const leases=poolStore.readLeases(root).filter(l=>['RESERVED','ACTIVE'].includes(l.state));
- const explicit=m.resolves_prior_task_token&&leases.find(l=>l.task_token===m.resolves_prior_task_token);
- const candidate=explicit||(leases.length===1?leases[0]:null);
- if(!candidate)return null;
+ const candidate=leases.length===1?leases[0]:null;
+ if(!candidate||poolContract.normalizeWorkspace(candidate.workspace_path)!==poolContract.normalizeWorkspace(e.workspace))return null;
  if(candidate.task_token===m.task_token)return null;
  return scopedBinding(root,candidate.task_token);
 }
 function activePoolScopeBinding(root,m,e){
- if(!poolEnabled(root))return null;
+ if(!poolEnabled(root)||m.resolves_prior_task_token)return null;
  const leases=poolStore.readLeases(root).filter(l=>['RESERVED','ACTIVE'].includes(l.state));
  const caller=leases.find(l=>l.task_token===m.task_token&&l.task_id===m.task_id);
  if(!caller)return null;
  const others=leases.filter(l=>l!==caller&&poolContract.normalizeWorkspace(l.workspace_path)!==poolContract.normalizeWorkspace(e.workspace));
  if(others.length)return null;
   const pointer=readCompatibilityPointer(root);
-  const priorToken=m.resolves_prior_task_token||(pointer?.task_token!==m.task_token?pointer?.task_token:null);
-  if(!priorToken||priorToken===m.task_token)return null;
+  const priorToken=pointer?.task_token!==m.task_token?pointer?.task_token:null;
+  if(!priorToken||poolContract.normalizeWorkspace(pointer.expected_workspace)!==poolContract.normalizeWorkspace(e.workspace))return null;
   return scopedBinding(root,priorToken)||(pointer?.task_token===priorToken?pointer:null);
 }
 function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CODE_ROOT,now=()=>new Date(),
@@ -2919,4 +2922,4 @@ module.exports={parseManifest,contract,load,checkBatch,main,routingAdvice,startS
  inspectBindingScope,hookFor,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
- probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,continuationDecision};
+ probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision};

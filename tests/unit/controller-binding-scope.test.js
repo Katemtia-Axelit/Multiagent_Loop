@@ -157,3 +157,39 @@ test('registered and acting routing fields stay separate with Dot acting receive
   assert.equal(route.messageRoute({ ...record, review_receiver: 'codex' }, route.INFRA, 32,
     { details: { registered_target: registered } }), null);
 });
+
+test('explicit settled predecessor is scoped independently of another live workspace lease', (t) => {
+  const env = envFor(2);
+  t.after(env.cleanup);
+  const dispatch = require('../../src/dispatch/controller-dispatch-task.js');
+  const { CODE_ROOT } = require('../../src/core/paths.js');
+  const infra = identity(env.resources[0], 1), next = identity(env.resources[1], 2);
+  const prior = identity(env.resources[1], 3);
+  assert.equal(store.acquireSlotLease(env.root, infra).ok, true);
+  assert.equal(store.acquireSlotLease(env.root, next).ok, true);
+  const saved = bindingStore.writeTaskBinding(env.root, scopedBinding(prior, { phase: 'BuildComplete' })).binding;
+  bindingStore.writeTaskBinding(env.root, scopedBinding(infra));
+  const manifest = { task_id: next.task_id, task_token: next.task_token,
+    plan_token: 'PLAN_SCOPE_NEXT_20261226', resolves_prior_task_token: prior.task_token };
+  const envelope = { mode: 'Plan', workspace: next.workspace_path };
+  assert.deepEqual(dispatch.activePredecessorBinding(env.root, manifest, envelope), saved);
+  assert.equal(dispatch.activePoolScopeBinding(env.root, manifest, envelope), null);
+  assert.equal(dispatch.activePredecessorBinding(env.root,
+    { ...manifest, resolves_prior_task_token: 'DOT_SCOPE_MISSING_20261226' }, envelope), null);
+  assert.equal(dispatch.activePredecessorBinding(env.root,
+    { ...manifest, resolves_prior_task_token: undefined }, envelope), null);
+  const hook = path.join(CODE_ROOT, 'src', 'watchers', 'cursor-lifecycle-hook.js');
+  for (const dir of env.dirs) {
+    fs.mkdirSync(path.join(dir, '.cursor'), { recursive: true });
+    const entry = [{ command: 'node "' + hook + '"', timeout: 900 }];
+    fs.writeFileSync(path.join(dir, '.cursor', 'hooks.json'), JSON.stringify({
+      hooks: { afterAgentResponse: entry, stop: entry, sessionEnd: entry }
+    }));
+  }
+  assert.throws(() => dispatch.preparePlanWakeBinding(manifest,
+    { ...envelope, workspace: infra.workspace_path }, { root: env.root }), /CROSS_WORKSPACE_CODEX_TARGET_REQUIRED/);
+  fs.mkdirSync(path.join(env.root, 'dispatches'), { recursive: true });
+  fs.writeFileSync(path.join(env.root, 'dispatches', prior.task_token + '.json'), '{}');
+  assert.throws(() => dispatch.preparePlanWakeBinding(manifest, envelope, { root: env.root }), /PRIOR_TASK_OUTCOME_UNKNOWN_NO_RETRY/);
+  assert.equal(bindingStore.readTaskBinding(env.root, next.task_token), null);
+});
