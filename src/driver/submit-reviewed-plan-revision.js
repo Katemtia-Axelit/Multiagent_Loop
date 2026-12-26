@@ -66,6 +66,13 @@ async function submitRevision(token,originalSha,reviewId,requestFile,confirmed){
   lock=await acquireSharedCursorLock(root,token,{browserKey:options.browserKey});
   p=prove(token,originalSha);
   driver=new PrimaryCursorCDPDriver(options);
+  // The registered-target verifier independently observed this physical identity.
+  // Subsequent guards check continuity of that same HWND, process and CDP page.
+  const physical=options.target;
+  check(Number.isInteger(physical.owner_pid)&&physical.owner_pid>0&&physical.process_started_at&&
+   physical.window_id===options.windowId&&physical.cdp_page_id===options.cdpPageId,'REVISION_PHYSICAL_IDENTITY_UNPROVEN');
+  driver.boundPhysical={handle:physical.window_id,page:physical.cdp_page_id,pid:physical.owner_pid,
+   started:physical.process_started_at};
   driver.boundChat=p.proof.conversation_id;
   const before=driver.osGuard();
   const verify=async(full=true)=>{
