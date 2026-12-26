@@ -71,6 +71,48 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expec
   plan_file:p.path,plan_sha256:p.sha256,collection_sha256:digest,
   source:expectedDecision==='ACCEPTED'?'COMMITTED_ACCEPTED_PLAN_COLLECTION_NO_WAKE':'COMMITTED_FOLLOWUP_PLAN_COLLECTION'};
 }
+
+// A reviewed revision is a different native generation from the original
+// confirmed wake. The later hook may be a proven no-send duplicate.
+function reviewedRevisionForBinding({root,m,e,binding,expectedModel,claims,completedBuild=false}) {
+ const revision=reviewedPlan({root,m,e,binding,expectedModel,completedBuild});
+ const hookWorkspace=x=>workspace(typeof x==='string'&&/^\/[a-z]:[\\/]/i.test(x)?x.slice(1):x);
+ check(revision.revision_marker,'REVIEWED_REVISION_MARKER_REQUIRED');
+ const plans=claims.filter(c=>c.phase==='PlanReady');
+ const same=c=>c.task_id===m.task_id&&c.task_token===m.task_token&&c.no_retry===true&&
+  c.conversation_id===binding.conversation_id&&c.model===expectedModel&&
+  workspace(c.workspace)===workspace(e.workspace)&&c.event?.hook_event_name==='afterAgentResponse'&&
+  c.event.conversation_id===c.conversation_id&&c.event.generation_id===c.generation_id&&
+  c.event.model===expectedModel&&Array.isArray(c.event.workspace_roots)&&c.event.workspace_roots.length===1&&
+  hookWorkspace(c.event.workspace_roots[0])===workspace(e.workspace)&&c.binding?.task_id===m.task_id&&
+  c.binding.task_token===m.task_token&&c.binding.plan_token===m.plan_token&&
+  c.binding.expected_model===expectedModel&&workspace(c.binding.expected_workspace)===workspace(e.workspace)&&
+  c.binding.codex_thread_id===binding.codex_thread_id&&c.binding.conversation_id===binding.conversation_id;
+ const original=plans.filter(c=>same(c)&&c.generation_id===binding.build_armed_from_generation&&
+  c.status==='WAKE_CONFIRMED'&&c.receiver_status==='UIA_WAKE_CONFIRMED'&&c.receiver_exit_code===0&&
+  c.receiver_ok===true&&c.receiver_send_attempted===true&&c.receiver_send_method==='UIA_INVOKE_NO_FOCUS'&&
+  ['uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified']
+   .every(s=>c.receiver_stages?.includes(s)));
+ const allowed=['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+  'response_journal_read','expected_generation_found','transcript_success_verified','plan_binding_verified',
+  'bound_generation_validated','before_chatgpt_window_lookup','chatgpt_window_found','initial_control_tree_read',
+  'target_sidebar_invoke_start','target_sidebar_invoke_returned','target_selection_readback_complete'];
+ const duplicate=plans.filter(c=>same(c)&&c.generation_id===revision.generation_id&&
+  c.generation_id!==binding.build_armed_from_generation&&c.status==='DUPLICATE_NO_SEND'&&
+  c.receiver_status===c.status&&c.receiver_exit_code===0&&c.receiver_ok===true&&
+  c.receiver_send_attempted===null&&c.receiver_send_method===null&&Array.isArray(c.receiver_stages)&&
+  c.receiver_stages.every(s=>allowed.includes(s))&&
+  ['expected_generation_found','transcript_success_verified','plan_binding_verified','bound_generation_validated',
+   'target_selection_readback_complete'].every(s=>c.receiver_stages.includes(s))&&
+  Number.isFinite(Date.parse(c.claimed_at))&&Number.isFinite(Date.parse(c.completed_at))&&
+  Date.parse(original[0]?.completed_at)<Date.parse(c.claimed_at)&&Date.parse(c.claimed_at)<=Date.parse(c.completed_at));
+ check(plans.length===2&&original.length===1&&duplicate.length===1,'REVIEWED_REVISION_CLAIMS_NOT_PROVEN');
+ const selection=binding.plan_ready_claim_selection;
+ check(selection?.schema_version===1&&selection.selected_claim_sha256===sha(JSON.stringify(original[0]))&&
+  Array.isArray(selection.excluded_claim_sha256)&&selection.excluded_claim_sha256.length===1&&
+  selection.excluded_claim_sha256[0]===sha(JSON.stringify(duplicate[0])),'REVIEWED_REVISION_SELECTION_CHANGED');
+ return revision;
+}
 // A generic committed collection can retain a real Plan response without a
 // plan_artifact or a wake claim. Prove that narrower case from its native
 // response and exact linked file, and from the closed review and released slot.
@@ -181,4 +223,4 @@ function closedPlanFollowup({root,token,expectedWorkspace,binding=null,successor
    plan_sha256:sha(bytes(plans[0],200000)),collection_sha256:digest,source:'CLOSED_REVIEWED_PLAN_NO_CLAIM'};
  } catch(error) {if(diagnostic)throw error;return null;}
 }
-module.exports={reviewedPlan,verifiedPlanBytes,closedPlanFollowup};
+module.exports={reviewedPlan,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};

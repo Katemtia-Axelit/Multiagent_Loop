@@ -39,6 +39,12 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
  const taskFile=path.join(root,'tasks',token+'.json'),stateFile=path.join(root,'state',token+'.json'),
   collectionFile=path.join(root,'collections',token+'.json'),invFile=path.join(root,'state','cursor-build-invocations',token+'.json');
  const task=readMaybe(taskFile),state=readMaybe(stateFile),collection=readMaybe(collectionFile),inv=readMaybe(invFile);
+ const claims=claimRows(root,token),pc=claims.filter(c=>c.phase==='PlanReady');
+ const revision=inv?.reviewed_plan_generation_id?require('./reviewed-plan-evidence.js').reviewedRevisionForBinding({
+  root,m:{task_id:b.task_id,task_token:token,plan_token:b.plan_token},e:{workspace:b.expected_workspace},
+  binding:b,expectedModel:b.plan_expected_model,claims,completedBuild:true}):null;
+ if(revision)check(revision.generation_id===inv.reviewed_plan_generation_id&&
+  revision.plan_sha256===b.build_plan_sha256,'REVISION_INVALID');
  const digest=shaFile(collectionFile),ws=canonicalWorkspacePath(b.expected_workspace),plan=collection?.plan_artifact;
  check(task?.task_id===b.task_id&&task.task_token===token&&task.mode==='Plan'&&
   canonicalWorkspacePath(task.workspace)===ws&&state?.state==='CONTROLLER_READY'&&state.task_token===token&&
@@ -46,7 +52,7 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
   state.collection_commit.collection_sha256===digest&&state.collection_commit.task_id===b.task_id&&
   state.collection_commit.task_token===token&&state.collection_commit.transaction_id===collection?.collection_commit_transaction_id&&
   collection.task_token===token&&collection.envelope?.task_id===b.task_id&&
-  collection.identity?.conversation_id===b.conversation_id&&collection.identity.generation_id===b.build_armed_from_generation&&
+  collection.identity?.conversation_id===b.conversation_id&&collection.identity.generation_id===(revision?.generation_id||b.build_armed_from_generation)&&
   canonicalWorkspacePath(collection.identity.workspace)===ws&&plan?.token_verified===true&&
   canonicalWorkspacePath(plan.path)===canonicalWorkspacePath(b.build_plan_file)&&plan.sha256===b.build_plan_sha256,'PLAN_COLLECTION_INVALID');
  check(typeof plan.path==='string','PLAN_CHANGED');
@@ -58,7 +64,6 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
  check(currentPlanSha===plan.sha256||(restored&&sha(restored)===plan.sha256),'PLAN_CHANGED');
  check(planText.includes(b.task_id)&&planText.includes(token)&&
   planText.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+b.plan_token,'PLAN_IDENTITY_INVALID');
- const claims=claimRows(root,token),pc=claims.filter(c=>c.phase==='PlanReady');
  const manualNoSend=claims.length===1&&pc.length===1&&b.plan_ready_confirmation==='MANUAL_USER_MESSAGE'&&
   pc[0].status==='TARGET_THREAD_OR_MODE_MISMATCH'&&pc[0].receiver_exit_code===4&&
   pc[0].receiver_send_attempted!==true&&Array.isArray(pc[0].receiver_stages)&&
@@ -70,12 +75,11 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
   require('./reviewed-plan-evidence.js').reviewedPlan({root,m:{task_id:b.task_id,task_token:token,plan_token:b.plan_token},
    e:{workspace:b.expected_workspace},binding:b,expectedModel:b.plan_expected_model,completedBuild:true}):null;
  check((acceptedNoWake&&acceptedNoWake.generation_id===b.build_armed_from_generation&&
-  acceptedNoWake.plan_sha256===b.build_plan_sha256)||(claims.length===1&&pc.length===1&&pc[0].status==='WAKE_CONFIRMED'&&pc[0].receiver_exit_code===0&&
-  pc[0].conversation_id===b.conversation_id&&pc[0].generation_id===b.build_armed_from_generation&&
-  pc[0].model===(b.plan_expected_model||b.expected_model)&&pc[0].no_retry===true&&
-  canonicalWorkspacePath(pc[0].workspace)===ws&&pc[0].event?.hook_event_name==='afterAgentResponse'&&
-  pc[0].event.conversation_id===b.conversation_id&&pc[0].event.generation_id===pc[0].generation_id&&
-  pc[0].event.model===pc[0].model),'CLAIMS_CONFLICT');
+  acceptedNoWake.plan_sha256===b.build_plan_sha256)||((revision?claims.length===2&&pc.length===2:claims.length===1&&pc.length===1)&&
+  pc.some(c=>c.status==='WAKE_CONFIRMED'&&c.receiver_exit_code===0&&c.conversation_id===b.conversation_id&&
+   c.generation_id===b.build_armed_from_generation&&c.model===(b.plan_expected_model||b.expected_model)&&c.no_retry===true&&
+   canonicalWorkspacePath(c.workspace)===ws&&c.event?.hook_event_name==='afterAgentResponse'&&
+   c.event.conversation_id===b.conversation_id&&c.event.generation_id===c.generation_id&&c.event.model===c.model)),'CLAIMS_CONFLICT');
  check(inv?.status==='BUILD_CLICK_SUBMITTED'&&inv.no_retry===true&&inv.task_id===b.task_id&&inv.task_token===token&&
   inv.plan_token===b.plan_token&&inv.conversation_id===b.conversation_id&&
   canonicalWorkspacePath(inv.workspace)===ws&&inv.plan_file===b.build_plan_file&&inv.plan_sha256===b.build_plan_sha256&&
@@ -86,7 +90,7 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
  const dir=path.join(traceRoot,path.win32.basename(b.expected_workspace),b.conversation_id);
  const responses=rows(path.join(dir,'responses.jsonl'));
  const exact=responses.filter(r=>r.hook_event_name==='afterAgentResponse'&&r.conversation_id===b.conversation_id&&
-  UUID.test(r.generation_id||'')&&r.generation_id!==b.build_armed_from_generation&&
+  UUID.test(r.generation_id||'')&&r.generation_id!==b.build_armed_from_generation&&r.generation_id!==revision?.generation_id&&
   canonicalWorkspacePath(r.workspace_root)===ws&&Date.parse(r.timestamp)>=Date.parse(inv.created_at)&&
   typeof r.text==='string'&&(acceptedNoWake?firstHook.matchesProfileFamily(task.phase_model_profiles.build,r.model):
    r.text.trimEnd().split(/\r?\n/).at(-1)==='TASK_TOKEN: '+token));
@@ -117,7 +121,7 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
   workspace:b.expected_workspace,expected_model:b.build_expected_model,observed_model:r.model,
   plan_sha256:b.build_plan_sha256,current_plan_sha256:currentPlanSha,
   plan_frontmatter_status_only:currentPlanSha!==plan.sha256,plan_collection_sha256:digest,invocation_sha256:shaFile(invFile),
-  plan_claim_sha256:acceptedNoWake?null:sha(JSON.stringify(pc[0])),
+  plan_claim_sha256:acceptedNoWake?null:sha(JSON.stringify(pc.find(c=>c.generation_id===b.build_armed_from_generation))),
   reviewed_plan_collection_sha256:acceptedNoWake?.collection_sha256||null,response_sha256:sha(JSON.stringify(r)),
   matching_prompt_count:prompts.length,terminal_sha256:sha(JSON.stringify(boundary))};
  return {proof,evidence_sha256:sha(JSON.stringify(proof))};

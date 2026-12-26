@@ -32,6 +32,37 @@ test('accepted collection is independent of wake telemetry and remains bound to 
   assert.throws(()=>reviewedPlan(args),/COLLECTION_NOT_PROVEN/);
   put(dispatchFile,dispatch);
   assert.throws(()=>reviewedPlan({...args,expectedModel:'other'}),/COLLECTION_NOT_PROVEN/);
+  // A reviewed revision has its own generation, while the actual wake remains
+  // the original confirmed generation. The second receiver must prove no send.
+  const rev={source:'CONTROLLER_CONFIRMED_SAME_CONVERSATION_REVISION',
+   marker:'PLAN_REVISION_REQUEST_33333333-3333-4333-8333-333333333333',
+   review_message_id:thread,response_sha256:'A'.repeat(64)};
+  put(cf,{...c,revision_evidence:rev});
+  const revisedHash=sha(fs.readFileSync(cf));
+  const stateFile=path.join(root,'state',token+'.json'),reviewFile=path.join(root,'reviews',token+'.json');
+  const state=JSON.parse(fs.readFileSync(stateFile)),review=JSON.parse(fs.readFileSync(reviewFile));
+  put(stateFile,{...state,collection_sha256:revisedHash,collection_commit:{...state.collection_commit,collection_sha256:revisedHash}});
+  put(reviewFile,{...review,collection_sha256:revisedHash});
+  const original='44444444-4444-4444-8444-444444444444';
+  args.binding.conversation_id=cid;args.binding.build_armed_from_generation=original;
+  const claim=(generation,status)=>({phase:'PlanReady',task_id:id,task_token:token,no_retry:true,workspace,
+   conversation_id:cid,generation_id:generation,model,event:{hook_event_name:'afterAgentResponse',conversation_id:cid,generation_id:generation,model,workspace_roots:[workspace]},
+   binding:{task_id:id,task_token:token,plan_token:args.m.plan_token,expected_model:model,expected_workspace:workspace,
+    codex_thread_id:thread,conversation_id:cid},status,receiver_status:status,
+   receiver_exit_code:0,receiver_ok:true,claimed_at:status==='WAKE_CONFIRMED'?'2026-01-01T00:00:00Z':'2026-01-01T00:00:02Z',
+   completed_at:status==='WAKE_CONFIRMED'?'2026-01-01T00:00:01Z':'2026-01-01T00:00:03Z'});
+  const wake={...claim(original,'WAKE_CONFIRMED'),receiver_status:'UIA_WAKE_CONFIRMED',receiver_send_attempted:true,
+   receiver_send_method:'UIA_INVOKE_NO_FOCUS',receiver_stages:['uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified']};
+  const duplicate={...claim(gen,'DUPLICATE_NO_SEND'),receiver_send_attempted:null,receiver_send_method:null,
+   receiver_stages:['expected_generation_found','transcript_success_verified','plan_binding_verified','bound_generation_validated','target_selection_readback_complete']};
+  args.binding.plan_ready_claim_selection={schema_version:1,selected_claim_sha256:sha(JSON.stringify(wake)),
+   excluded_claim_sha256:[sha(JSON.stringify(duplicate))]};
+  const prove=claims=>require('../../src/core/reviewed-plan-evidence.js').reviewedRevisionForBinding({...args,claims});
+  assert.equal(prove([wake,duplicate]).generation_id,gen);
+  assert.throws(()=>prove([wake,{...duplicate,receiver_send_attempted:true}]),/CLAIMS_NOT_PROVEN/);
+  assert.throws(()=>prove([wake,{...duplicate,generation_id:original}]),/CLAIMS_NOT_PROVEN/);
+  assert.throws(()=>prove([wake,duplicate,{...duplicate}]),/CLAIMS_NOT_PROVEN/);
+  delete args.binding.conversation_id;delete args.binding.build_armed_from_generation;
   put(plan,'changed');assert.throws(()=>reviewedPlan(args),/ARTIFACT_CHANGED/);
  }finally{fs.rmSync(root,{recursive:true,force:true})}
 });
