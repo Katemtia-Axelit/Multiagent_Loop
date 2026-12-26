@@ -120,14 +120,24 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
  return {proof,evidence_sha256:sha(JSON.stringify(proof))};
 }
 
+function matchesReviewedEvidence(record,current){
+ const serialized=JSON.stringify(record?.evidence);
+ if(typeof serialized!=='string'||sha(serialized)!==record.evidence_sha256)return false;
+ if(record.evidence_sha256===current.evidence_sha256&&serialized===JSON.stringify(current.proof))return true;
+ // Earlier records predate this nullable field. Preserve their original key
+ // order and require every other byte and the original digest to match.
+ if(Object.hasOwn(record.evidence,'reviewed_plan_collection_sha256')||
+    current.proof.reviewed_plan_collection_sha256!==null)return false;
+ const legacy={...current.proof};delete legacy.reviewed_plan_collection_sha256;
+ return serialized===JSON.stringify(legacy)&&record.evidence_sha256===sha(JSON.stringify(legacy));
+}
 function verifyReviewedBuildSettlement(root,b,record){
  assert(record?.schema_version===1&&record.status==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY'&&
   record.no_retry===true&&record.review?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
   record.review.codex_thread_id===b.codex_thread_id&&UUID.test(record.review.turn_id||'')&&
   ['ACCEPTED','NEEDS_FOLLOWUP'].includes(record.review.decision),'OBSERVED_BUILD_REVIEW_INVALID');
  const current=observedBuildDeviationEvidence(root,b);
- assert(record.evidence_sha256===current.evidence_sha256&&JSON.stringify(record.evidence)===JSON.stringify(current.proof),
-  'OBSERVED_BUILD_EVIDENCE_CHANGED');
+ assert(matchesReviewedEvidence(record,current),'OBSERVED_BUILD_EVIDENCE_CHANGED');
  return 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED';
 }
-module.exports={observedBuildDeviationEvidence,verifyReviewedBuildSettlement};
+module.exports={observedBuildDeviationEvidence,verifyReviewedBuildSettlement,matchesReviewedEvidence};
