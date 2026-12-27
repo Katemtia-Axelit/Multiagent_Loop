@@ -816,10 +816,14 @@ const SONNET_56_LOW_PROFILE_SHA256='E4DC88987FE07B7090125BA681AA0B92F74DA2A766B8
 // #0105: the verified Sol High 272K nonfast picker and native response
 // agreed on this exact ID. Other tuples require independent evidence.
 const SOL_62_HIGH_PROFILE_SHA256='26EFBAB76B9DA9C9B1D30CDA6BBAA756562B19D5DF0C25E6E63047A8EDD534E9';
+// #1208: exact Sol Medium 272K nonfast profile; native response 7bd52328
+// reported gpt-6.1-sol-medium. Other tuples remain unapproved.
+const SOL_61_MEDIUM_PROFILE_SHA256='C07659116703E098E53AA71C26D97774F3773321B9F6AA56E5BE4C546C93B154';
 function exactReviewedHookModelId(profile){
  const hash=firstHook.profileHash(profile);
  if(hash===SONNET_56_LOW_PROFILE_SHA256)return 'claude-sonnet-5-6-low';
  if(hash===SOL_62_HIGH_PROFILE_SHA256)return 'gpt-6.2-sol-high';
+ if(hash===SOL_61_MEDIUM_PROFILE_SHA256)return 'gpt-6.1-sol-medium';
  return null;
 }
 function hookModelId(profile){
