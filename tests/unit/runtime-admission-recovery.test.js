@@ -66,3 +66,12 @@ test('dead send admission requires separate confirmation and preserves unknown t
     assert.deepEqual(fs.readFileSync(out.archive),f.bytes);
   } finally {fs.rmSync(f.root,{recursive:true,force:true});}
 });
+
+test('unbound stopped-send archive rejects incomplete or live lifecycle evidence',()=>{
+ const {stoppedUnboundSendEvidence:check}=require('../../src/dispatch/controller-dispatch-task.js');
+ const binding={task_id:'task',conversation_id:null,generation_id:null};
+ assert.equal(check('unused','token',binding,{state:'READY',task_token:'token'},
+  {status:'RUNNER_RUNNING',task_id:'task',task_token:'token',runner_pid:1,supervisor_pid:2},
+  {status:'SUBMITTED'},{status:'SEND_INTENT_NO_AUTO_RETRY',task_id:'task',task_token:'token'}),null);
+ assert.equal(check('unused','token',{...binding,conversation_id:'bound'},null,null,null,null),null);
+});
