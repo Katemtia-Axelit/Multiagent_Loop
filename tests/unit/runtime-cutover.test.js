@@ -729,6 +729,8 @@ test('start cutover refuses an unverified path scope before stopping a legacy se
   const stopMarker = path.join(root, 'stop-called.txt');
   fs.mkdirSync(path.dirname(scopeCli), { recursive: true });
   fs.copyFileSync(path.join(CODE_ROOT, 'scripts', 'start-multiagent-runtime.ps1'), script);
+  fs.writeFileSync(path.join(root, 'src', 'core', 'runtime-quiescence-cli.js'),
+    "process.stdout.write(JSON.stringify({ok:true,mode:'SCOPED_FIRST_START_ADMISSION',archived_stopped_send_records:0,first_start_unmatched_send_intents:0}));\n");
   fs.writeFileSync(scopeCli, "process.stdout.write(JSON.stringify({ok:false,errors:['ACTIVE_BINDING_IDENTITY_INCOMPLETE']}));process.exitCode=1;\n");
   fs.writeFileSync(common, [
     'function Get-MultiagentCodeRoot { return $PSScriptRoot }',

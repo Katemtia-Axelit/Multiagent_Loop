@@ -69,12 +69,43 @@ if (!$DryRun) {
             $resumeOutput | ForEach-Object { Write-Output $_ }
         }
     } else {
+        # A first start of proven-absent registered services is not a cutover:
+        # require complete process absence and clear live-send/receiver state
+        # without letting unrelated historical decisions block startup. Full
+        # four-service restart/cutover still requires -MaintenanceId.
+        $requestedServices = if ($Service.Count -gt 0) {
+            @($registry | Where-Object { $Service -contains $_.id } | ForEach-Object { $_.id })
+        } else {
+            @($registry | ForEach-Object { $_.id })
+        }
+        if ($requestedServices.Count -eq 0) { throw 'NO_MATCHING_SERVICE' }
+        $admissionCli = Join-Path $codeRoot 'src\core\runtime-quiescence-cli.js'
+        $admissionArgs = @($admissionCli, 'first-start-admission') + $requestedServices
+        $admissionOutput = & node @admissionArgs 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $admissionOutput | ForEach-Object { Write-Output $_ }
+            throw 'RUNTIME_FIRST_START_ADMISSION_BLOCKED'
+        }
+        try { $admission = ($admissionOutput -join "`n") | ConvertFrom-Json }
+        catch { throw 'RUNTIME_FIRST_START_ADMISSION_INVALID' }
+        if ($admission.ok -ne $true -or $admission.mode -ne 'SCOPED_FIRST_START_ADMISSION') {
+            $admissionOutput | ForEach-Object { Write-Output $_ }
+            throw 'RUNTIME_FIRST_START_ADMISSION_BLOCKED'
+        }
         $scopeCli = Join-Path $codeRoot 'src\core\cutover-cli.js'
         $scopeOutput = & node $scopeCli scope 2>&1
-        $scopeExit = $LASTEXITCODE
-        if ($scopeExit -ne 0) {
+        if ($LASTEXITCODE -ne 0) {
+        try { $scope = ($scopeOutput -join "`n") | ConvertFrom-Json }
+        catch { throw 'RUNTIME_PATH_SCOPE_BLOCKED' }
+        $unrelated = @($scope.errors | Where-Object {
+            $_ -ne 'ACTIVE_TASKS_PRESENT' -and $_ -ne 'ACTIVE_BINDING_IDENTITY_INCOMPLETE' -and
+            $_ -ne 'ACTIVE_BINDING_WORKSPACE_OUTSIDE_PROJECT_ROOT' -and $_ -ne 'RUNTIME_WORK_IN_FLIGHT'
+        })
+        if ($unrelated.Count -gt 0 -or $admission.first_start_unmatched_send_intents -ne 0 -or
+            $scope.maintenance.active_send_records -ne $admission.archived_stopped_send_records -or $scope.maintenance.running_receiver_claims -ne 0) {
             $scopeOutput | ForEach-Object { Write-Output $_ }
             throw 'RUNTIME_PATH_SCOPE_BLOCKED'
+        }
         }
     }
 }
@@ -91,6 +122,9 @@ foreach ($svc in $registry) {
 
     # Already running from the repository? Leave it alone.
     $proc = Get-MultiagentServiceProcess -Service $svc -DataRoot $dataRoot
+    if ($proc -and !$MaintenanceId -and !$DryRun) {
+        throw 'RUNTIME_FIRST_START_SERVICE_APPEARED'
+    }
     $needsStop = $false
     $stopCode = 'LEGACY_STOPPED'
     if ($proc) {

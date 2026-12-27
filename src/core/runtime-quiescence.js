@@ -6,6 +6,17 @@ const crypto=require('node:crypto');
 
 const ACTIVE_SEND_STATES=new Set(['STARTING','RUNNER_STARTING','RUNNER_RUNNING',
   'RECEIPT_RECONCILIATION_FAILED']);
+const TERMINAL_DECISION_STATES=new Set(['NEEDS_CONTROLLER_DECISION','DISPATCH_FAILED','NO_HANDOFF',
+  'CONTROLLER_READY','DISPATCH_RECEIPT_CONFIRMED','RECIPIENT_RECEIPT_CONFIRMED','SETTLED','TOKEN_MISMATCH','READY']);
+const ACTIVE_DECISION_STATES=new Set(['STARTING','RUNNER_STARTING','RUNNER_RUNNING',
+  'RECEIPT_RECONCILIATION_FAILED']);
+const STALE_DECISION_TASK_STATES=new Set(['NEEDS_CONTROLLER_DECISION','DISPATCH_FAILED','NO_HANDOFF',
+  'TOKEN_MISMATCH','DISPATCH_EVIDENCE_MISMATCH','TIMEOUT']);
+// A first start of registered read-only observer services is distinct from a
+// cutover/restart. It requires complete process absence of the selected
+// services and zero live sends/receivers, while unrelated historical records
+// remain untouched. A maintenance-bound cutover still uses the full scope.
+const FIRST_START_STATUSES=new Set(['PROVEN_ABSENT']);
 const RUNNING_RECEIVER='WAKE_RECEIVER_RUNNING_NO_RETRY';
 
 function statePath(root){return path.join(root,'state','runtime-maintenance.json');}
@@ -236,5 +247,130 @@ function inspect(root){
   services:'UNVERIFIED_USE_CUTOVER_PROCESSES',cutover_ready:false};
 }
 
+function scanFirstStartIntents(root,options={}){
+ const dir=path.join(root,'state','dispatch-auto');
+ const resolveDecision=options.resolveDecision||(()=>null);
+ let names;
+ try{names=fs.readdirSync(dir).filter(x=>x.endsWith('.json'))}
+ catch(error){return error.code==='ENOENT'?{count:0,unresolved:0,unknown:0,decision_settled:0}:{count:0,unresolved:0,unknown:1,decision_settled:0}}
+ let count=0,unresolved=0,unknown=0,decisionSettled=0;
+ for(const name of names){
+  try{
+   const file=path.join(dir,name),stat=fs.lstatSync(file);
+   if(!stat.isFile()||stat.isSymbolicLink()||stat.size>128*1024){unknown++;continue}
+   const intent=JSON.parse(fs.readFileSync(file,'utf8'));
+   if(intent?.status!=='SEND_INTENT_NO_AUTO_RETRY')continue;
+   count++;
+   const token=path.basename(name,'.json');
+   if(intent.task_token!==token||typeof intent.task_id!=='string'){unresolved++;continue}
+   const runtimeFile=path.join(root,'state','dispatch-auto-runtime',token+'.json');
+   let runtime=null;
+   try{runtime=JSON.parse(fs.readFileSync(runtimeFile,'utf8'))}
+   catch(error){if(error.code!=='ENOENT'){unresolved++;continue}}
+   if(runtime){
+    if(runtime.task_token!==token||runtime.task_id!==intent.task_id)unresolved++;
+    else if(!ACTIVE_SEND_STATES.has(String(runtime.status||'')))decisionSettled++;
+    continue;
+   }
+   const decision=resolveDecision(token,intent);
+   const decisionStatus=decision?.status||(!decision?.no_retry&&decision?.state?decision.state:null);
+   if(decisionStatus&&TERMINAL_DECISION_STATES.has(String(decisionStatus))&&
+      decision.task_token===token&&(!decision.task_id||decision.task_id===intent.task_id)&&
+      decision.no_retry!==false&&!ACTIVE_SEND_STATES.has(String(decisionStatus))){
+    decisionSettled++;
+    continue;
+   }
+   unresolved++;
+  }catch(error){if(error.code==='ENOENT')unresolved++;else unknown++}
+ }
+ return {count,unresolved,unknown,decision_settled:decisionSettled};
+}
+function readTerminalDecision(root,token,intent){
+ const file=path.join(root,'state',token+'.json');
+ let stat;
+ try{stat=fs.lstatSync(file);if(!stat.isFile()||stat.isSymbolicLink()||stat.size>1024*1024)return null;}
+ catch{return null}
+ try{
+  const value=JSON.parse(fs.readFileSync(file,'utf8'));
+  if(!value||value.task_token!==token||(intent.task_id&&value.task_id&&value.task_id!==intent.task_id))return null;
+  return value;
+ }catch{return null}
+}
+const {inspectArchivedStoppedSends}=require("./archived-stopped-send.js");
+function inspectFirstStart(root,options={}){
+ const errors=[];
+ const status=inspect(root,options);
+ if(status.state==='DRAINING')errors.push('MAINTENANCE_DRAINING_REQUIRES_CUTOVER');
+ if(status.admission_lock!=='ABSENT')errors.push('ADMISSION_LOCK_NOT_CLEAR');
+ const archived=inspectArchivedStoppedSends(root,options);
+ const firstIntents=scanFirstStartIntents(root,{resolveDecision:(token,intent)=>readTerminalDecision(root,token,intent)});
+ if(archived.unproven!==0||status.unreadable_send_records!==0)errors.push('SEND_RECORDS_NOT_CLEAR');
+ if(status.active_agy_executions!==0||status.unreadable_agy_executions!==0)errors.push('AGY_EXECUTION_DRAIN_NOT_PROVEN');
+ if(status.running_receiver_claims!==0||status.unreadable_receiver_claims!==0)errors.push('RECEIVER_CLAIMS_NOT_CLEAR');
+ if(firstIntents.unresolved!==0||firstIntents.unknown!==0)errors.push('UNMATCHED_SEND_INTENTS_PRESENT');
+ if(status.shared_ui_lease==='HELD_OR_ACCESS_DENIED'||status.shared_ui_lease==='UNKNOWN_LOCK_PROBE_FAILED'||
+    status.shared_ui_lease==='UNKNOWN_UNSAFE_LOCK_PATH'||status.shared_ui_lease==='UNKNOWN_PLATFORM_FILESHARE_CONTRACT')
+  errors.push('SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
+ const processes=options.processes;
+ if(!processes||typeof processes!=='object')errors.push('PROCESS_INVENTORY_NOT_PROVIDED');
+ else if(processes.process_inventory_status!=='COMPLETE')errors.push('PROCESS_INVENTORY_INCOMPLETE');
+ let observed=Array.isArray(processes.services)?processes.services:[];
+ const requested=Array.isArray(options.serviceIds)&&options.serviceIds.length>0
+  ?options.serviceIds:require('./runtime-services.js').SERVICES.map((s)=>s.id);
+ const registry=Array.isArray(options.services)?options.services:require('./runtime-services.js').SERVICES;
+ const requestedSet=new Set(requested);
+ if(requestedSet.size!==requested.length||requested.some((id)=>!registry.some((s)=>s.id===id)))
+  errors.push('REQUESTED_SERVICE_NOT_REGISTERED');
+ const observedMap=new Map(observed.map((entry)=>[entry.id,entry]));
+ const selected=[];
+ for(const id of requested){
+  const entry=observedMap.get(id);
+  if(!entry){errors.push('PROCESS_INVENTORY_MISSING_SERVICE');continue}
+  const probe=String(entry.probe_status||'UNKNOWN');
+  if(!FIRST_START_STATUSES.has(probe))errors.push('SERVICE_NOT_PROVEN_ABSENT:'+id+':'+probe);
+  if(entry.from_repo===true||entry.from_legacy===true||Number.isInteger(entry.pid)&&entry.pid>0)
+   errors.push('SERVICE_PROCESS_PRESENT:'+id);
+  selected.push({id,probe_status:probe,pid:entry.pid??null,from_repo:entry.from_repo??null});
+  const registered=registry.find((s)=>s.id===id);
+  if(registered?.pid_file&&typeof options.pidRead==='function'){
+   const pid=options.pidRead(path.join(root,registered.pid_file));
+   if(pid!==null&&pid!==undefined&&Number.isInteger(pid)&&pid>0&&
+      (options.isPidAlive?.(pid)!==false)){
+    // A live or unverifiable PID in the service's own pid file is never
+    // treated as stale; only an explicitly dead PID is admissible.
+    errors.push('STALE_PID_FILE_NOT_STALE:'+id);
+   }
+  }
+ }
+ if(observed.length!==registry.length||observed.some((entry)=>!registry.some((s)=>s.id===entry.id)))
+  errors.push('PROCESS_INVENTORY_REGISTRY_MISMATCH');
+ const activeTasks=options.activeTasks;
+ if(!activeTasks)errors.push('ACTIVE_TASK_SCAN_NOT_PROVIDED');
+ else{
+  if(activeTasks.errors?.length)errors.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
+  const pending=(activeTasks.tasks||[]).filter((task)=>
+   !STALE_DECISION_TASK_STATES.has(String(task.state)));
+  if(pending.length)errors.push('ACTIVE_TASKS_PRESENT');
+ }
+ const bindings=Array.isArray(options.activeBindings)?options.activeBindings:
+  (options.binding?[options.binding]:[]);
+ const ownCodeRoot=path.resolve(options.codeRoot||require('./paths.js').CODE_ROOT);
+ for(const binding of bindings){
+  if(!binding||binding.state!=='ARMED'||binding.multi_task)continue;
+  const workspace=path.resolve(String(binding.expected_workspace||''));
+  if(!workspace||workspace===path.resolve(root)||workspace===ownCodeRoot)
+   continue;
+  const taskScoped=!!binding.task_token&&!!binding.codex_thread_id&&
+   (activeTasks.tasks||[]).some((task)=>task.task_token===binding.task_token&&
+    STALE_DECISION_TASK_STATES.has(String(task.state)));
+  if(!taskScoped)errors.push('FOREIGN_ARMED_WORKSPACE_BINDING');
+ }
+ const activeBindings=Array.isArray(options.activeBindings)?options.activeBindings:
+  (options.binding?[options.binding]:[]);
+ return {ok:errors.length===0,errors,mode:'SCOPED_FIRST_START_ADMISSION',
+  requested_service_ids:requested,services:selected,maintenance:status,
+  archived_stopped_send_records:archived.proven,first_start_unmatched_send_intents:firstIntents.unresolved,
+  active_bindings_checked:activeBindings.filter((b)=>b&&b.state==='ARMED').length};
+}
 module.exports={statePath,lockPath,controlLockPath,readState,acquireAdmission,withAdmission,
- withAdmissionAsync,withSlotAdmission,acquireMaintenanceControl,writeAtomic,begin,resume,inspect,probeSharedUiLease};
+ withAdmissionAsync,withSlotAdmission,acquireMaintenanceControl,writeAtomic,begin,resume,inspect,inspectFirstStart,probeSharedUiLease};
