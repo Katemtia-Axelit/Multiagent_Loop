@@ -503,12 +503,23 @@ function directAgentTokenTail(text,token){
 }
 function closedDirectAgentBatchMatches(root,ledger){
  try{
-  if(ledger?.status!=='CLOSED'||!Array.isArray(ledger.tasks)||
-   !Array.isArray(ledger.closure_snapshot)||!ledger.closure_digest||
+  // The legacy spelling is supported only for a single, immutable reviewed task.
+  if(ledger?.status!=='CLOSED'||!Array.isArray(ledger.tasks)||ledger.tasks.length!==1||
+   !Array.isArray(ledger.closure_snapshot)||ledger.closure_snapshot.length!==1||!ledger.closure_digest||
    sha(JSON.stringify(ledger.closure_snapshot))!==ledger.closure_digest)return false;
-  const supervisor=require('../batch/batch-supervisor.js');
-  const current=ledger.tasks.map(row=>supervisor.validateResolutionEvidence(root,ledger,row,row.resolution,row.resolution_note));
-  return sha(JSON.stringify(current))===ledger.closure_digest;
+  const row=ledger.tasks[0],snapshot=ledger.closure_snapshot[0],token=row.task_token;
+  const cp=phasePaths.resultPath(root,'collections',token),rp=phasePaths.resultPath(root,'reviews',token);
+  const review=readMaybe(rp),state=readMaybe(path.join(root,'state',token+'.json'));
+  const collectionSha=shaFile(cp),reviewSha=shaFile(rp);
+  return row.resolution==='NEEDS_FOLLOWUP'&&snapshot.task_token===token&&snapshot.task_id===row.task_id&&
+   snapshot.resolution===row.resolution&&snapshot.resolution_note===row.resolution_note&&
+   snapshot.task_state==='CONTROLLER_READY'&&state?.task_token===token&&state.state==='CONTROLLER_READY'&&
+   state.collection_sha256===collectionSha&&snapshot.current_collection_sha256===collectionSha&&
+   snapshot.review_decision==='NEEDS_FOLLOWUP'&&snapshot.review_file_sha256===reviewSha&&
+   snapshot.review_collection_sha256===collectionSha&&review?.task_token===token&&
+   review.task_id===row.task_id&&review.batch_id===ledger.batch_id&&review.decision==='NEEDS_FOLLOWUP'&&
+   review.collection_sha256===collectionSha&&path.resolve(review.collection_path||'')===path.resolve(cp)&&
+   path.resolve(snapshot.collection_path||'')===path.resolve(cp)&&path.resolve(snapshot.review_path||'')===path.resolve(rp);
  }catch{return false}
 }
 function reviewedDirectAgentEvidence(root,m,e,lease){
