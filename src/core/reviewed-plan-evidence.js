@@ -75,6 +75,10 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expec
 
 // Archive-only evidence. The original accepted collection remains immutable.
 // A changed Plan never becomes an accepted Build or permission to send.
+function isModelUnavailableTerminal(r) {
+ return typeof r?.text==='string'&&
+  /^\[当前模型暂不可用，请发送 继续 或新开对话 \(\d+-[0-9a-f]+\)\]$/.test(r.text.trim());
+}
 function reviewedPlanForStoppedArchive({root,m,e,binding}) {
  const original=reviewedPlan({root,m,e,binding,expectedModel:binding.plan_expected_model,archiveTerminal:ARCHIVE_TERMINAL});
  const {TRACE_ROOT,PROJECTS_ROOT}=require('./paths.js');
@@ -87,11 +91,16 @@ function reviewedPlanForStoppedArchive({root,m,e,binding}) {
   .split(/\r?\n/).filter(Boolean).map(x=>JSON.parse(x.replace(/^\uFEFF/,'')));
  const trace=path.join(TRACE_ROOT,path.win32.basename(e.workspace),original.conversation_id);
  const responses=readRows(path.join(trace,'responses.jsonl'));
+ // An unavailable-model terminal is a failure, never a successful Build.
+ // Only the last exact native error may establish stopped archival evidence.
+ const unavailable=isModelUnavailableTerminal;
+ const last=responses.at(-1);
  const candidates=responses.filter(r=>r.hook_event_name==='afterAgentResponse'&&
   r.conversation_id===original.conversation_id&&UUID.test(r.generation_id||'')&&
   r.generation_id!==original.generation_id&&canonical(r.workspace_root)===canonical(e.workspace)&&
   firstHook.validModel(r.model)&&Date.parse(r.timestamp)>Date.parse(binding.task_started_utc)&&
-  typeof r.text==='string'&&r.text.trimEnd().split(/\r?\n/).at(-1)==='TASK_TOKEN: '+m.task_token);
+  typeof r.text==='string'&&(r.text.trimEnd().split(/\r?\n/).at(-1)==='TASK_TOKEN: '+m.task_token||
+   (r===last&&unavailable(r))));
  check(candidates.length===1,'ARCHIVE_TERMINAL_RESPONSE_NOT_UNIQUE');
  const r=candidates[0],transcript=fs.realpathSync(r.transcript_path),projects=fs.realpathSync(PROJECTS_ROOT);
  const relative=path.relative(projects,transcript);
@@ -113,7 +122,9 @@ function reviewedPlanForStoppedArchive({root,m,e,binding}) {
  return {original_plan_sha256:original.plan_sha256,current_plan_sha256:sha(current),
   collection_sha256:original.collection_sha256,conversation_id:original.conversation_id,
   plan_generation_id:original.generation_id,terminal_generation_id:r.generation_id,
-  observed_model:r.model,response_sha256:sha(JSON.stringify(r)),terminal_sha256:sha(JSON.stringify(end)),
+  observed_model:r.model,terminal_outcome:unavailable(r)?'MODEL_UNAVAILABLE':'SUCCESSFUL_RESPONSE',
+  model_error_request_id:unavailable(r)?r.text.trim().match(/\((\d+-[0-9a-f]+)\)/)?.[1]:null,
+  response_sha256:sha(JSON.stringify(r)),terminal_sha256:sha(JSON.stringify(end)),
   disposition:'ARCHIVE_ONLY_UNKNOWN_NO_RETRY'};
 }
 
@@ -301,4 +312,4 @@ function closedPlanFollowup({root,token,expectedWorkspace,binding=null,successor
    plan_sha256:sha(bytes(plans[0],200000)),collection_sha256:digest,source:'CLOSED_REVIEWED_PLAN_NO_CLAIM'};
  } catch(error) {if(diagnostic)throw error;return null;}
 }
-module.exports={reviewedPlanForStoppedArchive,reviewedPlan,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};
+module.exports={isModelUnavailableTerminal,reviewedPlanForStoppedArchive,reviewedPlan,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};

@@ -141,3 +141,10 @@ test('closed read-only Plan follow-up requires native terminal, exact review and
   assert.equal(closedPlanFollowup(args),null);
  }finally{fs.rmSync(root,{recursive:true,force:true})}
 });
+
+test('archive recognizes only the exact native model-unavailable error',()=>{
+ const {isModelUnavailableTerminal}=require('../../src/core/reviewed-plan-evidence.js');
+ assert.equal(isModelUnavailableTerminal({text:'[当前模型暂不可用，请发送 继续 或新开对话 (1798359061315-aafe1ed6)]'}),true);
+ assert.equal(isModelUnavailableTerminal({text:'Model unavailable'}),false);
+ assert.equal(isModelUnavailableTerminal({text:'[当前模型暂不可用，请发送 继续 或新开对话 (1798359061315-aafe1ed6)] done'}),false);
+});
