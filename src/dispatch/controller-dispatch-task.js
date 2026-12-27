@@ -493,6 +493,44 @@ function atomicallySettleTaskSlot(root,m,e,{disposition='TASK_SETTLED_SLOT_RELEA
  if(!resource)return {ok:true,code:'POOL_RESOURCE_NOT_REGISTERED'};
  return poolStore.settleTaskSlot(root,poolIdentityFromManifest(root,e,resource),{archive:{disposition,state}});
 }
+function reviewedDirectAgentEvidence(root,m,e,lease){
+ try{
+  if(e.mode!=='Agent'||(e.executor||'cursor')!=='cursor'||e.mutation!=='ALLOW'||
+   readTaskBinding(root,m.task_token)||lease.task_token!==m.task_token||lease.task_id!==m.task_id||
+   canonicalWorkspacePath(lease.workspace_path)!==canonicalWorkspacePath(e.workspace))return null;
+  const token=m.task_token,file=(dir)=>path.join(root,dir,token+'.json');
+  const state=readMaybe(file('state')),runtime=readMaybe(file('state/dispatch-auto-runtime')),
+   dispatch=readMaybe(file('dispatches')),collection=readMaybe(file('collections')),review=readMaybe(file('reviews'));
+  if(state?.task_token!==token||state.state!=='CONTROLLER_READY'||state.collection_commit?.status!=='COMMITTED'||
+   state.collection_commit.task_id!==m.task_id||state.collection_sha256!==shaFile(file('collections'))||
+   state.collection_commit.collection_sha256!==state.collection_sha256||review?.decision!=='ACCEPTED'||
+   review.task_token!==token||review.task_id!==m.task_id||review.collection_sha256!==state.collection_sha256||
+   runtime?.task_token!==token||runtime.task_id!==m.task_id||runtime.status!=='RECEIPT_CONFIRMED'||
+   runtime.runner_exit_code!==0||!runtime.runner_exited_at||dispatch?.status!=='SUBMITTED'||
+   dispatch.task_token!==token||dispatch.task_id!==m.task_id||dispatch.no_retry!==true||
+   dispatch.pool_identity?.identity_sha256!==lease.identity_sha256||
+   dispatch.pool_identity?.worker_id!==lease.worker_id||
+   canonicalWorkspacePath(dispatch.workspace)!==canonicalWorkspacePath(e.workspace))return null;
+  const response=collection?.response_evidence,transcript=collection?.transcript;
+  if(collection.task_token!==token||collection.envelope?.task_id!==m.task_id||collection.envelope.mode!=='Agent'||
+   collection.identity?.conversation_id!==response?.conversation_id||
+   collection.identity?.generation_id!==response?.generation_id||!UUID.test(response?.conversation_id||'')||
+   !UUID.test(response?.generation_id||'')||response.model!==knownHookModelId(e.model_profile)||
+   canonicalWorkspacePath(response.workspace_root)!==canonicalWorkspacePath(e.workspace)||
+   response.token_present!==true||typeof response.final_response_text!=='string'||
+   response.final_response_text.trimEnd().split(/\r?\n/).at(-1)!==token||
+   sha(response.final_response_text)!==response.final_response_sha256||!transcript?.exists||
+   shaFile(transcript.path)!==transcript.sha256)return null;
+  const memberships=findCanonicalMembership(root,token);
+  if(memberships.length!==1||memberships[0].ledger.status!=='CLOSED'||
+   memberships[0].row.task_id!==m.task_id||memberships[0].row.resolution!=='ACCEPTED')return null;
+  const occupancy=probeOperatorArchiveOccupancy(root,token);
+  if(occupancy.matching_task_process_count!==0||occupancy.shared_ui_lease_available!==true)return null;
+  return {kind:'REVIEWED_TERMINAL_DIRECT_AGENT',collection_sha256:state.collection_sha256,
+   review_sha256:shaFile(file('reviews')),transcript_sha256:transcript.sha256,
+   conversation_id:response.conversation_id,generation_id:response.generation_id,occupancy};
+ }catch{return null}
+}
 function bindingRotationTargetSha(root,prior,targetToken){
  if(!poolEnabled(root))return previousBindingSettledSha(root,prior);
  const scoped=readTaskBinding(root,prior.task_token);
@@ -3711,6 +3749,14 @@ async function main(argv){
   assert(memberships.length===1,'SETTLE_SLOT_BATCH_MEMBERSHIP_INVALID');
   const {ledger,row}=memberships[0];
   assert(ledger.status==='CLOSED'&&!!row.resolution,'SETTLE_SLOT_BATCH_NOT_CLOSED');
+  if(e.mode==='Agent'&&!readTaskBinding(ROOT,token)){
+   const resource=selectPoolResource(ROOT,e);
+   assert(resource,'POOL_RESOURCE_NOT_REGISTERED');
+   const result=poolStore.releaseSlotLease(ROOT,poolIdentityFromManifest(ROOT,e,resource),{
+    verifyDirectAgent:lease=>reviewedDirectAgentEvidence(ROOT,m,e,lease)});
+   assert(result.ok,result.code);
+   return {ok:true,token,...result};
+  }
   const result=atomicallySettleTaskSlot(ROOT,m,e,{disposition:'TASK_SETTLED_SLOT_RELEASED',state:'SETTLED'});
   assert(result.ok,result.code);
   return {ok:true,token,...result};
@@ -3742,7 +3788,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={reviewedDirectAgentEvidence,selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,prepareAgyPlanBinding,selectExecutorForNewTask,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
