@@ -63,12 +63,13 @@ function emit(value, output = process.stdout) {
   output.write(JSON.stringify(value) + '\n');
 }
 function runConsumer(raw, { dataRoot = DATA_ROOT, consumerPath = path.join(CODE_ROOT,
-  'src', 'watchers', 'cursor-hook-wake-consumer.js'), spawnSync = cp.spawnSync } = {}) {
+  'src', 'watchers', 'cursor-hook-wake-consumer.js'), registeredWorkspaceRoot, spawnSync = cp.spawnSync } = {}) {
   const stat = fs.lstatSync(consumerPath);
   if (!stat.isFile() || stat.isSymbolicLink()) throw Error('WAKE_CONSUMER_UNAVAILABLE');
   const result = spawnSync(process.execPath, [consumerPath], { input: JSON.stringify(raw), encoding: 'utf8',
     windowsHide: true, timeout: 620000, maxBuffer: 1024 * 1024,
-    env: { ...process.env, CONTROLLER_LOOP_ROOT: dataRoot } });
+    env: { ...process.env, CONTROLLER_LOOP_ROOT: dataRoot,
+      ...(registeredWorkspaceRoot ? { CONTROLLER_LOOP_WS_MULTIAGENT_LOOP: registeredWorkspaceRoot } : {}) } });
   return result;
 }
 function route(raw, options = {}) {
@@ -88,7 +89,8 @@ function route(raw, options = {}) {
   try {
     const consumer = options.runConsumer ? null : boundConsumer(event, root);
     const result = (options.runConsumer || runConsumer)(event,
-      consumer ? { ...options, consumerPath: consumer } : options);
+      consumer ? { ...options, consumerPath: consumer,
+        registeredWorkspaceRoot: require('../core/workspace-registry.js').workspacePath('multiagent-loop') } : options);
     if (result.error) return { status: 'WAKE_CONSUMER_LAUNCH_FAILED_NO_RETRY',
       error_code: String(result.error.code || 'CONSUMER_LAUNCH_FAILED').replace(/[^A-Z0-9_]/gi, '').slice(0, 48) };
     if (result.status !== 0) return { status: 'WAKE_CONSUMER_EXITED_NO_RETRY',
