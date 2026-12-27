@@ -690,9 +690,23 @@ function registerDynamicWorkspace(root, request, { confirmation, expectedRevisio
     const entryIssues = registry.validateDynamicWorkspace(input.id, entry, { taken });
     if (entryIssues.length) return reject(entryIssues[0]);
 
-    const workspaces = Object.assign(Object.create(null), reg.workspaces, { [input.id]: entry });
+    const workspaces = Object.assign(Object.create(null), reg.workspaces);
+    const beforeEntries = Object.fromEntries(Object.entries(reg.workspaces).map(
+      ([id, entry]) => [id, { ...entry, kind: entry.kind, path: entry.path, executor: entry.executor }]));
+    for (const [id, entry] of Object.entries(reg.workspaces)) {
+      if (entry && entry.workspace_state === 'RETIRED') {
+        const restored = { ...entry };
+        delete restored.workspace_state;
+        delete restored.retired_at;
+        delete restored.retired_by;
+        delete restored.retirement_reason;
+        workspaces[id] = restored;
+      }
+    }
+    workspaces[input.id] = entry;
+    const resources = [...reg.resources, resource];
     const candidate = { present: true, revision: reg.revision, workspaces,
-      resources: [...reg.resources, resource], issues: [] };
+      resources, issues: [] };
     const merged = mergeDynamicResources(readLegacyConfig(root), candidate);
     if (!merged.resources.includes(resource)) {
       const why = merged.dynamic_issues[merged.dynamic_issues.length - 1] || 'DYNAMIC_RESOURCE_REJECTED';
@@ -707,9 +721,13 @@ function registerDynamicWorkspace(root, request, { confirmation, expectedRevisio
       return reject('DYNAMIC_REGISTRATION_ACTIVE_LEASE');
 
     const revision = reg.revision + 1;
+    const nextWorkspaces = Object.assign(Object.create(null), reg.retired, {
+      ...workspaces,
+      [input.id]: entry
+    });
     writeDynamicRegistry(root, {
-      revision, workspaces: { ...reg.workspaces, [input.id]: entry },
-      resources: [...reg.resources, resource]
+      revision, workspaces: nextWorkspaces,
+      resources
     });
     return { ok: true, code: 'DYNAMIC_WORKSPACE_REGISTERED', revision, workspace_id: input.id,
       worker_id: resource.worker_id };
@@ -747,7 +765,9 @@ function retireDynamicWorkspace(root, request, { confirmation, expectedRevision,
     const current = reg.workspaces[evidence.workspace_id];
     const at = now().toISOString();
     const beforeBytes = fs.readFileSync(registry.dynamicRegistryPath(root));
-    const workspaces = { ...reg.workspaces, [evidence.workspace_id]: {
+    // readDynamicRegistry splits active and retired into separate maps; persist both
+    // so earlier retired entries and their identities survive subsequent writes.
+    const workspaces = { ...reg.retired, ...reg.workspaces, [evidence.workspace_id]: {
       ...current,
       workspace_state: 'RETIRED',
       retired_at: at,

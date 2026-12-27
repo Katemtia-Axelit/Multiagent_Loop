@@ -3,6 +3,7 @@
 TASK_ID: `DOT-INFRA-AGY-DYNAMIC-EXECUTOR-QUOTA-20261228-0236`
 TASK_TOKEN: `DOT_INFRA_AGY_DYNAMIC_EXECUTOR_QUOTA_20261228_0236`
 PLAN_TOKEN: `DOT_INFRA_AGY_DYNAMIC_EXECUTOR_QUOTA_PLAN_20261228_0236`
+CORRECTION_TASK: `DOT-INFRA-AGY-QUOTA-REGISTRY-CORRECTION-20261228-0425`
 Baseline: master `cd254e13e725e16e257b4c497a52016e22d5473f` (PR277-280).
 
 ## 1. Scope and invariants
@@ -49,9 +50,39 @@ task/Batch evidence, or Controller toolchain is authorized here.
   (allow a **new**, never-submitted task only; no paid overage and no retry).
 
 `recordQuotaExhausted()` in `src/driver/agy-primary-task-runner.js` writes
-`model_group` and `scope` to `DATA_ROOT/state/agy-cli/quota-status.json`.
-Existing records without these fields remain readable; missing/legacy scope is
-conservatively treated as `SHARED_OR_UNKNOWN` when still `EXHAUSTED`.
+`model_group` and `scope` to `DATA_ROOT/state/agy-cli/quota-status.json`, under
+an exclusive lock file (`quota-status.lock`) so concurrent write attempts are
+serialized with `AGY_QUOTA_STATUS_LOCK_BUSY` retry and cannot lose a group.
+The file carries `schema_version: 1` and a `groups` array with one record per
+independent provider group (`claude-third-party`, `gemini`). A second exhaustion
+in either order (Claude→Gemini or Gemini→Claude) merges into `groups` without
+overwriting an unexpired record for the other group. Expiry normalization uses
+only actual expiry fields (`expires_at`, `reset_at`, `reset_time`,
+`quota_reset_at`, `expires_epoch_ms`, `reset_epoch_ms`); aliases are normalized
+to `expires_at`. Reset times are **never invented** from `observed_at` or error
+text. An expired or malformed incoming record never displaces an unexpired
+group record. Existing single-record (legacy) files without `schema_version`
+and `groups` remain readable; on the next quota write they are upgraded into
+`groups` while preserving their evidence.
+
+`quotaScopeAllows(requestedModel, quotaStatus, { now })` evaluates `groups`
+against actual expiry evidence:
+
+- Any unexpired `SHARED_OR_UNKNOWN` top-level or group record, or any
+  missing/invalid/contradictory scope, group, or expiry field →
+  `QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE` (deny every model).
+- An expired group is ignored (not treated as active exhaustion).
+- An unexpired group matching the requested group →
+  `QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP` (deny).
+- Only unexpired, well-scoped, different known group records remain →
+  `QUOTA_GROUP_INDEPENDENT_NOT_PROVEN_EXHAUSTED` (allow a **new**,
+  never-submitted task only; no paid overage and no retry).
+
+Legacy single records follow the same fail-closed rules: unclassified/mismatched
+`scope`/`model_group` denies every model; an explicit expired record allows
+without inventing a reset time. Existing records without these fields remain
+readable, but still `EXHAUSTED` legacy scope is conservatively treated as
+`SHARED_OR_UNKNOWN` when still `EXHAUSTED`.
 
 Both `preflight` and `executeSend` (for plan and build model profiles) evaluate
 `quotaScopeAllows()` before admission. A denied task returns
@@ -125,7 +156,12 @@ Effects on success:
 
 - Sidecar revision increments by 1; the entry becomes `workspace_state: RETIRED`
   with `retired_at`, `retired_by`, `retirement_reason`; the resource is removed
-  from the active sidecar resource list.
+  from the active sidecar resource list. **Every other retired entry and its
+  identity (`path`, `retired_at`, `retired_by`, `retirement_reason`) is retained**
+  in the persisted sidecar across subsequent retirements, re-registrations, and
+  register/retire/re-register cycles. `readDynamicRegistry()` separates them
+  into `retired`, so both `reg.workspaces` and `reg.retired` must be preserved
+  on every sidecar write.
 - An immutable receipt is written under
   `state/worker-pool/transition-evidence/<worker_id>.<uuid>.retire.json` with
   before/after sidecar SHA-256, config SHA-256, zero lease/lock proof, identity
@@ -138,7 +174,9 @@ Effects on success:
 
 Re-registration uses the current `expectedRevision` with
 `store.registerDynamicWorkspace()`; the same workspace or a replacement idle
-path is admitted only after exact path/lease/lock validation. Never write
+path is admitted only after exact path/lease/lock validation. A re-registered
+entry leaves all other retired entries intact and removes only its own retired
+record from `dynamicRegistryStatus().retired_workspace_ids`. Never write
 `capacity` into `config.json` and never replay an old task token.
 
 `verifyIdentity()` now checks an explicit `request.executor` against
@@ -159,16 +197,20 @@ npm run check:artifacts
 npm test
 ```
 
-Targeted suites (50 tests total, 50 PASS / 0 FAIL / 0 SKIP on the authorized build; full `npm test` reports 981 PASS / 3 FAIL / 4 SKIP — the 3 failures pre-exist in the untouched 2355 dirty file `src/dispatch/controller-dispatch-task.js`):
+Targeted suites (35 tests total, 35 PASS / 0 FAIL / 0 SKIP on the corrected candidate; static gates `npm run check`, `check:requires`, `check:paths`, `check:artifacts` all PASS):
 
-- `tests/unit/agy-cli-contract.test.js` — provider-group isolation, fallback
-  preservation, Helium verdicts, pure retirement evidence.
+- `tests/unit/agy-cli-contract.test.js` — provider-group isolation, actual-expiry
+  evaluation, fail-closed missing/invalid/contradictory scope/group/expiry,
+  fallback preservation, Helium verdicts, pure retirement evidence.
 - `tests/unit/agy-cli-executor.test.js` — quota gating in preflight/executeSend,
-  structured `protocol_verdict` without retry, `SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND`
-  with `claim_id === null`.
+  Claude→Gemini and Gemini→Claude persistence, expiry respect, legacy read
+  compatibility, shared/unknown restriction preservation, cross-process
+  concurrent writes, structured `protocol_verdict` without retry,
+  `SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND` with `claim_id === null`.
 - `tests/unit/worker-pool-dynamic-registry.test.js` — CAS/SHA/lease/lock guards,
   immutable receipt, legacy config and active learning lease byte equality,
-  re-registration.
+  retention of multiple retired entries and their identities through
+  register/retire/re-register cycles.
 - `tests/unit/workspace-registry.test.js` — retired entries excluded from
   active resolution, retained in `dynamicRegistryStatus()`.
 - `tests/unit/worker-pool-routing.test.js` — executor identity mismatch,

@@ -89,28 +89,205 @@ function quotaStatusPath(root = DEFAULT_ROOT) {
   return path.join(root, 'state', 'agy-cli', 'quota-status.json');
 }
 
+function quotaStatusLockPath(root = DEFAULT_ROOT) {
+  return path.join(root, 'state', 'agy-cli', '.quota-status.lock');
+}
+
 function readQuotaStatus(root = DEFAULT_ROOT) {
   return readJsonMaybe(quotaStatusPath(root));
 }
 
-function recordQuotaExhausted(root, { taskToken, model, errorCode, submissionState, sanitizedMessage, now = () => new Date() }) {
-  const group = agyContract.providerGroupOf(model);
-  const record = {
-    schema_version: 1,
+function withQuotaStatusLock(root, fn) {
+  const lockPath = quotaStatusLockPath(root);
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const record = { pid: process.pid, nonce, created_at: new Date().toISOString() };
+  let fd;
+  try { fd = fs.openSync(lockPath, 'wx', 0o600); }
+  catch (error) {
+    if (error.code === 'EEXIST') {
+      const busy = new Error('AGY_QUOTA_STATUS_LOCK_BUSY');
+      busy.code = 'AGY_QUOTA_STATUS_LOCK_BUSY';
+      throw busy;
+    }
+    throw error;
+  }
+  let result, callbackError = null;
+  try {
+    fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n', 'utf8');
+    fs.fsyncSync(fd);
+    result = fn();
+  } catch (error) { callbackError = error; }
+  finally {
+    try { fs.closeSync(fd); } catch {}
+    let current = null;
+    try { current = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch {}
+    if (current?.nonce !== nonce) {
+      if (!callbackError) callbackError = new Error('AGY_QUOTA_STATUS_LOCK_OWNERSHIP_LOST');
+    } else {
+      try { fs.unlinkSync(lockPath); }
+      catch (error) { if (!callbackError) callbackError = new Error('AGY_QUOTA_STATUS_LOCK_RELEASE_FAILED:' + error.message); }
+    }
+  }
+  if (callbackError) throw callbackError;
+  return result;
+}
+
+function normalizeExpiryEvidence(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const expiry = agyContract.quotaExpiryMs({ expires_at: raw });
+  if (!expiry || !expiry.ok) return null;
+  // Return the actual expiry fact (past or future); the merge step decides
+  // whether an expired record may supersede an existing unexpired group.
+  return new Date(expiry.ms).toISOString();
+}
+
+function normalizeQuotaExpiryField(item) {
+  const expiry = agyContract.quotaExpiryMs(item);
+  if (!expiry) return;
+  if (!expiry.ok) {
+    // Never let an invalid/contradictory expiry masquerade as an unexpired group.
+    item.expires_at_invalid = true;
+    return;
+  }
+  for (const key of ['reset_at', 'reset_time', 'quota_reset_at', 'expires_epoch_ms', 'reset_epoch_ms']) {
+    delete item[key];
+  }
+  item.expires_at = new Date(expiry.ms).toISOString();
+}
+
+function quotaEvidenceObservedMs(item) {
+  const ms = Date.parse(item.observed_at || '');
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function mergeQuotaExhaustionRecord(existing, record, now) {
+  const group = agyContract.providerGroupOf(record.model);
+  if (group === agyContract.QUOTA_SCOPE_SHARED) {
+    // Unknown/shared evidence fails closed instead of inventing a provider group.
+    if (!existing || existing.schema_version === agyContract.QUOTA_EVIDENCE_SCHEMA) {
+      return {
+        schema_version: agyContract.QUOTA_EVIDENCE_SCHEMA,
+        ...(existing ? { groups: existing.groups } : {}),
+        status: 'EXHAUSTED',
+        failure_category: 'QUOTA_EXHAUSTED',
+        overage_policy: 'DENY_PAID_OVERAGE',
+        scope: agyContract.QUOTA_SCOPE_SHARED,
+        model_group: agyContract.QUOTA_SCOPE_SHARED,
+        source_task_token: record.source_task_token,
+        source_submission_state: record.source_submission_state,
+        model: record.model || null,
+        error_code: record.error_code,
+        sanitized_message: record.sanitized_message,
+        observed_at: record.observed_at
+      };
+    }
+    return { ...existing, scope: agyContract.QUOTA_SCOPE_SHARED,
+      model_group: agyContract.QUOTA_SCOPE_SHARED };
+  }
+
+  const expiryIso = normalizeExpiryEvidence(record.expiresAt ?? record.expires_at);
+  const entry = {
+    status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE',
+    scope: agyContract.QUOTA_SCOPE_PROVIDER_GROUP,
+    model_group: group,
+    model: record.model,
+    source_task_token: record.taskToken,
+    source_submission_state: record.submissionState,
+    error_code: record.errorCode || 'AGY_QUOTA_EXHAUSTED',
+    sanitized_message: record.sanitized_message,
+    observed_at: record.observed_at,
+    ...(expiryIso ? { expires_at: expiryIso } : {})
+  };
+
+  const groupsByGroup = new Map();
+  const legacyEntries = [];
+  const candidates = [];
+  if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+    if (existing.schema_version === agyContract.QUOTA_EVIDENCE_SCHEMA && Array.isArray(existing.groups)) {
+      candidates.push(...existing.groups);
+    } else if (existing.status === 'EXHAUSTED' &&
+        existing.failure_category === 'QUOTA_EXHAUSTED' &&
+        existing.overage_policy === 'DENY_PAID_OVERAGE') {
+      legacyEntries.push(existing);
+    }
+  }
+  candidates.push(...legacyEntries, entry);
+
+  for (const item of candidates) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const itemGroup = agyContract.providerGroupOf(item.model);
+    if (itemGroup === agyContract.QUOTA_SCOPE_SHARED) continue;
+    // Well-known expiry aliases are normalized to `expires_at` so one group has one expiry fact.
+    // Invalid/contradictory expiry survives as an explicit fail-closed marker instead of being dropped.
+    normalizeQuotaExpiryField(item);
+    // Respect actual expiry evidence only; never invent expiry from observed_at.
+    // Expired or invalid incoming evidence never displaces an unexpired group record.
+    const expiry = agyContract.quotaExpiryMs(item);
+    const prior = groupsByGroup.get(itemGroup);
+    if (prior && (expiry && expiry.ms <= now.getTime() ||
+        (item.expires_at_invalid && !prior.expires_at_invalid))) continue;
+    if (expiry && expiry.ms <= now.getTime()) continue;
+    if (!prior || quotaEvidenceObservedMs(item) >= quotaEvidenceObservedMs(prior)) {
+      groupsByGroup.set(itemGroup, item);
+    }
+  }
+  const groups = [...groupsByGroup.values()].slice(0, agyContract.QUOTA_EVIDENCE_LIMIT);
+  const primary = groupsByGroup.get(group) || entry;
+  return {
+    schema_version: agyContract.QUOTA_EVIDENCE_SCHEMA,
     executor: agyContract.EXECUTOR_ID,
     status: 'EXHAUSTED',
     failure_category: 'QUOTA_EXHAUSTED',
     overage_policy: 'DENY_PAID_OVERAGE',
-    scope: group === agyContract.QUOTA_SCOPE_SHARED ? agyContract.QUOTA_SCOPE_SHARED : agyContract.QUOTA_SCOPE_PROVIDER_GROUP,
+    scope: agyContract.QUOTA_SCOPE_PROVIDER_GROUP,
     model_group: group,
-    source_task_token: taskToken,
-    source_submission_state: submissionState,
-    model: model || null,
-    error_code: errorCode || 'AGY_QUOTA_EXHAUSTED',
-    sanitized_message: agyContract.redactSecrets(sanitizedMessage || '', 300),
-    observed_at: now().toISOString()
+    source_task_token: primary.source_task_token,
+    source_submission_state: primary.source_submission_state,
+    model: primary.model,
+    ...(primary.expires_at ? { expires_at: primary.expires_at } : {}),
+    error_code: primary.error_code || 'AGY_QUOTA_EXHAUSTED',
+    sanitized_message: primary.sanitized_message || '',
+    observed_at: primary.observed_at || now.toISOString(),
+    groups
   };
-  writeAtomic(quotaStatusPath(root), record);
+}
+
+function recordQuotaExhausted(root, {
+  taskToken, model, errorCode, submissionState, sanitizedMessage, expiresAt = null, now = () => new Date()
+} = {}) {
+  const at = now();
+  const requestedExpiry = normalizeExpiryEvidence(expiresAt);
+  const record = withQuotaStatusLock(root, () => {
+    const existing = readQuotaStatus(root);
+    const updated = mergeQuotaExhaustionRecord(existing, {
+      taskToken, model, errorCode, submissionState,
+      sanitized_message: agyContract.redactSecrets(sanitizedMessage || '', 300),
+      observed_at: at.toISOString(),
+      ...(requestedExpiry ? { expires_at: requestedExpiry } : {})
+    }, at);
+    // Preserve any unknown/shared top-level restriction discovered concurrently.
+    if (existing && existing.scope === agyContract.QUOTA_SCOPE_SHARED &&
+        updated.schema_version === agyContract.QUOTA_EVIDENCE_SCHEMA) {
+      updated.scope = agyContract.QUOTA_SCOPE_SHARED;
+      updated.model_group = agyContract.QUOTA_SCOPE_SHARED;
+      updated.groups = [...updated.groups, {
+        status: 'EXHAUSTED',
+        failure_category: 'QUOTA_EXHAUSTED',
+        overage_policy: 'DENY_PAID_OVERAGE',
+        scope: agyContract.QUOTA_SCOPE_SHARED,
+        model_group: agyContract.QUOTA_SCOPE_SHARED,
+        model: existing.model || null,
+        source_task_token: existing.source_task_token || null,
+        source_submission_state: existing.source_submission_state || 'UNKNOWN',
+        observed_at: existing.observed_at || at.toISOString()
+      }];
+    }
+    writeAtomic(quotaStatusPath(root), updated);
+    return updated;
+  });
   return record;
 }
 
@@ -834,6 +1011,7 @@ module.exports = {
   readQuotaStatus,
   recordQuotaExhausted,
   quotaStatusPath,
+  quotaStatusLockPath,
   buildAgyPlanCliPrompt,
   buildAgyReceipt,
   executeSend,

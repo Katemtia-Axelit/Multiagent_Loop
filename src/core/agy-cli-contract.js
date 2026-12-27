@@ -83,33 +83,145 @@ const QUOTA_MODEL_GROUPS = Object.freeze(Object.fromEntries(
     id.startsWith('claude-') ? 'claude-third-party' : id.startsWith('gemini-') ? 'gemini' : QUOTA_SCOPE_SHARED
   ])
 ));
+const QUOTA_GROUP_EXPIRY_MS = 5 * 60 * 60 * 1000;
+const QUOTA_EVIDENCE_LIMIT = 32;
+const QUOTA_EVIDENCE_SCHEMA = 1;
 
 function providerGroupOf(model) {
   if (typeof model !== 'string' || !Object.hasOwn(QUOTA_MODEL_GROUPS, model)) return QUOTA_SCOPE_SHARED;
   return QUOTA_MODEL_GROUPS[model];
 }
 
-function quotaScopeAllows(requestedModel, quotaStatus) {
-  const deny = (code, quota_group) => ({
+function parseFiniteEpochMs(value) {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null;
+  if (typeof value !== 'string' || !value.trim()) return null;
+  if (/^\d{10,16}$/.test(value.trim())) {
+    const numeric = Number(value.trim());
+    return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : null;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Only an independently observed expiry fact is an expiry fact. Never derive
+ * one from the observation timestamp (a "5-hour" message does not prove the
+ * window started at `observed_at`), and never treat an unparseable/contradictory
+ * expiry as expired.
+ */
+function quotaExpiryMs(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  const keys = ['expires_at', 'reset_at', 'reset_time', 'quota_reset_at', 'expires_epoch_ms', 'reset_epoch_ms'];
+  const found = [];
+  for (const key of keys) {
+    if (record[key] === undefined || record[key] === null) continue;
+    const ms = parseFiniteEpochMs(record[key]);
+    if (ms === null) return { ok: false, code: 'QUOTA_EXPIRY_INVALID', ms: null };
+    found.push({ key, ms });
+  }
+  if (!found.length) return null;
+  if (found.some((entry) => entry.ms !== found[0].ms)) {
+    return { ok: false, code: 'QUOTA_EXPIRY_CONTRADICTORY', ms: null };
+  }
+  return { ok: true, code: 'OK', ms: found[0].ms };
+}
+
+function quotaEvidenceDeny(requestedModel, code, quota_model = null) {
+  return {
     allow: false, code, quota_scope: QUOTA_SCOPE_SHARED,
     requested_model: requestedModel || null,
-    quota_model: quotaStatus?.model || null,
-    quota_group, requested_group: providerGroupOf(requestedModel)
-  });
+    quota_model, requested_group: providerGroupOf(requestedModel)
+  };
+}
+
+/**
+ * Evaluate one legacy (single-record) or versioned (multi-group) quota status.
+ *
+ * Legacy compatibility: a single EXHAUSTED record without `schema_version: 1`
+ * and without `groups` is still read, but scope is conservative. Multi-group
+ * records persist independent provider-group exhaustion evidence; an expired
+ * group is ignored, while an unexpired other group blocks and a group with
+ * missing/invalid/contradictory scope, group, or expiry fails closed.
+ */
+function quotaScopeAllows(requestedModel, quotaStatus, { now = () => new Date() } = {}) {
+  const requestedGroup = providerGroupOf(requestedModel);
+  const deny = quotaEvidenceDeny.bind(null, requestedModel);
+
   if (!quotaStatus || quotaStatus.status !== 'EXHAUSTED' ||
       quotaStatus.failure_category !== 'QUOTA_EXHAUSTED' ||
       quotaStatus.overage_policy !== 'DENY_PAID_OVERAGE') {
     return { allow: true, code: 'NO_PROVEN_QUOTA_EXHAUSTION', quota_scope: null,
       requested_model: requestedModel || null, quota_model: null,
-      quota_group: null, requested_group: providerGroupOf(requestedModel) };
+      quota_group: null, requested_group: requestedGroup };
   }
+
+  const nowMs = parseFiniteEpochMs(typeof now === 'function' ? now() : now);
+  if (nowMs === null) return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
+
+  if (quotaStatus.schema_version === QUOTA_EVIDENCE_SCHEMA && Array.isArray(quotaStatus.groups)) {
+    if (quotaStatus.scope !== undefined && quotaStatus.scope !== QUOTA_SCOPE_PROVIDER_GROUP)
+      return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
+    if (quotaStatus.scope === QUOTA_SCOPE_SHARED)
+      return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
+    const groups = quotaStatus.groups;
+    if (!groups.length) return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
+    for (const entry of groups) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
+      }
+      const expiry = quotaExpiryMs(entry);
+      if (expiry && !expiry.ok) {
+        return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', entry.model || quotaStatus.model || null);
+      }
+      if (expiry && expiry.ms <= nowMs) continue;
+      if (entry.status !== 'EXHAUSTED' || entry.failure_category !== 'QUOTA_EXHAUSTED' ||
+          entry.overage_policy !== 'DENY_PAID_OVERAGE' ||
+          entry.scope !== QUOTA_SCOPE_PROVIDER_GROUP ||
+          typeof entry.model !== 'string' ||
+          entry.model_group !== providerGroupOf(entry.model) ||
+          providerGroupOf(entry.model) === QUOTA_SCOPE_SHARED) {
+        return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', entry.model || quotaStatus.model || null);
+      }
+      if (providerGroupOf(entry.model) === requestedGroup) {
+        return {
+          allow: false, code: 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP',
+          quota_scope: QUOTA_SCOPE_PROVIDER_GROUP,
+          requested_model: requestedModel, quota_model: entry.model,
+          quota_group: providerGroupOf(entry.model), requested_group: requestedGroup,
+          expires_at: entry.expires_at ?? entry.reset_at ?? entry.reset_time ?? null
+        };
+      }
+    }
+    return {
+      allow: true, code: 'QUOTA_GROUP_INDEPENDENT_NOT_PROVEN_EXHAUSTED',
+      quota_scope: QUOTA_SCOPE_PROVIDER_GROUP,
+      requested_model: requestedModel, quota_model: null,
+      quota_group: null, requested_group: requestedGroup
+    };
+  }
+
   if (quotaStatus.scope === QUOTA_SCOPE_SHARED || !quotaStatus.model ||
       providerGroupOf(quotaStatus.model) === QUOTA_SCOPE_SHARED ||
-      providerGroupOf(requestedModel) === QUOTA_SCOPE_SHARED) {
-    return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', QUOTA_SCOPE_SHARED);
+      requestedGroup === QUOTA_SCOPE_SHARED ||
+      (quotaStatus.model_group !== undefined && quotaStatus.model_group !== providerGroupOf(quotaStatus.model))) {
+    return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
+  }
+  const expiry = quotaExpiryMs(quotaStatus);
+  if (expiry && !expiry.ok) {
+    return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model);
+  }
+  if (expiry && expiry.ms <= nowMs) {
+    return { allow: true, code: 'QUOTA_EVIDENCE_EXPIRED_NO_ACTIVE_EXHAUSTION',
+      quota_scope: QUOTA_SCOPE_PROVIDER_GROUP,
+      requested_model: requestedModel, quota_model: quotaStatus.model,
+      quota_group: providerGroupOf(quotaStatus.model), requested_group: requestedGroup,
+      expires_at: quotaStatus.expires_at ?? quotaStatus.reset_at ?? quotaStatus.reset_time ?? null };
   }
   const quotaGroup = providerGroupOf(quotaStatus.model);
-  const requestedGroup = providerGroupOf(requestedModel);
   if (quotaGroup === requestedGroup) {
     return {
       allow: false,
@@ -118,7 +230,8 @@ function quotaScopeAllows(requestedModel, quotaStatus) {
       requested_model: requestedModel,
       quota_model: quotaStatus.model,
       quota_group: quotaGroup,
-      requested_group: requestedGroup
+      requested_group: requestedGroup,
+      ...(expiry ? { expires_at: quotaStatus.expires_at ?? quotaStatus.reset_at ?? quotaStatus.reset_time ?? null } : {})
     };
   }
   return {
@@ -891,6 +1004,10 @@ module.exports = {
   sanitizeVisibleResponse,
   providerGroupOf,
   quotaScopeAllows,
+  quotaExpiryMs,
+  QUOTA_GROUP_EXPIRY_MS,
+  QUOTA_EVIDENCE_LIMIT,
+  QUOTA_EVIDENCE_SCHEMA,
   planTerminalProtocolVerdict,
   canFallbackNextTaskToCursor,
   validateAgyTaskContract

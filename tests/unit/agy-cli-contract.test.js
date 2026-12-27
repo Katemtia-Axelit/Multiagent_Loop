@@ -459,6 +459,75 @@ test('provider-group quota isolation separates evidenced Claude exhaustion from 
   }).allow, false);
 });
 
+test('multi-group quota evidence respects actual expiry and fails closed on missing/invalid/contradictory scope or group', () => {
+  const now = new Date('2026-12-28T05:00:00.000Z');
+  const future = '2026-12-28T09:00:00.000Z';
+  const past = '2026-12-28T04:00:00.000Z';
+  const entry = (model, expires_at = future) => ({
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'PROVIDER_GROUP',
+    model_group: c.providerGroupOf(model), model, expires_at
+  });
+  const status = (groups, extra = {}) => ({
+    schema_version: c.QUOTA_EVIDENCE_SCHEMA, executor: 'agy-cli',
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'PROVIDER_GROUP',
+    groups, ...extra
+  });
+
+  const both = status([entry('claude-opus-5-5-medium'), entry('gemini-helium-high')]);
+  for (const model of ['claude-sonnet-5-5-medium', 'gemini-4-neon-low']) {
+    const d = c.quotaScopeAllows(model, both, { now });
+    assert.equal(d.allow, false);
+    assert.equal(d.code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  }
+
+  // Expired Claude evidence does not block Claude; unexpired Gemini still blocks Gemini.
+  const claudeExpired = status([entry('claude-opus-5-5-medium', past), entry('gemini-helium-high')]);
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', claudeExpired, { now }).allow, true);
+  assert.equal(c.quotaScopeAllows('gemini-4-neon-low', claudeExpired, { now }).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  // Reverse order: expired Gemini, unexpired Claude.
+  const geminiExpired = status([entry('gemini-helium-high', past), entry('claude-opus-5-5-medium')]);
+  assert.equal(c.quotaScopeAllows('gemini-4-neon-low', geminiExpired, { now }).allow, true);
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', geminiExpired, { now }).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  // All expired means no active exhaustion; no reset time is invented.
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', status([entry('claude-opus-5-5-medium', past)]), { now }).allow, true);
+
+  // Legacy single-record read compatibility (no schema_version/groups).
+  const legacy = { status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', model: 'claude-opus-5-5-medium' };
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', legacy, { now }).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', legacy, { now }).allow, true);
+  const legacyExpired = { ...legacy, reset_at: past };
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', legacyExpired, { now }).code,
+    'QUOTA_EVIDENCE_EXPIRED_NO_ACTIVE_EXHAUSTION');
+
+  const malformed = [
+    status([{ ...entry('claude-opus-5-5-medium'), scope: undefined }]),
+    status([{ ...entry('claude-opus-5-5-medium'), scope: 'SHARED_OR_UNKNOWN' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), model: null }]),
+    status([{ ...entry('claude-opus-5-5-medium'), model: 'unknown-model' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), model_group: 'gemini' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), overage_policy: 'ALLOW_PAID' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), status: 'ACTIVE' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), expires_at: 'not-a-date' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), expires_at: future, reset_at: past }]),
+    status([entry('gemini-helium-high', past), { ...entry('claude-opus-5-5-medium'), expires_at: 'garbage' }]),
+    status([entry('claude-opus-5-5-medium')], { scope: 'SHARED_OR_UNKNOWN' }),
+    status([])
+  ];
+  for (const bad of malformed) {
+    for (const model of ['claude-opus-5-5-medium', 'gemini-helium-high', 'unlisted-model']) {
+      const verdict = c.quotaScopeAllows(model, bad, { now });
+      assert.equal(verdict.allow, false, JSON.stringify({ bad, model }));
+      assert.equal(verdict.code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+    }
+  }
+  assert.equal(c.quotaExpiryMs({ expires_at: future, reset_at: future }).ok, true);
+  assert.equal(c.quotaExpiryMs({ expires_at: future, reset_at: past }).code, 'QUOTA_EXPIRY_CONTRADICTORY');
+  assert.equal(c.quotaExpiryMs({ expires_at: 'nope' }).code, 'QUOTA_EXPIRY_INVALID');
+});
+
 test('planTerminalProtocolVerdict classifies real Helium terminal shapes without repairing or retrying', () => {
   const init = c.parseStreamJsonLine(JSON.stringify({
     event: 'init', conversation_id: CONV_ID, init: { model: 'gemini-helium-high' }
