@@ -177,13 +177,16 @@ test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build ->
   const stub = makeFakeAgyStub(base);
   const token = 'DOT_AGY_SINGLE_TEST_20261227';
   const planToken = 'PLAN_AGY_SINGLE_TEST_20261227';
-  const batchId = 'BATCH_AGY_SINGLE_20261227';
-  const env = {
-    CONTROLLER_LOOP_ROOT: root,
-    CONTROLLER_LOOP_WS_MAIN: repo,
-    CONTROLLER_LOOP_TOOL_AGY: stub,
-    FAKE_AGY_SCENARIO: 'happy'
-  };
+   const batchId = 'BATCH_AGY_SINGLE_20261227';
+   const env = {
+     CONTROLLER_LOOP_ROOT: root,
+     CONTROLLER_LOOP_WS_MAIN: repo,
+     CONTROLLER_LOOP_TOOL_AGY: stub,
+     CONTROLLER_LOOP_WAKE_VERIFY_TARGET: '1',
+     CONTROLLER_LOOP_WAKE_POST_COMMENT: '1',
+     CONTROLLER_LOOP_WAKE_OFFLINE: '1',
+     FAKE_AGY_SCENARIO: 'happy'
+   };
 
   try {
     // Configure pool with 1 agy-cli slot.
@@ -202,7 +205,7 @@ test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build ->
           project_id: 'proj-synth',
           workspace_id: 'main',
           workspace_path: repo,
-          controller_id: 'sub-controller-1',
+          controller_id: 'e9f00000-0000-4000-8000-000000000001',
           executor: 'agy-cli',
           status: 'REGISTERED'
         }]
@@ -266,7 +269,7 @@ test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build ->
     try {
       const leaseRes = poolStore.acquireSlotLease(root, {
         worker_id: 'agy-slot-1', project_id: 'proj-synth', workspace_id: 'main',
-        workspace_path: repo, controller_id: 'sub-controller-1', executor: 'agy-cli',
+        workspace_path: repo, controller_id: 'e9f00000-0000-4000-8000-000000000001', executor: 'agy-cli',
         task_id: 'DOT-AGY-SYNTH-001', task_token: token, owner: 'test-run'
       });
       assert.equal(leaseRes.ok, true);
@@ -300,6 +303,30 @@ test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build ->
     assert.equal(sendOut.json.ok, true);
     assert.equal(sendOut.json.provider_generation_id, null);
     assert.equal(agyContract.isValidLocalInvocationId(sendOut.json.local_invocation_id), true);
+    // Synthetic subprocesses run in CONTROLLER_LOOP_WAKE_OFFLINE=1: every
+    // verifyTarget/postComment stub fails closed before any gh CLI call.
+    // The exact identity-bound envelope is still persisted and can be verified.
+    assert.equal(sendOut.json.terminal_wake && typeof sendOut.json.terminal_wake, 'object');
+    assert.equal(sendOut.json.terminal_wake.claim_id, null);
+    assert.equal(sendOut.json.terminal_wake.no_retry, true);
+    assert.equal(sendOut.json.terminal_wake.wake_no_retry, true);
+    assert.equal(sendOut.json.terminal_wake.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+    assert.equal(sendOut.json.terminal_wake.send_state, 'CONFIRMED');
+    assert.equal(sendOut.json.terminal_wake.receiver_status, 'AGY_CLI_PLAN_READY_CONFIRMED');
+    assert.equal(sendOut.json.terminal_wake.conversation_id, sendOut.json.conversation_id);
+    assert.equal(sendOut.json.terminal_wake.local_invocation_id, sendOut.json.local_invocation_id);
+    assert.equal(sendOut.json.terminal_wake.target_thread_id, 'e9f00000-0000-4000-8000-000000000001');
+    assert.equal(sendOut.json.terminal_wake.target_repo, 'Katemtia-Axelit/Multiagent_Loop');
+    assert.equal(sendOut.json.terminal_wake.target_pr, 125);
+    assert.equal(sendOut.json.terminal_wake.recipient_received, false);
+    const planWake = JSON.parse(fs.readFileSync(
+      path.join(root, 'dispatcher', 'messages', sendOut.json.terminal_wake.event_message_id + '.json'), 'utf8'));
+    assert.equal(planWake.kind, 'system_event');
+    assert.equal(planWake.source.id, 'cursor-hook-wake-consumer');
+    assert.equal(JSON.parse(planWake.original_body).executor, 'agy-cli');
+    assert.equal(JSON.parse(planWake.original_body).claim_id, null);
+    assert.equal(planWake.transport_observations.at(-1).code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+    assert.equal(fs.existsSync(path.join(root, 'state', 'cursor-wake-event-claims')), false);
 
     // Verify sanitized events.jsonl has zero private reasoning and persists sanitized visible result text.
     const eventsRaw = fs.readFileSync(path.join(root, 'state', 'agy-cli', token + '.plan.events.jsonl'), 'utf8');
@@ -334,6 +361,25 @@ test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build ->
     assert.equal(built.status, 0, built.stdout + built.stderr);
     assert.equal(built.json.conversation_id, sendOut.json.conversation_id);
     assert.equal(built.json.scope_diff_verdict.status, 'WITHIN_FROZEN_SCOPE');
+    assert.equal(built.json.terminal_wake && typeof built.json.terminal_wake, 'object');
+    assert.equal(built.json.terminal_wake.claim_id, null);
+    assert.equal(built.json.terminal_wake.no_retry, true);
+    assert.equal(built.json.terminal_wake.wake_no_retry, true);
+    assert.equal(built.json.terminal_wake.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+    assert.equal(built.json.terminal_wake.send_state, 'CONFIRMED');
+    assert.equal(built.json.terminal_wake.receiver_status, 'AGY_CLI_BUILD_COMPLETE_CONFIRMED');
+    assert.equal(built.json.terminal_wake.conversation_id, built.json.conversation_id);
+    assert.equal(built.json.terminal_wake.local_invocation_id, built.json.local_invocation_id);
+    assert.equal(built.json.terminal_wake.target_thread_id, 'e9f00000-0000-4000-8000-000000000001');
+    assert.equal(built.json.terminal_wake.target_repo, 'Katemtia-Axelit/Multiagent_Loop');
+    assert.equal(built.json.terminal_wake.target_pr, 125);
+    assert.equal(built.json.terminal_wake.recipient_received, false);
+    assert.notEqual(built.json.terminal_wake.event_message_id, sendOut.json.terminal_wake.event_message_id);
+    const buildWake = JSON.parse(fs.readFileSync(
+      path.join(root, 'dispatcher', 'messages', built.json.terminal_wake.event_message_id + '.json'), 'utf8'));
+    assert.equal(buildWake.transport_observations.at(-1).code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+    assert.equal(fs.readdirSync(path.join(root, 'state', 'agy-terminal-wake-events')).length, 2);
+    assert.equal(fs.existsSync(path.join(root, 'state', 'cursor-wake-event-claims')), false);
 
     // Verify preexisting dirty file is byte-identical and scoped file updated.
     assert.equal(fs.readFileSync(path.join(repo, 'dirty.txt'), 'utf8'), 'preexisting-user-edit\n');
@@ -453,6 +499,9 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
     CONTROLLER_LOOP_WS_MAIN: repoA,
     CONTROLLER_LOOP_WS_TRAINING: repoB,
     CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_VERIFY_TARGET: '1',
+    CONTROLLER_LOOP_WAKE_POST_COMMENT: '1',
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1',
     FAKE_AGY_SCENARIO: 'happy',
     FAKE_AGY_DELAY_MS: '250'
   };
@@ -490,7 +539,7 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
             project_id: 'proj-conc-a',
             workspace_id: 'main',
             workspace_path: repoA,
-            controller_id: 'sub-controller-1',
+            controller_id: 'e9f00000-0000-4000-8000-000000000001',
             executor: 'agy-cli',
             status: 'REGISTERED'
           },
@@ -499,7 +548,7 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
             project_id: 'proj-conc-b',
             workspace_id: 'training',
             workspace_path: repoB,
-            controller_id: 'sub-controller-2',
+            controller_id: 'e9f00000-0000-4000-8000-000000000002',
             executor: 'agy-cli',
             status: 'REGISTERED'
           }
@@ -521,7 +570,7 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
         workerId: 'agy-slot-1',
         projectId: 'proj-conc-a',
         workspaceId: 'main',
-        controllerId: 'sub-controller-1'
+        controllerId: 'e9f00000-0000-4000-8000-000000000001'
       },
       {
         taskId: 'DOT-AGY-CONC-002',
@@ -532,7 +581,7 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
         workerId: 'agy-slot-2',
         projectId: 'proj-conc-b',
         workspaceId: 'training',
-        controllerId: 'sub-controller-2'
+        controllerId: 'e9f00000-0000-4000-8000-000000000002'
       }
     ];
 
@@ -618,6 +667,12 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
     );
     assert.equal(planA.status, 0, planA.stdout + planA.stderr);
     assert.equal(planB.status, 0, planB.stdout + planB.stderr);
+    for (const result of [planA, planB]) {
+      const parsed = JSON.parse(result.stdout.trim());
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.terminal_wake.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+      assert.equal(parsed.terminal_wake.claim_id, null);
+    }
     assert.equal(runtimeQuiescence.inspect(root).active_agy_executions, 0);
 
     for (const t of tasks) {
@@ -638,6 +693,11 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
     );
     assert.equal(buildA.status, 0, buildA.stdout + buildA.stderr);
     assert.equal(buildB.status, 0, buildB.stdout + buildB.stderr);
+    for (const result of [buildA, buildB]) {
+      const parsed = JSON.parse(result.stdout.trim());
+      assert.equal(parsed.terminal_wake.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+      assert.equal(parsed.terminal_wake.claim_id, null);
+    }
     assert.equal(runtimeQuiescence.inspect(root).active_agy_executions, 0);
 
     assert.equal(fs.readFileSync(path.join(repoA, 'dirty.txt'), 'utf8'), 'preexisting-user-edit\n');

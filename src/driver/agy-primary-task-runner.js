@@ -23,6 +23,7 @@ const crypto = require('node:crypto');
 
 const { DATA_ROOT: DEFAULT_ROOT, CODE_ROOT } = require('../core/paths.js');
 const agyContract = require('../core/agy-cli-contract.js');
+const wakeEscalation = require('../dispatcher/wake-failure-escalation.js');
 const registry = require('../core/workspace-registry.js');
 const runtimeQuiescence = require('../core/runtime-quiescence.js');
 const poolStore = require('../core/worker-pool-store.js');
@@ -183,6 +184,64 @@ function markPoolSlotUnknownIfLeased(root, e, reasonCode) {
   }, { reason_code: reasonCode });
 }
 
+function agyWakeOptions(root, e, { workerId = null } = {}) {
+  const binding = bindingStore.scopedBinding(root, e.task_token);
+  const lease = fs.existsSync(poolStore.configPath(root))
+    ? poolStore.readLeases(root).find(l => l.task_token === e.task_token) : null;
+  const effectiveWorkerId = workerId || lease?.worker_id || process.env.CONTROLLER_LOOP_WORKER_ID || null;
+  const targetThreadId = binding?.codex_thread_id || lease?.controller_id ||
+    (fs.existsSync(path.join(root, 'dispatch-plans', e.task_token + '.json'))
+      ? (() => { try { return JSON.parse(fs.readFileSync(path.join(root, 'dispatch-plans', e.task_token + '.json'), 'utf8')).codex_thread_id || null; } catch { return null; } })()
+      : null);
+  const targetThreadTitle = binding?.codex_thread_title || null;
+  const targetThreadSource = binding?.codex_wake_target_source ||
+    (binding?.codex_thread_id ? 'REGISTERED_TASK_BINDING'
+      : targetThreadId && lease?.controller_id === targetThreadId ? 'POOL_LEASE_CONTROLLER'
+        : targetThreadId ? 'MANIFEST_OVERRIDE' : null);
+  return {
+    dataRoot: root,
+    phase: 'PlanReady',
+    taskToken: e.task_token,
+    workerId: effectiveWorkerId,
+    targetThreadId,
+    targetThreadSource,
+    targetThreadTitle,
+    ...(optionsFromEnv())
+  };
+}
+
+function optionsFromEnv() {
+  const options = {};
+  // Fail closed before any transport when a synthetic test child is isolated.
+  // This wins over the synthetic success stubs so no subprocess can reach GitHub.
+  if (process.env.CONTROLLER_LOOP_WAKE_OFFLINE === '1') {
+    options.verifyTarget = () => ({ ok: false, code: 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND',
+      diagnostic: { stage: 'GET', attempts: [] } });
+    options.postComment = () => ({ ok: false, code: 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND' });
+    return options;
+  }
+  if (process.env.CONTROLLER_LOOP_WAKE_VERIFY_TARGET === '1')
+    options.verifyTarget = () => ({ ok: true });
+  if (process.env.CONTROLLER_LOOP_WAKE_POST_COMMENT === '1')
+    options.postComment = () => ({ ok: true, comment_id: 0,
+      url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/125#issuecomment-0' });
+  return options;
+}
+
+function emitAgyTerminalWake(root, e, eventType, options = {}) {
+  try {
+    const wake = wakeEscalation[eventType === 'runner-phase-terminal'
+      ? 'escalateRunnerPhaseTerminal' : 'escalateWakeFailure'](null, null, {
+      ...agyWakeOptions(root, e, options),
+      agyTerminalWake: { phase: options.phase || 'PlanReady', eventType }
+    });
+    return { ...wake, ...(wake.ok ? {} : { wake_no_retry: true }) };
+  } catch (error) {
+    return { ok: false, code: 'AGY_WAKE_INTERNAL_NO_SEND', error: String(error?.message || error).slice(0, 160),
+      no_retry: true, wake_no_retry: true };
+  }
+}
+
 function buildAgyReceipt(e, journal, digest, journalPath, { root = DEFAULT_ROOT, workerId = process.env.CONTROLLER_LOOP_WORKER_ID || null } = {}) {
   check(journal?.status === 'COMPLETED' && journal.submission_state === 'SUBMITTED', 'AGY_RECEIPT_PROOF_MISSING');
   check(journal.task_token === e.task_token && journal.task_id === e.task_id, 'AGY_RECEIPT_IDENTITY_MISMATCH');
@@ -336,11 +395,13 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       completed_at: new Date().toISOString()
     };
     writeAtomic(journalPath, failedJournal);
+    const wake = emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: 'PlanReady' });
     markPoolSlotUnknownIfLeased(root, e, 'AGY_PLAN_MUTATION_VIOLATION');
     invokeController(root, ['mark', token, 'NEEDS_CONTROLLER_DECISION', JSON.stringify({
       reason: 'AGY_PLAN_MUTATION_VIOLATION', no_retry: true
     })]);
-    return { ok: false, stage: 'SUBMISSION', code: 'AGY_PLAN_MUTATION_VIOLATION', submission_state: 'UNKNOWN', no_retry: true };
+    return { ok: false, stage: 'SUBMISSION', code: 'AGY_PLAN_MUTATION_VIOLATION',
+      submission_state: 'UNKNOWN', no_retry: true, terminal_wake: wake };
   }
 
   const succeeded =
@@ -416,6 +477,9 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     };
     writeAtomic(journalPath, failedJournal);
 
+    const wake = failure.submission_state === 'UNKNOWN'
+      ? emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: 'PlanReady' }) : null;
+
     if (failure.submission_state === 'UNKNOWN') {
       markPoolSlotUnknownIfLeased(root, e, failure.error_code);
       invokeController(root, ['mark', token, 'NEEDS_CONTROLLER_DECISION', JSON.stringify({
@@ -438,7 +502,8 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       code: failure.error_code,
       failure_category: failure.failure_category,
       submission_state: failure.submission_state,
-      no_retry: true
+      no_retry: true,
+      ...(wake ? { terminal_wake: wake } : {})
     };
   }
 
@@ -509,6 +574,8 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     no_retry: true
   })]);
 
+  const wake = emitAgyTerminalWake(root, e, 'runner-phase-terminal', { phase: 'PlanReady' });
+
   return {
     ok: true,
     code: 'AGY_DISPATCH_CONFIRMED',
@@ -517,7 +584,11 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     local_invocation_id: localInvocationId,
     conversation_id: reduced.conversation_id,
     provider_generation_id: reduced.provider_generation_id,
-    no_retry: true
+    no_retry: true,
+    terminal_wake: { ...wake, wake_target: wake.wake_target ? {
+      ...wake.wake_target, local_invocation_id: localInvocationId,
+      provider_generation_id: reduced.provider_generation_id ?? null
+    } : undefined }
   };
 }
 
@@ -628,8 +699,10 @@ async function executeBuild({
       failed_at: new Date().toISOString()
     };
     writeAtomic(intentFile, failedRecord);
+    const wake = failure.submission_state === 'UNKNOWN'
+      ? emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: 'BuildComplete' }) : null;
     markPoolSlotUnknownIfLeased(root, e, failure.error_code);
-    throw new Error(failure.error_code);
+    throw Object.assign(new Error(failure.error_code), { terminal_wake: wake });
   }
 
   const completedRecord = {
@@ -655,7 +728,8 @@ async function executeBuild({
     completed_at: new Date().toISOString()
   };
   writeAtomic(intentFile, completedRecord);
-  return completedRecord;
+  const wake = emitAgyTerminalWake(root, e, 'runner-phase-terminal', { phase: 'BuildComplete' });
+  return { ...completedRecord, terminal_wake: wake };
 }
 
 async function runUnlocked(action, token, { root = DEFAULT_ROOT, agyExe = null, promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY } = {}) {

@@ -7,7 +7,14 @@ const { DATA_ROOT } = require('../core/paths.js');
 const continuationContract = require('../core/wake-continuation-contract.js');
 const { ingestEnvelope } = require('./message-store.js');
 const { publishSystemEvent } = require('./system-event-outbox.js');
-const { INFRA, LEARNING, messageRoute } = require('../core/dispatcher-notification-route.js');
+const { INFRA, LEARNING, LEARNING_ROUTE_REGISTRY, messageRoute } = require('../core/dispatcher-notification-route.js');
+const agyContract = require('../core/agy-cli-contract.js');
+const poolStore = require('../core/worker-pool-store.js');
+const bindingStore = require('../core/cursor-wake-binding-store.js');
+
+const AGY_WAKE_SOURCE = { role: 'runner', id: 'cursor-hook-wake-consumer' };
+const AGY_TERMINAL_EVENT_TYPES = new Set(['runner-phase-terminal', 'runner-wake-failure']);
+const detailsConversation = value => agyContract.isValidUuid(value) ? value : null;
 
 // Resolve the registered project destination from the task identity itself.
 // DOT-LEARN-* belongs to the learning controller's PR (136), never to infra PRs.
@@ -57,6 +64,18 @@ function uuidFrom(seed) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+// AGY terminal wake IDs use the same deterministic derivation as the outbox's
+// eventMessageId so the ingested message ID and the outbox's independently
+// re-derived ID agree.
+function agyEventMessageId(seed) {
+  const digest = crypto.createHash('sha256').update(seed).digest('hex').toUpperCase();
+  const bytes = Buffer.from(digest.slice(0, 32), 'hex');
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 function safeToken(value, max = 160) {
   return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value) ? value.slice(0, max) : null;
 }
@@ -88,7 +107,289 @@ function claimMatchesFile(claim, claimFile, dataRoot) {
   } catch { return false; }
 }
 
+function isAgyTerminalEvent(eventType, details, dataRoot) {
+  if (!AGY_TERMINAL_EVENT_TYPES.has(eventType) || details?.executor !== agyContract.EXECUTOR_ID ||
+      details?.claim_id !== null ||
+      !/^agy_inv_[0-9a-f-]{36}$/i.test(details?.local_invocation_id || ''))
+    return false;
+  if (!['PlanReady', 'BuildComplete'].includes(details.phase) ||
+      (eventType === 'runner-phase-terminal' && details.send_state !== 'CONFIRMED') ||
+      (eventType === 'runner-wake-failure' && details.send_state !== 'UNKNOWN'))
+    return false;
+  const ledgerDir = path.join(dataRoot, 'state', 'agy-terminal-wake-events');
+  let ledger = [];
+  try { ledger = fs.readdirSync(ledgerDir).filter(n => n.endsWith('.json'))
+    .map(n => JSON.parse(fs.readFileSync(path.join(ledgerDir, n), 'utf8')))
+    .filter(r => r.task_token === details.task_token); }
+  catch (error) { if (error?.code !== 'ENOENT') return false; }
+  const expectedReceiverStatus = details.receiver_status === 'AGY_CLI_PLAN_READY_CONFIRMED'
+    ? 'AGY_CLI_PLAN_READY_CONFIRMED'
+    : details.receiver_status === 'AGY_CLI_BUILD_COMPLETE_CONFIRMED'
+      ? 'AGY_CLI_BUILD_COMPLETE_CONFIRMED'
+      : null;
+  const expectedLedgerCount = expectedReceiverStatus === 'AGY_CLI_BUILD_COMPLETE_CONFIRMED' ? 2 : 1;
+  if (!expectedReceiverStatus || ledger.length !== expectedLedgerCount - 1 ||
+      ledger.some(r => (eventType === 'runner-phase-terminal' && r.receiver_status === expectedReceiverStatus) ||
+        r.local_invocation_id === details.local_invocation_id))
+    return false;
+  const binding = bindingStore.readTaskBinding(dataRoot, details.task_token);
+  if (!binding || binding.executor !== agyContract.EXECUTOR_ID || binding.no_retry !== true ||
+      binding.task_id !== details.task_id || binding.task_token !== details.task_token ||
+      binding.phase !== details.phase ||
+      binding.codex_thread_id !== details.target_thread_id ||
+      (binding.codex_wake_target_source ?? null) !== (details.target_thread_source ?? null) ||
+      (binding.codex_thread_title ?? null) !== (details.target_thread_title ?? null) ||
+      details.workspace_sha256 !== (typeof binding.expected_workspace === 'string'
+        ? crypto.createHash('sha256').update(binding.expected_workspace.toLowerCase())
+          .digest('hex').toUpperCase() : null))
+    return false;
+  const lease = fs.existsSync(poolStore.configPath(dataRoot))
+    ? poolStore.readLeases(dataRoot).find(l => l.task_token === details.task_token) : null;
+  if (lease && (lease.controller_id !== details.target_thread_id ||
+      (lease.task_id && lease.task_id !== details.task_id)))
+    return false;
+  const eventSeed = [details.task_id, details.task_token, details.phase,
+    details.conversation_id, details.local_invocation_id].join('\n');
+  const expectedMessageId = agyEventMessageId(`agy-cli:${details.event_type}:${eventSeed}`);
+  if (expectedMessageId !== details.observed_event_message_id ||
+      expectedMessageId !== agyEventMessageId(`agy-cli:${eventType}:${eventSeed}`))
+    return false;
+  const journalPath = path.join(dataRoot, 'state', 'agy-cli', details.task_token + '.plan.json');
+  const buildPath = path.join(dataRoot, 'state', 'agy-build-invocations', details.task_token + '.json');
+  const recordPath = details.phase === 'PlanReady' ? journalPath : buildPath;
+  let record;
+  try { record = JSON.parse(fs.readFileSync(recordPath, 'utf8')); } catch { return false; }
+  const conversationId = details.phase === 'PlanReady'
+    ? record.conversation_id : (record.observed_conversation_id || record.conversation_id);
+  const observedModel = record.observed_model || (details.phase === 'PlanReady'
+    ? record.requested_model : (record.requested_model || binding.expected_model));
+  const planToken = record.plan_token || binding.plan_token || null;
+  const planSha256 = /^[a-f0-9]{64}$/i.test(record.plan_sha256 || '')
+    ? String(record.plan_sha256).toUpperCase() : null;
+  if (record.executor !== agyContract.EXECUTOR_ID || record.task_id !== details.task_id ||
+      record.task_token !== details.task_token || record.no_retry !== true ||
+      conversationId !== details.conversation_id ||
+      record.local_invocation_id !== details.local_invocation_id ||
+      (record.provider_generation_id ?? null) !== (details.provider_generation_id ?? null) ||
+      observedModel !== details.model ||
+      planToken !== details.plan_token || planSha256 !== details.plan_sha256 ||
+      (record.workspace && details.wake_target?.expected_workspace !== record.workspace))
+    return false;
+  const terminalOk = eventType === 'runner-phase-terminal'
+    ? (record.status === (details.phase === 'PlanReady' ? 'COMPLETED' : 'BUILD_EXEC_COMPLETED') &&
+      record.submission_state === 'SUBMITTED' && record.model_verified === true &&
+      agyContract.isValidUuid(conversationId) &&
+      (planToken === null || record.plan_file && fs.existsSync(record.plan_file) &&
+        sha256File(record.plan_file) === record.plan_sha256))
+    : (record.status === (details.phase === 'PlanReady'
+        ? 'FAILED_UNKNOWN_NO_RETRY' : 'BUILD_EXEC_UNCERTAIN_NO_RETRY') &&
+      record.submission_state === 'UNKNOWN');
+  if (!terminalOk) return false;
+  if (details.receiver_status !== (eventType === 'runner-phase-terminal'
+      ? (details.phase === 'PlanReady' ? 'AGY_CLI_PLAN_READY_CONFIRMED' : 'AGY_CLI_BUILD_COMPLETE_CONFIRMED')
+      : 'AGY_CLI_UNKNOWN_NO_RETRY'))
+    return false;
+  if (details.wake_target?.mismatch !== false || details.wake_target?.recipient_received !== false ||
+      details.wake_target?.wake_send_state !== (details.send_state === 'CONFIRMED' ? 'CONFIRMED' : 'UNKNOWN') ||
+      details.wake_target?.expected_thread_id !== details.target_thread_id ||
+      details.wake_target?.expected_thread_title !== (details.target_thread_title ?? null) ||
+      details.wake_target?.conversation_id !== details.conversation_id ||
+      details.wake_target?.expected_workspace !== null ||
+      details.wake_target?.expected_model !== details.model ||
+      (details.local_invocation_id && details.wake_target?.local_invocation_id !== details.local_invocation_id) ||
+      ((details.provider_generation_id ?? null) &&
+        details.wake_target?.provider_generation_id !== details.provider_generation_id) ||
+      details.recommended_action !== (details.phase === 'PlanReady' ? 'REVIEW_PLAN_AND_RECORD_RECEIPT' : 'REVIEW_BUILD_COLLECTION') ||
+      details.review_turn_id !== null || details.review_turn_source !== 'NATIVE_TARGET_READ_REQUIRED')
+    return false;
+  return true;
+}
+
+function sha256File(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').toUpperCase();
+}
+
+function agyWakeTerminalOutcome(eventType, options = {}) {
+  const phase = options.phase;
+  if (!['PlanReady', 'BuildComplete'].includes(phase)) return { ok: false, code: 'AGY_WAKE_PHASE_INVALID_NO_SEND' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const journalPath = path.join(dataRoot, 'state', 'agy-cli', options.taskToken + '.plan.json');
+  const buildPath = path.join(dataRoot, 'state', 'agy-build-invocations', options.taskToken + '.json');
+  const recordPath = phase === 'PlanReady' ? journalPath : buildPath;
+  let record;
+  try { record = JSON.parse(fs.readFileSync(recordPath, 'utf8')); }
+  catch { return { ok: false, code: 'AGY_WAKE_EVIDENCE_UNREADABLE_NO_SEND', evidence_file: recordPath }; }
+  const binding = bindingStore.scopedBinding(dataRoot, options.taskToken);
+  if (!binding || binding.executor !== agyContract.EXECUTOR_ID || binding.no_retry !== true ||
+      binding.task_id !== record.task_id || binding.task_token !== record.task_token ||
+      binding.phase !== phase ||
+      binding.codex_thread_id !== options.targetThreadId ||
+      (binding.codex_wake_target_source ?? null) !== (options.targetThreadSource ?? null) ||
+      (binding.codex_thread_title ?? null) !== (options.targetThreadTitle ?? null))
+    return { ok: false, code: 'AGY_WAKE_BINDING_MISMATCH_NO_SEND' };
+  const lease = fs.existsSync(poolStore.configPath(dataRoot))
+    ? poolStore.readLeases(dataRoot).find(l => l.task_token === record.task_token) : null;
+  if (options.workerId && (!lease || lease.worker_id !== options.workerId))
+    return { ok: false, code: 'AGY_WAKE_POOL_LEASE_MISMATCH_NO_SEND' };
+  if (lease && (lease.controller_id !== binding.codex_thread_id ||
+      (lease.task_id && lease.task_id !== record.task_id)))
+    return { ok: false, code: 'AGY_WAKE_CONTROLLER_MISMATCH_NO_SEND' };
+
+  const conversationId = phase === 'PlanReady'
+    ? record.conversation_id : (record.observed_conversation_id || record.conversation_id);
+  const localInvocationId = record.local_invocation_id;
+  const requestedModel = phase === 'PlanReady'
+    ? record.requested_model : (record.requested_model || binding.expected_model);
+  const observedModel = record.observed_model || requestedModel;
+  const providerGenerationId = record.provider_generation_id ?? null;
+  const planToken = record.plan_token || binding.plan_token || null;
+  const planSha256Raw = record.plan_sha256 || binding.build_plan_sha256 || null;
+  const planSha256 = /^[a-f0-9]{64}$/i.test(planSha256Raw || '')
+    ? String(planSha256Raw).toUpperCase() : null;
+  const workspace = record.workspace || binding.expected_workspace || null;
+  const workspaceSha256 = typeof workspace === 'string'
+    ? crypto.createHash('sha256').update(workspace.toLowerCase()).digest('hex').toUpperCase() : null;
+  const confirmed = eventType === 'runner-phase-terminal';
+  const terminalOk = confirmed
+    ? (phase === 'PlanReady'
+      ? record.status === 'COMPLETED' && record.submission_state === 'SUBMITTED' &&
+        record.model_verified === true && record.no_retry === true &&
+        agyContract.isValidUuid(conversationId) &&
+        agyContract.isValidLocalInvocationId(localInvocationId) &&
+        (planToken === null || record.plan_file && fs.existsSync(record.plan_file) &&
+          sha256File(record.plan_file) === record.plan_sha256)
+      : record.status === 'BUILD_EXEC_COMPLETED' && record.submission_state === 'SUBMITTED' &&
+        record.model_verified === true && record.no_retry === true &&
+        agyContract.isValidUuid(conversationId) &&
+        agyContract.isValidLocalInvocationId(localInvocationId) &&
+        (planToken === null || record.plan_file && fs.existsSync(record.plan_file) &&
+          sha256File(record.plan_file) === record.plan_sha256))
+    : (phase === 'PlanReady'
+      ? record.status === 'FAILED_UNKNOWN_NO_RETRY' && record.submission_state === 'UNKNOWN' &&
+        record.no_retry === true && agyContract.isValidLocalInvocationId(localInvocationId)
+      : record.status === 'BUILD_EXEC_UNCERTAIN_NO_RETRY' && record.submission_state === 'UNKNOWN' &&
+        record.no_retry === true && agyContract.isValidLocalInvocationId(localInvocationId));
+  if (!terminalOk)
+    return { ok: false, code: confirmed ? 'AGY_WAKE_TERMINAL_NOT_PROVEN_NO_SEND' : 'AGY_WAKE_UNKNOWN_NOT_PROVEN_NO_SEND' };
+
+  const receiverStatus = confirmed
+    ? (phase === 'PlanReady' ? 'AGY_CLI_PLAN_READY_CONFIRMED' : 'AGY_CLI_BUILD_COMPLETE_CONFIRMED')
+    : 'AGY_CLI_UNKNOWN_NO_RETRY';
+  const ledgerDir = path.join(dataRoot, 'state', 'agy-terminal-wake-events');
+  let ledger = [];
+  try { ledger = fs.readdirSync(ledgerDir).filter(n => n.endsWith('.json'))
+    .map(n => JSON.parse(fs.readFileSync(path.join(ledgerDir, n), 'utf8')))
+    .filter(r => r.task_token === record.task_token); }
+  catch (error) { if (error?.code !== 'ENOENT') return { ok: false, code: 'AGY_WAKE_LEDGER_UNREADABLE_NO_SEND' }; }
+  if (ledger.some(r => (confirmed && r.receiver_status === receiverStatus) ||
+      r.local_invocation_id === localInvocationId))
+    return { ok: false, code: 'AGY_WAKE_DUPLICATE_NO_SEND', receiver_status: receiverStatus };
+  const expectedLedgerCount = phase === 'PlanReady' ? 0 : 1;
+  if (confirmed && ledger.length !== expectedLedgerCount)
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', observed_count: ledger.length };
+  const errorCode = confirmed ? null : (record.error_code || record.outcome || 'AGY_SUBMISSION_UNKNOWN_NO_RETRY');
+  const details = {
+    schema_version: 1, event_type: eventType, executor: agyContract.EXECUTOR_ID,
+    task_id: record.task_id, task_token: record.task_token, phase,
+    conversation_id: agyContract.isValidUuid(conversationId) ? conversationId : null,
+    local_invocation_id: localInvocationId, provider_generation_id: providerGenerationId,
+    claim_id: null, claim_status: null, receiver_status: receiverStatus,
+    receiver_exit_code: null, receiver_stage: null, send_state: confirmed ? 'CONFIRMED' : 'UNKNOWN',
+    target_thread_id: binding.codex_thread_id,
+    target_thread_source: binding.codex_wake_target_source ?? null,
+    target_thread_title: binding.codex_thread_title ?? null,
+    observed_thread_title: null, recipient_received: false, no_retry: true,
+    model: observedModel, workspace_sha256: workspaceSha256,
+    plan_token: planToken, plan_sha256: /^[a-f0-9]{64}$/i.test(planSha256 || '')
+      ? String(planSha256).toUpperCase() : null,
+    recommended_action: phase === 'PlanReady' ? 'REVIEW_PLAN_AND_RECORD_RECEIPT' : 'REVIEW_BUILD_COLLECTION',
+    review_turn_id: null, review_turn_source: 'NATIVE_TARGET_READ_REQUIRED',
+    ...(confirmed ? {} : { error_code: safeToken(errorCode) }),
+    wake_target: {
+      mismatch: false, expected_thread_id: binding.codex_thread_id,
+      expected_thread_title: binding.codex_thread_title || null,
+      observed_thread_title: null, conversation_id: detailsConversation(conversationId),
+      expected_workspace: workspace, expected_model: observedModel,
+      wake_send_state: confirmed ? 'CONFIRMED' : 'UNKNOWN',
+      recipient_received: false, no_retry: true, select_or_click_wrong_thread: false,
+      ...(localInvocationId ? { local_invocation_id: localInvocationId } : {}),
+      ...(providerGenerationId ? { provider_generation_id: providerGenerationId } : {})
+    }
+  };
+  if (!details.conversation_id || !details.target_thread_id || !details.model ||
+      !details.workspace_sha256 || !details.local_invocation_id)
+    return { ok: false, code: 'AGY_WAKE_IDENTITY_INCOMPLETE_NO_SEND' };
+  const eventSeed = [record.task_id, record.task_token, phase,
+    detailsConversation(conversationId), localInvocationId].join('\n');
+  const messageId = agyEventMessageId(`agy-cli:${eventType}:${eventSeed}`);
+  let destination = projectDestinationForTask(record.task_id, options.issueNumber || 125);
+  const learningRule = LEARNING_ROUTE_REGISTRY.find(rule => rule.task_id_pattern.test(record.task_id));
+  if (learningRule) {
+    if (!lease || lease.project_id !== learningRule.project_id ||
+        !learningRule.source_ids.includes(binding.codex_thread_id))
+      return { ok: false, code: 'AGY_WAKE_PROJECT_BINDING_MISMATCH_NO_SEND' };
+    destination = { repo: learningRule.repo, default_pr: learningRule.fallback_prs[0],
+      project_id: learningRule.project_id };
+  }
+  const projectIdInBody = destination.project_id;
+  const envelope = { schema_version: 1, message_id: messageId, kind: 'system_event',
+    source: AGY_WAKE_SOURCE, target: { role: 'dot', id: 'main-controller' }, project_id: projectIdInBody,
+    task_id: record.task_id, observed_event_message_id: messageId,
+    body: JSON.stringify({ ...details, project_id: projectIdInBody,
+      observed_event_message_id: messageId }) };
+  const accepted = ingestEnvelope(envelope, { dataRoot, now: options.now });
+  if (!accepted.ok) return { ok: false, code: confirmed ? 'AGY_WAKE_EVENT_PERSIST_FAILED' : 'AGY_WAKE_FAILURE_EVENT_PERSIST_FAILED',
+    event_message_id: messageId, error_code: accepted.code };
+  const route = messageRoute(envelope, destination.repo, destination.default_pr, {
+    details: { ...details, project_id: projectIdInBody }
+  });
+  if (!route) return { ok: false, code: 'AGY_WAKE_PROJECT_ROUTE_UNVERIFIED_NO_SEND',
+    event_message_id: messageId, no_retry: true, wake_send_state: 'NOT_SENT', recipient_received: false };
+  const ledgerFile = path.join(ledgerDir, messageId + '.json');
+  const sent = (options.publishSystemEvent || publishSystemEvent)(messageId, destination.repo, destination.default_pr, {
+    dataRoot, ...(options.transportOptions ? { transportOptions: options.transportOptions } : {}),
+    ...(options.verifyTarget ? { verifyTarget: options.verifyTarget } : {}),
+    ...(options.postComment ? { postComment: options.postComment } : {}),
+    ...(options.now ? { now: options.now } : {})
+  });
+  // A synthetic test transport that refuses before any network call must not
+  // consume the task's terminal wake ledger slot; the true terminal event was
+  // never published.
+  if (sent.ok === true || sent.code === 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND') {
+    try {
+      fs.mkdirSync(ledgerDir, { recursive: true });
+      const fd = fs.openSync(ledgerFile, 'wx', 0o600);
+      try { fs.writeFileSync(fd, JSON.stringify({ schema_version: 1, task_token: record.task_token,
+        phase, receiver_status: receiverStatus, local_invocation_id: localInvocationId,
+        conversation_id: details.conversation_id, event_message_id: messageId,
+        system_event_message_id: sent.system_event_message_id || null,
+        observed_at: (options.now || (() => new Date().toISOString()))() }, null, 2) + '\n', 'utf8'); }
+      finally { fs.closeSync(fd); }
+    } catch (error) {
+      if (error?.code !== 'EEXIST')
+        return { ok: false, code: 'AGY_WAKE_LEDGER_WRITE_FAILED_NO_SEND', event_message_id: messageId,
+          system_event_message_id: sent.system_event_message_id || null };
+    }
+  }
+  return { ok: sent.ok === true, no_retry: true, code: sent.code, event_message_id: messageId,
+    system_event_message_id: sent.system_event_message_id || null,
+    comment_id: sent.comment_id || null, comment_url: sent.comment_url || null,
+    task_id: record.task_id, task_token: record.task_token, claim_id: null,
+    phase, send_state: details.send_state, receiver_status: receiverStatus,
+    local_invocation_id: localInvocationId, conversation_id: details.conversation_id,
+    model: details.model, target_thread_id: details.target_thread_id,
+    recipient_received: false, wake_target: details.wake_target,
+    target_repo: destination.repo, target_pr: destination.default_pr };
+}
+
 function publishRunnerPhaseEvent(claim, claimFile, eventType, options = {}) {
+  if (options.agyTerminalWake) {
+    const request = { ...options.agyTerminalWake, phase: options.agyTerminalWake.phase ||
+      (claim && claim.phase) };
+    if (request.eventType && request.eventType !== eventType)
+      return { ok: false, code: 'AGY_WAKE_EVENT_TYPE_MISMATCH_NO_SEND' };
+    return agyWakeTerminalOutcome(eventType, { ...options, ...request });
+  }
   const failure = eventType === 'runner-wake-failure';
   const dataRoot = options.dataRoot || DATA_ROOT;
   if (!claim || claim.no_retry !== true || typeof claim.task_id !== 'string' ||

@@ -428,3 +428,260 @@ test('TARGET_THREAD_OR_MODE_MISMATCH emits bounded no-send diagnostics with proj
     assert.equal(comments, 1);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+// --- AGY terminal wake (no Cursor hook claim; exact AGY evidence binding) ---
+
+const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox.js');
+const agyContract = require('../../src/core/agy-cli-contract.js');
+const bindingStore = require('../../src/core/cursor-wake-binding-store.js');
+
+const AGY_THREAD = 'e9f00000-0000-4000-8000-000000000099';
+const AGY_CONV = 'e9f00000-0000-4000-8000-0000000000aa';
+const AGY_INV = 'agy_inv_e9f00000-0000-4000-8000-0000000000bb';
+const AGY_TASK_ID = 'DOT-INFRA-86-AGY-TERMINAL-WAKE-SYNTH-20261227';
+const AGY_TASK_TOKEN = 'DOT_INFRA_86_AGY_TERMINAL_WAKE_SYNTH_20261227';
+const AGY_PLAN_TOKEN = 'DOT_INFRA_86_AGY_TERMINAL_WAKE_SYNTH_PLAN';
+const AGY_WORKSPACE = path.join(os.tmpdir(), 'agy-wake-synthetic-workspace');
+
+function agyOptions(root, comments) {
+  return {
+    dataRoot: root, issueNumber: 125,
+    verifyTarget: () => ({ ok: true }),
+    postComment: (repo, issue, body) => {
+      comments.push({ repo, issue, body });
+      return { ok: true, comment_id: 9500 + comments.length,
+        url: `https://github.com/${repo}/pull/${issue}#issuecomment-${9500 + comments.length}` };
+    }
+  };
+}
+
+function writeAgyBinding(root, phase, extra = {}) {
+  const binding = {
+    schema_version: 1, executor: 'agy-cli', state: 'ARMED', no_retry: true,
+    task_id: AGY_TASK_ID, task_token: AGY_TASK_TOKEN, plan_token: AGY_PLAN_TOKEN,
+    phase, expected_workspace: AGY_WORKSPACE, expected_model: 'gemini-4-neon-high',
+    codex_thread_id: AGY_THREAD, codex_thread_title: 'Multiagent Loop | infrastructure',
+    codex_wake_target_source: 'MANIFEST_OVERRIDE', conversation_id: AGY_CONV,
+    ...extra
+  };
+  bindingStore.writeTaskBinding(root, binding, { skipCompatPointer: true });
+  return binding;
+}
+
+function writeAgyPlanJournal(root, extra = {}) {
+  const planFile = path.join(root, 'state', 'agy-plans', AGY_TASK_TOKEN + '.plan.md');
+  fs.mkdirSync(path.dirname(planFile), { recursive: true });
+  fs.writeFileSync(planFile, 'Plan content synthetic\n', 'utf8');
+  const journal = {
+    schema_version: 1, executor: 'agy-cli', phase: 'plan',
+    task_id: AGY_TASK_ID, task_token: AGY_TASK_TOKEN, plan_token: AGY_PLAN_TOKEN,
+    workspace: AGY_WORKSPACE, local_invocation_id: AGY_INV, provider_generation_id: null,
+    conversation_id: AGY_CONV, requested_model: 'gemini-4-neon-high',
+    observed_model: 'gemini-4-neon-high', model_verified: true, no_retry: true,
+    status: 'COMPLETED', submission_state: 'SUBMITTED',
+    plan_file: planFile, plan_sha256: require('node:crypto').createHash('sha256')
+      .update(fs.readFileSync(planFile)).digest('hex').toUpperCase(),
+    ...extra
+  };
+  fs.mkdirSync(path.join(root, 'state', 'agy-cli'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'state', 'agy-cli', AGY_TASK_TOKEN + '.plan.json'),
+    JSON.stringify(journal));
+  return journal;
+}
+
+function writeAgyBuildRecord(root, extra = {}) {
+  const planFile = path.join(root, 'state', 'agy-plans', AGY_TASK_TOKEN + '.plan.md');
+  fs.mkdirSync(path.dirname(planFile), { recursive: true });
+  fs.writeFileSync(planFile, 'Plan content synthetic\n', 'utf8');
+  const build = {
+    schema_version: 1, executor: 'agy-cli', task_id: AGY_TASK_ID, task_token: AGY_TASK_TOKEN,
+    plan_token: AGY_PLAN_TOKEN, status: 'BUILD_EXEC_COMPLETED', no_retry: true,
+    submission_state: 'SUBMITTED', workspace: AGY_WORKSPACE,
+    conversation_id: AGY_CONV, observed_conversation_id: AGY_CONV,
+    local_invocation_id: AGY_INV, provider_generation_id: null,
+    requested_model: 'claude-sonnet-5-6-low', observed_model: 'claude-sonnet-5-6-low',
+    model_verified: true, plan_file: planFile,
+    plan_sha256: require('node:crypto').createHash('sha256')
+      .update(fs.readFileSync(planFile)).digest('hex').toUpperCase(),
+    ...extra
+  };
+  fs.mkdirSync(path.join(root, 'state', 'agy-build-invocations'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'state', 'agy-build-invocations', AGY_TASK_TOKEN + '.json'),
+    JSON.stringify(build));
+  return build;
+}
+
+test('AGY terminal wake publishes one identity-bound event from real AGY evidence and deduplicates', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-terminal-wake-'));
+  const comments = [];
+  try {
+    writeAgyBinding(root, 'PlanReady');
+    const journal = writeAgyPlanJournal(root);
+    const options = { ...agyOptions(root, comments), phase: 'PlanReady',
+      taskToken: AGY_TASK_TOKEN, targetThreadId: AGY_THREAD,
+      targetThreadSource: 'MANIFEST_OVERRIDE', targetThreadTitle: 'Multiagent Loop | infrastructure' };
+    const first = escalateRunnerPhaseTerminal(null, null, {
+      ...options, agyTerminalWake: { phase: 'PlanReady', eventType: 'runner-phase-terminal' }
+    });
+    assert.equal(first.ok, true, String(first.code));
+    assert.equal(first.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(first.claim_id, null);
+    assert.equal(first.send_state, 'CONFIRMED');
+    assert.equal(first.receiver_status, 'AGY_CLI_PLAN_READY_CONFIRMED');
+    assert.equal(first.target_thread_id, AGY_THREAD);
+    assert.equal(first.conversation_id, AGY_CONV);
+    assert.equal(first.local_invocation_id, AGY_INV);
+    assert.equal(first.model, 'gemini-4-neon-high');
+    assert.equal(first.no_retry, true);
+    assert.equal(comments.length, 1);
+    // Project routing is derived from the task identity: DOT-INFRA-86 -> issue 86 / PR 125.
+    assert.equal(first.target_repo, 'Katemtia-Axelit/Multiagent_Loop');
+    assert.equal(first.target_pr, 125);
+    assert.match(comments[0].body, /^\[DOT-WAKE\] #86 DOT-INFRA-86-DISPATCHER-20261222 SYSTEM_EVENT/);
+    assert.match(comments[0].body, /executor: agy-cli/);
+    assert.match(comments[0].body, new RegExp('local_invocation_id: ' + AGY_INV));
+    assert.match(comments[0].body, new RegExp('conversation_id: ' + AGY_CONV));
+    assert.match(comments[0].body, new RegExp('target_thread_id: ' + AGY_THREAD));
+    assert.match(comments[0].body, /send_state: CONFIRMED/);
+    assert.match(comments[0].body, /review_turn_id: UNKNOWN/);
+    assert.match(comments[0].body, /claim_id: UNKNOWN/);
+    assert.equal(fs.existsSync(path.join(root, 'state', 'cursor-wake-event-claims')), false);
+    const stored = readMessage(first.event_message_id, { dataRoot: root });
+    assert.equal(stored.ok, true);
+    const details = JSON.parse(stored.record.original_body);
+    assert.equal(details.executor, 'agy-cli');
+    assert.equal(details.claim_id, null);
+    assert.equal(details.wake_target.local_invocation_id, AGY_INV);
+    assert.equal(details.provider_generation_id, null);
+    assert.equal(details.plan_sha256, journal.plan_sha256);
+    const verified = publishSystemEvent(first.event_message_id, 'Katemtia-Axelit/Multiagent_Loop', 125,
+      agyOptions(root, comments));
+    assert.equal(verified.ok, false);
+    assert.equal(verified.code, 'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY');
+    const duplicate = escalateRunnerPhaseTerminal(null, null, {
+      ...options, agyTerminalWake: { phase: 'PlanReady', eventType: 'runner-phase-terminal' }
+    });
+    assert.equal(duplicate.ok, false);
+    assert.match(duplicate.code, /^AGY_WAKE_DUPLICATE_NO_SEND$/);
+    assert.equal(comments.length, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('AGY terminal wake rejects mismatched identity, unknown evidence, and unbound controller', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-terminal-negative-'));
+  const comments = [];
+  try {
+    writeAgyBinding(root, 'PlanReady');
+    writeAgyPlanJournal(root);
+    const options = { ...agyOptions(root, comments), phase: 'PlanReady',
+      taskToken: AGY_TASK_TOKEN, targetThreadId: AGY_THREAD,
+      targetThreadSource: 'MANIFEST_OVERRIDE', targetThreadTitle: 'Multiagent Loop | infrastructure',
+      agyTerminalWake: { phase: 'PlanReady', eventType: 'runner-phase-terminal' }
+    };
+    const wrongController = escalateRunnerPhaseTerminal(null, null,
+      { ...options, targetThreadId: 'e9f00000-0000-4000-8000-0000000000f1' });
+    assert.equal(wrongController.code, 'AGY_WAKE_BINDING_MISMATCH_NO_SEND');
+    const unknown = escalateWakeFailure(null, null, {
+      ...options, agyTerminalWake: { phase: 'PlanReady', eventType: 'runner-wake-failure' }
+    });
+    assert.equal(unknown.code, 'AGY_WAKE_UNKNOWN_NOT_PROVEN_NO_SEND');
+    const wrongTask = escalateRunnerPhaseTerminal(null, null,
+      { ...options, taskToken: 'DOT_INFRA_86_UNRELATED_SYNTH_20261227' });
+    assert.equal(wrongTask.code, 'AGY_WAKE_EVIDENCE_UNREADABLE_NO_SEND');
+    assert.equal(comments.length, 0);
+    writeAgyPlanJournal(root, { status: 'FAILED_UNKNOWN_NO_RETRY', submission_state: 'UNKNOWN' });
+    const unknownFailure = escalateWakeFailure(null, null, {
+      ...options, agyTerminalWake: { phase: 'PlanReady', eventType: 'runner-wake-failure' }
+    });
+    assert.equal(unknownFailure.ok, true, String(unknownFailure.code));
+    assert.equal(unknownFailure.send_state, 'UNKNOWN');
+    assert.equal(unknownFailure.receiver_status, 'AGY_CLI_UNKNOWN_NO_RETRY');
+    assert.equal(unknownFailure.no_retry, true);
+    const details = JSON.parse(readMessage(unknownFailure.event_message_id, { dataRoot: root })
+      .record.original_body);
+    assert.equal(details.wake_target.wake_send_state, 'UNKNOWN');
+    assert.equal(details.send_state, 'UNKNOWN');
+    assert.equal(details.claim_id, null);
+    assert.equal(details.continuation_class, undefined);
+    const verified = publishSystemEvent(unknownFailure.event_message_id,
+      'Katemtia-Axelit/Multiagent_Loop', 125, agyOptions(root, comments));
+    assert.equal(verified.ok, false);
+    assert.equal(verified.code, 'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY');
+    assert.equal(comments.length, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('AGY learning terminal uses the registered learning route and rejects a different controller', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-learning-wake-'));
+  const comments = [];
+  const thread = '01a2a25e-3161-7a01-8e1e-49986b27bed8';
+  const token = 'DOT_LEARN_142_AGY_TERMINAL_WAKE_SYNTH_20261227';
+  const task = token.replace(/_/g, '-');
+  try {
+    writeAgyBinding(root, 'PlanReady', { task_id: task, task_token: token, codex_thread_id: thread });
+    const journal = writeAgyPlanJournal(root, { task_id: task, task_token: token });
+    const dir = path.join(root, 'state', 'agy-cli');
+    fs.renameSync(path.join(dir, AGY_TASK_TOKEN + '.plan.json'), path.join(dir, token + '.plan.json'));
+    const poolDir = path.join(root, 'state', 'worker-pool');
+    fs.mkdirSync(path.join(poolDir, 'leases'), { recursive: true });
+    fs.writeFileSync(path.join(poolDir, 'config.json'), JSON.stringify({ schema_version: 1, capacity: 1, resources: [] }));
+    fs.writeFileSync(path.join(poolDir, 'leases', 'learning-worker.json'), JSON.stringify({
+      schema_version: 1, worker_id: 'learning-worker', project_id: 'super-automation-learning-tool',
+      workspace_id: 'main', workspace_path: AGY_WORKSPACE, controller_id: thread,
+      task_id: task, task_token: token, state: 'ACTIVE', lease_epoch: 1, executor: 'agy-cli'
+    }));
+    const options = { ...agyOptions(root, comments), taskToken: token, workerId: 'learning-worker',
+      targetThreadId: thread, targetThreadSource: 'MANIFEST_OVERRIDE',
+      targetThreadTitle: 'Multiagent Loop | infrastructure',
+      agyTerminalWake: { phase: 'PlanReady', eventType: 'runner-phase-terminal' } };
+    const wrong = escalateRunnerPhaseTerminal(null, null, { ...options, targetThreadId: AGY_THREAD });
+    assert.equal(wrong.code, 'AGY_WAKE_BINDING_MISMATCH_NO_SEND');
+    const result = escalateRunnerPhaseTerminal(null, null, options);
+    assert.equal(result.ok, true, String(result.code));
+    assert.equal(result.target_repo, 'Katemtia-Axelit/super-automation-learning-tool');
+    assert.equal(result.target_pr, 136);
+    assert.equal(comments.length, 1);
+    assert.equal(comments[0].repo, result.target_repo);
+    assert.equal(JSON.parse(readMessage(result.event_message_id, { dataRoot: root }).record.original_body).plan_sha256, journal.plan_sha256);
+    assert.equal(publishSystemEvent(result.event_message_id, 'Katemtia-Axelit/Multiagent_Loop', 125,
+      agyOptions(root, comments)).code, 'SYSTEM_EVENT_PROJECT_ROUTE_NOT_AUTHORIZED');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('AGY Build terminal wake verifies against the build invocation and enforces Plan -> Build sequence', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-build-wake-'));
+  const comments = [];
+  try {
+    writeAgyBinding(root, 'BuildComplete');
+    writeAgyBuildRecord(root);
+    const options = { ...agyOptions(root, comments), phase: 'BuildComplete',
+      taskToken: AGY_TASK_TOKEN, targetThreadId: AGY_THREAD,
+      targetThreadSource: 'MANIFEST_OVERRIDE', targetThreadTitle: 'Multiagent Loop | infrastructure',
+      agyTerminalWake: { phase: 'BuildComplete', eventType: 'runner-phase-terminal' }
+    };
+    const planLedgerFile = path.join(root, 'state', 'agy-terminal-wake-events',
+      'e9f00000-0000-4000-8000-0000000000c1.json');
+    fs.mkdirSync(path.dirname(planLedgerFile), { recursive: true });
+    fs.writeFileSync(planLedgerFile, JSON.stringify({ schema_version: 1,
+      task_token: AGY_TASK_TOKEN, phase: 'PlanReady',
+      receiver_status: 'AGY_CLI_PLAN_READY_CONFIRMED', local_invocation_id: 'agy_inv_plan_seed' }));
+    writeAgyBuildRecord(root);
+    const ok = escalateRunnerPhaseTerminal(null, null, options);
+    assert.equal(ok.ok, true, String(ok.code));
+    assert.equal(ok.receiver_status, 'AGY_CLI_BUILD_COMPLETE_CONFIRMED');
+    assert.equal(ok.send_state, 'CONFIRMED');
+    assert.equal(ok.local_invocation_id, AGY_INV);
+    assert.equal(ok.model, 'claude-sonnet-5-6-low');
+    const details = JSON.parse(readMessage(ok.event_message_id, { dataRoot: root })
+      .record.original_body);
+    assert.equal(details.conversation_id, AGY_CONV);
+    assert.equal(details.target_thread_id, AGY_THREAD);
+    assert.equal(details.wake_target.local_invocation_id, AGY_INV);
+    assert.equal(details.wake_target.expected_model, 'claude-sonnet-5-6-low');
+    const duplicate = escalateRunnerPhaseTerminal(null, null, options);
+    assert.match(duplicate.code, /^AGY_WAKE_DUPLICATE_NO_SEND$/);
+    const ledgerFiles = fs.readdirSync(path.dirname(planLedgerFile));
+    assert.equal(ledgerFiles.length, 2);
+    assert.equal(agyContract.isValidLocalInvocationId(AGY_INV), true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
