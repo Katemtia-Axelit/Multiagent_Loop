@@ -144,3 +144,30 @@ test('unknown click delivery requires an exact independently terminal task and n
   assert.throws(()=>observedBuildDeviationEvidence(f.root,f.b,opts),/INVOCATION_INVALID/);
  }finally{f.close()}
 });
+
+
+test('confirmed Build wake coexists with Plan claim only for the exact independently terminal generation',()=>{
+ const f=fixture();try{
+  const intent={...f.inv,status:'BUILD_CLICK_UNCERTAIN_NO_RETRY',outcome:'UNKNOWN_NO_RETRY',
+   activation_surface:'ORIGINAL_EDITOR_TOP_BUILD',input_dispatch:'CDP_MOUSE_TRUSTED_POINTER',
+   element_click_count:0,build_intent_at:f.inv.created_at,identity_sha256:'lease-sha',
+   worker_id:'learning-worker',controller_id:f.b.codex_thread_id};
+  delete intent.click_evidence;f.put(f.invFile,intent);
+  f.response.model=f.b.build_expected_model;f.put(f.rf,JSON.stringify(f.response)+'\n');
+  const claim={task_id:f.b.task_id,task_token:f.b.task_token,phase:'BuildComplete',
+   status:'WAKE_CONFIRMED',receiver_exit_code:0,receiver_status:'UIA_WAKE_CONFIRMED',no_retry:true,
+   conversation_id:f.b.conversation_id,generation_id:f.response.generation_id,workspace:f.b.expected_workspace,
+   model:f.b.build_expected_model,identity_sha256:'lease-sha',worker_id:'learning-worker',
+   controller_id:f.b.codex_thread_id,claimed_at:'2026-12-24T11:00:00.000Z',
+   binding:{...f.b},event:{hook_event_name:'afterAgentResponse',conversation_id:f.b.conversation_id,
+    generation_id:f.response.generation_id,model:f.b.build_expected_model}};
+  const file=path.join(f.root,'state','cursor-wake-event-claims','build.json');f.put(file,claim);
+  const opts={traceRoot:f.traceRoot,projectsRoot:f.root};
+  const proof=observedBuildDeviationEvidence(f.root,f.b,opts).proof;
+  assert.equal(proof.build_wake_status,'WAKE_CONFIRMED');assert.ok(proof.build_wake_claim_sha256);
+  claim.generation_id='66666666-6666-4666-8666-666666666666';claim.event.generation_id=claim.generation_id;f.put(file,claim);
+  assert.throws(()=>observedBuildDeviationEvidence(f.root,f.b,opts),/BUILD_CLAIM_GENERATION_MISMATCH/);
+  claim.identity_sha256='other-lease';f.put(file,claim);
+  assert.throws(()=>observedBuildDeviationEvidence(f.root,f.b,opts),/CLAIMS_CONFLICT/);
+ }finally{f.close()}
+});
