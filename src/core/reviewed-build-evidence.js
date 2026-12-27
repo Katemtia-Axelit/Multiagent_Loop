@@ -56,7 +56,7 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
  const taskFile=path.join(root,'tasks',token+'.json'),stateFile=path.join(root,'state',token+'.json'),
   collectionFile=path.join(root,'collections',token+'.json'),invFile=path.join(root,'state','cursor-build-invocations',token+'.json');
  const task=readMaybe(taskFile),state=readMaybe(stateFile),collection=readMaybe(collectionFile),inv=readMaybe(invFile);
- const claims=claimRows(root,token),pc=claims.filter(c=>c.phase==='PlanReady');
+ const claims=claimRows(root,token),pc=claims.filter(c=>c.phase==='PlanReady'),bc=claims.filter(c=>c.phase==='BuildComplete');
  const revision=inv?.reviewed_plan_generation_id?require('./reviewed-plan-evidence.js').reviewedRevisionForBinding({
   root,m:{task_id:b.task_id,task_token:token,plan_token:b.plan_token},e:{workspace:b.expected_workspace},
   binding:b,expectedModel:b.plan_expected_model,claims,completedBuild:true}):null;
@@ -91,8 +91,23 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
  const acceptedNoWake=(manualNoSend||claims.length===0&&b.plan_ready_confirmation==='REVIEWED_COMMITTED_PLAN_NO_WAKE')?
   require('./reviewed-plan-evidence.js').reviewedPlan({root,m:{task_id:b.task_id,task_token:token,plan_token:b.plan_token},
    e:{workspace:b.expected_workspace},binding:b,expectedModel:b.plan_expected_model,completedBuild:true}):null;
+ // A genuine BuildComplete wake is separate from the PlanReady claim.
+ // It is evidence of controller wake, never proof that the Build click returned.
+ const confirmedBuild=bc.length===1&&inv?.status==='BUILD_CLICK_UNCERTAIN_NO_RETRY'&&
+  bc[0].status==='WAKE_CONFIRMED'&&bc[0].receiver_exit_code===0&&bc[0].receiver_status==='UIA_WAKE_CONFIRMED'&&
+  bc[0].no_retry===true&&bc[0].task_id===b.task_id&&bc[0].task_token===token&&
+  bc[0].conversation_id===b.conversation_id&&bc[0].generation_id!==b.build_armed_from_generation&&
+  bc[0].model===b.build_expected_model&&canonicalWorkspacePath(bc[0].workspace)===ws&&
+  bc[0].binding?.task_token===token&&bc[0].binding?.plan_token===b.plan_token&&
+  bc[0].binding?.build_plan_sha256===b.build_plan_sha256&&
+  bc[0].binding?.codex_thread_id===b.codex_thread_id&&
+  bc[0].identity_sha256===inv.identity_sha256&&bc[0].worker_id===inv.worker_id&&bc[0].controller_id===inv.controller_id&&
+  bc[0].event?.hook_event_name==='afterAgentResponse'&&bc[0].event.conversation_id===b.conversation_id&&
+  bc[0].event.generation_id===bc[0].generation_id&&bc[0].event.model===bc[0].model&&
+  Date.parse(bc[0].claimed_at)>=Date.parse(inv.created_at);
+ check(bc.length===(confirmedBuild?1:0)&&claims.length===pc.length+bc.length,'CLAIMS_CONFLICT');
  check((acceptedNoWake&&acceptedNoWake.generation_id===b.build_armed_from_generation&&
-  acceptedNoWake.plan_sha256===b.build_plan_sha256)||((revision?claims.length===2&&pc.length===2:claims.length===1&&pc.length===1)&&
+  acceptedNoWake.plan_sha256===b.build_plan_sha256)||((revision?pc.length===2:pc.length===1)&&
   pc.some(c=>c.status==='WAKE_CONFIRMED'&&c.receiver_exit_code===0&&c.conversation_id===b.conversation_id&&
    c.generation_id===b.build_armed_from_generation&&c.model===(b.plan_expected_model||b.expected_model)&&c.no_retry===true&&
    canonicalWorkspacePath(c.workspace)===ws&&c.event?.hook_event_name==='afterAgentResponse'&&
@@ -126,6 +141,7 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
  const work=exact.filter(x=>x.text.trimEnd().split(/\r?\n/).at(-1)?.replace(/`/g,'')==='TASK_TOKEN: '+token);
  check(work.length===1||(work.length===0&&exact.length===1),'RESPONSE_WORK_GENERATION_AMBIGUOUS');
  const r=work[0]||exact[0];
+ if(confirmedBuild)check(bc[0].generation_id===r.generation_id,'BUILD_CLAIM_GENERATION_MISMATCH');
  check(firstHook.validModel(r.model)&&(unknownIntent||acceptedNoWake||r.model!==b.build_expected_model)&&typeof r.transcript_path==='string'&&
   path.win32.basename(r.transcript_path).toLowerCase()===b.conversation_id.toLowerCase()+'.jsonl'&&
   path.win32.basename(path.win32.dirname(r.transcript_path)).toLowerCase()===b.conversation_id.toLowerCase(),'MODEL_OR_TRANSCRIPT_INVALID');
@@ -147,6 +163,7 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
   workspace:b.expected_workspace,expected_model:b.build_expected_model,observed_model:r.model,
   plan_sha256:b.build_plan_sha256,current_plan_sha256:currentPlanSha,
   plan_frontmatter_status_only:currentPlanSha!==plan.sha256,plan_collection_sha256:digest,invocation_sha256:shaFile(invFile),
+  ...(confirmedBuild?{build_wake_claim_sha256:sha(JSON.stringify(bc[0])),build_wake_status:'WAKE_CONFIRMED'}:{}),
   plan_claim_sha256:acceptedNoWake?null:sha(JSON.stringify(pc.find(c=>c.generation_id===b.build_armed_from_generation))),
   reviewed_plan_collection_sha256:acceptedNoWake?.collection_sha256||null,response_sha256:sha(JSON.stringify(r)),
   matching_prompt_count:prompts.length,terminal_sha256:sha(JSON.stringify(boundary))};
