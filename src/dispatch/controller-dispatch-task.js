@@ -1738,9 +1738,14 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
      // A complete, hash-verified response without the required footer is still
      // a failed Plan, never a reviewed artifact or permission to retry it.
      const visible=result.visible_response_sanitized;
+     const full=typeof visible==='string'&&result.visible_response_truncated===false&&
+      visible.length===result.response_chars&&sha(visible)===result.response_sha256;
+     // The driver already classified the full response as a token mismatch.
+     // Its bounded event retains the full response hash and length, not its tail.
+     const bounded=typeof visible==='string'&&visible.length>0&&result.visible_response_truncated===true&&
+      result.response_chars>visible.length&&/^[A-F0-9]{64}$/.test(result.response_sha256||'');
      if(!Number.isSafeInteger(result.response_chars)||result.response_chars<1||
-      result.visible_response_truncated!==false||typeof visible!=='string'||
-      visible.length!==result.response_chars||sha(visible)!==result.response_sha256||
+      (!full&&!bounded)||
       !safePlanToken(j.plan_token)||visible.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+j.plan_token||
       fs.existsSync(path.join(root,'state','agy-plans',m.task_token+'.plan.md'))||
       fs.existsSync(path.join(root,'collections',m.task_token+'.json'))||
