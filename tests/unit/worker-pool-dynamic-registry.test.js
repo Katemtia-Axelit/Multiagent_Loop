@@ -1,0 +1,391 @@
+'use strict';
+
+/**
+ * Dynamic workspace registry sidecar: public resolution, guarded registration,
+ * legacy-reader compatibility and active-lease preservation.
+ *
+ * Every root, workspace, tool and profile path is a temporary directory; env
+ * overrides are saved/restored. No network, no child process, no production
+ * DATA_ROOT, config or lease.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const registry = require('../../src/core/workspace-registry.js');
+const pool = require('../../src/core/worker-resource-pool.js');
+const store = require('../../src/core/worker-pool-store.js');
+const quiescence = require('../../src/core/runtime-quiescence.js');
+const { CODE_ROOT } = require('../../src/core/paths.js');
+
+const ENV_KEYS = ['CONTROLLER_LOOP_WS_MAIN', 'CONTROLLER_LOOP_WS_TRAINING', 'CONTROLLER_LOOP_TOOL_AGY',
+  'CONTROLLER_LOOP_TOOL_CURSOR', 'APPDATA', 'CONTROLLER_LOOP_ROOT'];
+const CONFIRM = 'DYNAMIC_WORKSPACE_REGISTRATION_AUTHORIZED';
+const savedEnv = {};
+const created = [];
+let mainWs, trainingWs;
+
+const sha = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+function mk(label) {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'wpdr-' + label + '-')));
+  created.push(dir);
+  return dir;
+}
+
+test.before(() => {
+  for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
+  const base = mk('env');
+  mainWs = mk('main');
+  trainingWs = mk('training');
+  process.env.CONTROLLER_LOOP_WS_MAIN = mainWs;
+  process.env.CONTROLLER_LOOP_WS_TRAINING = trainingWs;
+  process.env.CONTROLLER_LOOP_TOOL_AGY = path.join(base, 'agy.exe');
+  process.env.CONTROLLER_LOOP_TOOL_CURSOR = path.join(base, 'cursor.exe');
+  process.env.APPDATA = path.join(base, 'appdata');
+  delete process.env.CONTROLLER_LOOP_ROOT;
+});
+test.after(() => {
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key]; else process.env[key] = savedEnv[key];
+  }
+  for (const dir of created) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const legacyConfig = () => ({ schema_version: 1, capacity: 2, resources: [
+  { worker_id: 'legacy-main-w', project_id: 'proj-main', workspace_id: 'main',
+    workspace_path: mainWs, controller_id: 'ctl-main', executor: 'agy-cli' },
+  { worker_id: 'legacy-train-w', project_id: 'proj-train', workspace_id: 'training',
+    workspace_path: trainingWs, controller_id: 'ctl-train', executor: 'agy-cli' }
+] });
+function newRoot() {
+  const root = mk('root');
+  store.writeConfig(root, legacyConfig());
+  return root;
+}
+const request = (id, p, worker = 'agy-slot3-w') => ({ id, path: p, purpose: 'unit test workspace',
+  registered_by: 'unit-test',
+  resource: { worker_id: worker, project_id: 'proj-agy', controller_id: 'ctl-' + worker } });
+const guard = (expectedRevision = 0) => ({ confirmation: CONFIRM, expectedRevision });
+const leaseReq = (worker, n) => ({ task_id: 'task-' + n, task_token: 'TOKEN_UNIT_TEST_' + n,
+  worker_id: worker, owner: 'unit-test' });
+const sidecar = root => registry.dynamicRegistryPath(root);
+const writeSidecar = (root, value) => {
+  fs.mkdirSync(path.dirname(sidecar(root)), { recursive: true });
+  fs.writeFileSync(sidecar(root), typeof value === 'string' ? value : JSON.stringify(value));
+};
+const entry = p => ({ path: p, kind: 'workspace', executor: 'agy-cli', purpose: 'x' });
+const rawResource = (worker, id, p, extra = {}) => ({ worker_id: worker, project_id: 'proj-agy',
+  workspace_id: id, workspace_path: p, controller_id: 'ctl-' + worker, executor: 'agy-cli',
+  status: 'REGISTERED', ...extra });
+const doc = (workspaces, resources, revision = 1) => ({ schema_version: 1, kind: 'DYNAMIC_WORKSPACE_REGISTRY',
+  revision, workspaces, resources });
+const staticIds = () => registry.forRoot(null).workspaceIds();
+
+test('no sidecar: readConfig equals the legacy static config and static API is unchanged', () => {
+  const root = newRoot();
+  assert.deepEqual(store.readConfig(root), store.readLegacyConfig(root));
+  assert.equal(store.readConfig(root).resources.length, 2);
+  const view = registry.forRoot(root);
+  assert.deepEqual(view.workspaceIds(), Object.keys(registry.manifest().workspaces));
+  assert.equal(view.workspacePath('main'), path.resolve(mainWs));
+  assert.equal(view.workspacePath('agy-slot3'), null);
+  assert.deepEqual(view.describe('main'), { id: 'main', kind: 'workspace', path: path.resolve(mainWs),
+    branch: null, purpose: registry.manifest().workspaces.main.purpose });
+  assert.equal(view.describe('agy-slot3').id, null);
+  assert.deepEqual(view.validateWorkspaceBinding(mainWs), []);
+});
+
+test('registration resolves through the public explicit-root view and validation', () => {
+  const root = newRoot();
+  const dir = mk('agy');
+  const result = store.registerDynamicWorkspace(root, request('agy-slot3', dir), guard(0));
+  assert.equal(result.ok, true);
+  assert.equal(result.code, 'DYNAMIC_WORKSPACE_REGISTERED');
+  assert.equal(result.revision, 1);
+  const view = registry.forRoot(root);
+  const ids = staticIds();
+  assert.deepEqual(view.workspaceIds(), [...ids, 'agy-slot3']);
+  assert.equal(view.workspacePath('agy-slot3'), path.resolve(dir));
+  assert.equal(view.workspaceIdFor(dir), 'agy-slot3');
+  assert.deepEqual(view.describe('agy-slot3'), { id: 'agy-slot3', kind: 'workspace', path: path.resolve(dir),
+    branch: null, purpose: 'unit test workspace', dynamic: true });
+  assert.equal(view.describeWorkspace(dir).id, 'agy-slot3');
+  assert.deepEqual(view.validateWorkspaceBinding(dir), []);
+  assert.deepEqual(view.validateWorkspaceBinding(mk('other')), ['WORKSPACE_NOT_ALLOWLISTED']);
+  const surveyed = view.survey().workspaces.find(w => w.id === 'agy-slot3');
+  assert.equal(surveyed.dynamic, true);
+  assert.deepEqual(surveyed.issues, []);
+  // The legacy static-only view never sees it.
+  const legacyView = registry.forRoot(null);
+  assert.equal(legacyView.workspacePath('agy-slot3'), null);
+  assert.equal(legacyView.workspaceIdFor(dir), null);
+  assert.deepEqual(legacyView.validateWorkspaceBinding(dir), ['WORKSPACE_NOT_ALLOWLISTED']);
+  assert.deepEqual(registry.dynamicRegistryStatus(root).workspace_ids, ['agy-slot3']);
+});
+
+test('default public exports resolve the DATA_ROOT sidecar', () => {
+  const root = newRoot();
+  const dir = mk('agy-default');
+  assert.equal(store.registerDynamicWorkspace(root, request('agy-default', dir), guard(0)).ok, true);
+  const keys = [require.resolve('../../src/core/paths.js'), require.resolve('../../src/core/workspace-registry.js')];
+  const before = process.env.CONTROLLER_LOOP_ROOT;
+  process.env.CONTROLLER_LOOP_ROOT = root;
+  for (const key of keys) delete require.cache[key];
+  try {
+    const fresh = require('../../src/core/workspace-registry.js');
+    assert.equal(fresh.workspacePath('agy-default'), path.resolve(dir));
+    assert.deepEqual(fresh.workspaceIds().slice(-1), ['agy-default']);
+    assert.equal(fresh.workspaceIdFor(dir), 'agy-default');
+    assert.equal(fresh.describe('agy-default').dynamic, true);
+    assert.equal(fresh.describeWorkspace(dir).id, 'agy-default');
+    assert.deepEqual(fresh.validateWorkspaceBinding(dir), []);
+    assert.equal(fresh.workspacePath('main'), path.resolve(mainWs));
+  } finally {
+    if (before === undefined) delete process.env.CONTROLLER_LOOP_ROOT; else process.env.CONTROLLER_LOOP_ROOT = before;
+    for (const key of keys) delete require.cache[key];
+  }
+});
+
+test('legacy reader compatibility: config.json is untouched and a dynamic id there is rejected', () => {
+  const root = newRoot();
+  const configBytes = sha(store.configPath(root));
+  const dir = mk('agy-compat');
+  assert.equal(store.registerDynamicWorkspace(root, request('agy-compat', dir), guard(0)).ok, true);
+  assert.equal(sha(store.configPath(root)), configBytes);
+  const raw = JSON.parse(fs.readFileSync(store.configPath(root), 'utf8'));
+  assert.equal(raw.resources.length, 2);
+  // What a released reader does: fixed static manifest, config.json only.
+  assert.equal(pool.validateConfig(raw, { registeredWorkspaces: staticIds() }).resources.length, 2);
+  assert.equal(store.readLegacyConfig(root).resources.length, 2);
+  // New readers merge the sidecar.
+  const merged = store.readConfig(root);
+  assert.equal(merged.resources.length, 3);
+  assert.equal(merged.capacity, 3);
+  assert.deepEqual(merged.resources.map(r => r.worker_id), ['legacy-main-w', 'legacy-train-w', 'agy-slot3-w']);
+  // Writing the dynamic id into config.json is refused, so old readers never see it.
+  assert.throws(() => store.writeConfig(root, merged), /POOL_WORKSPACE_NOT_REGISTERED/);
+  assert.equal(sha(store.configPath(root)), configBytes);
+  const poisoned = { ...raw, capacity: 3, resources: [...raw.resources, merged.resources[2]] };
+  assert.throws(() => pool.validateConfig(poisoned, { registeredWorkspaces: staticIds() }),
+    /POOL_WORKSPACE_NOT_REGISTERED/);
+  const other = mk('poisoned');
+  fs.mkdirSync(path.dirname(store.configPath(other)), { recursive: true });
+  fs.writeFileSync(store.configPath(other), JSON.stringify(poisoned));
+  assert.throws(() => store.readConfig(other), /POOL_WORKSPACE_NOT_REGISTERED/);
+});
+
+test('live-style active lease is preserved byte-for-byte and the new resource is admitted', () => {
+  const root = newRoot();
+  const first = store.acquireSlotLease(root, leaseReq('legacy-main-w', '000001'));
+  assert.equal(first.code, 'POOL_SLOT_LEASED');
+  const leaseFile = store.leasePath(root, 'legacy-main-w');
+  const lockFile = store.workspaceLockPath(root, mainWs);
+  const configBytes = sha(store.configPath(root));
+  const [leaseBytes, lockBytes] = [sha(leaseFile), sha(lockFile)];
+
+  const dir = mk('agy-live');
+  assert.equal(store.registerDynamicWorkspace(root, request('agy-live', dir, 'agy-live-w'), guard(0)).ok, true);
+  assert.equal(sha(leaseFile), leaseBytes);
+  assert.equal(sha(lockFile), lockBytes);
+  assert.equal(sha(store.configPath(root)), configBytes);
+  assert.equal(store.verifyIdentity(root, { worker_id: 'legacy-main-w', task_id: 'task-000001',
+    task_token: 'TOKEN_UNIT_TEST_000001', workspace_path: mainWs }).ok, true);
+
+  const second = store.acquireSlotLease(root, leaseReq('agy-live-w', '000002'));
+  assert.equal(second.code, 'POOL_SLOT_LEASED');
+  assert.equal(second.lease.workspace_id, 'agy-live');
+  assert.equal(second.lease.executor, 'agy-cli');
+  assert.equal(store.readLeases(root).length, 2);
+  assert.equal(sha(leaseFile), leaseBytes);
+  assert.equal(store.acquireSlotLease(root, leaseReq('agy-live-w', '000003')).code, 'POOL_SLOT_BUSY_OR_UNKNOWN');
+  assert.equal(store.renewSlotLease(root, { worker_id: 'legacy-main-w', task_id: 'task-000001',
+    task_token: 'TOKEN_UNIT_TEST_000001', workspace_path: mainWs }).ok, true);
+  assert.equal(store.releaseSlotLease(root, { worker_id: 'agy-live-w', task_id: 'task-000002',
+    task_token: 'TOKEN_UNIT_TEST_000002', workspace_path: dir }).ok, true);
+});
+
+test('registration guards: confirmation, revision CAS, held pool lock, quiescence', () => {
+  const root = newRoot();
+  const dir = mk('agy-guards');
+  assert.throws(() => store.registerDynamicWorkspace(root, request('agy-guards', dir), { expectedRevision: 0 }),
+    /DYNAMIC_REGISTRATION_CONFIRMATION_REQUIRED/);
+  assert.throws(() => store.registerDynamicWorkspace(root, request('agy-guards', dir), { confirmation: CONFIRM }),
+    /DYNAMIC_REGISTRY_EXPECTED_REVISION_REQUIRED/);
+  assert.equal(store.registerDynamicWorkspace(root, request('agy-guards', dir), guard(5)).code,
+    'DYNAMIC_REGISTRY_REVISION_CONFLICT');
+  fs.writeFileSync(store.poolLockPath(root), '{}');
+  assert.throws(() => store.registerDynamicWorkspace(root, request('agy-guards', dir), guard(0)), /POOL_LOCK_BUSY/);
+  fs.unlinkSync(store.poolLockPath(root));
+  quiescence.begin(root, { reason: 'UNIT_TEST_DRAIN' });
+  assert.equal(store.registerDynamicWorkspace(root, request('agy-guards', dir), guard(0)).code,
+    'RUNTIME_QUIESCING_NO_REGISTER');
+  assert.equal(fs.existsSync(sidecar(root)), false);
+
+  const open = newRoot();
+  assert.equal(store.registerDynamicWorkspace(open, request('agy-guards', dir), guard(0)).revision, 1);
+  const bytes = sha(sidecar(open));
+  // identical retry is an idempotent no-op even with a stale revision
+  const again = store.registerDynamicWorkspace(open, request('agy-guards', dir), guard(0));
+  assert.equal(again.code, 'DYNAMIC_WORKSPACE_ALREADY_REGISTERED');
+  assert.equal(sha(sidecar(open)), bytes);
+  assert.equal(store.registerDynamicWorkspace(open, request('agy-guards-2', mk('agy-guards2'), 'agy-two-w'),
+    guard(1)).revision, 2);
+});
+
+test('registration rejects shadowing, duplicates and unsafe paths without writing', () => {
+  const root = newRoot();
+  const dir = mk('agy-invalid');
+  const code = (req, g = guard(0)) => store.registerDynamicWorkspace(root, req, g).code;
+  assert.equal(code(request('main', dir)), 'DYNAMIC_WORKSPACE_ID_SHADOWS_STATIC');
+  assert.equal(code(request('MAIN', dir)), 'DYNAMIC_WORKSPACE_ID_INVALID');
+  assert.equal(code(request('Agy-Upper', dir)), 'DYNAMIC_WORKSPACE_ID_INVALID');
+  assert.equal(code(request('shadow-main', mainWs)), 'DYNAMIC_WORKSPACE_PATH_SHADOWED');
+  assert.equal(code(request('shadow-code', CODE_ROOT)), 'DYNAMIC_WORKSPACE_PATH_SHADOWED');
+  const nestedStatic = path.join(mainWs, 'nested');
+  fs.mkdirSync(nestedStatic);
+  assert.equal(code(request('nested-static', nestedStatic)), 'DYNAMIC_WORKSPACE_PATH_SHADOWED');
+  assert.equal(code(request('relative-ws', path.join('relative', 'dir'))), 'DYNAMIC_WORKSPACE_PATH_NOT_ABSOLUTE');
+  assert.equal(code(request('dotdot-ws', dir + path.sep + '..' + path.sep + path.basename(dir))),
+    'DYNAMIC_WORKSPACE_PATH_NOT_ABSOLUTE');
+  assert.equal(code(request('missing-ws', path.join(dir, 'nope'))), 'DYNAMIC_WORKSPACE_NOT_REAL_DIRECTORY');
+  const file = path.join(dir, 'file.txt');
+  fs.writeFileSync(file, 'x');
+  assert.equal(code(request('file-ws', file)), 'DYNAMIC_WORKSPACE_NOT_REAL_DIRECTORY');
+  const link = path.join(mk('links'), 'link');
+  let linked = true;
+  try { fs.symlinkSync(dir, link, 'junction'); } catch { linked = false; }
+  if (linked) assert.equal(code(request('link-ws', link)), 'DYNAMIC_WORKSPACE_SYMLINK');
+  assert.equal(code(request('bad-resource', dir, 'x')), 'DYNAMIC_REGISTRATION_REJECTED');
+  // legacy worker id (case-insensitive) is protected
+  assert.equal(code(request('dup-legacy', dir, 'LEGACY-main-w')), 'DYNAMIC_REGISTRATION_REJECTED');
+  assert.equal(fs.existsSync(sidecar(root)), false);
+
+  assert.equal(store.registerDynamicWorkspace(root, request('agy-first', dir), guard(0)).ok, true);
+  const bytes = sha(sidecar(root));
+  assert.equal(code(request('agy-first', mk('moved')), guard(1)), 'DYNAMIC_WORKSPACE_ID_DUPLICATE');
+  assert.equal(code(request('agy-other', dir, 'agy-other-w'), guard(1)), 'DYNAMIC_WORKSPACE_PATH_DUPLICATE');
+  const nestedDynamic = path.join(dir, 'nested');
+  fs.mkdirSync(nestedDynamic);
+  assert.equal(code(request('nested-dynamic', nestedDynamic, 'agy-nested-w'), guard(1)), 'DYNAMIC_WORKSPACE_PATH_DUPLICATE');
+  assert.equal(code(request('agy-third', mk('third'), 'agy-slot3-w'), guard(1)), 'DYNAMIC_REGISTRATION_REJECTED');
+  assert.equal(sha(sidecar(root)), bytes);
+});
+
+test('registration is refused while a lease or workspace lock exists for the new worker or path', () => {
+  const root = newRoot();
+  const staleDir = mk('stale');
+  const staleLease = { schema_version: 1, worker_id: 'agy-stale-w', project_id: 'proj-agy',
+    workspace_id: 'agy-stale', workspace_path: staleDir, task_token: 'TOKEN_UNIT_TEST_STALE',
+    task_id: 'task-stale', controller_id: 'ctl-stale', state: 'ACTIVE', lease_epoch: 1 };
+  pool.validateLease(staleLease);
+  fs.mkdirSync(path.dirname(store.leasePath(root, 'agy-stale-w')), { recursive: true });
+  fs.writeFileSync(store.leasePath(root, 'agy-stale-w'), JSON.stringify(staleLease));
+  assert.equal(store.registerDynamicWorkspace(root, request('agy-stale', staleDir, 'agy-stale-w'), guard(0)).code,
+    'DYNAMIC_REGISTRATION_ACTIVE_LEASE');
+  const lockedDir = mk('locked');
+  const lock = { schema_version: 1, workspace_path: lockedDir, worker_id: 'other-worker-w',
+    task_token: 'TOKEN_UNIT_TEST_LOCKED', lease_epoch: 1, owner: 'unit-test' };
+  pool.validateWorkspaceLock(lock);
+  fs.mkdirSync(path.dirname(store.workspaceLockPath(root, lockedDir)), { recursive: true });
+  fs.writeFileSync(store.workspaceLockPath(root, lockedDir), JSON.stringify(lock));
+  assert.equal(store.registerDynamicWorkspace(root, request('agy-locked', lockedDir, 'agy-locked-w'), guard(0)).code,
+    'DYNAMIC_REGISTRATION_ACTIVE_LEASE');
+  assert.equal(fs.existsSync(sidecar(root)), false);
+});
+
+test('read time: invalid, shadowing or conflicting sidecar entries fail closed; legacy stays readable', () => {
+  const root = newRoot();
+  const good = mk('good');
+  const dup = mk('dup');
+  const file = path.join(mk('files'), 'f.txt');
+  fs.writeFileSync(file, 'x');
+  writeSidecar(root, doc({
+    'training': entry(dup),
+    'sneaky-ws': entry(trainingWs),
+    'relative-ws': entry(path.join('rel', 'dir')),
+    'missing-ws': entry(path.join(good, 'nope')),
+    'file-ws': entry(file),
+    'bad kind': entry(good),
+    'cursor-ws': { ...entry(mk('cur')), executor: 'cursor' },
+    'agy-good': entry(good),
+    'agy-dup': entry(good)
+  }, [
+    rawResource('legacy-main-w', 'agy-good', good),
+    rawResource('agy-static-w', 'training', trainingWs),
+    rawResource('agy-mismatch-w', 'agy-good', dup),
+    rawResource('agy-cursor-w', 'agy-good', good, { executor: 'cursor' }),
+    rawResource('agy-ok-w', 'agy-good', good)
+  ]));
+  const status = registry.dynamicRegistryStatus(root);
+  const text = status.issues.join('|');
+  for (const code of ['DYNAMIC_WORKSPACE_ID_SHADOWS_STATIC:training', 'DYNAMIC_WORKSPACE_PATH_SHADOWED:sneaky-ws',
+    'DYNAMIC_WORKSPACE_PATH_NOT_ABSOLUTE:relative-ws', 'DYNAMIC_WORKSPACE_NOT_REAL_DIRECTORY:missing-ws',
+    'DYNAMIC_WORKSPACE_NOT_REAL_DIRECTORY:file-ws', 'DYNAMIC_WORKSPACE_ID_INVALID:bad kind',
+    'DYNAMIC_WORKSPACE_EXECUTOR_INVALID:cursor-ws', 'DYNAMIC_WORKSPACE_PATH_DUPLICATE:agy-dup'])
+    assert.ok(text.includes(code), code + ' in ' + text);
+  assert.deepEqual(status.workspace_ids, ['agy-good']);
+  const view = registry.forRoot(root);
+  assert.equal(view.workspacePath('training'), path.resolve(trainingWs));
+  assert.equal(view.workspacePath('sneaky-ws'), null);
+  const merged = store.readConfig(root);
+  assert.deepEqual(merged.resources.map(r => r.worker_id), ['legacy-main-w', 'legacy-train-w', 'agy-ok-w']);
+  const issues = merged.dynamic_issues.join('|');
+  for (const code of ['DYNAMIC_RESOURCE_WORKER_DUPLICATE:legacy-main-w', 'DYNAMIC_RESOURCE_WORKSPACE_NOT_DYNAMIC:agy-static-w',
+    'DYNAMIC_RESOURCE_PATH_MISMATCH:agy-mismatch-w', 'DYNAMIC_RESOURCE_EXECUTOR_INVALID:agy-cursor-w'])
+    assert.ok(issues.includes(code), code + ' in ' + issues);
+  assert.equal(store.acquireSlotLease(root, leaseReq('agy-static-w', '000009')).code, 'POOL_WORKSPACE_NOT_REGISTERED');
+});
+
+test('read time: env override onto a dynamic path wins statically and excludes the dynamic entry', () => {
+  const root = newRoot();
+  const dir = mk('agy-env');
+  assert.equal(store.registerDynamicWorkspace(root, request('agy-env', dir), guard(0)).ok, true);
+  const before = process.env.CONTROLLER_LOOP_WS_TRAINING;
+  process.env.CONTROLLER_LOOP_WS_TRAINING = dir;
+  try {
+    const view = registry.forRoot(root);
+    assert.equal(view.workspacePath('agy-env'), null);
+    assert.equal(view.workspaceIdFor(dir), 'training');
+    assert.ok(registry.dynamicRegistryStatus(root).issues.includes('DYNAMIC_WORKSPACE_PATH_SHADOWED:agy-env'));
+  } finally {
+    process.env.CONTROLLER_LOOP_WS_TRAINING = before;
+  }
+});
+
+test('corrupt, oversized or unsupported sidecars never break static resolution or legacy leases', () => {
+  const bad = [
+    ['not json', '{nope', 'DYNAMIC_REGISTRY_UNREADABLE'],
+    ['oversized', ' '.repeat(70 * 1024), 'DYNAMIC_REGISTRY_UNREADABLE'],
+    ['wrong schema', JSON.stringify({ ...doc({}, []), schema_version: 2 }), 'DYNAMIC_REGISTRY_SCHEMA_UNSUPPORTED'],
+    ['wrong kind', JSON.stringify({ ...doc({}, []), kind: 'OTHER' }), 'DYNAMIC_REGISTRY_SCHEMA_UNSUPPORTED'],
+    ['bad revision', JSON.stringify({ ...doc({}, []), revision: 0 }), 'DYNAMIC_REGISTRY_SCHEMA_UNSUPPORTED']
+  ];
+  for (const [label, content, issue] of bad) {
+    const root = newRoot();
+    writeSidecar(root, content);
+    const status = registry.dynamicRegistryStatus(root);
+    assert.deepEqual(status.issues, [issue], label);
+    assert.deepEqual(status.workspace_ids, [], label);
+    assert.deepEqual(registry.forRoot(root).workspaceIds(), staticIds(), label);
+    const config = store.readConfig(root);
+    assert.deepEqual(config.resources, store.readLegacyConfig(root).resources, label);
+    assert.equal(store.acquireSlotLease(root, leaseReq('legacy-train-w', '000010')).code, 'POOL_SLOT_LEASED', label);
+    assert.equal(store.registerDynamicWorkspace(root, request('agy-bad', mk('bad')), guard(0)).code,
+      'DYNAMIC_REGISTRY_UNHEALTHY', label);
+  }
+});
+
+test('a registered workspace that later becomes invalid is not admitted', () => {
+  const root = newRoot();
+  const dir = mk('agy-gone');
+  assert.equal(store.registerDynamicWorkspace(root, request('agy-gone', dir, 'agy-gone-w'), guard(0)).ok, true);
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(store.readConfig(root).resources.length, 2);
+  const result = store.acquireSlotLease(root, leaseReq('agy-gone-w', '000011'));
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'POOL_WORKSPACE_NOT_REGISTERED');
+  assert.deepEqual(store.readLeases(root), []);
+});

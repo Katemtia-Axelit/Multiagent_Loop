@@ -62,28 +62,79 @@ function writeAtomic(file, value) {
   catch (error) { try { fs.unlinkSync(temp); } catch {} throw error; }
 }
 
-function resolveResourcePath(resource) {
-  return registry.workspacePath(resource.workspace_id) || null;
-}
+// Legacy config.json is validated against the STATIC manifest only, exactly as
+// released readers do. A dynamic workspace id in config.json is rejected.
 function validateConfigWithRegistry(root, config) {
-  const registered = registry.workspaceIds();
-  const validated = pool.validateConfig(config, { registeredWorkspaces: registered });
+  const view = registry.forRoot(null);
+  const validated = pool.validateConfig(config, { registeredWorkspaces: view.workspaceIds() });
   for (const resource of validated.resources) {
-    const expected = resolveResourcePath(resource);
+    const expected = view.workspacePath(resource.workspace_id) || null;
     if (!expected) throw Error('POOL_WORKSPACE_NOT_REGISTERED');
     if (pool.normalizeWorkspace(expected) !== pool.normalizeWorkspace(resource.workspace_path))
       throw Error('POOL_WORKSPACE_PATH_MISMATCH');
   }
-  targetContract.validateTargets(validated, registry);
+  targetContract.validateTargets(validated, view);
   return validated;
 }
 function defaultConfig() {
   return { schema_version: 1, capacity: 1, resources: [] };
 }
-function readConfig(root) {
+function readLegacyConfig(root) {
   const raw = readJsonMaybe(configPath(root));
   if (!raw) return defaultConfig();
   return validateConfigWithRegistry(root, raw);
+}
+
+const DYNAMIC_CONTROLLER_FIELDS = ['worker_id', 'project_id', 'controller_id', 'slot_id',
+  'target_controller_id', 'source_controller_id', 'session_scope'];
+
+// Merge strictly validated sidecar resources into an already validated legacy
+// config. Invalid dynamic resources are excluded (fail closed) and reported;
+// they can never make the legacy resources unreadable.
+function mergeDynamicResources(legacy, reg) {
+  if (!reg.present && !reg.issues.length) return legacy;
+  const view = registry.forRegistry(reg);
+  const staticIds = new Set(registry.forRoot(null).workspaceIds().map(id => id.toLowerCase()));
+  const issues = reg.issues.slice();
+  const kept = [];
+  const workers = new Set(legacy.resources.map(r => r.worker_id.toLowerCase()));
+  const paths = new Set(legacy.resources.map(r => pool.normalizeWorkspace(r.workspace_path)));
+  for (const candidate of reg.resources) {
+    const label = String(candidate && candidate.worker_id).slice(0, 80);
+    try {
+      pool.validateResource(candidate, {});
+      const entry = Object.prototype.hasOwnProperty.call(reg.workspaces, candidate.workspace_id)
+        ? reg.workspaces[candidate.workspace_id] : null;
+      if (!entry || staticIds.has(candidate.workspace_id.toLowerCase()))
+        throw Error('DYNAMIC_RESOURCE_WORKSPACE_NOT_DYNAMIC');
+      if (candidate.executor !== 'agy-cli') throw Error('DYNAMIC_RESOURCE_EXECUTOR_INVALID');
+      const normalized = pool.normalizeWorkspace(candidate.workspace_path);
+      if (normalized === null || normalized !== pool.normalizeWorkspace(entry.path))
+        throw Error('DYNAMIC_RESOURCE_PATH_MISMATCH');
+      if (workers.has(candidate.worker_id.toLowerCase())) throw Error('DYNAMIC_RESOURCE_WORKER_DUPLICATE');
+      if (paths.has(normalized)) throw Error('DYNAMIC_RESOURCE_PATH_DUPLICATE');
+      if (legacy.capacity + kept.length + 1 > 32) throw Error('DYNAMIC_RESOURCE_CAPACITY_EXCEEDED');
+      targetContract.validateTargets({ resources: [...legacy.resources, ...kept, candidate] }, view);
+      kept.push(candidate);
+      workers.add(candidate.worker_id.toLowerCase());
+      paths.add(normalized);
+    } catch (error) {
+      issues.push(String(error.message || error).slice(0, 120) + ':' + label);
+    }
+  }
+  if (!kept.length) return { ...legacy, dynamic_issues: issues };
+  const merged = { ...legacy, capacity: Math.min(32, legacy.capacity + kept.length),
+    resources: [...legacy.resources, ...kept], dynamic_issues: issues };
+  try {
+    pool.validateConfig(merged, { registeredWorkspaces: view.workspaceIds() });
+    targetContract.validateTargets(merged, view);
+  } catch (error) {
+    return { ...legacy, dynamic_issues: [...issues, 'DYNAMIC_MERGE_REJECTED:' + String(error.message || error).slice(0, 120)] };
+  }
+  return merged;
+}
+function readConfig(root) {
+  return mergeDynamicResources(readLegacyConfig(root), registry.readDynamicRegistry(root));
 }
 function writeConfig(root, config, { confirmation = 'POOL_CONFIG_UPDATE_AUTHORIZED' } = {}) {
   if (confirmation !== 'POOL_CONFIG_UPDATE_AUTHORIZED') throw Error('POOL_CONFIG_CONFIRMATION_REQUIRED');
@@ -195,10 +246,11 @@ function acquireSlotLease(root, request, { now = () => new Date(), observationsB
     const state = quiescence.readState(root);
     if (state && state.state !== 'OPEN') return { ok: false, code: 'RUNTIME_QUIESCING_NO_SEND', no_retry: true };
     const config = readConfig(root);
+    const view = registry.forRoot(root);
     const leases = readLeases(root), locks = readWorkspaceLocks(root);
-    const targets = targetContract.validateTargets(config, registry, observationsByWorker).resources;
+    const targets = targetContract.validateTargets(config, view, observationsByWorker).resources;
     const admission = pool.canAdmit(config, leases, locks, request,
-      { registeredWorkspaces: registry.workspaceIds(), targets });
+      { registeredWorkspaces: view.workspaceIds(), targets });
     if (!admission.ok) return admission;
     const resource = admission.resource;
     const target = targets.find(t => t.worker_id === resource.worker_id) || null;
@@ -574,9 +626,85 @@ function drainAndRecover(root, { maintenanceId, confirmation, archiveLease, now 
   });
 }
 
+// Guarded, explicit registration of one dynamic AGY workspace + resource into
+// the versioned sidecar. Never writes config.json, leases, workspace locks or
+// the static manifest. Serialized under the ledger lock + pool lock; revision
+// compare-and-swap; fails closed on any validation problem.
+const DYNAMIC_CONFIRMATION = 'DYNAMIC_WORKSPACE_REGISTRATION_AUTHORIZED';
+function registerDynamicWorkspace(root, request, { confirmation, expectedRevision, now = () => new Date() } = {}) {
+  if (confirmation !== DYNAMIC_CONFIRMATION) throw Error('DYNAMIC_REGISTRATION_CONFIRMATION_REQUIRED');
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+    throw Error('DYNAMIC_REGISTRY_EXPECTED_REVISION_REQUIRED');
+  const input = request && typeof request === 'object' ? request : {};
+  const given = input.resource && typeof input.resource === 'object' ? input.resource : {};
+  return withPoolTransaction(root, { operation: 'REGISTER_DYNAMIC_WORKSPACE', worker_id: given.worker_id }, () => {
+    const reject = (code, extra = {}) => ({ ok: false, code, no_retry: true, ...extra });
+    const state = quiescence.readState(root);
+    if (state && state.state !== 'OPEN') return reject('RUNTIME_QUIESCING_NO_REGISTER');
+    const reg = registry.readDynamicRegistry(root);
+    if (reg.issues.length) return reject('DYNAMIC_REGISTRY_UNHEALTHY', { issues: reg.issues });
+
+    const resource = { executor: 'agy-cli', status: 'REGISTERED',
+      workspace_id: input.id, workspace_path: input.path };
+    for (const field of DYNAMIC_CONTROLLER_FIELDS) if (given[field] !== undefined) resource[field] = given[field];
+    const sameResource = (a, b) => Object.keys({ ...a, ...b }).every(k => (a[k] ?? null) === (b[k] ?? null));
+    const has = (map, id) => typeof id === 'string' && Object.prototype.hasOwnProperty.call(map, id);
+
+    // Identical re-registration is an idempotent no-op (retry-safe, no write).
+    const existing = has(reg.workspaces, input.id) ? reg.workspaces[input.id] : null;
+    if (existing && typeof input.path === 'string' &&
+        registry.normWin(existing.path) === registry.normWin(input.path)) {
+      const prior = reg.resources.find(r => r && r.workspace_id === input.id);
+      if (prior && sameResource(prior, resource))
+        return { ok: true, code: 'DYNAMIC_WORKSPACE_ALREADY_REGISTERED', no_op: true, revision: reg.revision };
+    }
+    if (reg.revision !== expectedRevision)
+      return reject('DYNAMIC_REGISTRY_REVISION_CONFLICT', { current_revision: reg.revision });
+    if (existing) return reject('DYNAMIC_WORKSPACE_ID_DUPLICATE');
+
+    const entry = { path: input.path, kind: 'workspace', executor: 'agy-cli',
+      purpose: typeof input.purpose === 'string' ? input.purpose.slice(0, 160) : null,
+      registered_at: now().toISOString(),
+      registered_by: String(input.registered_by || 'operator').slice(0, 80) };
+    const taken = new Set();
+    for (const id of Object.keys(reg.workspaces)) {
+      taken.add(registry.normWin(reg.workspaces[id].path));
+      try { taken.add(registry.normWin(fs.realpathSync.native(reg.workspaces[id].path))); } catch {}
+    }
+    const entryIssues = registry.validateDynamicWorkspace(input.id, entry, { taken });
+    if (entryIssues.length) return reject(entryIssues[0]);
+
+    const workspaces = Object.assign(Object.create(null), reg.workspaces, { [input.id]: entry });
+    const candidate = { present: true, revision: reg.revision, workspaces,
+      resources: [...reg.resources, resource], issues: [] };
+    const merged = mergeDynamicResources(readLegacyConfig(root), candidate);
+    if (!merged.resources.includes(resource)) {
+      const why = merged.dynamic_issues[merged.dynamic_issues.length - 1] || 'DYNAMIC_RESOURCE_REJECTED';
+      return reject('DYNAMIC_REGISTRATION_REJECTED', { issues: [why] });
+    }
+
+    const wid = resource.worker_id.toLowerCase();
+    const wanted = pool.normalizeWorkspace(resource.workspace_path);
+    const busy = record => String(record.worker_id).toLowerCase() === wid ||
+      pool.normalizeWorkspace(record.workspace_path) === wanted;
+    if (readLeases(root).some(busy) || readWorkspaceLocks(root).some(busy))
+      return reject('DYNAMIC_REGISTRATION_ACTIVE_LEASE');
+
+    const revision = reg.revision + 1;
+    writeAtomic(registry.dynamicRegistryPath(root), {
+      schema_version: registry.DYNAMIC_SCHEMA_VERSION, kind: registry.DYNAMIC_KIND, revision,
+      workspaces: { ...reg.workspaces, [input.id]: entry },
+      resources: [...reg.resources, resource]
+    });
+    return { ok: true, code: 'DYNAMIC_WORKSPACE_REGISTERED', revision, workspace_id: input.id,
+      worker_id: resource.worker_id };
+  });
+}
+
 module.exports = {
   poolDir, configPath, poolLockPath, leasePath, workspaceLockPath, workspaceKey,
-  readConfig, writeConfig, readLeases, readLease, readWorkspaceLocks, readWorkspaceLock,
+  readConfig, readLegacyConfig, writeConfig, registerDynamicWorkspace,
+  readLeases, readLease, readWorkspaceLocks, readWorkspaceLock,
   withPoolLock, withPoolTransaction, acquireSlotLease, verifyIdentity, renewSlotLease,
   releaseSlotLease, settleTaskSlot, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,
   inspectPool, readBindingForTask, drainAndRecover, releaseArchivedTaskSlot
