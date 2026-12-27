@@ -497,6 +497,10 @@ function directAgentReviewDisposition(decision,resolution){
  return (decision==='ACCEPTED'&&resolution==='ACCEPTED')||
   (decision==='NEEDS_FOLLOWUP'&&resolution==='COMPLETED_WITH_FOLLOWUP');
 }
+function directAgentTokenTail(text,token){
+ const tail=String(text||'').trimEnd().split(/\r?\n/).at(-1);
+ return tail===token||tail==='TASK_TOKEN: '+token;
+}
 function reviewedDirectAgentEvidence(root,m,e,lease){
  try{
   if(e.mode!=='Agent'||(e.executor||'cursor')!=='cursor'||e.mutation!=='ALLOW'||
@@ -522,7 +526,7 @@ function reviewedDirectAgentEvidence(root,m,e,lease){
    !UUID.test(response?.generation_id||'')||response.model!==knownHookModelId(e.model_profile)||
    canonicalWorkspacePath(response.workspace_root)!==canonicalWorkspacePath(e.workspace)||
    response.token_present!==true||typeof response.final_response_text!=='string'||
-   response.final_response_text.trimEnd().split(/\r?\n/).at(-1)!==token||
+   !directAgentTokenTail(response.final_response_text,token)||
    sha(response.final_response_text)!==response.final_response_sha256||!transcript?.exists||
    shaFile(transcript.path)!==transcript.sha256)return null;
   const memberships=findCanonicalMembership(root,token);
@@ -3839,7 +3843,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={directAgentReviewDisposition,reviewedDirectAgentEvidence,selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,prepareAgyPlanBinding,selectExecutorForNewTask,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
