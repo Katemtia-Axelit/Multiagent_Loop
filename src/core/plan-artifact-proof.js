@@ -17,8 +17,13 @@ function selectPlanArtifact(files,transcriptPath,token,{requireCreatePlan=false}
   for(const row of rows(transcriptPath)){
     if(row.role!=='assistant'||!Array.isArray(row.message?.content))continue;
     for(const item of row.message.content){
-      if(item.type==='tool_use'&&item.name==='CreatePlan'&&
-         typeof item.input?.plan==='string'&&item.input.plan.includes(token))calls.push(item);
+      if(item.type!=='tool_use')continue;
+      // Cursor 3.27 can expose the same native tool through its dynamic
+      // dispatcher. Only the exact Cursor namespace and tool are equivalent.
+      const input=item.name==='CreatePlan'?item.input:
+        item.name==='CallDynamicTool'&&item.input?.namespace==='cursor'&&
+        item.input?.toolName==='CreatePlan'?item.input.arguments:null;
+      if(typeof input?.plan==='string'&&input.plan.includes(token))calls.push({input});
     }
   }
   if(calls.length!==1||typeof calls[0].input.name!=='string')return null;

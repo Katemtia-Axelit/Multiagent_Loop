@@ -67,3 +67,22 @@ test('CreatePlan proof accepts exact quoted YAML names without relaxing body or 
   assert.equal(selectPlanArtifact([file,other],transcript,token,{requireCreatePlan:true}),null);
  }finally{fs.rmSync(dir,{recursive:true,force:true})}
 });
+
+test('Cursor dynamic CreatePlan requires exact namespace, tool and artifact',()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dynamic-plan-proof-'));
+ try{
+  const file=path.join(dir,'actual.plan.md'),tx=path.join(dir,'transcript.jsonl');
+  const token='TEST_DYNAMIC_PLAN_TOKEN',name='Native plan',plan='# Plan\n'+token;
+  fs.writeFileSync(file,'---\nname: Native plan\n---\n'+plan+'\n');
+  const write=(namespace,toolName,body=plan,repeat=false)=>{
+   const call={type:'tool_use',name:'CallDynamicTool',input:{namespace,toolName,arguments:{name,plan:body}}};
+   fs.writeFileSync(tx,JSON.stringify({role:'assistant',message:{content:repeat?[call,call]:[call]}})+'\n');
+  };
+  write('cursor','CreatePlan');
+  assert.equal(selectPlanArtifact([file],tx,token,{requireCreatePlan:true}),file);
+  write('other','CreatePlan');assert.equal(selectPlanArtifact([file],tx,token,{requireCreatePlan:true}),null);
+  write('cursor','Other');assert.equal(selectPlanArtifact([file],tx,token,{requireCreatePlan:true}),null);
+  write('cursor','CreatePlan',plan+' changed');assert.equal(selectPlanArtifact([file],tx,token,{requireCreatePlan:true}),null);
+  write('cursor','CreatePlan',plan,true);assert.equal(selectPlanArtifact([file],tx,token,{requireCreatePlan:true}),null);
+ }finally{fs.rmSync(dir,{recursive:true,force:true})}
+});
