@@ -103,4 +103,20 @@ function inspectArchivedStoppedSends(root, overrides={}) {
   }
   return {proven:provenCount,unproven};
 }
-module.exports={inspectArchivedStoppedSends};
+function verifyArchivedCompatibilityPointer(root) {
+  try {
+    const store=require('./cursor-wake-binding-store.js');
+    const pointer=store.readActiveBinding(root);
+    if(!pointer || pointer.state!=='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY' || pointer.no_retry!==true) return false;
+    const scoped=store.readTaskBinding(root,pointer.task_token);
+    if(!scoped || store.bindingDigest(scoped)!==store.bindingDigest(pointer)) return false;
+    const archive=json(store.forceArchivePath(root,pointer.task_token));
+    const {observed_build,...original}=archive;
+    return archive.schema_version===1 && archive.kind==='OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' &&
+      archive.task_id===pointer.task_id && archive.task_token===pointer.task_token &&
+      archive.workspace===pointer.expected_workspace && archive.delivery_outcome==='UNKNOWN' &&
+      archive.no_retry===true && archive.archived_at===pointer.operator_archived_at &&
+      store.bindingDigest(original)===pointer.operator_archive_sha256;
+  } catch { return false; }
+}
+module.exports={inspectArchivedStoppedSends,verifyArchivedCompatibilityPointer};

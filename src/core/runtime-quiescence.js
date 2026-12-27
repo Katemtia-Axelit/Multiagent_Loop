@@ -296,7 +296,7 @@ function readTerminalDecision(root,token,intent){
   return value;
  }catch{return null}
 }
-const {inspectArchivedStoppedSends}=require("./archived-stopped-send.js");
+const {inspectArchivedStoppedSends,verifyArchivedCompatibilityPointer}=require("./archived-stopped-send.js");
 function inspectFirstStart(root,options={}){
  const errors=[];
  const status=inspect(root,options);
@@ -370,6 +370,7 @@ function inspectFirstStart(root,options={}){
  return {ok:errors.length===0,errors,mode:'SCOPED_FIRST_START_ADMISSION',
   requested_service_ids:requested,services:selected,maintenance:status,
   archived_stopped_send_records:archived.proven,first_start_unmatched_send_intents:firstIntents.unresolved,
+  archived_compatibility_pointer_verified:activeBindings.length===0&&verifyArchivedCompatibilityPointer(root),
   active_bindings_checked:activeBindings.filter((b)=>b&&b.state==='ARMED').length};
 }
 module.exports={statePath,lockPath,controlLockPath,readState,acquireAdmission,withAdmission,

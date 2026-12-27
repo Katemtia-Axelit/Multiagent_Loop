@@ -1,12 +1,12 @@
 'use strict';
 const test=require('node:test'), assert=require('node:assert/strict');
 const fs=require('node:fs'), path=require('node:path'), os=require('node:os'), crypto=require('node:crypto');
-const {inspectArchivedStoppedSends}=require('../../src/core/archived-stopped-send.js');
+const {inspectArchivedStoppedSends,verifyArchivedCompatibilityPointer}=require('../../src/core/archived-stopped-send.js');
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex').toUpperCase();
 function fixture(t) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'archived-send-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
-  const token='TEST_TASK', task='TEST-TASK';
+  const token='TEST_TASK_TOKEN', task='TEST-TASK';
   const put=(p,value)=>{
     const file=path.join(root,p);fs.mkdirSync(path.dirname(file),{recursive:true});
     const bytes=Buffer.from(typeof value==='string'?value:JSON.stringify(value));
@@ -48,4 +48,22 @@ test('only exact archived dead send is eligible for first-start observation',t=>
 test('missing authorization or changed identity cannot admit a send',t=>{
   const f=fixture(t);f.archive.authorization.source='UNKNOWN';f.put(f.archivePath,f.archive);
   assert.deepEqual(inspectArchivedStoppedSends(f.root,f.checks),{proven:0,unproven:1});
+});
+test('a compatibility pointer must match its scoped binding and exact archive',t=>{
+  const f=fixture(t), store=require('../../src/core/cursor-wake-binding-store.js');
+  const archive={schema_version:1,kind:'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY',task_id:'TEST-TASK',
+    task_token:f.token,workspace:'workspace',delivery_outcome:'UNKNOWN',no_retry:true,archived_at:'2026-01-01T00:00:00Z'};
+  const binding={state:'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY',task_id:'TEST-TASK',task_token:f.token,
+    expected_workspace:'workspace',phase:'PlanReady',no_retry:true,operator_archived_at:archive.archived_at,
+    operator_archive_sha256:store.bindingDigest(archive)};
+  f.put('state/cursor-wake-binding-archives/'+f.token+'.json',archive);
+  f.put('state/cursor-wake-binding.json',binding);
+  f.put('state/cursor-wake-bindings/'+f.token+'.json',{schema_version:1,scope_version:1,
+    record_kind:'BINDING_SNAPSHOT',task_id:'TEST-TASK',task_token:f.token,phase:'PlanReady',workspace:'workspace',binding});
+  assert.equal(verifyArchivedCompatibilityPointer(f.root),true);
+  f.put('state/cursor-wake-binding.json',{...binding,state:'ARMED'});
+  assert.equal(verifyArchivedCompatibilityPointer(f.root),false);
+  f.put('state/cursor-wake-binding.json',binding);
+  f.put('state/cursor-wake-binding-archives/'+f.token+'.json',{...archive,no_retry:false});
+  assert.equal(verifyArchivedCompatibilityPointer(f.root),false);
 });
