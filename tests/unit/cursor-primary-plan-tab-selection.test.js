@@ -67,7 +67,7 @@ function pageFor(tabRows,actions,options={}){
     return [];
    }
   };
-  try{return await fn(arg)}finally{global.document=prior;}
+  try{if(options.serialized){const vm=require('node:vm');return await vm.runInNewContext('('+fn.toString()+')(arg)',{document:global.document,innerWidth:800,innerHeight:600,arg});}return await fn(arg)}finally{global.document=prior;}
  }};
 }
 function makeDriver(tabRows,actions,options={}){
@@ -141,6 +141,7 @@ async function run(){
   equal(selection.plan_sha256,planSha256);equal(selection.plan_token,planToken);
   equal(tabRows[1].selected,true);equal(actions.build,0);
   driver.getPage=async()=>pageFor(tabRows,actions,{native:true});
+  driver.getPage=async()=>pageFor(tabRows,actions,{native:true,serialized:true});
   const reinspected=await driver.inspectPlanBuild(args);
   equal(reinspected.ready,true);equal(reinspected.clicked,false);equal(reinspected.plan_tab_selected,true);
   equal(reinspected.plan_token,planToken);equal(reinspected.hit_evidence.unique_build_control,1);
