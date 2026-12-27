@@ -210,9 +210,99 @@ function assertWorkspaceWritable(workspaceLocks, { worker_id, task_token, worksp
   return { ok: true, workspace_key: workspace };
 }
 
+/**
+ * Pure evidence gate for retiring or re-registering one idle dynamic resource.
+ * No I/O: callers supply the sidecar record, validated config, leases and locks.
+ * Anything UNKNOWN, active, mismatched or unproven fails closed.
+ */
+function validateRetirementEvidence({ registryRecord, config, leases = [], workspaceLocks = [], request = {} } = {}) {
+  const reject = code => ({ ok: false, code, no_retry: true });
+  if (!registryRecord || typeof registryRecord !== 'object' ||
+      !Number.isSafeInteger(registryRecord.revision) || registryRecord.revision < 1 ||
+      !registryRecord.workspaces || typeof registryRecord.workspaces !== 'object' ||
+      !Array.isArray(registryRecord.resources)) {
+    return reject('DYNAMIC_RETIREMENT_REGISTRY_INVALID');
+  }
+  if (!Number.isSafeInteger(request.expectedRevision) || request.expectedRevision !== registryRecord.revision) {
+    return reject('DYNAMIC_RETIREMENT_REVISION_CONFLICT');
+  }
+  const id = request.workspace_id;
+  const workerId = request.worker_id;
+  if (typeof id !== 'string' || !Object.prototype.hasOwnProperty.call(registryRecord.workspaces, id)) {
+    return reject('DYNAMIC_RETIREMENT_WORKSPACE_NOT_REGISTERED');
+  }
+  const entry = registryRecord.workspaces[id];
+  const resource = registryRecord.resources.find(r => r && r.workspace_id === id && r.worker_id === workerId);
+  if (!resource || resource.executor !== 'agy-cli') {
+    return reject('DYNAMIC_RETIREMENT_RESOURCE_MISMATCH');
+  }
+  const actualSha = crypto.createHash('sha256').update(JSON.stringify(resource)).digest('hex').toUpperCase();
+  if (!/^[A-F0-9]{64}$/.test(request.expectedResourceSha256 || '') ||
+      request.expectedResourceSha256 !== actualSha) {
+    return reject('DYNAMIC_RETIREMENT_RESOURCE_SHA_MISMATCH');
+  }
+  const wanted = normalizeWorkspace(resource.workspace_path);
+  if (wanted === null || normalizeWorkspace(entry.path) !== wanted) {
+    return reject('DYNAMIC_RETIREMENT_PATH_MISMATCH');
+  }
+  const busyLease = leases.find(l => l && (
+    String(l.worker_id).toLowerCase() === String(workerId).toLowerCase() ||
+    normalizeWorkspace(l.workspace_path) === wanted));
+  if (busyLease) {
+    return reject(busyLease.state === 'UNKNOWN' || ['RESERVED', 'ACTIVE', 'UNKNOWN', 'DRAINING'].includes(busyLease.state)
+      ? 'DYNAMIC_RETIREMENT_ACTIVE_OR_UNKNOWN_LEASE' : 'DYNAMIC_RETIREMENT_LEASE_PRESENT');
+  }
+  const busyLock = workspaceLocks.find(l => l && (
+    String(l.worker_id).toLowerCase() === String(workerId).toLowerCase() ||
+    normalizeWorkspace(l.workspace_path) === wanted));
+  if (busyLock) return reject('DYNAMIC_RETIREMENT_WORKSPACE_LOCK_PRESENT');
+  if (Array.isArray(config?.resources)) {
+    for (const other of config.resources) {
+      if (!other || other.worker_id === workerId) continue;
+      if (normalizeWorkspace(other.workspace_path) === wanted) {
+        return reject('DYNAMIC_RETIREMENT_SHARED_WORKSPACE');
+      }
+    }
+  }
+  return {
+    ok: true,
+    code: 'DYNAMIC_RETIREMENT_EVIDENCE_PROVEN',
+    workspace_id: id, worker_id: workerId,
+    workspace_path: resource.workspace_path,
+    workspace_key: wanted,
+    revision: registryRecord.revision,
+    expected_resource_sha256: actualSha
+  };
+}
+
+/** Pure audit-event draft for an idle dynamic resource lifecycle transition. */
+function planDynamicResourceTransition({ registryRecord, config, leases = [], workspaceLocks = [], request = {}, action = 'RETIRE_IDLE', nowIso = null } = {}) {
+  if (!['RETIRE_IDLE', 'RE_REGISTER_SAME_OR_REPLACEMENT'].includes(action)) {
+    return { ok: false, code: 'DYNAMIC_TRANSITION_ACTION_INVALID', no_retry: true };
+  }
+  const evidence = validateRetirementEvidence({ registryRecord, config, leases, workspaceLocks, request });
+  if (!evidence.ok) return evidence;
+  const beforeSha = crypto.createHash('sha256').update(JSON.stringify(registryRecord.resources)).digest('hex').toUpperCase();
+  const remaining = registryRecord.resources.filter(r => !(r && r.workspace_id === evidence.workspace_id && r.worker_id === evidence.worker_id));
+  const afterSha = crypto.createHash('sha256').update(JSON.stringify(remaining)).digest('hex').toUpperCase();
+  return {
+    ok: true,
+    code: 'DYNAMIC_TRANSITION_PLANNED',
+    action,
+    evidence,
+    revision: evidence.revision,
+    next_revision: evidence.revision + 1,
+    before_resources_sha256: beforeSha,
+    after_resources_sha256: afterSha,
+    at: typeof nowIso === 'string' ? nowIso : null,
+    no_retry: true
+  };
+}
+
 module.exports = {
   ID, TOKEN, UUID, SLOT_STATES, RESOURCE_STATUSES, EXECUTORS,
   normalizeWorkspace, resourceKey, validateConfig, validateResource,
   validateLease, validateWorkspaceLock, poolIdentityKey, capacityFor,
-  canAdmit, assertWorkspaceWritable
+  canAdmit, assertWorkspaceWritable,
+  validateRetirementEvidence, planDynamicResourceTransition
 };

@@ -107,7 +107,8 @@ function mergeDynamicResources(legacy, reg) {
         ? reg.workspaces[candidate.workspace_id] : null;
       if (!entry || staticIds.has(candidate.workspace_id.toLowerCase()))
         throw Error('DYNAMIC_RESOURCE_WORKSPACE_NOT_DYNAMIC');
-      if (candidate.executor !== 'agy-cli') throw Error('DYNAMIC_RESOURCE_EXECUTOR_INVALID');
+      if (candidate.executor !== 'agy-cli' || entry.executor !== 'agy-cli')
+        throw Error('DYNAMIC_RESOURCE_EXECUTOR_INVALID');
       const normalized = pool.normalizeWorkspace(candidate.workspace_path);
       if (normalized === null || normalized !== pool.normalizeWorkspace(entry.path))
         throw Error('DYNAMIC_RESOURCE_PATH_MISMATCH');
@@ -280,6 +281,9 @@ function acquireSlotLease(root, request, { now = () => new Date(), observationsB
 function verifyIdentity(root, request) {
   const lease = readLease(root, request?.worker_id);
   if (!lease) return { ok: false, code: 'POOL_LEASE_MISSING', no_retry: true };
+  const expectedExecutor = lease.executor || 'cursor';
+  if (request?.executor !== undefined && request.executor !== expectedExecutor)
+    return { ok: false, code: 'POOL_LEASE_EXECUTOR_MISMATCH', no_retry: true };
   if (lease.task_token !== request.task_token || lease.task_id !== request.task_id ||
       pool.normalizeWorkspace(lease.workspace_path) !== pool.normalizeWorkspace(request.workspace_path))
     return { ok: false, code: 'POOL_LEASE_IDENTITY_MISMATCH', no_retry: true };
@@ -291,7 +295,8 @@ function verifyIdentity(root, request) {
   const expectedBase = {
     worker_id: lease.worker_id, project_id: lease.project_id,
     workspace_id: lease.workspace_id, workspace_path: lease.workspace_path,
-    controller_id: lease.controller_id, browser_key: lease.browser_key || null,
+    controller_id: lease.controller_id,
+    ...(lease.executor ? { executor: lease.executor } : {}), browser_key: lease.browser_key || null,
     target_key: lease.target_key || null, slot_id: lease.slot_id || null,
     cdp_host: lease.cdp_host || null, cdp_port: lease.cdp_port || null,
     profile_path: lease.profile_path || null, window_id: lease.window_id || null,
@@ -435,6 +440,17 @@ function durableNew(file, value) {
   const fd = fs.openSync(file, 'wx', 0o600);
   try { fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n', 'utf8'); fs.fsyncSync(fd); }
   finally { fs.closeSync(fd); }
+}
+
+function resourceDigest(resource) {
+  return crypto.createHash('sha256').update(JSON.stringify(resource)).digest('hex').toUpperCase();
+}
+
+function writeDynamicRegistry(root, reg) {
+  writeAtomic(registry.dynamicRegistryPath(root), {
+    schema_version: registry.DYNAMIC_SCHEMA_VERSION, kind: registry.DYNAMIC_KIND,
+    revision: reg.revision, workspaces: reg.workspaces, resources: reg.resources
+  });
 }
 
 function settleTaskSlot(root, request, { now = () => new Date(), archive = null } = {}) {
@@ -691,9 +707,8 @@ function registerDynamicWorkspace(root, request, { confirmation, expectedRevisio
       return reject('DYNAMIC_REGISTRATION_ACTIVE_LEASE');
 
     const revision = reg.revision + 1;
-    writeAtomic(registry.dynamicRegistryPath(root), {
-      schema_version: registry.DYNAMIC_SCHEMA_VERSION, kind: registry.DYNAMIC_KIND, revision,
-      workspaces: { ...reg.workspaces, [input.id]: entry },
+    writeDynamicRegistry(root, {
+      revision, workspaces: { ...reg.workspaces, [input.id]: entry },
       resources: [...reg.resources, resource]
     });
     return { ok: true, code: 'DYNAMIC_WORKSPACE_REGISTERED', revision, workspace_id: input.id,
@@ -701,9 +716,72 @@ function registerDynamicWorkspace(root, request, { confirmation, expectedRevisio
   });
 }
 
+const DYNAMIC_RETIRE_CONFIRMATION = 'DYNAMIC_WORKSPACE_RETIRE_AUTHORIZED';
+
+// Guarded, auditable retirement of a proven-idle dynamic AGY workspace/resource.
+// Never writes config.json, leases or workspace locks; revision CAS + pool
+// transaction serialize the change with all canonical ledger mutations.
+function retireDynamicWorkspace(root, request, { confirmation, expectedRevision, expectedResourceSha256,
+  reason = 'OPERATOR_IDLE_RESOURCE_RETIREMENT', now = () => new Date() } = {}) {
+  if (confirmation !== DYNAMIC_RETIRE_CONFIRMATION) throw Error('DYNAMIC_RETIRE_CONFIRMATION_REQUIRED');
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+    throw Error('DYNAMIC_RETIRE_EXPECTED_REVISION_REQUIRED');
+  if (!/^[A-Z0-9_]{4,120}$/.test(reason)) throw Error('DYNAMIC_RETIRE_REASON_INVALID');
+  const input = request && typeof request === 'object' ? request : {};
+  return withPoolTransaction(root, { operation: 'RETIRE_DYNAMIC_WORKSPACE',
+    worker_id: input.worker_id }, () => {
+    const reject = (code, extra = {}) => ({ ok: false, code, no_retry: true, ...extra });
+    const state = quiescence.readState(root);
+    if (state && state.state !== 'OPEN') return reject('RUNTIME_QUIESCING_NO_RETIRE');
+    const reg = registry.readDynamicRegistry(root);
+    if (reg.issues.length) return reject('DYNAMIC_REGISTRY_UNHEALTHY', { issues: reg.issues });
+    const evidence = pool.validateRetirementEvidence({
+      registryRecord: { ...reg, revision: reg.revision, workspaces: reg.workspaces,
+        resources: reg.resources },
+      config: readLegacyConfig(root),
+      leases: readLeases(root),
+      workspaceLocks: readWorkspaceLocks(root),
+      request: { ...input, expectedRevision, expectedResourceSha256 }
+    });
+    if (!evidence.ok) return evidence;
+    const current = reg.workspaces[evidence.workspace_id];
+    const at = now().toISOString();
+    const beforeBytes = fs.readFileSync(registry.dynamicRegistryPath(root));
+    const workspaces = { ...reg.workspaces, [evidence.workspace_id]: {
+      ...current,
+      workspace_state: 'RETIRED',
+      retired_at: at,
+      retired_by: String(input.retired_by || 'operator').slice(0, 80),
+      retirement_reason: reason
+    } };
+    const resources = reg.resources.filter(r => !(r && r.workspace_id === evidence.workspace_id &&
+      r.worker_id === evidence.worker_id));
+    const revision = reg.revision + 1;
+    writeDynamicRegistry(root, { revision, workspaces, resources });
+    const afterBytes = fs.readFileSync(registry.dynamicRegistryPath(root));
+    const dir = path.join(poolDir(root), 'transition-evidence');
+    fs.mkdirSync(dir, { recursive: true });
+    const receipt = path.join(dir, evidence.worker_id + '.' + crypto.randomUUID() + '.retire.json');
+    durableNew(receipt, {
+      schema_version: 1, code: 'DYNAMIC_IDLE_WORKSPACE_RETIRED',
+      action: 'RETIRE_IDLE', at, revision, next_revision: revision,
+      before_sha256: sha(beforeBytes), after_sha256: sha(afterBytes),
+      workspace_id: evidence.workspace_id, worker_id: evidence.worker_id,
+      workspace_key: evidence.workspace_key,
+      expected_resource_sha256: evidence.expected_resource_sha256,
+      reason, retired_by: String(input.retired_by || 'operator').slice(0, 80),
+      lease_count_matching: 0, workspace_lock_count_matching: 0,
+      config_path: configPath(root), config_sha256: sha(fs.readFileSync(configPath(root))),
+      task_records_changed: false, no_retry: true
+    });
+    return { ok: true, code: 'DYNAMIC_IDLE_WORKSPACE_RETIRED', revision, receipt,
+      workspace_id: evidence.workspace_id, worker_id: evidence.worker_id, no_retry: true };
+  });
+}
+
 module.exports = {
   poolDir, configPath, poolLockPath, leasePath, workspaceLockPath, workspaceKey,
-  readConfig, readLegacyConfig, writeConfig, registerDynamicWorkspace,
+  readConfig, readLegacyConfig, writeConfig, registerDynamicWorkspace, retireDynamicWorkspace,
   readLeases, readLease, readWorkspaceLocks, readWorkspaceLock,
   withPoolLock, withPoolTransaction, acquireSlotLease, verifyIdentity, renewSlotLease,
   releaseSlotLease, settleTaskSlot, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,

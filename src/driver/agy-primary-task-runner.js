@@ -94,12 +94,15 @@ function readQuotaStatus(root = DEFAULT_ROOT) {
 }
 
 function recordQuotaExhausted(root, { taskToken, model, errorCode, submissionState, sanitizedMessage, now = () => new Date() }) {
+  const group = agyContract.providerGroupOf(model);
   const record = {
     schema_version: 1,
     executor: agyContract.EXECUTOR_ID,
     status: 'EXHAUSTED',
     failure_category: 'QUOTA_EXHAUSTED',
     overage_policy: 'DENY_PAID_OVERAGE',
+    scope: group === agyContract.QUOTA_SCOPE_SHARED ? agyContract.QUOTA_SCOPE_SHARED : agyContract.QUOTA_SCOPE_PROVIDER_GROUP,
+    model_group: group,
     source_task_token: taskToken,
     source_submission_state: submissionState,
     model: model || null,
@@ -109,6 +112,11 @@ function recordQuotaExhausted(root, { taskToken, model, errorCode, submissionSta
   };
   writeAtomic(quotaStatusPath(root), record);
   return record;
+}
+
+function quotaGateForModel(root, model) {
+  const quota = readQuotaStatus(root);
+  return { quota, decision: agyContract.quotaScopeAllows(model, quota) };
 }
 
 function readEnvelope(root, token) {
@@ -307,12 +315,34 @@ function buildAgyPlanCliPrompt(canonicalPrompt, taskToken, planToken) {
 }
 
 async function executeSend(root, token, { agyExe = null, promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY, timeoutMs = agyDriver.DEFAULT_TIMEOUT_MS } = {}) {
-  const prepared = await runtimeQuiescence.withAdmissionAsync(root, 'agy-primary-task-runner:send', () => {
-    const { e, digest } = readEnvelope(root, token);
-    gateBatch(e);
-    noReuseAgy(root, token, e, { allowMatchingDispatchIntent: true, envelopeSha256: digest });
+  const { e, digest } = readEnvelope(root, token);
+  gateBatch(e);
+  noReuseAgy(root, token, e, { allowMatchingDispatchIntent: true, envelopeSha256: digest });
 
-    const planSpec = agyContract.resolveAgyProfile(e.phase_model_profiles?.plan || e.model_profile);
+  const planSpec = agyContract.resolveAgyProfile(e.phase_model_profiles?.plan || e.model_profile);
+  const buildSpec = agyContract.resolveAgyProfile(e.phase_model_profiles?.build || e.model_profile);
+  const planGate = quotaGateForModel(root, planSpec.model);
+  if (!planGate.decision.allow) {
+    return {
+      ok: false, stage: 'SUBMISSION', code: 'AGY_QUOTA_EXHAUSTED_NO_RETRY',
+      failure_category: 'QUOTA_EXHAUSTED',
+      submission_state: 'NOT_SUBMITTED', no_retry: true,
+      quota_scope_decision: planGate.decision,
+      quota_status: planGate.quota
+    };
+  }
+  const buildGate = quotaGateForModel(root, buildSpec.model);
+  if (!buildGate.decision.allow) {
+    return {
+      ok: false, stage: 'SUBMISSION', code: 'AGY_QUOTA_EXHAUSTED_NO_RETRY',
+      failure_category: 'QUOTA_EXHAUSTED',
+      submission_state: 'NOT_SUBMITTED', no_retry: true,
+      quota_scope_decision: buildGate.decision,
+      quota_status: buildGate.quota
+    };
+  }
+
+  const prepared = await runtimeQuiescence.withAdmissionAsync(root, 'agy-primary-task-runner:send', () => {
     const manifest = readJsonMaybe(path.join(root, 'dispatch-plans', token + '.json')) || {};
     const planToken = e.mode === 'Plan' ? manifest.plan_token || null : null;
     const cliPrompt = e.mode === 'Plan' ? buildAgyPlanCliPrompt(e.prompt, token, planToken) : e.prompt;
@@ -354,7 +384,7 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     return { e, digest, planSpec, planToken, cliPrompt, beforeBase, localInvocationId, journalPath, initialJournal };
   });
 
-  const { e, digest, planSpec, planToken, cliPrompt, beforeBase, localInvocationId, journalPath, initialJournal } = prepared;
+  const { planToken, cliPrompt, beforeBase, localInvocationId, journalPath, initialJournal } = prepared;
 
   const runResult = await agyDriver.executeAgyRun({
     root,
@@ -473,6 +503,11 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       events_sha256: runResult.events_sha256,
       step_count: reduced.step_count,
       exit_code: runResult.exit_code,
+      ...(failure.error_code === 'AGY_RESPONSE_TOKEN_MISMATCH'
+        ? { protocol_verdict: agyContract.planTerminalProtocolVerdict(reduced, {
+          model: planSpec.model, phase: 'plan', planToken, taskToken: token
+        }) }
+        : {}),
       completed_at: new Date().toISOString()
     };
     writeAtomic(journalPath, failedJournal);
@@ -746,13 +781,16 @@ async function runUnlocked(action, token, { root = DEFAULT_ROOT, agyExe = null, 
       return { ok: false, stage: 'PREFLIGHT', code: probe.code, submission_state: 'NOT_SUBMITTED', no_retry: true };
     }
     const quota = readQuotaStatus(root);
-    if (quota?.status === 'EXHAUSTED' && quota.failure_category === 'QUOTA_EXHAUSTED') {
+    const planSpec = agyContract.resolveAgyProfile(e.phase_model_profiles?.plan || e.model_profile);
+    const scopeDecision = agyContract.quotaScopeAllows(planSpec.model, quota);
+    if (!scopeDecision.allow) {
       return {
         ok: false,
         stage: 'PREFLIGHT',
         code: 'AGY_QUOTA_EXHAUSTED_PREFLIGHT_BLOCKED',
         submission_state: 'NOT_SUBMITTED',
         no_retry: true,
+        quota_scope_decision: scopeDecision,
         quota_status: quota
       };
     }
@@ -762,6 +800,7 @@ async function runUnlocked(action, token, { root = DEFAULT_ROOT, agyExe = null, 
       code: 'READY_FOR_AGY_CLI_DISPATCH',
       executor: agyContract.EXECUTOR_ID,
       sha256: digest,
+      quota_scope_decision: scopeDecision,
       report: { cli_version: probe.version, exe_path: probe.exe_path }
     };
   }

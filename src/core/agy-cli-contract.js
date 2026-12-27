@@ -59,6 +59,79 @@ const QUOTA_PATTERNS = [
   /\bHTTP\s*429\b|\bstatus[:=\s]+429\b|\b429\s+Too\s+Many\s+Requests\b/i
 ];
 
+/**
+ * Provider-group quota isolation.
+ *
+ * The live AGY account has produced an independently evidenced Claude
+ * third-party 5-hour limit ("Switch to Gemini models or wait for your limit
+ * to reset"). A persisted EXHAUSTED record must never be generalized into a
+ * global AGY outage, nor may an unknown/shared limit be treated as scoped.
+ *
+ * Scope rules (conservative by default):
+ *   - Only a proven `QUOTA_EXHAUSTED` + `DENY_PAID_OVERAGE` record is considered.
+ *   - `model` must be an allowlisted CLI model to derive a provider group.
+ *   - `scope === 'SHARED_OR_UNKNOWN'` or a missing/unrecognized `model` always
+ *     blocks every provider.
+ *   - Same provider group blocks; a different known group is allowed for a
+ *     NEW unsubmitted task only, with no paid overage and no retry.
+ */
+const QUOTA_SCOPE_SHARED = 'SHARED_OR_UNKNOWN';
+const QUOTA_SCOPE_PROVIDER_GROUP = 'PROVIDER_GROUP';
+const QUOTA_MODEL_GROUPS = Object.freeze(Object.fromEntries(
+  Object.keys(ALLOWED_MODELS).map((id) => [
+    id,
+    id.startsWith('claude-') ? 'claude-third-party' : id.startsWith('gemini-') ? 'gemini' : QUOTA_SCOPE_SHARED
+  ])
+));
+
+function providerGroupOf(model) {
+  if (typeof model !== 'string' || !Object.hasOwn(QUOTA_MODEL_GROUPS, model)) return QUOTA_SCOPE_SHARED;
+  return QUOTA_MODEL_GROUPS[model];
+}
+
+function quotaScopeAllows(requestedModel, quotaStatus) {
+  const deny = (code, quota_group) => ({
+    allow: false, code, quota_scope: QUOTA_SCOPE_SHARED,
+    requested_model: requestedModel || null,
+    quota_model: quotaStatus?.model || null,
+    quota_group, requested_group: providerGroupOf(requestedModel)
+  });
+  if (!quotaStatus || quotaStatus.status !== 'EXHAUSTED' ||
+      quotaStatus.failure_category !== 'QUOTA_EXHAUSTED' ||
+      quotaStatus.overage_policy !== 'DENY_PAID_OVERAGE') {
+    return { allow: true, code: 'NO_PROVEN_QUOTA_EXHAUSTION', quota_scope: null,
+      requested_model: requestedModel || null, quota_model: null,
+      quota_group: null, requested_group: providerGroupOf(requestedModel) };
+  }
+  if (quotaStatus.scope === QUOTA_SCOPE_SHARED || !quotaStatus.model ||
+      providerGroupOf(quotaStatus.model) === QUOTA_SCOPE_SHARED ||
+      providerGroupOf(requestedModel) === QUOTA_SCOPE_SHARED) {
+    return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', QUOTA_SCOPE_SHARED);
+  }
+  const quotaGroup = providerGroupOf(quotaStatus.model);
+  const requestedGroup = providerGroupOf(requestedModel);
+  if (quotaGroup === requestedGroup) {
+    return {
+      allow: false,
+      code: 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP',
+      quota_scope: QUOTA_SCOPE_PROVIDER_GROUP,
+      requested_model: requestedModel,
+      quota_model: quotaStatus.model,
+      quota_group: quotaGroup,
+      requested_group: requestedGroup
+    };
+  }
+  return {
+    allow: true,
+    code: 'QUOTA_GROUP_INDEPENDENT_NOT_PROVEN_EXHAUSTED',
+    quota_scope: QUOTA_SCOPE_PROVIDER_GROUP,
+    requested_model: requestedModel,
+    quota_model: quotaStatus.model,
+    quota_group: quotaGroup,
+    requested_group: requestedGroup
+  };
+}
+
 const NETWORK_PATTERNS = [
   /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|ECONNABORTED|ERR_NETWORK)\b/i,
   /\bsocket\s+hang\s+up\b/i,
@@ -441,6 +514,7 @@ function reduceStreamEvents(parsedEvents, {
   let durationSeconds = null;
   let numTurns = null;
   let visibleResponse = null;
+  let visibleResponseTruncated = false;
   let responseSha256 = null;
   let responseChars = 0;
   let usageObserved = false;
@@ -484,6 +558,7 @@ function reduceStreamEvents(parsedEvents, {
       if (ev.provider_generation_id) providerGenerationId = ev.provider_generation_id;
       if (ev._visible_response !== undefined && ev._visible_response !== null) {
         visibleResponse = ev._visible_response;
+        visibleResponseTruncated = ev.visible_response_truncated === true;
         responseSha256 = ev.response_sha256;
         responseChars = ev.response_chars;
       }
@@ -541,6 +616,7 @@ function reduceStreamEvents(parsedEvents, {
     duration_seconds: durationSeconds,
     num_turns: numTurns,
     visible_response: visibleResponse,
+    visible_response_truncated: visibleResponseTruncated,
     response_sha256: responseSha256,
     response_chars: responseChars,
     terminal_token_present: terminalTokenPresent,
@@ -700,6 +776,71 @@ function canFallbackNextTaskToCursor({
   };
 }
 
+/**
+ * Classify a `SUCCESS` Plan stream that failed the strict terminal footer
+ * contract. Pure diagnostic only: never retries, repairs, or promotes a failed
+ * turn to a reviewed artifact.
+ *
+ * Grounded in two real `gemini-helium-high` AGY terminal failures:
+ *   - 573-char intro-only response (`visible_response_truncated: false`)
+ *   - 20256-char truncated projection (`visible_response_truncated: true`,
+ *     `MAX_VISIBLE_RESPONSE_EVENT_CHARS = 8000`), where the true tail is
+ *     unobservable and therefore unrecoverable from local evidence.
+ */
+function planTerminalProtocolVerdict(reduced, { model = null, phase = 'plan', planToken = null, taskToken = null } = {}) {
+  const visible = typeof reduced?.visible_response === 'string' ? reduced.visible_response : '';
+  const truncated = reduced?.visible_response_truncated === true;
+  const responseChars = Number.isSafeInteger(reduced?.response_chars) ? reduced.response_chars : 0;
+  const status = String(reduced?.result_status || '').toLowerCase();
+  const base = {
+    requested_model: model || reduced?.requested_model || null,
+    observed_model: reduced?.observed_model || null,
+    result_status: reduced?.result_status ?? null,
+    response_chars: responseChars,
+    visible_response_chars: visible.length,
+    visible_response_truncated: truncated,
+    terminal_token_present: reduced?.terminal_token_present === true,
+    plan_token_last_line: reduced?.plan_token_last_line === true,
+    recoverable_from_local_evidence: false,
+    no_retry: true
+  };
+  if (phase !== 'plan') {
+    return { ...base, code: 'UNKNOWN_PROTOCOL_OUTCOME',
+      reason: 'Non-plan phase is outside the Plan terminal protocol verdict' };
+  }
+  if (reduced?.conversation_mismatch === true) {
+    return { ...base, code: 'UNKNOWN_PROTOCOL_OUTCOME',
+      reason: 'Conflicting conversation_id across stream events' };
+  }
+  if (reduced?.model_verified !== true) {
+    return { ...base, code: 'UNKNOWN_PROTOCOL_OUTCOME',
+      reason: 'Observed model was missing or did not match the requested model' };
+  }
+  if (status !== 'success' || reduced?.result_is_error === true) {
+    return { ...base, code: 'UNKNOWN_PROTOCOL_OUTCOME',
+      reason: 'Stream did not end in a verified success result' };
+  }
+  if (typeof planToken === 'string' && TOKEN.test(planToken) &&
+      visible.trimEnd().split(/\r?\n/).at(-1).trim() === 'PLAN_TOKEN: ' + planToken) {
+    return { ...base, code: 'VALID', reason: 'Strict plain-text PLAN_TOKEN final line present',
+      recoverable_from_local_evidence: true, no_retry: false };
+  }
+  if (truncated) {
+    return { ...base, code: 'TRUNCATED_PROJECTION',
+      reason: 'Visible response projection was bounded at MAX_VISIBLE_RESPONSE_EVENT_CHARS; terminal tail is unobservable' };
+  }
+  if (responseChars === 0 || visible.length === 0) {
+    return { ...base, code: 'INCOMPLETE_PREFIX',
+      reason: 'Successful result carried no visible terminal text' };
+  }
+  if (typeof taskToken === 'string' && visible.includes('TASK_TOKEN: ' + taskToken)) {
+    return { ...base, code: 'TERMINAL_FOOTER_MISSING',
+      reason: 'Visible response kept the task-token footer but omitted the required PLAN_TOKEN final line' };
+  }
+  return { ...base, code: 'TERMINAL_FOOTER_MISSING',
+    reason: 'Complete visible response lacked the strict plain-text PLAN_TOKEN final line' };
+}
+
 function validateAgyTaskContract(manifest, envelope) {
   if (!manifest || manifest.executor !== EXECUTOR_ID) return [];
   const issues = [];
@@ -744,6 +885,13 @@ module.exports = {
   classifyErrorText,
   reduceStreamEvents,
   classifyAgyFailure,
+  QUOTA_SCOPE_SHARED,
+  QUOTA_SCOPE_PROVIDER_GROUP,
+  MAX_VISIBLE_RESPONSE_EVENT_CHARS,
+  sanitizeVisibleResponse,
+  providerGroupOf,
+  quotaScopeAllows,
+  planTerminalProtocolVerdict,
   canFallbackNextTaskToCursor,
   validateAgyTaskContract
 };

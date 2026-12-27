@@ -396,3 +396,141 @@ test('reduceStreamEvents enforces strict unformatted final TASK_TOKEN line', () 
   });
   assert.equal(goodReduced.terminal_last_line_token, true);
 });
+
+test('provider-group quota isolation separates evidenced Claude exhaustion from Gemini while failing closed on shared/unknown', () => {
+  const claudeQuota = {
+    schema_version: 1,
+    executor: 'agy-cli',
+    status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE',
+    source_task_token: 'DOT_INFRA_AGY_CLAUDE_FAILURE_GUIDE_20261228_0210',
+    source_submission_state: 'UNKNOWN',
+    model: 'claude-opus-5-5-medium',
+    error_code: 'AGY_QUOTA_EXHAUSTED'
+  };
+  assert.equal(c.providerGroupOf('claude-opus-5-5-medium'), 'claude-third-party');
+  assert.equal(c.providerGroupOf('claude-sonnet-5-5-medium'), 'claude-third-party');
+  assert.equal(c.providerGroupOf('gemini-helium-high'), 'gemini');
+  assert.equal(c.providerGroupOf('other-model'), c.QUOTA_SCOPE_SHARED);
+
+  const same = c.quotaScopeAllows('claude-sonnet-5-5-medium', claudeQuota);
+  assert.equal(same.allow, false);
+  assert.equal(same.code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  assert.equal(same.quota_scope, c.QUOTA_SCOPE_PROVIDER_GROUP);
+
+  const cross = c.quotaScopeAllows('gemini-helium-high', claudeQuota);
+  assert.equal(cross.allow, true);
+  assert.equal(cross.code, 'QUOTA_GROUP_INDEPENDENT_NOT_PROVEN_EXHAUSTED');
+
+  for (const bad of [
+    { ...claudeQuota, model: null },
+    { ...claudeQuota, model: 'unknown-model' },
+    { ...claudeQuota, scope: c.QUOTA_SCOPE_SHARED },
+    { ...claudeQuota, source_submission_state: 'UNKNOWN', overage_policy: 'ALLOW_PAID' }
+  ]) {
+    if (bad.overage_policy === 'ALLOW_PAID') {
+      assert.equal(c.quotaScopeAllows('gemini-helium-high', bad).allow, true);
+      continue;
+    }
+    const verdict = c.quotaScopeAllows('gemini-helium-high', bad);
+    assert.equal(verdict.allow, false, JSON.stringify(bad));
+  }
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', null).allow, true);
+
+  // Cross-group allowance never relaxes the original next-task Cursor fallback contract.
+  const quotaStatus = {
+    schema_version: 1,
+    executor: 'agy-cli',
+    status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE',
+    source_task_token: 'DOT_AGY_PRIOR_TOKEN_20261227_00',
+    source_submission_state: 'NOT_SUBMITTED',
+    model: 'claude-opus-5-5-medium'
+  };
+  assert.equal(c.canFallbackNextTaskToCursor({
+    manifest: { task_token: TASK_TOKEN, executor: 'agy-cli', executor_fallback: 'NONE' },
+    quotaStatus, taskUnused: true, activeOrUnknownLeaseOnWorkspace: false
+  }).allow, false);
+  assert.equal(c.canFallbackNextTaskToCursor({
+    manifest: { task_token: TASK_TOKEN, executor: 'agy-cli', executor_fallback: 'CURSOR_NEXT_TASK_ONLY' },
+    quotaStatus, taskUnused: true, activeOrUnknownLeaseOnWorkspace: true
+  }).allow, false);
+});
+
+test('planTerminalProtocolVerdict classifies real Helium terminal shapes without repairing or retrying', () => {
+  const init = c.parseStreamJsonLine(JSON.stringify({
+    event: 'init', conversation_id: CONV_ID, init: { model: 'gemini-helium-high' }
+  }));
+  const success = (response, truncated = false) => c.reduceStreamEvents([init, c.parseStreamJsonLine(JSON.stringify({
+    event: 'result',
+    result: { conversation_id: CONV_ID, status: 'SUCCESS', is_error: false, response, response_chars: response.length }
+  }))], { requestedModel: 'gemini-helium-high', taskToken: TASK_TOKEN, planToken: PLAN_TOKEN, phase: 'plan' });
+
+  const valid = c.planTerminalProtocolVerdict(success('Plan text\nPLAN_TOKEN: ' + PLAN_TOKEN),
+    { model: 'gemini-helium-high', phase: 'plan', planToken: PLAN_TOKEN, taskToken: TASK_TOKEN });
+  assert.equal(valid.code, 'VALID');
+  assert.equal(valid.no_retry, false);
+
+  // Helium 2325: 573-char intro-only SUCCESS with no terminal footer.
+  const intro = 'I will inspect the repository structure and existing terminal-wake, dispatch, dispatcher, and watcher contracts strictly read-only.';
+  const short = c.planTerminalProtocolVerdict(success(intro),
+    { model: 'gemini-helium-high', phase: 'plan', planToken: PLAN_TOKEN, taskToken: TASK_TOKEN });
+  assert.equal(short.code, 'TERMINAL_FOOTER_MISSING');
+  assert.equal(short.recoverable_from_local_evidence, false);
+  assert.equal(short.no_retry, true);
+
+  // Helium 2335: 20256-char SUCCESS projected at MAX_VISIBLE_RESPONSE_EVENT_CHARS = 8000.
+  const long = 'x'.repeat(c.MAX_VISIBLE_RESPONSE_EVENT_CHARS);
+  const longReduced = success(long);
+  longReduced.visible_response_truncated = true;
+  longReduced.response_chars = 20256;
+  const truncated = c.planTerminalProtocolVerdict(longReduced,
+    { model: 'gemini-helium-high', phase: 'plan', planToken: PLAN_TOKEN, taskToken: TASK_TOKEN });
+  assert.equal(truncated.code, 'TRUNCATED_PROJECTION');
+  assert.equal(truncated.recoverable_from_local_evidence, false);
+  assert.equal(truncated.no_retry, true);
+
+  const empty = c.planTerminalProtocolVerdict(success(''),
+    { model: 'gemini-helium-high', phase: 'plan', planToken: PLAN_TOKEN, taskToken: TASK_TOKEN });
+  assert.equal(empty.code, 'INCOMPLETE_PREFIX');
+  assert.equal(c.planTerminalProtocolVerdict({ ...longReduced, model_verified: false },
+    { model: 'gemini-helium-high', phase: 'plan', planToken: PLAN_TOKEN }).code, 'UNKNOWN_PROTOCOL_OUTCOME');
+});
+
+test('pure dynamic retirement evidence and transition plan fail closed on unknown or active resources', () => {
+  const pool = require('../../src/core/worker-resource-pool.js');
+  const resource = { executor: 'agy-cli', status: 'REGISTERED', workspace_id: 'multiagent-agy-3',
+    workspace_path: 'C:\\ws\\agy-third', worker_id: 'agy-infra-worker-3', project_id: 'Multiagent_Loop',
+    controller_id: 'ctl-3' };
+  const registryRecord = { revision: 1, workspaces: { 'multiagent-agy-3': { path: resource.workspace_path } },
+    resources: [resource] };
+  const config = { schema_version: 1, capacity: 2, resources: [
+    { worker_id: 'learning-worker', workspace_path: 'D:\\ws\\learning' }
+  ] };
+  const expectedResourceSha256 = c.sha256(JSON.stringify(resource));
+  const request = { workspace_id: 'multiagent-agy-3', worker_id: 'agy-infra-worker-3',
+    expectedRevision: 1, expectedResourceSha256 };
+  const ok = pool.validateRetirementEvidence({ registryRecord, config, request });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.code, 'DYNAMIC_RETIREMENT_EVIDENCE_PROVEN');
+  const plan = pool.planDynamicResourceTransition({ registryRecord, config, request,
+    action: 'RETIRE_IDLE', nowIso: '2026-12-28T00:00:00Z' });
+  assert.equal(plan.ok, true);
+  assert.equal(plan.next_revision, 2);
+  assert.notEqual(plan.before_resources_sha256, plan.after_resources_sha256);
+
+  assert.equal(pool.validateRetirementEvidence({ registryRecord, config,
+    request: { ...request, expectedRevision: 0 } }).code, 'DYNAMIC_RETIREMENT_REVISION_CONFLICT');
+  assert.equal(pool.validateRetirementEvidence({ registryRecord, config,
+    request: { ...request, expectedResourceSha256: 'A'.repeat(64) } }).code, 'DYNAMIC_RETIREMENT_RESOURCE_SHA_MISMATCH');
+  assert.equal(pool.validateRetirementEvidence({ registryRecord, config, leases: [
+    { worker_id: 'agy-infra-worker-3', state: 'UNKNOWN', workspace_path: resource.workspace_path }
+  ], request }).code, 'DYNAMIC_RETIREMENT_ACTIVE_OR_UNKNOWN_LEASE');
+  assert.equal(pool.validateRetirementEvidence({ registryRecord, config, workspaceLocks: [
+    { worker_id: 'other', workspace_path: resource.workspace_path }
+  ], request }).code, 'DYNAMIC_RETIREMENT_WORKSPACE_LOCK_PRESENT');
+  assert.equal(pool.planDynamicResourceTransition({ registryRecord, config, request,
+    action: 'UNSUPPORTED' }).code, 'DYNAMIC_TRANSITION_ACTION_INVALID');
+});

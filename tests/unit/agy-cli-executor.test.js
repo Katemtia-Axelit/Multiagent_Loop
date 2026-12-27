@@ -33,6 +33,7 @@ const agyContract = require('../../src/core/agy-cli-contract.js');
 const runtimeQuiescence = require('../../src/core/runtime-quiescence.js');
 const runtimePathScope = require('../../src/core/runtime-path-scope.js');
 const runtimeQuiescenceCli = require('../../src/core/runtime-quiescence-cli.js');
+const agyRunner = require('../../src/driver/agy-primary-task-runner.js');
 
 const shaFile = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').toUpperCase();
 const realTmpDir = () => (fs.realpathSync.native ? fs.realpathSync.native(os.tmpdir()) : fs.realpathSync(os.tmpdir()));
@@ -68,6 +69,27 @@ const run = () => {
 if (scenario === 'quota') {
   process.stderr.write('HTTP 429 RESOURCE_EXHAUSTED: quota exceeded\\n');
   process.exit(1);
+}
+if (scenario === 'helium-short') {
+  process.stdout.write(JSON.stringify({
+    type: 'init', conversation_id: conv, model: model,
+    thinking: 'DO_NOT_LEAK_REASONING'
+  }) + '\\n');
+  process.stdout.write(JSON.stringify({
+    type: 'result', status: 'success', conversation_id: conv,
+    response: 'I will inspect the repository structure and existing contracts read-only.'
+  }) + '\\n');
+  process.exit(0);
+}
+if (scenario === 'helium-truncated') {
+  process.stdout.write(JSON.stringify({
+    type: 'init', conversation_id: conv, model: model
+  }) + '\\n');
+  process.stdout.write(JSON.stringify({
+    type: 'result', status: 'success', conversation_id: conv,
+    response: '# Plan\\n' + 'A'.repeat(9000)
+  }) + '\\n');
+  process.exit(0);
 }
 if (scenario === 'network') {
   process.stderr.write('connect ECONNRESET\\n');
@@ -841,6 +863,192 @@ test('withAdmissionAsync bounds BUSY contention timeout and never replays callba
     );
     assert.equal(callbackCalls, 1);
     assert.equal(runtimeQuiescence.inspect(root).admission_lock, 'ABSENT');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('provider-group quota gating blocks Claude and shared/unknown scopes while allowing an evidenced Gemini group', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-quota-scope-'));
+  const root = path.join(base, 'data');
+  const repo = require('../../src/core/workspace-registry.js').forRoot(null).workspacePath('main');
+  fs.mkdirSync(path.join(root, 'envelopes'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state', 'agy-cli'), { recursive: true });
+  const stub = makeFakeAgyStub(base);
+  const token = 'DOT_AGY_QUOTA_SCOPE_TEST_01';
+  const planToken = 'PLAN_AGY_QUOTA_SCOPE_TEST_01';
+  const batchId = 'BATCH_AGY_QUOTA_SCOPE_01';
+  const env = {
+    CONTROLLER_LOOP_ROOT: root,
+    CONTROLLER_LOOP_WS_MAIN: repo,
+    CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1'
+  };
+  const shaHex = (v) => crypto.createHash('sha256').update(v).digest('hex');
+  const mkEnvelope = (profile) => ({
+    schema_version: 1,
+    contract_version: 3,
+    executor: 'agy-cli',
+    task_token: token,
+    task_id: 'DOT-AGY-QUOTA-SCOPE-001',
+    batch_id: batchId,
+    mode: 'Plan',
+    mutation: 'READ_ONLY',
+    chat: 'NEW',
+    subagent_policy: 'DENY_INTERNAL',
+    handoff_policy: 'HISTORICAL_BY_TASK_TOKEN',
+    write_scope: [],
+    deliverables: ['docs/synthetic.md'],
+    purpose: 'Synthetic provider-group quota isolation test for AGY CLI runner',
+    execution_budget: { max_tool_calls: 10, max_debug_cycles: 0 },
+    workspace: repo,
+    model_profile: profile,
+    prompt: 'TASK_TOKEN: ' + token + '\nTASK_ID: DOT-AGY-QUOTA-SCOPE-001\nPLAN_TOKEN: ' + planToken + '\n' +
+      'Read-only synthetic plan for provider-group quota isolation. '.repeat(7) + '\n' +
+      'PLAN_TOKEN: ' + planToken + '\nTASK_TOKEN: ' + token
+  });
+  const writeEnvelope = (profile) => {
+    fs.writeFileSync(path.join(root, 'envelopes', token + '.json'), JSON.stringify(mkEnvelope(profile)));
+  };
+  const envFor = () => ({ ...env, CONTROLLER_LOOP_WS_MAIN: repo });
+  const claudeProfile = { model: 'Claude Opus 5.5', context: 'default', reasoning: 'Medium', fast: false };
+  const geminiProfile = { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false };
+  const claudeQuota = {
+    schema_version: 1, executor: 'agy-cli', status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED', overage_policy: 'DENY_PAID_OVERAGE',
+    source_task_token: 'DOT_INFRA_AGY_CLAUDE_FAILURE_GUIDE_20261228_0210',
+    source_submission_state: 'UNKNOWN', model: 'claude-opus-5-5-medium',
+    model_group: 'claude-third-party', scope: 'PROVIDER_GROUP',
+    error_code: 'AGY_QUOTA_EXHAUSTED',
+    sanitized_message: '5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset.'
+  };
+  const openBatch = (root, batchId, token, taskId, batchEnv = env) => {
+    const out = runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Synthetic provider-group quota test'], batchEnv);
+    assert.equal(out.status, 0, out.stderr + out.stdout);
+    const add = runNode('src/batch/batch-supervisor.js', ['add', batchId, token, taskId,
+      'Synthetic provider-group quota isolation test'], batchEnv);
+    assert.equal(add.status, 0, add.stderr + add.stdout);
+  };
+  const writeQuota = (value) => fs.writeFileSync(agyRunner.quotaStatusPath(root), JSON.stringify(value));
+
+  try {
+    const savedWs = process.env.CONTROLLER_LOOP_WS_MAIN;
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    try {
+      poolStore.writeConfig(root, {
+        schema_version: 1, capacity: 1,
+        resources: [{ worker_id: 'agy-quota-slot', project_id: 'proj-synth',
+          workspace_id: 'main', workspace_path: repo,
+          controller_id: 'e9f00000-0000-4000-8000-000000000002',
+          executor: 'agy-cli', status: 'REGISTERED' }]
+      });
+    } finally {
+      if (savedWs === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = savedWs;
+    }
+    openBatch(root, batchId, token, 'DOT-AGY-QUOTA-SCOPE-001', envFor());
+    writeEnvelope(claudeProfile);
+    writeQuota(claudeQuota);
+    const preClaude = runNode('src/driver/agy-primary-task-runner.js', ['preflight', token], envFor());
+    assert.equal(preClaude.json.code, 'AGY_QUOTA_EXHAUSTED_PREFLIGHT_BLOCKED', preClaude.stderr + preClaude.stdout);
+    assert.equal(preClaude.json.quota_scope_decision.allow, false);
+    const sendClaude = runNode('src/driver/agy-primary-task-runner.js', ['send', token], envFor());
+    assert.equal(sendClaude.json.code, 'AGY_QUOTA_EXHAUSTED_NO_RETRY', sendClaude.stderr + sendClaude.stdout);
+    assert.equal(sendClaude.json.failure_category, 'QUOTA_EXHAUSTED');
+    assert.equal(sendClaude.json.submission_state, 'NOT_SUBMITTED');
+    assert.equal(fs.existsSync(path.join(root, 'tasks', token + '.json')), false);
+
+    // Shared/unknown scope (missing model) blocks Gemini too.
+    writeEnvelope(geminiProfile);
+    writeQuota({ ...claudeQuota, model: null, scope: 'SHARED_OR_UNKNOWN' });
+    const preUnknown = runNode('src/driver/agy-primary-task-runner.js', ['preflight', token], envFor());
+    assert.equal(preUnknown.json.quota_scope_decision.code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+    assert.equal(preUnknown.json.ok, false);
+
+    // Evidenced Claude-only group allows a fresh Gemini preflight.
+    writeQuota(claudeQuota);
+    const preGemini = runNode('src/driver/agy-primary-task-runner.js', ['preflight', token], envFor());
+    assert.equal(preGemini.status, 0, preGemini.stdout + preGemini.stderr);
+    assert.equal(preGemini.json.ok, true);
+    assert.equal(preGemini.json.quota_scope_decision.code, 'QUOTA_GROUP_INDEPENDENT_NOT_PROVEN_EXHAUSTED');
+
+    // New quota records persist the provider group and scope.
+    const recorded = agyRunner.recordQuotaExhausted(root, {
+      taskToken: 'DOT_AGY_QUOTA_RECORD_TEST_01',
+      model: 'claude-opus-5-5-medium',
+      errorCode: 'AGY_QUOTA_EXHAUSTED',
+      submissionState: 'UNKNOWN',
+      sanitizedMessage: 'RESOURCE_EXHAUSTED (code 429)'
+    });
+    assert.equal(recorded.model_group, 'claude-third-party');
+    assert.equal(recorded.scope, 'PROVIDER_GROUP');
+    assert.equal(recorded.source_submission_state, 'UNKNOWN');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Helium terminal protocol failures record structured verdicts without retry or fake success', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-helium-verdict-'));
+  const stub = makeFakeAgyStub(base);
+  const token = 'DOT_AGY_HELIUM_VERDICT_01';
+  const planToken = 'PLAN_AGY_HELIUM_VERDICT_01';
+  const batchId = 'BATCH_AGY_HELIUM_VERDICT';
+  const repo = require('../../src/core/workspace-registry.js').forRoot(null).workspacePath('main');
+  const env = {
+    CONTROLLER_LOOP_ROOT: null,
+    CONTROLLER_LOOP_WS_MAIN: repo,
+    CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_VERIFY_TARGET: '1',
+    CONTROLLER_LOOP_WAKE_POST_COMMENT: '1',
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1'
+  };
+  const prompt = 'TASK_TOKEN: ' + token + '\nTASK_ID: DOT-AGY-HELIUM-001\nPLAN_TOKEN: ' + planToken + '\n' +
+    'Read-only synthetic plan for terminal protocol verdict. '.repeat(8) + '\n' +
+    'PLAN_TOKEN: ' + planToken + '\nTASK_TOKEN: ' + token;
+  try {
+    for (const [scenario, expectedCode] of [
+      ['helium-short', 'TERMINAL_FOOTER_MISSING'],
+      ['helium-truncated', 'TRUNCATED_PROJECTION']
+    ]) {
+      const runRoot = path.join(base, scenario);
+      fs.mkdirSync(path.join(runRoot, 'envelopes'), { recursive: true });
+      fs.mkdirSync(path.join(runRoot, 'state', 'agy-cli'), { recursive: true });
+      fs.writeFileSync(path.join(runRoot, 'envelopes', token + '.json'), JSON.stringify({
+        schema_version: 1, contract_version: 3, executor: 'agy-cli',
+        mode: 'Plan', mutation: 'READ_ONLY', chat: 'NEW',
+        subagent_policy: 'DENY_INTERNAL', handoff_policy: 'HISTORICAL_BY_TASK_TOKEN',
+        write_scope: [], deliverables: ['docs/synthetic.md'],
+        execution_budget: { max_tool_calls: 10, max_debug_cycles: 0 },
+        purpose: 'Synthetic Helium terminal protocol verdict test',
+        task_token: token, task_id: 'DOT-AGY-HELIUM-001', batch_id: batchId,
+        workspace: repo, prompt,
+        model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false }
+      }));
+      const scenarioEnv = { ...env, CONTROLLER_LOOP_ROOT: runRoot, FAKE_AGY_SCENARIO: scenario };
+      const open = runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Synthetic Helium verdict test'], scenarioEnv);
+      assert.equal(open.status, 0, open.stderr + open.stdout);
+      const add = runNode('src/batch/batch-supervisor.js', ['add', batchId, token,
+        'DOT-AGY-HELIUM-001', 'Synthetic Helium terminal protocol verdict test'], scenarioEnv);
+      assert.equal(add.status, 0, add.stderr + add.stdout);
+      agyRunner.recordQuotaExhausted(runRoot, {
+        taskToken: 'DOT_INFRA_AGY_CLAUDE_FAILURE_GUIDE_20261228_0210',
+        model: 'claude-opus-5-5-medium', errorCode: 'AGY_QUOTA_EXHAUSTED',
+        submissionState: 'UNKNOWN', sanitizedMessage: '5-hour third-party usage limit reached.'
+      });
+      const manifestPath = path.join(runRoot, 'dispatch-plans', token + '.json');
+      fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+      fs.writeFileSync(manifestPath, JSON.stringify({ plan_token: planToken, executor: 'agy-cli', task_token: token }));
+      const out = runNode('src/driver/agy-primary-task-runner.js', ['send', token], scenarioEnv);
+      assert.equal(out.json.ok, false, out.stderr + out.stdout);
+      assert.equal(out.json.code, 'AGY_RESPONSE_TOKEN_MISMATCH', out.stderr + out.stdout);
+      assert.equal(out.json.submission_state, 'UNKNOWN');
+      assert.equal(out.json.no_retry, true);
+      const journal = JSON.parse(fs.readFileSync(path.join(runRoot, 'state', 'agy-cli', token + '.plan.json'), 'utf8'));
+      assert.equal(journal.protocol_verdict.code, expectedCode);
+      assert.equal(journal.protocol_verdict.recoverable_from_local_evidence, false);
+      assert.equal(journal.protocol_verdict.no_retry, true);
+      assert.equal(fs.existsSync(path.join(runRoot, 'state', 'agy-plans', token + '.plan.md')), false);
+    }
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

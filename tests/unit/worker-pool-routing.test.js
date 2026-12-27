@@ -39,7 +39,7 @@ function envFor(count = 2) {
     controller_id: '00000000-0000-4000-8000-' + String(i + 1).padStart(12, '0'),
     source_controller_id: 'main-controller',
     target_controller_id: '00000000-0000-4000-8000-' + String(i + 1).padStart(12, '0'),
-    session_scope: 'isolated', status: 'REGISTERED'
+    session_scope: 'isolated', status: 'REGISTERED', executor: 'agy-cli'
   }));
   store.writeConfig(root, { schema_version: 1, capacity: resources.length, resources });
   return { base, root, dirs, resources,
@@ -71,6 +71,49 @@ function hookEvent(id, { model = 'synthetic-model-high', generation = null, conv
     generation_id: generation || id.generation_id, model,
     workspace_roots: [id.workspace_path], source: 'PINNED_CURSOR_HOOK' };
 }
+
+test('verifyIdentity enforces executor binding while keeping legacy Cursor leases compatible', () => {
+  const env = envFor(2);
+  try {
+    const legacyConfig=store.readConfig(env.root);
+    legacyConfig.resources.forEach(r=>{delete r.executor});
+    store.writeConfig(env.root,legacyConfig);
+    const base = identity(env.resources[0], 55);
+    const legacy = store.acquireSlotLease(env.root, base);
+    assert.equal(legacy.ok, true);
+    assert.equal(legacy.lease.executor, undefined);
+    assert.equal(store.verifyIdentity(env.root, { ...base, executor: 'cursor' }).ok, true);
+    const crossExecutor = store.verifyIdentity(env.root, { ...base, executor: 'agy-cli' });
+    assert.equal(crossExecutor.ok, false);
+    assert.equal(crossExecutor.code, 'POOL_LEASE_EXECUTOR_MISMATCH');
+    assert.equal(crossExecutor.no_retry, true);
+    assert.equal(store.releaseSlotLease(env.root, { ...base, executor: 'agy-cli' }).ok, false);
+    assert.equal(store.releaseSlotLease(env.root, base).ok, true);
+
+    const agy = identity(env.resources[1], 56);
+    agy.executor = 'agy-cli';
+    const agyConfig=store.readConfig(env.root);
+    agyConfig.resources[1].executor='agy-cli';
+    store.writeConfig(env.root,agyConfig);
+    const acquired = store.acquireSlotLease(env.root, agy);
+    assert.equal(acquired.ok, true);
+    assert.equal(acquired.lease.executor, 'agy-cli');
+    assert.equal(store.verifyIdentity(env.root, { ...agy, executor: 'agy-cli' }).ok, true);
+    const wrong = store.verifyIdentity(env.root, { ...agy, executor: 'cursor' });
+    assert.equal(wrong.ok, false);
+    assert.equal(wrong.code, 'POOL_LEASE_EXECUTOR_MISMATCH');
+    assert.equal(store.markSlotUnknown(env.root, agy, { reason_code: 'DELIVERY_UNCERTAIN' }).ok, true);
+    assert.equal(store.verifyIdentity(env.root, agy).ok, true);
+    assert.equal(store.releaseSlotLease(env.root, agy).code, 'POOL_UNKNOWN_LEASE_NO_AUTO_RELEASE');
+    const settle = store.settleTaskSlot(env.root, agy);
+    assert.equal(settle.ok, false);
+    assert.equal(settle.no_retry, true);
+    assert.equal(store.acquireWorkspaceWriteLock(env.root, agy).ok, false);
+    assert.equal(store.readLease(env.root, agy.worker_id).state, 'UNKNOWN');
+    assert.equal(store.readWorkspaceLock(env.root, agy.workspace_path).task_token, agy.task_token);
+    assert.equal(store.releaseSlotLease(env.root, base).ok, false);
+  } finally { env.cleanup(); }
+});
 
 test('exact identity, dedup and cross-target rejection on independent slots', () => {
   const env = envFor(2);

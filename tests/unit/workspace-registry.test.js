@@ -89,6 +89,45 @@ test('an environment override wins over the manifest',()=>{
  }
 });
 
+test('retired dynamic entries remain auditable but never resolve or enter workspaceIds',()=>{
+ const dir=fs.realpathSync.native(fs.mkdtempSync(path.join(require('node:os').tmpdir(),'wsreg-retired-')));
+ try{
+  const workspaces={
+   'multiagent-agy-3':{path:dir,kind:'workspace',executor:'agy-cli',purpose:'retired test',
+    workspace_state:'RETIRED',retired_at:'2026-12-28T00:00:00.000Z',
+    retired_by:'operator',retirement_reason:'OPERATOR_IDLE_RESOURCE_RETIREMENT'}
+  };
+  const reg={present:true,revision:2,workspaces,retired:workspaces,
+   resources:[],issues:[]};
+  const staticIds=registry.forRoot(null).workspaceIds();
+  const view=registry.forRegistry({...reg,workspaces:Object.create(null)});
+  assert.deepEqual(view.workspaceIds(),staticIds);
+  assert.equal(view.workspacePath('multiagent-agy-3'),null);
+  assert.equal(view.workspaceIdFor(dir),null);
+  assert.deepEqual(registry.validateDynamicWorkspace('multiagent-agy-3',workspaces['multiagent-agy-3']),
+   ['DYNAMIC_WORKSPACE_RETIRED']);
+  assert.deepEqual(registry.validateDynamicWorkspace('multiagent-agy-3',workspaces['multiagent-agy-3'],{allowRetired:true}),[]);
+  assert.deepEqual(registry.DYNAMIC_WORKSPACE_STATES,new Set(['ACTIVE','RETIRED']));
+  const bad={...workspaces['multiagent-agy-3'],retirement_reason:''};
+  assert.deepEqual(registry.validateDynamicWorkspace('multiagent-agy-3',bad,{allowRetired:true}),
+   ['DYNAMIC_WORKSPACE_RETIREMENT_EVIDENCE_INVALID']);
+  assert.deepEqual(registry.forRoot(null).workspaceIds(),staticIds);
+  const auditRoot=fs.realpathSync.native(fs.mkdtempSync(path.join(require('node:os').tmpdir(),'wsreg-audit-')));
+  try{
+   const p=registry.dynamicRegistryPath(auditRoot);
+   fs.mkdirSync(path.dirname(p),{recursive:true});
+   fs.writeFileSync(p,JSON.stringify({schema_version:registry.DYNAMIC_SCHEMA_VERSION,
+    kind:registry.DYNAMIC_KIND,revision:2,workspaces,resources:[]}));
+   const status=registry.dynamicRegistryStatus(auditRoot);
+   assert.deepEqual(status.workspace_ids,[]);
+   assert.deepEqual(status.retired_workspace_ids,['multiagent-agy-3']);
+   assert.deepEqual(status.issues,[]);
+   const auditView=registry.forRoot(auditRoot);
+   assert.equal(auditView.workspacePath('multiagent-agy-3'),null);
+   assert.equal(auditView.workspaceIdFor(dir),null);
+  }finally{fs.rmSync(auditRoot,{recursive:true,force:true})}
+ }finally{fs.rmSync(dir,{recursive:true,force:true})}
+ });
 test('survey reports every workspace and tool',()=>{
  const s=registry.survey();
  assert.equal(s.workspaces.length,registry.workspaceIds().length);
