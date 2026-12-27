@@ -35,6 +35,7 @@ const runtimePathScope = require('../../src/core/runtime-path-scope.js');
 const runtimeQuiescenceCli = require('../../src/core/runtime-quiescence-cli.js');
 
 const shaFile = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').toUpperCase();
+const realTmpDir = () => (fs.realpathSync.native ? fs.realpathSync.native(os.tmpdir()) : fs.realpathSync(os.tmpdir()));
 
 function git(cwd, ...args) {
   const r = cp.spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
@@ -152,7 +153,7 @@ function makeSyntheticRepo(base, name) {
   git(repo, 'commit', '-m', 'base');
   // Preexisting dirty edit that must be preserved untouched.
   fs.writeFileSync(path.join(repo, 'dirty.txt'), 'preexisting-user-edit\n');
-  return repo;
+  return fs.realpathSync.native ? fs.realpathSync.native(repo) : fs.realpathSync(repo);
 }
 
 function runNode(scriptRel, args, env) {
@@ -169,7 +170,7 @@ function runNode(scriptRel, args, env) {
 }
 
 test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build -> Collect -> Review -> Release', () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-exec-single-'));
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-exec-single-'));
   const root = path.join(base, 'data-root');
   fs.mkdirSync(root, { recursive: true });
   const repo = makeSyntheticRepo(base, 'ws-main');
@@ -360,7 +361,7 @@ test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build ->
 });
 
 test('multi-slot pool supports capacity 2 agy-cli and capacity 3 mixed agy-cli + cursor with executor isolation', () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pool-multi-'));
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-pool-multi-'));
   const root = path.join(base, 'data-root');
   fs.mkdirSync(root, { recursive: true });
   const ws1 = fs.mkdtempSync(path.join(base, 'ws1-'));
@@ -441,7 +442,7 @@ test('multi-slot pool supports capacity 2 agy-cli and capacity 3 mixed agy-cli +
 });
 
 test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_BUSY', async () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-concurrent-'));
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-concurrent-'));
   const root = path.join(base, 'data-root');
   fs.mkdirSync(root, { recursive: true });
   const repoA = makeSyntheticRepo(base, 'ws-main');
@@ -649,7 +650,7 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
 });
 
 test('maintenance quiescence fails closed on active or unreadable AGY execution records', () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-quiescence-'));
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-quiescence-'));
   const root = path.join(base, 'runtime');
   fs.mkdirSync(path.join(root, 'state', 'agy-cli'), { recursive: true });
   fs.mkdirSync(path.join(root, 'state', 'agy-build-invocations'), { recursive: true });
@@ -748,7 +749,7 @@ test('maintenance quiescence fails closed on active or unreadable AGY execution 
 });
 
 test('withAdmissionAsync bounds BUSY contention timeout and never replays callback', async () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-admission-async-'));
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-admission-async-'));
   const root = path.join(base, 'runtime');
   fs.mkdirSync(root, { recursive: true });
 
@@ -789,7 +790,7 @@ test('AGY driver defaults to 4-hour timeout, honors explicit timeoutMs override,
   const agyDriver = require('../../src/driver/agy-cli-driver.js');
   assert.equal(agyDriver.DEFAULT_TIMEOUT_MS, 4 * 60 * 60 * 1000);
 
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-timeout-'));
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-timeout-'));
   const root = path.join(base, 'runtime');
   const repo = makeSyntheticRepo(base, 'ws-timeout');
   const stub = makeFakeAgyStub(base);
