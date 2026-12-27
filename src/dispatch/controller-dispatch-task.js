@@ -410,6 +410,7 @@ function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new 
  const stage=prepareFn(m,e);
  const isAgy=e.executor==='agy-cli';
  const poolResource=selectPoolResource(root,e);
+ assert(!poolEnabled(root)||poolResource,'POOL_EXECUTOR_RESOURCE_NOT_REGISTERED_NO_SEND');
  let observedTarget=null;
  try{
   if(poolResource&&!isAgy){
