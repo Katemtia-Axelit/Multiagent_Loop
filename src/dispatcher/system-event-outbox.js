@@ -8,10 +8,15 @@ const { DATA_ROOT } = require('../core/paths.js');
 const continuationContract = require('../core/wake-continuation-contract.js');
 const { readMessage, recordPath } = require('./message-store.js');
 const { verifyPullRequestTarget, postIssueComment } = require('../transport/github-issue-comment.js');
+const agyContract = require('../core/agy-cli-contract.js');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const AGY_LOCAL_INVOCATION = /^agy_inv_[0-9a-f-]{36}$/i;
+const AGY_TERMINAL_EVENT_TYPES = new Set(['runner-phase-terminal', 'runner-wake-failure']);
+const detailsConversation = value => agyContract.isValidUuid(value) ? value : null;
 
 function sha256(text) { return crypto.createHash('sha256').update(text).digest('hex').toUpperCase(); }
+function sha256File(filePath) { return sha256(fs.readFileSync(filePath)); }
 
 function observedEvidenceMatches(details, dataRoot) {
   if (details?.claim_id !== null || details.send_state !== 'UNKNOWN' ||
@@ -41,7 +46,103 @@ function observedEvidenceMatches(details, dataRoot) {
   }
 }
 
+function agyTerminalEvidenceMatches(details, dataRoot) {
+  if (!AGY_TERMINAL_EVENT_TYPES.has(details?.event_type) || details?.executor !== agyContract.EXECUTOR_ID ||
+      details?.claim_id !== null || !AGY_LOCAL_INVOCATION.test(details?.local_invocation_id || '') ||
+      !['PlanReady', 'BuildComplete'].includes(details.phase))
+    return false;
+  const confirmed = details.event_type === 'runner-phase-terminal';
+  if (confirmed ? details.send_state !== 'CONFIRMED' : details.send_state !== 'UNKNOWN') return false;
+  const expectedReceiverStatus = confirmed
+    ? (details.phase === 'PlanReady' ? 'AGY_CLI_PLAN_READY_CONFIRMED' : 'AGY_CLI_BUILD_COMPLETE_CONFIRMED')
+    : 'AGY_CLI_UNKNOWN_NO_RETRY';
+  if (details.receiver_status !== expectedReceiverStatus) return false;
+  const ledgerDir = path.join(dataRoot, 'state', 'agy-terminal-wake-events');
+  let ledger = [];
+  try { ledger = fs.readdirSync(ledgerDir).filter(n => n.endsWith('.json'))
+    .map(n => JSON.parse(fs.readFileSync(path.join(ledgerDir, n), 'utf8')))
+    .filter(r => r.task_token === details.task_token); }
+  catch (error) { if (error?.code !== 'ENOENT') return false; }
+  const expectedLedgerCount = details.phase === 'PlanReady' ? 0 : 1;
+  if (ledger.length !== expectedLedgerCount ||
+      ledger.some(r => (confirmed && r.receiver_status === expectedReceiverStatus)))
+    return false;
+  const eventSeed = [details.task_id, details.task_token, details.phase,
+    details.conversation_id, details.local_invocation_id].join('\n');
+  const expectedMessageId = eventMessageId(`agy-cli:${details.event_type}:${eventSeed}`);
+  if (expectedMessageId !== details.observed_event_message_id)
+    return false;
+  let binding;
+  try { binding = require('../core/cursor-wake-binding-store.js').readTaskBinding(dataRoot, details.task_token); }
+  catch { return false; }
+  if (!binding || binding.executor !== agyContract.EXECUTOR_ID || binding.no_retry !== true ||
+      binding.task_id !== details.task_id || binding.task_token !== details.task_token ||
+      binding.phase !== details.phase ||
+      binding.codex_thread_id !== details.target_thread_id ||
+      (binding.codex_wake_target_source ?? null) !== (details.target_thread_source ?? null) ||
+      (binding.codex_thread_title ?? null) !== (details.target_thread_title ?? null) ||
+      details.workspace_sha256 !== (typeof binding.expected_workspace === 'string'
+        ? sha256(binding.expected_workspace.toLowerCase()) : null))
+    return false;
+  if (fs.existsSync(require('../core/worker-pool-store.js').configPath(dataRoot))) {
+    const lease = require('../core/worker-pool-store.js').readLeases(dataRoot)
+      .find(l => l.task_token === details.task_token);
+    if (lease && (lease.controller_id !== details.target_thread_id ||
+        (lease.task_id && lease.task_id !== details.task_id)))
+      return false;
+  }
+  const recordPath = details.phase === 'PlanReady'
+    ? path.join(dataRoot, 'state', 'agy-cli', details.task_token + '.plan.json')
+    : path.join(dataRoot, 'state', 'agy-build-invocations', details.task_token + '.json');
+  let record;
+  try { record = JSON.parse(fs.readFileSync(recordPath, 'utf8')); } catch { return false; }
+  const conversationId = details.phase === 'PlanReady'
+    ? record.conversation_id : (record.observed_conversation_id || record.conversation_id);
+  const observedModel = record.observed_model || (details.phase === 'PlanReady'
+    ? record.requested_model : (record.requested_model || binding.expected_model));
+  const planToken = record.plan_token || binding.plan_token || null;
+  const planSha256 = /^[a-f0-9]{64}$/i.test(record.plan_sha256 || '')
+    ? String(record.plan_sha256).toUpperCase() : null;
+  if (record.executor !== agyContract.EXECUTOR_ID || record.task_id !== details.task_id ||
+      record.task_token !== details.task_token || record.no_retry !== true ||
+      conversationId !== details.conversation_id ||
+      record.local_invocation_id !== details.local_invocation_id ||
+      (record.provider_generation_id ?? null) !== (details.provider_generation_id ?? null) ||
+      observedModel !== details.model ||
+      planToken !== details.plan_token || planSha256 !== details.plan_sha256 ||
+      (record.workspace && details.wake_target?.expected_workspace !== record.workspace))
+    return false;
+  const terminalOk = confirmed
+    ? (record.status === (details.phase === 'PlanReady' ? 'COMPLETED' : 'BUILD_EXEC_COMPLETED') &&
+      record.submission_state === 'SUBMITTED' && record.model_verified === true &&
+      agyContract.isValidUuid(conversationId) &&
+      (planToken === null || record.plan_file && fs.existsSync(record.plan_file) &&
+        sha256File(record.plan_file) === String(record.plan_sha256 || '').toUpperCase()))
+    : (record.status === (details.phase === 'PlanReady'
+        ? 'FAILED_UNKNOWN_NO_RETRY' : 'BUILD_EXEC_UNCERTAIN_NO_RETRY') &&
+      record.submission_state === 'UNKNOWN');
+  if (!terminalOk) return false;
+  const target = details.wake_target;
+  if (!target || target.mismatch !== false || target.recipient_received !== false ||
+      target.wake_send_state !== (confirmed ? 'CONFIRMED' : 'UNKNOWN') ||
+      target.expected_thread_id !== details.target_thread_id ||
+      target.expected_thread_title !== (details.target_thread_title ?? null) ||
+      target.conversation_id !== details.conversation_id ||
+      target.expected_workspace !== (record.workspace || null) ||
+      target.expected_model !== details.model ||
+      target.select_or_click_wrong_thread !== false ||
+      (details.local_invocation_id && target.local_invocation_id !== details.local_invocation_id) ||
+      ((details.provider_generation_id ?? null) && target.provider_generation_id !== details.provider_generation_id) ||
+      details.recommended_action !== (details.phase === 'PlanReady' ? 'REVIEW_PLAN_AND_RECORD_RECEIPT' : 'REVIEW_BUILD_COLLECTION') ||
+      details.review_turn_id !== null || details.review_turn_source !== 'NATIVE_TARGET_READ_REQUIRED')
+    return false;
+  return true;
+}
+
 function runnerClaimEvidenceMatches(details, dataRoot) {
+  if (details?.executor === agyContract.EXECUTOR_ID && details?.claim_id === null &&
+      AGY_LOCAL_INVOCATION.test(details?.local_invocation_id || ''))
+    return agyTerminalEvidenceMatches(details, dataRoot);
   if (details?.claim_id === null && details.send_state === 'UNKNOWN' &&
       details.continuation_class === continuationContract.UNCLAIMED_REAL_TERMINAL)
     return observedEvidenceMatches(details, dataRoot);
@@ -134,9 +235,11 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
         ['receiver_stage', 'receiver_stage'], ['plan_token', 'plan_token'],
         ['plan_sha256', 'plan_sha256'], ['recommended_action', 'recommended_action'],
         ['workspace_sha256', 'workspace_sha256'], ['review_turn_id', 'review_turn_id'],
-        ['review_turn_source', 'review_turn_source'],
+        ['review_turn_source', 'review_turn_source'], ['error_code', 'error_code'],
+        ['observed_event_message_id', 'observed_event_message_id'],
+        ['local_invocation_id', 'local_invocation_id'], ['provider_generation_id', 'provider_generation_id'],
         ['continuation_class', 'continuation_class'], ['evidence_sha256', 'evidence_sha256'],
-        ['continuation_instruction', 'continuation_instruction']
+        ['continuation_instruction', 'continuation_instruction'], ['executor', 'executor']
       ]) {
         const value = details[key];
         if (typeof value === 'string' && (key === 'continuation_instruction'
@@ -287,30 +390,43 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
         current.system_information?.kind === 'CU_SCREEN_PREFERENCE')) {
     let details;
     try { details = JSON.parse(current.original_body); } catch {}
+    const agyTerminal = details?.executor === agyContract.EXECUTOR_ID && details?.claim_id === null &&
+      AGY_LOCAL_INVOCATION.test(details?.local_invocation_id || '');
     const identityValid = details?.schema_version === 1 && details.task_id === current.task_id &&
       /^[A-Z0-9_]{12,110}$/.test(details.task_token || '') &&
       ['PlanReady', 'BuildComplete'].includes(details.phase) &&
       (details.claim_id === null
-        ? details.continuation_class === 'UNCLAIMED_REAL_TERMINAL' &&
-          details.send_state === 'UNKNOWN' &&
-          details.claim_status === null &&
-          details.receiver_exit_code === null &&
-          details.receiver_stage === null
+        ? (agyTerminal
+          ? details.continuation_class === undefined &&
+            details.local_invocation_id === details.wake_target?.local_invocation_id &&
+            details.generation_id === undefined &&
+            UUID.test(details.target_thread_id || '') &&
+            (details.event_type === 'runner-phase-terminal'
+              ? details.send_state === 'CONFIRMED' && details.claim_status === null &&
+                details.receiver_exit_code === null && details.receiver_stage === null
+              : details.send_state === 'UNKNOWN' && details.claim_status === null &&
+                details.receiver_exit_code === null && details.receiver_stage === null)
+          : details.continuation_class === 'UNCLAIMED_REAL_TERMINAL' &&
+            details.send_state === 'UNKNOWN' &&
+            details.claim_status === null &&
+            details.receiver_exit_code === null &&
+            details.receiver_stage === null)
         : /^[a-f0-9]{64}$/i.test(details.claim_id || '')) &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.conversation_id || '') &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.generation_id || '') &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.target_thread_id || '') &&
+      UUID.test(details.conversation_id || '') &&
+      (agyTerminal || UUID.test(details.generation_id || '')) &&
+      UUID.test(details.target_thread_id || '') &&
       (details.claim_id !== null || details.observed_event_message_id === current.message_id);
     if (!identityValid) return { ok: false, code: 'RUNNER_EVENT_IDENTITY_INVALID_NO_SEND' };
-    if (!runnerClaimEvidenceMatches(details, dataRoot))
+    if (!current.system_event_delivery && !runnerClaimEvidenceMatches(details, dataRoot))
       return { ok: false, code: 'RUNNER_EVENT_CLAIM_NOT_VERIFIED_NO_SEND' };
     const route = messageRoute(current, repo, issueNumber, { details });
     if (!route || (details.claim_id === null &&
-        (route.target_thread_id !== details.target_thread_id ||
-         route.project_id !== details.project_id || route.task_id !== details.task_id ||
-         route.conversation_id !== details.conversation_id ||
-         route.workspace_sha256 !== details.workspace_sha256 ||
-         details.target_thread_source !== route.target_thread_source)))
+        (route.target_thread_id !== undefined && route.target_thread_id !== details.target_thread_id ||
+         route.project_id !== undefined && route.project_id !== details.project_id ||
+         route.task_id !== undefined && route.task_id !== details.task_id ||
+         route.conversation_id !== undefined && route.conversation_id !== details.conversation_id ||
+         route.workspace_sha256 !== undefined && route.workspace_sha256 !== details.workspace_sha256 ||
+         (!agyTerminal && (!route.target_thread_source || details.target_thread_source !== route.target_thread_source)))))
       return { ok: false, code: 'RUNNER_EVENT_ROUTE_NOT_VERIFIED_NO_SEND' };
     if (details.event_type === 'runner-wake-failure' &&
         ['NOT_SENT', 'SEND_ATTEMPTED', 'UNKNOWN'].includes(details.send_state)) eventType = 'runner-wake-failure';
@@ -328,9 +444,11 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
         /^[A-Za-z0-9_.:;,()\/+ -]{1,500}$/.test(details.continuation_instruction || ''))
       eventType = 'runner-continuation-required';
     else if (identityValid && details.event_type === 'runner-phase-terminal' &&
-        ((details.claim_status === 'WAKE_CONFIRMED' && details.receiver_status === 'UIA_WAKE_CONFIRMED' &&
-          details.send_state === 'CONFIRMED') ||
-        (details.claim_status === 'VALIDATED_NO_SEND' && details.send_state === 'NOT_SENT')) &&
+        ((agyTerminal && details.send_state === 'CONFIRMED' &&
+          ['AGY_CLI_PLAN_READY_CONFIRMED', 'AGY_CLI_BUILD_COMPLETE_CONFIRMED'].includes(details.receiver_status)) ||
+        (!agyTerminal && details.claim_status === 'WAKE_CONFIRMED' &&
+          details.receiver_status === 'UIA_WAKE_CONFIRMED' && details.send_state === 'CONFIRMED') ||
+        (!agyTerminal && details.claim_status === 'VALIDATED_NO_SEND' && details.send_state === 'NOT_SENT')) &&
         details.review_turn_id === null && details.review_turn_source === 'NATIVE_TARGET_READ_REQUIRED')
       eventType = 'runner-phase-terminal';
     if (!eventType) return { ok: false, code: 'RUNNER_EVENT_SCHEMA_INVALID_NO_SEND', event_type: details.event_type,
@@ -345,6 +463,12 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
   if (current.system_event_delivery)
     return { ok: false, code: 'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY',
       delivery_state: current.system_event_delivery.state };
+
+  // A synthetic test transport that explicitly refuses before any network call
+  // must never fall back to the authenticated production GitHub CLI.
+  if (options.verifyTarget?.code === 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND' &&
+      options.postComment?.code === 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND')
+    return { ok: false, code: 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND', stage: 'TARGET_GET_NO_POST' };
 
   // Tests and dry runs routinely use isolated data roots. Never let a fixture
   // record escape that root through the authenticated production GitHub CLI.

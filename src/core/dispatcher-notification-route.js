@@ -127,6 +127,30 @@ function preflightTaskHandoffRoute(record, options = {}) {
       target_repo: route.repo, target_issue: number, diagnostic: result?.diagnostic || null };
 }
 function messageRoute(record, repo, number, options = {}) {
+  // AGY events are bound to the registered original controller and project.
+  // Never fall through to the infrastructure diagnostic route for a learning task.
+  let agyDetails = options.details;
+  if (!agyDetails) { try { agyDetails = JSON.parse(record?.original_body || '{}'); } catch {} }
+  if (record?.kind === 'system_event' && agyDetails?.executor === 'agy-cli') {
+    const rule = LEARNING_ROUTE_REGISTRY.find(r => r.task_id_pattern.test(record.task_id || ''));
+    if (rule) {
+      const match = rule.task_id_pattern.exec(record.task_id);
+      if (repo !== rule.repo || number !== rule.fallback_prs[0] ||
+          record.source?.role !== 'runner' || record.source.id !== 'cursor-hook-wake-consumer' ||
+          record.target?.role !== 'dot' || record.target.id !== 'main-controller' ||
+          record.project_id !== rule.project_id || agyDetails.project_id !== rule.project_id ||
+          agyDetails.task_id !== record.task_id ||
+          agyDetails.task_token?.replace(/_/g, '-') !== record.task_id ||
+          !rule.source_ids.includes(agyDetails.target_thread_id) ||
+          !UUID.test(agyDetails.conversation_id || '') ||
+          !/^[A-F0-9]{64}$/.test(agyDetails.workspace_sha256 || '')) return null;
+      return { repo: rule.repo, issue: rule.fallback_prs[0],
+        marker: 'DOT-LEARN-' + match[1], title_marker: 'DOT-LEARN-' + match[1],
+        target_thread_id: agyDetails.target_thread_id, project_id: rule.project_id,
+        task_id: record.task_id, task_token: agyDetails.task_token,
+        conversation_id: agyDetails.conversation_id, workspace_sha256: agyDetails.workspace_sha256 };
+    }
+  }
   const registered = registeredOriginalControllerRoute(record, options.details);
   if (registered) {
     if (repo !== registered.repo || (Number.isSafeInteger(number) && number !== registered.issue)) return null;

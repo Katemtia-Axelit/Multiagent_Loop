@@ -843,14 +843,24 @@ function prepareAgyPlanBinding(m,e,{root=ROOT,workspace=e.workspace,now=()=>new 
  const derivedBase=(m.build_scope_policy||m.build_mutation==='ALLOW')
   ?derivedScope.saveBase(root,m.task_token,normalizedWorkspace):null;
  const plansDirectory=path.join(root,'state','agy-plans');
+ let wakeTarget=null;
+ if(poolEnabled(root)){
+  // The active pool lease carries the originating controller; bind it once here
+  // so the terminal wake can prove the exact controller without inventing a
+  // Cursor hook claim or controller thread.
+  const {lease}=assertPoolLease(root,e,{requireActive:true});
+  wakeTarget={codex_thread_id:lease.controller_id,
+   codex_thread_title:lease.controller_id,
+   codex_wake_target_source:'POOL_LEASE_CONTROLLER'};
+ }
  const next={schema_version:1,executor:'agy-cli',state:'ARMED',no_retry:true,
   task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,phase:'PlanReady',
   expected_workspace:normalizedWorkspace,expected_model:planSpec.model,
   plan_expected_model:planSpec.model,build_expected_model:buildSpec.model,
   ...(derivedBase?{derived_scope_base:derivedBase}:{}),
   plans_directory:plansDirectory,conversation_id:null,
+  ...(wakeTarget||{}),
   task_started_utc:now().toISOString()};
- if(poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
  writeTaskBinding(root,next,{expectedTaskSha256:bindingDigest(readTaskBinding(root,m.task_token)),skipCompatPointer:true});
  return {binding_file:taskBindingPath(root,m.task_token),executor:'agy-cli',expected_model:planSpec.model};
 }
@@ -3219,12 +3229,16 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
   approvedFiles:prepared.approvedFiles,base:prepared.base,buildPrompt:prepared.buildPrompt,
   agyExe,promptDelivery
  });
- return {stage:'AGY_BUILD_COMPLETED_NO_RETRY',executor:'agy-cli',task_token:m.task_token,
-  conversation_id:completed.observed_conversation_id,local_invocation_id:completed.local_invocation_id,
-  provider_generation_id:completed.provider_generation_id,
-  requested_model:completed.requested_model,observed_model:completed.observed_model,
-  usage_observed:completed.usage_observed,usage:completed.usage,
-  scope_diff_verdict:completed.scope_diff_verdict,intent_file:prepared.intentFile,no_retry:true};
+  return {
+    stage: 'AGY_BUILD_COMPLETED_NO_RETRY', executor: 'agy-cli', task_token: m.task_token,
+    conversation_id: completed.observed_conversation_id,
+    local_invocation_id: completed.local_invocation_id,
+    provider_generation_id: completed.provider_generation_id,
+    requested_model: completed.requested_model, observed_model: completed.observed_model,
+    usage_observed: completed.usage_observed, usage: completed.usage,
+    scope_diff_verdict: completed.scope_diff_verdict, intent_file: prepared.intentFile,
+    terminal_wake: completed.terminal_wake, no_retry: true
+  };
 }
 async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
  driverFactory=opts=>new PrimaryCursorCDPDriver(opts),buildGenerationEvidence=null,traceRoot=TRACE_ROOT,
