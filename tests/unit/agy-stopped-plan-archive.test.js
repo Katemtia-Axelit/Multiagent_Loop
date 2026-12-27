@@ -4,7 +4,7 @@ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const cp=require('node:child_process'),crypto=require('node:crypto');
 const {stoppedAgyPlanEvidence}=require('../../src/dispatch/controller-dispatch-task.js');
 
-test('only an exact stopped empty AGY Plan can be archived as unknown',()=>{
+test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'agy-stopped-archive-'));
  try{
   const workspace=path.join(temp,'workspace'),root=path.join(temp,'data');fs.mkdirSync(workspace);
@@ -33,6 +33,25 @@ test('only an exact stopped empty AGY Plan can be archived as unknown',()=>{
   assert.equal(proof()?.kind,'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN');
   assert.equal(proof({...runtime,runner_exit_code:0}),null);
   assert.equal(proof(runtime,{status:'SUBMITTED'}),null);
+  const journal=path.join(dir,token+'.plan.json');
+  const original=JSON.parse(fs.readFileSync(journal,'utf8'));
+  const withResponse=(visible,extra={})=>{
+   const result={type:'result',conversation_id:conv,status:'SUCCESS',is_error:false,
+    response_chars:visible.length,visible_response_sanitized:visible,visible_response_truncated:false,
+    response_sha256:crypto.createHash('sha256').update(visible).digest('hex').toUpperCase(),...extra};
+   put(events,[{type:'init',conversation_id:conv,model:'gemini-helium-high'},result]
+    .map(x=>JSON.stringify(x)).join('\n')+'\n',true);
+   put(journal,{...original,plan_token:'DOT_TEST_AGY_PLAN_20261227',events_sha256:hash(events)});
+   return proof();
+  };
+  assert.equal(withResponse('Unable to list files.')?.kind,'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN');
+  assert.equal(withResponse('Plan\nPLAN_TOKEN: DOT_TEST_AGY_PLAN_20261227'),null);
+  assert.equal(withResponse('Incomplete',{visible_response_truncated:true}),null);
+  assert.equal(withResponse('Changed',{response_sha256:'BAD'}),null);
+  assert.ok(withResponse('No valid plan.'));
+  put(path.join(root,'state','agy-plans',token+'.plan.md'),'existing plan',true);
+  assert.equal(proof(),null);
+  fs.unlinkSync(path.join(root,'state','agy-plans',token+'.plan.md'));
   put(path.join(workspace,'unexpected.txt'),'changed',true);assert.equal(proof(),null);
  }finally{fs.rmSync(temp,{recursive:true,force:true});}
 });
