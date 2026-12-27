@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 'use strict';
 
-const { DATA_ROOT } = require('./paths.js');
+const fs = require('node:fs');
+const { CODE_ROOT, DATA_ROOT } = require('./paths.js');
+const poolStore = require('./worker-pool-store.js');
+const runtimeServices = require('./runtime-services.js');
 const quiescence = require('./runtime-quiescence.js');
 const maintenanceTransaction = require('./runtime-maintenance-transaction.js');
 const runtimePathScope = require('./runtime-path-scope.js');
@@ -243,6 +246,35 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
       process_inventory_status: ['COMPLETE','INCOMPLETE'].includes(processes.process_inventory_status)
         ? processes.process_inventory_status : 'UNKNOWN',
       service_probe_error_code: processes.probe_error_code || null };
+  }
+  if (action === 'first-start-admission') {
+    const requested = args.filter((id) => id !== '--');
+    const leases = poolStore.configPath(root) && fs.existsSync(poolStore.configPath(root))
+      ? poolStore.readLeases(root).filter(l => ['ACTIVE', 'RESERVED'].includes(l.state)) : [];
+    const activeBindings = leases.map(l => {
+      const binding = require('./cursor-wake-binding-store.js').readActiveBindingForTask(root, l.task_token);
+      if (!binding) throw Error('FIRST_START_ACTIVE_BINDING_UNREADABLE');
+      return binding;
+    });
+    return quiescence.inspectFirstStart(root, {
+      codeRoot: CODE_ROOT,
+      services: runtimeServices.SERVICES,
+      serviceIds: requested.length ? requested : undefined,
+      processes: processProbe(),
+      activeTasks: runtimePathScope.inspectActiveTasks(root),
+      activeBindings,
+      pidRead: (file) => {
+        try {
+          const text = String(fs.readFileSync(file, 'utf8')).trim();
+          if (!/^\d+$/.test(text)) throw Error('FIRST_START_PID_FILE_INVALID');
+          return Number(text);
+        } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+      },
+      isPidAlive: (pid) => {
+        try { process.kill(pid, 0); return true; }
+        catch (error) { return error.code === 'ESRCH' ? false : null; }
+      }
+    });
   }
   if (action === 'begin' && args.length >= 1) return quiescence.begin(root, { reason: args.join(' ') });
   if (action === 'resume' && args.length === 1) {
