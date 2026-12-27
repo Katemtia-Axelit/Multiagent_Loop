@@ -67,10 +67,10 @@ assert.equal(dispatch.hookModelId({model:'GPT-6.2 Astra',context:'272K',reasonin
 assert.throws(()=>dispatch.hookModelId({model:'GPT-6.2 Astra',context:'272K',reasoning:'High',fast:false}),
  /WAKE_MODEL_ID_UNMAPPED/);
 const missingBuildHook=runPlan({...base,build_model_profile:{
- model:'GPT-6.1 Sol',context:'272K',reasoning:'Medium',fast:false}});
+ model:'GPT-6.1 Sol',context:'272K',reasoning:'High',fast:false}});
 assert.equal(missingBuildHook.status,0,'unmapped future Build does not block a mapped Plan');
 assert.equal(JSON.parse(missingBuildHook.stdout).stage,'PLAN_ONLY_NO_MUTATIONS');
-assert.throws(()=>dispatch.hookModelId({model:'GPT-6.1 Sol',context:'272K',reasoning:'Medium',fast:false}),
+assert.throws(()=>dispatch.hookModelId({model:'GPT-6.1 Sol',context:'272K',reasoning:'High',fast:false}),
  /WAKE_MODEL_ID_UNMAPPED/,'Build still requires a real mapping before arming');
 
 const pendingProfile={model:'GPT-6.1 Sol',context:'272K',reasoning:'Medium',fast:false};
