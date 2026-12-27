@@ -52,7 +52,11 @@ test('archived BuildComplete can identify only the exact idle new-agent predeces
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const root=path.join(dir,'data'),old='TEST_OLD_BUILD_0001',next='TEST_NEW_BUILD_0002',id='TEST-OLD-0001';
   const conv='11111111-1111-4111-8111-111111111111',fresh='22222222-2222-4222-8222-222222222222';
-  const registry=require('../../src/core/workspace-registry'),workspace=registry.workspacePath('main');
+  const registry=require('../../src/core/workspace-registry');
+  const previous=process.env.CONTROLLER_LOOP_WS_MAIN;
+  process.env.CONTROLLER_LOOP_WS_MAIN=path.join(dir,'workspace');
+  const workspace=registry.workspacePath('main');
+  t.after(()=>{if(previous===undefined)delete process.env.CONTROLLER_LOOP_WS_MAIN;else process.env.CONTROLLER_LOOP_WS_MAIN=previous;});
   const write=(f,o,raw=false)=>{fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,raw?o:JSON.stringify(o))};
   const f=(...p)=>path.join(root,...p),sha=b=>crypto.createHash('sha256').update(b).digest('hex').toUpperCase();
   const plan=path.join(dir,'old.plan.md');write(plan,'original Plan',true);const digest=sha(fs.readFileSync(plan));
@@ -76,4 +80,25 @@ test('archived BuildComplete can identify only the exact idle new-agent predeces
   assert.equal(run(view)?.conversation_id,conv);
   assert.equal(run({...view,tabs:[fresh]}),null);
   assert.equal(run({...view,busy:true}),null);
+  // An independent NEW task may identify the same archived window, but must
+  // still create a new chat before sending. It cannot reuse the old binding.
+  const {freshRegisteredWindowIdentity: freshProof} = require('../../src/driver/cursor-primary-existing-window-proof');
+  const pool = require('../../src/core/worker-pool-store');
+  pool.writeConfig(root,{schema_version:1,capacity:1,resources:[{worker_id:'worker-1',project_id:'project-1',
+    workspace_id:registry.workspaceIdFor(workspace),workspace_path:workspace,controller_id:'controller-1',status:'REGISTERED'}]});
+  const collectionPath=f('collections',old+'.json');
+  const collection=JSON.parse(fs.readFileSync(collectionPath,'utf8'));
+  collection.identity.workspace=workspace;write(collectionPath,collection);
+  write(f('dispatch-plans',next+'.json'),{task_id:'TEST-NEW-0002',task_token:next,workspace});
+  write(f('envelopes',next+'.json'),{task_id:'TEST-NEW-0002',task_token:next,workspace,chat:'NEW',mode:'Agent',
+    prompt:'TASK_TOKEN: '+next+'\nTASK_ID: TEST-NEW-0002\n'});
+  fs.mkdirSync(path.join(workspace,'src'),{recursive:true});
+  const selected={...view,selected:[conv],selectedLabel:'Archived task',workspaceChildren:['src']};
+  const identify=v=>freshProof(workspace,next,v,root,true);
+  assert.equal(freshProof(workspace,next,selected,root),null);
+  assert.deepEqual(identify(selected),{token:next,worker_id:'worker-1'});
+  assert.equal(identify({...selected,selected:[fresh]}),null);
+  assert.equal(identify({...selected,busy:true}),null);
+  write(f('dispatches',next+'.json'),{task_token:next});
+  assert.equal(identify(selected),null);
 });

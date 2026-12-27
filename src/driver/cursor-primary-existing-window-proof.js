@@ -146,7 +146,7 @@ function snapshotArchiveIdentity(archive, b, c, d, workspace) {
 }
  // An explicitly archived, observed completed Build can prove reuse of its
  // exact idle tab, not delivery success. Only the declared successor may use it.
- function archivedWindowIdentity(c, d, scoped, workspace, successorToken, rootDir = root) {
+ function archivedWindowIdentity(c, d, scoped, workspace, successorToken, rootDir = root, independentNewChat = false) {
    try {
      const b = scoped?.binding, token = c?.task_token, conversation = c?.identity?.conversation_id;
      // A reviewed Plan may be archived before Build, without a bound
@@ -170,7 +170,7 @@ function snapshotArchiveIdentity(archive, b, c, d, workspace) {
            snapshot?.phase !== 'PlanReady' || snapshot.lifecycle?.task_state !== 'CONTROLLER_READY' ||
            snapshot.occupancy?.matching_task_process_count !== 0 ||
            snapshot.occupancy?.shared_ui_lease_available !== true ||
-           next?.resolves_prior_task_token !== token || next.task_token !== successorToken ||
+           (!independentNewChat && next?.resolves_prior_task_token !== token) || next?.task_token !== successorToken ||
            norm(next.workspace) !== norm(workspace) ||
            fs.existsSync(data('state', 'cursor-build-invocations', token + '.json'))) return false;
        const proof = require('../core/reviewed-plan-evidence').reviewedPlan({
@@ -201,7 +201,7 @@ function snapshotArchiveIdentity(archive, b, c, d, workspace) {
           proof.conversation_id !== conversation || norm(proof.workspace) !== norm(workspace) ||
           proof.plan_sha256 !== c.plan_artifact?.sha256 || b.build_plan_sha256 !== proof.plan_sha256)
           : !snapshotArchiveIdentity(archive, b, c, d, workspace)) ||
-         next?.resolves_prior_task_token !== token || next.task_token !== successorToken ||
+         (!independentNewChat && next?.resolves_prior_task_token !== token) || next?.task_token !== successorToken ||
          norm(next.workspace) !== norm(workspace)) return false;
      const pool = require('../core/worker-pool-store');
      const leases = pool.readLeases(rootDir).filter(l => norm(l.workspace_path) === norm(workspace));
@@ -345,9 +345,12 @@ function stoppedBeforeWrite(workspace, token = null) {
 // A new, empty Agent tab has no predecessor conversation to prove. This
 // read-only proof is restricted to a registered resource and an unused task.
 // The native caller independently matches the unique HWND and CDP title.
-function freshRegisteredWindowIdentity(workspace, token, view, rootDir = root) {
+function freshRegisteredWindowIdentity(workspace, token, view, rootDir = root, allowArchivedSelection = false) {
   try {
-    if (!/^[A-Z0-9_]{12,110}$/.test(token || '') || view.selectedLabel !== 'New Agent' ||
+    const archivedSelection = allowArchivedSelection && view.selectedLabel !== 'New Agent' &&
+      /^[a-f0-9-]{36}$/i.test(view.selected?.[0] || '') &&
+      (view.tabs || []).filter(id => id === view.selected[0]).length === 1;
+    if (!/^[A-Z0-9_]{12,110}$/.test(token || '') || (view.selectedLabel !== 'New Agent' && !archivedSelection) ||
         view.selected?.length !== 1 || view.empty !== true || view.busy !== false ||
         !Array.isArray(view.workspaceChildren) || !view.workspaceChildren.some(name =>
           typeof name === 'string' && name !== '.' && name !== '..' && !/[\\/]/.test(name) &&
@@ -400,6 +403,24 @@ function freshRegisteredWindowIdentity(workspace, token, view, rootDir = root) {
     if (binding && (!lease || binding.task_token !== token || binding.task_id !== e.task_id ||
         binding.state !== 'ARMED' || binding.no_retry !== true || binding.conversation_id ||
         binding.phase !== 'PlanReady' || norm(binding.expected_workspace) !== norm(workspace))) return null;
+    if (archivedSelection) {
+      const matches = [];
+      for (const name of fs.readdirSync(file('collections'))) {
+        if (!/^[A-Z0-9_]+\.json$/.test(name)) continue;
+        const prior = load('collections', name);
+        if (prior?.identity?.conversation_id !== view.selected[0] ||
+            norm(prior.identity.workspace) !== norm(workspace) || prior.task_token === token ||
+            !prior.plan_artifact?.path) continue;
+        const priorToken = prior.task_token;
+        if (!/^[A-Z0-9_]{12,110}$/.test(priorToken || '')) continue;
+        const dispatch = load('dispatches', priorToken + '.json');
+        const scoped = load('state','cursor-wake-bindings',priorToken + '.json');
+        if (archivedWindowIdentity(prior, dispatch, scoped, workspace, token, rootDir, true) &&
+            require('../core/reviewed-plan-evidence').verifiedPlanBytes(
+              fs.readFileSync(prior.plan_artifact.path), prior.plan_artifact.sha256, true)) matches.push(priorToken);
+      }
+      if (matches.length !== 1) return null;
+    }
     return { token, worker_id: resource.worker_id };
   } catch { return null; }
 }
@@ -460,6 +481,8 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
       if (active) return { ok: true, code: 'EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND', page_id: target, ...active };
       const fresh = freshRegisteredWindowIdentity(workspace, successorToken, view);
       if (fresh) return { ok: true, code: 'EXISTING_FRESH_REGISTERED_WINDOW_BOUND', page_id: target, ...fresh };
+      const archivedNew = freshRegisteredWindowIdentity(workspace, successorToken, view, root, true);
+      if (archivedNew) return { ok: true, code: 'EXISTING_FRESH_REGISTERED_WINDOW_BOUND', page_id: target, ...archivedNew };
     }
     const matches = [];
     for (const file of fs.readdirSync(data('collections'))) {
