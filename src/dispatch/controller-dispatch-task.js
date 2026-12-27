@@ -1093,7 +1093,8 @@ const b=bindingForTask(root,m.task_token);
  const review={codex_thread_id:threadId,turn_id:turnId,decision,
    source:'CONTROLLER_VERIFIED_CODEX_REVIEW'};
  const file=path.join(root,'state','cursor-wake-failure-settlements',m.task_token+'.BuildComplete.json');
- const record={schema_version:1,status:'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY',no_retry:true,
+ const record={schema_version:1,status:proof.kind==='OBSERVED_TERMINAL_BUILD_UNKNOWN_DELIVERY'
+  ?'REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_NO_REPLAY':'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY',no_retry:true,
   settled_at:new Date().toISOString(),review,evidence:proof,evidence_sha256};
  try{firstHook.once(file,record)}catch(error){
   if(error.code!=='EEXIST')throw error;
@@ -1308,7 +1309,7 @@ function verifyFailedBuildSettlement(root,prior,resolvesPriorTaskToken){
  assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_BUILD_FAILURE_REVIEW_REQUIRED');
  const file=path.join(root,'state','cursor-wake-failure-settlements',prior.task_token+'.BuildComplete.json');
  const record=readMaybe(file);
- if(record?.status==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY'){
+ if(['REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY','REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_NO_REPLAY'].includes(record?.status)){
   return verifyReviewedBuildSettlement(root,prior,record);
  }
  assert(record?.schema_version===1&&record.status==='TERMINAL_BUILD_FAILED_MODEL_MISMATCH'&&
@@ -2121,7 +2122,7 @@ function previousBindingSettled(root,prior,resolvesPriorTaskToken,successorToken
  }
  if(prior.phase==='BuildComplete'){
   const settlement=readMaybe(path.join(root,'state','cursor-wake-failure-settlements',prior.task_token+'.BuildComplete.json'));
-  if(settlement?.status==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY' ||
+  if(['REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY','REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_NO_REPLAY'].includes(settlement?.status) ||
      (claims.length===0&&settlement?.status==='TERMINAL_BUILD_FAILED_MODEL_MISMATCH'))
    return verifyFailedBuildSettlement(root,prior,resolvesPriorTaskToken);
  }

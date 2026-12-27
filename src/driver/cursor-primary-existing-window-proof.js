@@ -118,7 +118,7 @@ function settledWindowIdentity(c, d, scoped, s, workspace) {
     scoped.conversation_id === conversation && norm(scoped.workspace) === norm(workspace) &&
     b?.task_token === token && b.task_id === d.task_id && b.conversation_id === conversation &&
     norm(b.expected_workspace) === norm(workspace) && b.build_plan_sha256 === c.plan_artifact?.sha256 &&
-    s?.no_retry === true && s.status === 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY' &&
+    s?.no_retry === true && ['REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY','REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_NO_REPLAY'].includes(s.status) &&
     s.review?.source === 'CONTROLLER_VERIFIED_CODEX_REVIEW' &&
     s.review.codex_thread_id === b.codex_thread_id &&
     ['ACCEPTED', 'NEEDS_FOLLOWUP'].includes(s.review.decision) &&
