@@ -73,6 +73,23 @@ function withAdmission(root,operation,fn){
  const lease=acquireAdmission(root,operation);
  try{return fn()}finally{lease.release()}
 }
+async function withAdmissionAsync(root,operation,fn,{maxWaitMs=5000,retryDelayMs=25}={}){
+ if(typeof fn!=='function')throw Error('RUNTIME_ADMISSION_CALLBACK_REQUIRED');
+ const boundedWait=Math.max(0,Math.min(15000,Number(maxWaitMs)||0));
+ const boundedDelay=Math.max(5,Math.min(250,Number(retryDelayMs)||25));
+ const deadline=Date.now()+boundedWait;
+ let lease=null;
+ while(true){
+  try{
+   lease=acquireAdmission(root,operation);
+   break;
+  }catch(error){
+   if(error?.message!=='RUNTIME_ADMISSION_BUSY'||Date.now()>=deadline)throw error;
+   await new Promise(resolve=>setTimeout(resolve,boundedDelay));
+  }
+ }
+ try{return fn()}finally{lease.release()}
+}
 function withSlotAdmission(root,workerId,operation,fn){
  if(typeof fn!=='function')throw Error('RUNTIME_SLOT_ADMISSION_CALLBACK_REQUIRED');
  const globalLease=acquireAdmission(root,operation);
@@ -188,6 +205,10 @@ function inspect(root){
   value=>ACTIVE_SEND_STATES.has(String(value?.status||'')));
  const receivers=countMatchingJson(path.join(root,'state','cursor-wake-event-claims'),
   value=>value?.status===RUNNING_RECEIVER);
+ const agyPlan=countMatchingJson(path.join(root,'state','agy-cli'),
+  value=>value?.status==='SPAWNING_NO_RETRY');
+ const agyBuild=countMatchingJson(path.join(root,'state','agy-build-invocations'),
+  value=>value?.status==='BUILD_EXEC_INTENT_NO_RETRY');
  const intents=scanIntents(root);
  const admissionLock=admissionLockState(root);
  const quiescing=state?.state==='DRAINING';
@@ -200,10 +221,14 @@ function inspect(root){
   send_intent_records:intents.count,unmatched_send_intents:intents.unresolved,
   unreadable_send_intents:intents.unknown,
   running_receiver_claims:receivers.count,unreadable_receiver_claims:receivers.unknown,
+  active_agy_executions:agyPlan.count+agyBuild.count,
+  unreadable_agy_executions:agyPlan.unknown+agyBuild.unknown,
   updated_entry_points_gate_installed:true,
   updated_source_admission_drained:quiescing&&admissionLock==='ABSENT'&&send.count===0&&send.unknown===0&&
    intents.unresolved===0&&intents.unknown===0&&
-   receivers.count===0&&receivers.unknown===0,
+   receivers.count===0&&receivers.unknown===0&&
+   agyPlan.count===0&&agyPlan.unknown===0&&
+   agyBuild.count===0&&agyBuild.unknown===0,
   legacy_services_gate_aware:false,
   shared_ui_lock_file:sharedUiLockFile(root),
   shared_ui_lease:probeSharedUiLease(root),
@@ -212,4 +237,4 @@ function inspect(root){
 }
 
 module.exports={statePath,lockPath,controlLockPath,readState,acquireAdmission,withAdmission,
- withSlotAdmission,acquireMaintenanceControl,writeAtomic,begin,resume,inspect,probeSharedUiLease};
+ withAdmissionAsync,withSlotAdmission,acquireMaintenanceControl,writeAtomic,begin,resume,inspect,probeSharedUiLease};

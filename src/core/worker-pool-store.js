@@ -166,6 +166,8 @@ function makeIdentity(request, resource, target = null) {
     workspace_id: resource.workspace_id,
     workspace_path: resource.workspace_path,
     controller_id: resource.controller_id,
+    ...(resource.executor ? { executor: resource.executor } : {}),
+    ...(request.local_invocation_id ? { local_invocation_id: request.local_invocation_id } : {}),
     ...(target ? {
       browser_key: target.browser_key,
       target_key: target.target_key,
@@ -406,7 +408,7 @@ function settleTaskSlot(root, request, { now = () => new Date(), archive = null 
           ? JSON.parse(fs.readFileSync(bindingStore.activeBindingPath(root), 'utf8')) : null;
       } catch { return null; }
     })();
-    if (compat?.task_token === lease.task_token) {
+    if (current.executor !== 'agy-cli' && compat?.task_token === lease.task_token) {
       writeAtomic(bindingStore.activeBindingPath(root), { ...settled, binding_scope_version: 1 });
     }
     fs.unlinkSync(leasePath(root, lease.worker_id));

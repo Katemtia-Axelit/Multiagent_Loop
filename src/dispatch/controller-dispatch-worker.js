@@ -156,11 +156,15 @@ function main(){
  let closed=false;
  const close=()=>{if(!closed){closed=true;try{fs.closeSync(fd)}catch{}}};
  let child;
+ const envelopeRecord=read(path.join(ROOT,'envelopes',token+'.json'));
+ const isAgyExecutor=envelopeRecord?.executor==='agy-cli'||process.env.CONTROLLER_LOOP_EXECUTOR==='agy-cli';
+ const runnerScript=isAgyExecutor?'agy-primary-task-runner.js':'cursor-primary-task-runner.js';
  try{
-  child=cp.spawn(process.execPath,[resolveSibling('cursor-primary-task-runner.js'),'send',token],{
+  child=cp.spawn(process.execPath,[resolveSibling(runnerScript),'send',token],{
    cwd: ROOT,windowsHide:true,stdio:['ignore',fd,fd],
    env:{...process.env,...(process.env.CONTROLLER_LOOP_WORKER_ID?
-    {CONTROLLER_LOOP_WORKER_ID:process.env.CONTROLLER_LOOP_WORKER_ID}:{})}
+    {CONTROLLER_LOOP_WORKER_ID:process.env.CONTROLLER_LOOP_WORKER_ID}:{}),
+    ...(isAgyExecutor?{CONTROLLER_LOOP_EXECUTOR:'agy-cli'}:{})}
   });
  }catch(e){
   close();writeRuntime({status:'SPAWN_FAILED_NO_RETRY',error:String(e.message||e).slice(0,500)});

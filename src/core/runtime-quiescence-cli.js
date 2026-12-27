@@ -40,7 +40,9 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
   const serviceProcessPresent = services.some((entry) =>
     entry.probe_status === 'IDENTIFIED_RUNNING' || entry.probe_status === 'MULTIPLE_MATCHES');
   const receiverDrainProven = status.running_receiver_claims === 0 && status.unreadable_receiver_claims === 0 &&
-    status.active_send_records === 0 && status.unreadable_send_records === 0 && status.admission_lock === 'ABSENT';
+    status.active_send_records === 0 && status.unreadable_send_records === 0 &&
+    (status.active_agy_executions || 0) === 0 && (status.unreadable_agy_executions || 0) === 0 &&
+    status.admission_lock === 'ABSENT';
   let activeTasks;
   try { activeTasks = runtimePathScope.inspectActiveTasks(root); }
   catch { activeTasks = { count: 0, by_state: {}, errors: ['ACTIVE_TASK_SCAN_FAILED'] }; }
@@ -71,6 +73,9 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
   if (!cursorProcessTreeAbsent && !taskStopProven) blockers.push('CURSOR_PROCESS_TREE_WRITE_STOP_NOT_PROVEN');
   if (serviceProcessPresent) blockers.push('LEGACY_GRACEFUL_STOP_PATH_UNAVAILABLE');
   if (!receiverDrainProven) blockers.push('SEND_OR_RECEIVER_DRAIN_NOT_PROVEN');
+  if ((status.active_agy_executions || 0) > 0 || (status.unreadable_agy_executions || 0) > 0) {
+    blockers.push('AGY_EXECUTION_DRAIN_NOT_PROVEN');
+  }
   if (activeTasks.count > 0) blockers.push('ACTIVE_TASKS_PRESENT');
   if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
   if (status.unreadable_send_intents > 0) blockers.push('LEGACY_INTENT_SCAN_NOT_CLEAR');
@@ -115,6 +120,7 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
           ? entry.probe_status : 'UNKNOWN' })),
       send_records: { active: status.active_send_records, unreadable: status.unreadable_send_records },
       receiver_claims: { running: status.running_receiver_claims, unreadable: status.unreadable_receiver_claims },
+      agy_executions: { active: status.active_agy_executions || 0, unreadable: status.unreadable_agy_executions || 0 },
       active_tasks: activeTasks,
       active_task_session_end_evidence: activeTaskSessionEnds,
       late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :

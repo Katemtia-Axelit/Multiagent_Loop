@@ -1,0 +1,728 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * agy-primary-task-runner.js
+ * ---------------------------------------------------------------------------
+ * Thin one-shot runner (`driver` -> `core`, `transport`, `driver`) for tasks
+ * targeting `executor: 'agy-cli'`.
+ *
+ * CLI:
+ *   node src/driver/agy-primary-task-runner.js validate <TOKEN>
+ *   node src/driver/agy-primary-task-runner.js preflight <TOKEN>
+ *   node src/driver/agy-primary-task-runner.js send <TOKEN>
+ *
+ * Build execution is invoked programmatically via `executeBuild(...)` from
+ * `src/dispatch/controller-dispatch-task.js#invokeBuildOnce` after explicit
+ * Plan review and scope freeze/arm-build.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const cp = require('node:child_process');
+const crypto = require('node:crypto');
+
+const { DATA_ROOT: DEFAULT_ROOT, CODE_ROOT } = require('../core/paths.js');
+const agyContract = require('../core/agy-cli-contract.js');
+const registry = require('../core/workspace-registry.js');
+const runtimeQuiescence = require('../core/runtime-quiescence.js');
+const poolStore = require('../core/worker-pool-store.js');
+const poolContract = require('../core/worker-resource-pool.js');
+const bindingStore = require('../core/cursor-wake-binding-store.js');
+const derivedScope = require('../transport/derived-build-scope-store.js');
+const { validateTask, gateBatch } = require('./cursor-primary-task-runner.js');
+const agyDriver = require('./agy-cli-driver.js');
+
+const TOKEN = agyContract.TOKEN;
+
+function sha256(value) {
+  return crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
+}
+
+function sha256File(filePath) {
+  return sha256(fs.readFileSync(filePath));
+}
+
+function check(ok, code) {
+  if (!ok) throw new Error(code);
+}
+
+function readJsonMaybe(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function writeOnce(filePath, obj) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const fd = fs.openSync(filePath, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function writeAtomic(filePath, obj) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw error;
+  }
+}
+
+function quotaStatusPath(root = DEFAULT_ROOT) {
+  return path.join(root, 'state', 'agy-cli', 'quota-status.json');
+}
+
+function readQuotaStatus(root = DEFAULT_ROOT) {
+  return readJsonMaybe(quotaStatusPath(root));
+}
+
+function recordQuotaExhausted(root, { taskToken, model, errorCode, submissionState, sanitizedMessage, now = () => new Date() }) {
+  const record = {
+    schema_version: 1,
+    executor: agyContract.EXECUTOR_ID,
+    status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE',
+    source_task_token: taskToken,
+    source_submission_state: submissionState,
+    model: model || null,
+    error_code: errorCode || 'AGY_QUOTA_EXHAUSTED',
+    sanitized_message: agyContract.redactSecrets(sanitizedMessage || '', 300),
+    observed_at: now().toISOString()
+  };
+  writeAtomic(quotaStatusPath(root), record);
+  return record;
+}
+
+function readEnvelope(root, token) {
+  check(TOKEN.test(token || ''), 'BAD_TOKEN');
+  const file = path.join(root, 'envelopes', token + '.json');
+  const stat = fs.lstatSync(file);
+  check(stat.isFile() && !stat.isSymbolicLink() && stat.size <= 35000, 'INVALID_INPUT_FILE');
+  const e = JSON.parse(fs.readFileSync(file, 'utf8'));
+  check(e.task_token === token, 'TOKEN_FILE_MISMATCH');
+  check(e.executor === agyContract.EXECUTOR_ID, 'EXECUTOR_NOT_AGY_CLI');
+  const issues = [...validateTask(e), ...agyContract.validateAgyTaskContract(e, e)];
+  check(!issues.length, 'INVALID_ENVELOPE:' + issues.join(','));
+  return { file, e, digest: sha256File(file) };
+}
+
+function noReuseAgy(root, token, e, { allowMatchingDispatchIntent = false, envelopeSha256 = null } = {}) {
+  for (const rel of ['dispatches', 'collections', 'reviews', 'state/cursor-focus-free']) {
+    check(!fs.existsSync(path.join(root, rel, token + '.json')), 'TOKEN_PREVIOUSLY_USED_NO_RETRY:' + rel);
+  }
+  check(!fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.plan.json')), 'TOKEN_PREVIOUSLY_USED_NO_RETRY:state/agy-cli');
+  const intentFile = path.join(root, 'state', 'dispatch-auto', token + '.json');
+  if (fs.existsSync(intentFile)) {
+    const intent = readJsonMaybe(intentFile);
+    check(
+      allowMatchingDispatchIntent &&
+      intent?.task_token === token &&
+      intent.task_id === e.task_id &&
+      intent.envelope_sha256 === envelopeSha256 &&
+      intent.status === 'SEND_INTENT_NO_AUTO_RETRY',
+      'DISPATCH_INTENT_CONTRACT_MISMATCH'
+    );
+  }
+}
+
+function invokeController(root, args) {
+  const result = cp.spawnSync(process.execPath, [path.join(CODE_ROOT, 'src', 'collect', 'controller-loop.js'), ...args], {
+    cwd: CODE_ROOT,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 50000,
+    maxBuffer: 2 * 1024 * 1024,
+    env: { ...process.env, CONTROLLER_LOOP_ROOT: root }
+  });
+  check(!result.error && result.status === 0, 'CONTROLLER_' + args[0] + '_FAILED:' + String(result.stdout || result.stderr || '').slice(0, 300));
+  const parsed = JSON.parse(result.stdout);
+  check(parsed.ok === true, 'CONTROLLER_' + args[0] + '_REFUSED');
+  return parsed;
+}
+
+function safeBaseline(workspace) {
+  try {
+    return derivedScope.baseline(workspace);
+  } catch {
+    return null;
+  }
+}
+
+function baselinesEqual(before, after) {
+  if (!before || !after) return false;
+  if (before.head !== after.head) return false;
+  return JSON.stringify(before.dirty) === JSON.stringify(after.dirty);
+}
+
+function markPoolSlotUnknownIfLeased(root, e, reasonCode) {
+  if (!fs.existsSync(poolStore.configPath(root))) return null;
+  const lease = poolStore.readLeases(root).find((l) => l.task_token === e.task_token);
+  if (!lease) return null;
+  return poolStore.markSlotUnknown(root, {
+    worker_id: lease.worker_id,
+    task_token: lease.task_token,
+    task_id: lease.task_id,
+    workspace_path: lease.workspace_path
+  }, { reason_code: reasonCode });
+}
+
+function buildAgyReceipt(e, journal, digest, journalPath, { root = DEFAULT_ROOT, workerId = process.env.CONTROLLER_LOOP_WORKER_ID || null } = {}) {
+  check(journal?.status === 'COMPLETED' && journal.submission_state === 'SUBMITTED', 'AGY_RECEIPT_PROOF_MISSING');
+  check(journal.task_token === e.task_token && journal.task_id === e.task_id, 'AGY_RECEIPT_IDENTITY_MISMATCH');
+  check(agyContract.isValidUuid(journal.conversation_id), 'AGY_RECEIPT_CONVERSATION_INVALID');
+  check(agyContract.isValidLocalInvocationId(journal.local_invocation_id), 'AGY_RECEIPT_INVOCATION_ID_INVALID');
+
+  let poolIdentity = null;
+  if (workerId && fs.existsSync(poolStore.configPath(root))) {
+    const lease = poolStore.readLease(root, workerId);
+    check(
+      lease && lease.task_token === e.task_token && lease.task_id === e.task_id &&
+      poolContract.normalizeWorkspace(lease.workspace_path) === poolContract.normalizeWorkspace(e.workspace),
+      'POOL_RECEIPT_IDENTITY_MISMATCH'
+    );
+    poolIdentity = {
+      worker_id: lease.worker_id,
+      project_id: lease.project_id,
+      workspace_id: lease.workspace_id,
+      controller_id: lease.controller_id,
+      executor: lease.executor || agyContract.EXECUTOR_ID,
+      identity_sha256: lease.identity_sha256
+    };
+  }
+
+  return {
+    schema_version: 1,
+    executor: agyContract.EXECUTOR_ID,
+    task_token: e.task_token,
+    task_id: e.task_id,
+    status: 'SUBMITTED',
+    workspace: e.workspace,
+    chat: e.chat,
+    requested_mode: e.mode,
+    verified_mode: e.mode,
+    mutation: e.mutation,
+    allowed_write_scope: e.write_scope,
+    envelope_sha256: digest,
+    conversation_id: journal.conversation_id,
+    local_invocation_id: journal.local_invocation_id,
+    provider_generation_id: journal.provider_generation_id ?? null,
+    requested_model: journal.requested_model,
+    observed_model: journal.observed_model,
+    model_verified: journal.model_verified === true,
+    transport_journal: journalPath,
+    submission_proof: 'AGY_CLI_STREAM_JSON_CONFIRMED',
+    conversation_binding_pending: false,
+    final_handoff_pending: false,
+    no_retry: true,
+    ...(poolIdentity ? { pool_identity: poolIdentity } : {}),
+    model_profile: e.model_profile || null,
+    phase_model_profiles: e.phase_model_profiles || { plan: e.model_profile || null, build: e.model_profile || null },
+    updated_at: new Date().toISOString()
+  };
+}
+
+function buildAgyPlanCliPrompt(canonicalPrompt, taskToken, planToken) {
+  check(typeof canonicalPrompt === 'string' && canonicalPrompt.startsWith('TASK_TOKEN: ' + taskToken + '\n'), 'AGY_PLAN_PROMPT_HEADER_INVALID');
+  check(typeof planToken === 'string' && TOKEN.test(planToken), 'AGY_PLAN_TOKEN_REQUIRED');
+  const trimmed = canonicalPrompt.trimEnd();
+  const expectedFooter = '\nTASK_TOKEN: ' + taskToken;
+  check(trimmed.endsWith(expectedFooter), 'AGY_PLAN_PROMPT_FOOTER_INVALID');
+  return trimmed.slice(0, -expectedFooter.length) + '\nPLAN_TOKEN: ' + planToken;
+}
+
+async function executeSend(root, token, { agyExe = null, promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY, timeoutMs = agyDriver.DEFAULT_TIMEOUT_MS } = {}) {
+  const prepared = await runtimeQuiescence.withAdmissionAsync(root, 'agy-primary-task-runner:send', () => {
+    const { e, digest } = readEnvelope(root, token);
+    gateBatch(e);
+    noReuseAgy(root, token, e, { allowMatchingDispatchIntent: true, envelopeSha256: digest });
+
+    const planSpec = agyContract.resolveAgyProfile(e.phase_model_profiles?.plan || e.model_profile);
+    const manifest = readJsonMaybe(path.join(root, 'dispatch-plans', token + '.json')) || {};
+    const planToken = e.mode === 'Plan' ? manifest.plan_token || null : null;
+    const cliPrompt = e.mode === 'Plan' ? buildAgyPlanCliPrompt(e.prompt, token, planToken) : e.prompt;
+
+    const taskFile = path.join(root, 'tasks', token + '.json');
+    writeOnce(taskFile, e);
+    invokeController(root, ['register', taskFile]);
+
+    const beforeBase = safeBaseline(e.workspace);
+    const localInvocationId = agyContract.newLocalInvocationId();
+    const journalPath = path.join(root, 'state', 'agy-cli', token + '.plan.json');
+    const initialJournal = {
+      schema_version: 1,
+      executor: agyContract.EXECUTOR_ID,
+      phase: 'plan',
+      task_id: e.task_id,
+      task_token: token,
+      plan_token: planToken,
+      workspace: path.resolve(e.workspace),
+      local_invocation_id: localInvocationId,
+      provider_generation_id: null,
+      conversation_id: null,
+      requested_model: planSpec.model,
+      requested_effort: planSpec.effort,
+      observed_model: null,
+      model_verified: false,
+      usage_observed: false,
+      usage: null,
+      canonical_prompt_sha256: sha256(e.prompt),
+      prompt_sha256: sha256(cliPrompt),
+      baseline_head: beforeBase?.head || null,
+      runner_pid: process.pid,
+      status: 'SPAWNING_NO_RETRY',
+      submission_state: 'UNKNOWN',
+      no_retry: true,
+      started_at: new Date().toISOString()
+    };
+    writeOnce(journalPath, initialJournal);
+    return { e, digest, planSpec, planToken, cliPrompt, beforeBase, localInvocationId, journalPath, initialJournal };
+  });
+
+  const { e, digest, planSpec, planToken, cliPrompt, beforeBase, localInvocationId, journalPath, initialJournal } = prepared;
+
+  const runResult = await agyDriver.executeAgyRun({
+    root,
+    taskToken: token,
+    phase: 'plan',
+    workspace: e.workspace,
+    model: planSpec.model,
+    effort: planSpec.effort,
+    conversationId: null,
+    prompt: cliPrompt,
+    planToken,
+    localInvocationId,
+    promptDelivery,
+    timeoutMs,
+    agyExe
+  });
+
+  const afterBase = safeBaseline(e.workspace);
+  const workspaceChanged = Boolean(beforeBase && afterBase && !baselinesEqual(beforeBase, afterBase));
+  const reduced = runResult.reduced;
+
+  if (e.mode === 'Plan' && workspaceChanged) {
+    const failedJournal = {
+      ...initialJournal,
+      status: 'FAILED_UNKNOWN_NO_RETRY',
+      submission_state: 'UNKNOWN',
+      failure_category: 'UNKNOWN_OUTCOME',
+      error_code: 'AGY_PLAN_MUTATION_VIOLATION',
+      conversation_id: reduced.conversation_id,
+      provider_generation_id: reduced.provider_generation_id,
+      observed_model: reduced.observed_model,
+      model_verified: reduced.model_verified,
+      usage_observed: reduced.usage_observed,
+      usage: reduced.usage,
+      events_file: runResult.events_file,
+      events_sha256: runResult.events_sha256,
+      step_count: reduced.step_count,
+      completed_at: new Date().toISOString()
+    };
+    writeAtomic(journalPath, failedJournal);
+    markPoolSlotUnknownIfLeased(root, e, 'AGY_PLAN_MUTATION_VIOLATION');
+    invokeController(root, ['mark', token, 'NEEDS_CONTROLLER_DECISION', JSON.stringify({
+      reason: 'AGY_PLAN_MUTATION_VIOLATION', no_retry: true
+    })]);
+    return { ok: false, stage: 'SUBMISSION', code: 'AGY_PLAN_MUTATION_VIOLATION', submission_state: 'UNKNOWN', no_retry: true };
+  }
+
+  const succeeded =
+    !runResult.spawn_error &&
+    !runResult.timed_out &&
+    runResult.exit_code === 0 &&
+    !reduced.result_is_error &&
+    agyContract.isValidUuid(reduced.conversation_id) &&
+    reduced.model_verified === true &&
+    typeof reduced.visible_response === 'string' &&
+    reduced.terminal_token_present &&
+    (e.mode !== 'Plan' || reduced.plan_token_last_line === true);
+
+  if (!succeeded) {
+    let failure;
+    if (!runResult.spawn_error && !runResult.timed_out && runResult.exit_code === 0 && !reduced.result_is_error) {
+      const code = !agyContract.isValidUuid(reduced.conversation_id)
+        ? 'AGY_CONVERSATION_ID_MISSING'
+        : !reduced.observed_model
+          ? 'AGY_MODEL_OBSERVATION_MISSING'
+          : !reduced.model_verified
+            ? 'AGY_MODEL_BINDING_MISMATCH'
+            : 'AGY_RESPONSE_TOKEN_MISMATCH';
+      failure = {
+        failure_category: code.includes('MODEL') ? 'MODEL_ERROR' : 'UNKNOWN_OUTCOME',
+        error_code: code,
+        submission_state: 'UNKNOWN',
+        sanitized_message: code,
+        quota_exhausted: false
+      };
+    } else {
+      failure = agyContract.classifyAgyFailure({
+        exitCode: runResult.exit_code,
+        signal: runResult.signal,
+        timedOut: runResult.timed_out,
+        spawnError: runResult.spawn_error,
+        stderr: runResult.stderr,
+        errors: reduced.errors,
+        stepCount: reduced.step_count,
+        hasVisibleOutput: reduced.response_chars > 0,
+        workspaceChanged
+      });
+    }
+
+    if (failure.quota_exhausted) {
+      recordQuotaExhausted(root, {
+        taskToken: token,
+        model: planSpec.model,
+        errorCode: failure.error_code,
+        submissionState: failure.submission_state,
+        sanitizedMessage: failure.sanitized_message
+      });
+    }
+
+    const failedJournal = {
+      ...initialJournal,
+      status: failure.submission_state === 'NOT_SUBMITTED' ? 'FAILED_NOT_SUBMITTED' : 'FAILED_UNKNOWN_NO_RETRY',
+      submission_state: failure.submission_state,
+      failure_category: failure.failure_category,
+      error_code: failure.error_code,
+      sanitized_error: failure.sanitized_message,
+      conversation_id: reduced.conversation_id,
+      provider_generation_id: reduced.provider_generation_id,
+      observed_model: reduced.observed_model,
+      model_verified: reduced.model_verified,
+      usage_observed: reduced.usage_observed,
+      usage: reduced.usage,
+      events_file: runResult.events_file,
+      events_sha256: runResult.events_sha256,
+      step_count: reduced.step_count,
+      exit_code: runResult.exit_code,
+      completed_at: new Date().toISOString()
+    };
+    writeAtomic(journalPath, failedJournal);
+
+    if (failure.submission_state === 'UNKNOWN') {
+      markPoolSlotUnknownIfLeased(root, e, failure.error_code);
+      invokeController(root, ['mark', token, 'NEEDS_CONTROLLER_DECISION', JSON.stringify({
+        reason: failure.error_code,
+        failure_category: failure.failure_category,
+        submission_state: 'UNKNOWN',
+        no_retry: true
+      })]);
+    } else {
+      invokeController(root, ['mark', token, 'DISPATCH_FAILED', JSON.stringify({
+        reason: failure.error_code,
+        failure_category: failure.failure_category,
+        submission_state: 'NOT_SUBMITTED',
+        no_retry: true
+      })]);
+    }
+    return {
+      ok: false,
+      stage: 'SUBMISSION',
+      code: failure.error_code,
+      failure_category: failure.failure_category,
+      submission_state: failure.submission_state,
+      no_retry: true
+    };
+  }
+
+  let planFile = null;
+  let planSha256 = null;
+  if (e.mode === 'Plan') {
+    planFile = path.join(root, 'state', 'agy-plans', token + '.plan.md');
+    fs.mkdirSync(path.dirname(planFile), { recursive: true });
+    const fd = fs.openSync(planFile, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, reduced.visible_response, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    planSha256 = sha256File(planFile);
+  }
+
+  const completedJournal = {
+    ...initialJournal,
+    status: 'COMPLETED',
+    submission_state: 'SUBMITTED',
+    conversation_id: reduced.conversation_id,
+    provider_generation_id: reduced.provider_generation_id,
+    observed_model: reduced.observed_model,
+    model_verified: true,
+    usage_observed: reduced.usage_observed,
+    usage: reduced.usage,
+    result_status: reduced.result_status,
+    response_sha256: reduced.response_sha256,
+    response_chars: reduced.response_chars,
+    step_count: reduced.step_count,
+    step_updates: reduced.step_updates,
+    events_file: runResult.events_file,
+    events_sha256: runResult.events_sha256,
+    plan_file: planFile,
+    plan_sha256: planSha256,
+    post_plan_diff_empty: e.mode === 'Plan' ? true : null,
+    completed_at: new Date().toISOString()
+  };
+  writeAtomic(journalPath, completedJournal);
+
+  if (e.mode === 'Plan') {
+    const existingBinding = bindingStore.readTaskBinding(root, token);
+    if (existingBinding && existingBinding.state === 'ARMED' && existingBinding.executor === agyContract.EXECUTOR_ID) {
+      const updatedBinding = {
+        ...existingBinding,
+        conversation_id: reduced.conversation_id,
+        plan_local_invocation_id: localInvocationId,
+        plan_provider_generation_id: reduced.provider_generation_id,
+        plan_file: planFile,
+        plan_sha256: planSha256
+      };
+      bindingStore.writeTaskBinding(root, updatedBinding, {
+        expectedTaskSha256: bindingStore.bindingDigest(existingBinding),
+        skipCompatPointer: true
+      });
+    }
+  }
+
+  const receiptPath = path.join(root, 'dispatches', token + '.json');
+  writeOnce(receiptPath, buildAgyReceipt(e, completedJournal, digest, journalPath, { root }));
+  invokeController(root, ['mark', token, 'DISPATCHED', JSON.stringify({
+    receipt: receiptPath,
+    executor: agyContract.EXECUTOR_ID,
+    local_invocation_id: localInvocationId,
+    conversation_id: reduced.conversation_id,
+    no_retry: true
+  })]);
+
+  return {
+    ok: true,
+    code: 'AGY_DISPATCH_CONFIRMED',
+    task_token: token,
+    receipt: receiptPath,
+    local_invocation_id: localInvocationId,
+    conversation_id: reduced.conversation_id,
+    provider_generation_id: reduced.provider_generation_id,
+    no_retry: true
+  };
+}
+
+/**
+ * Execute same-conversation Build (`--mode accept-edits --conversation <id>`)
+ * after `controller-dispatch-task.js#invokeBuildOnce` has verified Plan review,
+ * scope freeze/approval, active pool lease, and persisted the `wx` build intent.
+ */
+async function executeBuild({
+  root = DEFAULT_ROOT,
+  e,
+  binding,
+  intentFile,
+  intent,
+  approvedFiles,
+  base,
+  buildPrompt,
+  agyExe = null,
+  promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY,
+  timeoutMs = agyDriver.DEFAULT_TIMEOUT_MS
+}) {
+  check(intent && intent.status === 'BUILD_EXEC_INTENT_NO_RETRY' && intent.no_retry === true, 'AGY_BUILD_INTENT_INVALID');
+  check(agyContract.isValidUuid(binding.conversation_id), 'AGY_BUILD_CONVERSATION_INVALID');
+  check(agyContract.isValidLocalInvocationId(intent.local_invocation_id), 'AGY_BUILD_INVOCATION_ID_INVALID');
+
+  const buildSpec = agyContract.resolveAgyProfile(e.phase_model_profiles?.build || e.model_profile);
+  const runResult = await agyDriver.executeAgyRun({
+    root,
+    taskToken: e.task_token,
+    phase: 'build',
+    workspace: e.workspace,
+    model: buildSpec.model,
+    effort: buildSpec.effort,
+    conversationId: binding.conversation_id,
+    prompt: buildPrompt,
+    localInvocationId: intent.local_invocation_id,
+    promptDelivery,
+    timeoutMs,
+    agyExe
+  });
+
+  const reduced = runResult.reduced;
+  const diffVerdict = base ? derivedScope.inspectBuildDiff(e.workspace, base, approvedFiles) : null;
+  const conversationMatches = reduced.conversation_id === binding.conversation_id;
+  const succeeded =
+    !runResult.spawn_error &&
+    !runResult.timed_out &&
+    runResult.exit_code === 0 &&
+    !reduced.result_is_error &&
+    conversationMatches &&
+    reduced.model_verified === true &&
+    typeof reduced.visible_response === 'string' &&
+    reduced.terminal_last_line_token === true;
+
+  if (!succeeded) {
+    const failure = (!runResult.spawn_error && !runResult.timed_out && runResult.exit_code === 0 && !reduced.result_is_error)
+      ? {
+          failure_category: !conversationMatches ? 'UNKNOWN_OUTCOME' : !reduced.model_verified ? 'MODEL_ERROR' : 'UNKNOWN_OUTCOME',
+          error_code: !conversationMatches
+            ? 'AGY_BUILD_CONVERSATION_MISMATCH'
+            : !reduced.observed_model
+              ? 'AGY_MODEL_OBSERVATION_MISSING'
+              : !reduced.model_verified
+                ? 'AGY_MODEL_BINDING_MISMATCH'
+                : 'AGY_BUILD_RESPONSE_TOKEN_MISMATCH',
+          submission_state: 'UNKNOWN',
+          sanitized_message: 'build verification failed',
+          quota_exhausted: false
+        }
+      : agyContract.classifyAgyFailure({
+          exitCode: runResult.exit_code,
+          signal: runResult.signal,
+          timedOut: runResult.timed_out,
+          spawnError: runResult.spawn_error,
+          stderr: runResult.stderr,
+          errors: reduced.errors,
+          stepCount: reduced.step_count,
+          hasVisibleOutput: reduced.response_chars > 0,
+          workspaceChanged: Boolean(diffVerdict && diffVerdict.changed_paths.length > 0)
+        });
+
+    if (failure.quota_exhausted) {
+      recordQuotaExhausted(root, {
+        taskToken: e.task_token,
+        model: buildSpec.model,
+        errorCode: failure.error_code,
+        submissionState: failure.submission_state,
+        sanitizedMessage: failure.sanitized_message
+      });
+    }
+
+    const failedRecord = {
+      ...intent,
+      status: 'BUILD_EXEC_UNCERTAIN_NO_RETRY',
+      outcome: failure.error_code,
+      submission_state: failure.submission_state,
+      failure_category: failure.failure_category,
+      observed_conversation_id: reduced.conversation_id,
+      provider_generation_id: reduced.provider_generation_id,
+      observed_model: reduced.observed_model,
+      model_verified: reduced.model_verified,
+      usage_observed: reduced.usage_observed,
+      usage: reduced.usage,
+      events_file: runResult.events_file,
+      events_sha256: runResult.events_sha256,
+      step_count: reduced.step_count,
+      scope_diff_verdict: diffVerdict,
+      failed_at: new Date().toISOString()
+    };
+    writeAtomic(intentFile, failedRecord);
+    markPoolSlotUnknownIfLeased(root, e, failure.error_code);
+    throw new Error(failure.error_code);
+  }
+
+  const completedRecord = {
+    ...intent,
+    status: 'BUILD_EXEC_COMPLETED',
+    outcome: 'AGY_BUILD_STREAM_COMPLETED',
+    submission_state: 'SUBMITTED',
+    observed_conversation_id: reduced.conversation_id,
+    provider_generation_id: reduced.provider_generation_id,
+    observed_model: reduced.observed_model,
+    model_verified: true,
+    usage_observed: reduced.usage_observed,
+    usage: reduced.usage,
+    result_status: reduced.result_status,
+    response_sha256: reduced.response_sha256,
+    response_chars: reduced.response_chars,
+    visible_response: reduced.visible_response,
+    step_count: reduced.step_count,
+    step_updates: reduced.step_updates,
+    events_file: runResult.events_file,
+    events_sha256: runResult.events_sha256,
+    scope_diff_verdict: diffVerdict,
+    completed_at: new Date().toISOString()
+  };
+  writeAtomic(intentFile, completedRecord);
+  return completedRecord;
+}
+
+async function runUnlocked(action, token, { root = DEFAULT_ROOT, agyExe = null, promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY } = {}) {
+  check(['validate', 'preflight', 'send'].includes(action), 'USAGE: validate|preflight|send TASK_TOKEN');
+  const { e, digest } = readEnvelope(root, token);
+  gateBatch(e);
+  if (action === 'validate') {
+    return { ok: true, stage: 'VALIDATED', executor: agyContract.EXECUTOR_ID, task_token: token, sha256: digest };
+  }
+  noReuseAgy(root, token, e, { allowMatchingDispatchIntent: action === 'send', envelopeSha256: digest });
+  if (action === 'preflight') {
+    const probe = agyDriver.probeVersion({ agyExe });
+    if (!probe.ok) {
+      return { ok: false, stage: 'PREFLIGHT', code: probe.code, submission_state: 'NOT_SUBMITTED', no_retry: true };
+    }
+    const quota = readQuotaStatus(root);
+    if (quota?.status === 'EXHAUSTED' && quota.failure_category === 'QUOTA_EXHAUSTED') {
+      return {
+        ok: false,
+        stage: 'PREFLIGHT',
+        code: 'AGY_QUOTA_EXHAUSTED_PREFLIGHT_BLOCKED',
+        submission_state: 'NOT_SUBMITTED',
+        no_retry: true,
+        quota_status: quota
+      };
+    }
+    return {
+      ok: true,
+      stage: 'PREFLIGHT',
+      code: 'READY_FOR_AGY_CLI_DISPATCH',
+      executor: agyContract.EXECUTOR_ID,
+      sha256: digest,
+      report: { cli_version: probe.version, exe_path: probe.exe_path }
+    };
+  }
+  return executeSend(root, token, { agyExe, promptDelivery });
+}
+
+async function run(action, token, options = {}) {
+  const root = options.root || DEFAULT_ROOT;
+  if (action === 'validate') return runUnlocked(action, token, options);
+  if (action === 'send') return executeSend(root, token, options);
+  const lease = runtimeQuiescence.acquireAdmission(root, 'agy-primary-task-runner:' + action);
+  try {
+    return await runUnlocked(action, token, options);
+  } finally {
+    lease.release();
+  }
+}
+
+if (require.main === module) {
+  run(process.argv[2], process.argv[3]).then((out) => {
+    process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+    if (!out.ok) process.exitCode = 2;
+  }).catch((err) => {
+    process.stdout.write(JSON.stringify({ ok: false, error: String(err.message || err).slice(0, 450), no_retry: true }) + '\n');
+    process.exitCode = 1;
+  });
+}
+
+module.exports = {
+  run,
+  readQuotaStatus,
+  recordQuotaExhausted,
+  quotaStatusPath,
+  buildAgyPlanCliPrompt,
+  buildAgyReceipt,
+  executeSend,
+  executeBuild
+};

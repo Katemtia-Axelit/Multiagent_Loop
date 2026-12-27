@@ -34,6 +34,8 @@ const {classifySlotContinuation}=require('../core/cursor-terminal-evidence.js');
 const phasePaths=require('../core/phase-result-paths.js');
 const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
+const agyContract=require('../core/agy-cli-contract.js');
+const agyRunner=require('../driver/agy-primary-task-runner.js');
 const {PrimaryCursorCDPDriver,strictPlanBuildPageProbe}=require('../driver/cursor-primary-cdp-driver.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
 const {checkProfile}=require('../core/cursor-model-profile.js');
@@ -63,7 +65,7 @@ function canonicalWorkspacePath(value){
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build','recover-pre-click-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
- 'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
+ 'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','settle-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -78,7 +80,7 @@ const MANIFEST_FIELDS=new Set(['schema_version','task_token','task_id','batch_id
   'mutation','max_tool_calls','max_debug_cycles','mode','workspace','plan_token',
   'build_mutation','build_allowed_write_files','build_scope_policy','first_hook_observation',
  'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only',
- 'codex_wake_disposition']);
+ 'codex_wake_disposition','executor','executor_fallback','worker_id']);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const shaFile=f=>sha(fs.readFileSync(f));
 function codexWakeDisposition(m,hasExplicitTarget){
@@ -141,6 +143,9 @@ function parseManifest(raw,token){
   'INVALID_CREATE_BATCH_FLAG');
  assert(m.workspace===undefined||(typeof m.workspace==='string'&&m.workspace.trim().length>0),
   'INVALID_WORKSPACE');
+ assert(m.executor===undefined||['cursor','agy-cli'].includes(m.executor),'INVALID_EXECUTOR');
+ assert(m.executor_fallback===undefined||['NONE','CURSOR_NEXT_TASK_ONLY'].includes(m.executor_fallback),'INVALID_EXECUTOR_FALLBACK');
+ assert(m.worker_id===undefined||(typeof m.worker_id==='string'&&poolContract.ID.test(m.worker_id)),'INVALID_WORKER_ID');
  assert(m.resolves_prior_task_token===undefined||safePlanToken(m.resolves_prior_task_token),
   'INVALID_PRIOR_TASK_RESOLUTION_TOKEN');
  const hasCodexThreadId=m.codex_thread_id!==undefined;
@@ -191,7 +196,14 @@ function contract(m,body){
   write_scope:m.build_allowed_write_files||[]};
  const footer='TASK_TOKEN: '+m.task_token;
  const profiles=phaseProfiles(m);
- const planDirective=(m.mode==='Plan')?[
+ const isAgyPlan=m.executor==='agy-cli'&&m.mode==='Plan';
+ const planDirective=isAgyPlan?[
+  'AGY Plan 响应为只读，不得修改工作区文件。',
+  '最终可见响应必须包含本任务 TASK_ID: '+m.task_id+' 与 TASK_TOKEN: '+m.task_token+'。',
+  '最终可见响应的最后一行必须严格为：PLAN_TOKEN: '+m.plan_token+'（不得把 TASK_TOKEN 放在最后一行，不得改写、拆分或重复该 PLAN_TOKEN）。',
+  '本次 Plan 使用 '+JSON.stringify(profiles.plan)+'；后续 Build 由 Runner 在同一会话经显式评审后以 '+
+   JSON.stringify(profiles.build)+' 执行，不要自行替换模型。'
+ ].join('\n')+'\n':(m.mode==='Plan')?[
   '原生 Plan 文件必须包含本任务 TASK_ID 与 TASK_TOKEN。',
   'Plan 文件最后一行必须严格为：PLAN_TOKEN: '+m.plan_token,
   '最后一行之外不得改写、拆分或重复该 PLAN_TOKEN。',
@@ -210,8 +222,10 @@ function contract(m,body){
   '除此以外全部只读，尤其不得修改 src/notes/**、data/**、config/config.json、凭据、',
   '历史任务/Batch证据或 Controller 工具链。不得使用 git reset/clean。',
   '不得调用内部子代理。测试尽量使用 synthetic/tempfile，严格报告 PASS/FAIL/SKIP。',
-  '最终 Historical Handoff 必须列出实际修改文件、测试证据、工具调用数、',
-  '未完成事项与风险；最后一行严格写原始 TASK_TOKEN。'
+  ...(isAgyPlan
+   ?['最终可见响应必须列出计划范围、接口、不变量与风险；最后一行严格写 PLAN_TOKEN: '+m.plan_token+'（不要把 TASK_TOKEN 写在最后一行）。']
+   :['最终 Historical Handoff 必须列出实际修改文件、测试证据、工具调用数、',
+     '未完成事项与风险；最后一行严格写原始 TASK_TOKEN。'])
  ].join('\n');
  const prompt='TASK_TOKEN: '+m.task_token+'\nTASK_ID: '+m.task_id+'\n'+
   (m.mode==='Plan'?'PLAN_TOKEN: '+m.plan_token+'\n':'')+'\n'+planDirective+
@@ -232,7 +246,12 @@ function contract(m,body){
  }
  if(m.build_scope_policy)e.derived_build_scope=m.build_scope_policy;
  if(m.first_hook_observation)e.first_hook_observation=m.first_hook_observation;
- const issues=validateTask(e);
+ if(m.executor==='agy-cli'){
+  e.executor='agy-cli';
+  if(m.executor_fallback)e.executor_fallback=m.executor_fallback;
+  if(m.worker_id)e.worker_id=m.worker_id;
+ }
+ const issues=[...validateTask(e),...agyContract.validateAgyTaskContract(m,e)];
  assert(!issues.length,'INVALID_CONTRACT:'+issues.join(','));
  return e;
 }
@@ -308,7 +327,7 @@ function siblingScript(script,dataRoot=ROOT){
  // Runtime records live outside the repository, but dispatch behavior must
  // come from this checkout's reviewed source. The installed legacy runner in
  // DATA_ROOT can have a stale workspace allowlist and diverge from this repo.
- if(script==='cursor-primary-task-runner.js')
+ if(script==='cursor-primary-task-runner.js'||script==='agy-primary-task-runner.js')
   return path.join(CODE_ROOT,'src','driver',script);
  return path.join(dataRoot,script);
 }
@@ -337,7 +356,8 @@ function prepare(m,e){
   gate=checkBatch(m,false);
  }
  const file=ensureEnvelope(e);
- const ok=invoke('cursor-primary-task-runner.js',['validate',m.task_token]);
+ const runnerScript=e.executor==='agy-cli'?'agy-primary-task-runner.js':'cursor-primary-task-runner.js';
+ const ok=invoke(runnerScript,['validate',m.task_token]);
  assert(ok.stage==='VALIDATED','VALIDATION_STAGE_MISMATCH');
  assert(ok.sha256===shaFile(file.file),'ENVELOPE_HASH_MISMATCH');
  return {stage:'VALIDATED',envelope:file.file,envelope_created:file.created,sha256:ok.sha256};
@@ -380,10 +400,11 @@ function recordPreflightAttempt(m,{result,code,diagnostic},{root=ROOT,now=()=>ne
 function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new Date(),
   ensureWindowFn=ensurePoolWorkspaceWindow,observeTargetFn=observePoolTargetIdentity}={}){
  const stage=prepareFn(m,e);
+ const isAgy=e.executor==='agy-cli';
  const poolResource=selectPoolResource(root,e);
  let observedTarget=null;
  try{
-  if(poolResource){
+  if(poolResource&&!isAgy){
    const ensured=ensureWindowFn(root,e,poolResource);
    if(ensured&&ensured.code==='WORKSPACE_WINDOW_OPEN_REQUESTED'&&!ensured.window_id){
     // A newly requested window must be independently observed in a second pass.
@@ -397,15 +418,17 @@ function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new 
   recordPreflightAttempt(m,{result:'BLOCKED',code,diagnostic},{root,now});
   throw error;
  }
+ const runnerScript=isAgy?'agy-primary-task-runner.js':'cursor-primary-task-runner.js';
+ const expectedReadyCode=isAgy?'READY_FOR_AGY_CLI_DISPATCH':'READY_FOR_FOCUS_FREE_DISPATCH';
  let r;
- try{r=invokeFn('cursor-primary-task-runner.js',['preflight',m.task_token])}
+ try{r=invokeFn(runnerScript,['preflight',m.task_token])}
  catch(error){
   const diagnostic=preflightFailureFields(error);
   recordPreflightAttempt(m,{result:'BLOCKED',code:diagnostic.code,diagnostic},{root,now});
   throw error;
  }
- if(r.stage!=='PREFLIGHT'||r.code!=='READY_FOR_FOCUS_FREE_DISPATCH'){
-  const error=Error('PREFLIGHT_NOT_READY');
+ if(r.stage!=='PREFLIGHT'||r.code!==expectedReadyCode){
+  const error=Error(r?.code||'PREFLIGHT_NOT_READY');
   const diagnostic={code:/^[A-Z0-9_]{1,80}$/.test(r?.code||'')?r.code:'PREFLIGHT_NOT_READY'};
   recordPreflightAttempt(m,{result:'BLOCKED',code:diagnostic.code,diagnostic},{root,now});
   throw error;
@@ -480,8 +503,11 @@ function selectPoolResource(root,e){
  if(!poolEnabled(root))return null;
  const config=poolStore.readConfig(root);
  const workspace=path.resolve(e.workspace);
- const requestedId=m=>m?.worker_id;
- return config.resources.find(r=>poolContract.normalizeWorkspace(r.workspace_path)===poolContract.normalizeWorkspace(workspace))||null;
+ const wantedExecutor=e.executor||'cursor';
+ return config.resources.find(r=>
+  poolContract.normalizeWorkspace(r.workspace_path)===poolContract.normalizeWorkspace(workspace)&&
+  (r.executor||'cursor')===wantedExecutor&&
+  (!e.worker_id||r.worker_id===e.worker_id))||null;
 }
 function ensurePoolWorkspaceWindow(root,e,resource){
  if(!resource)return null;
@@ -567,14 +593,16 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  else fs.writeFileSync(runtimeFile,JSON.stringify(initial,null,2)+'\n',{encoding:'utf8',flag:'wx'});
  const logFd=fs.openSync(logFile,'a');fs.closeSync(logFd);
  try{
-  const resource=selectPoolResource(root,{workspace:m.workspace});
-  const observedTarget=resource?observeTargetFn(root,{workspace:m.workspace,task_token:m.task_token},resource):null;
+  const isAgy=m.executor==='agy-cli';
+  const resource=selectPoolResource(root,{workspace:m.workspace,executor:m.executor,worker_id:m.worker_id});
+  const observedTarget=resource&&!isAgy?observeTargetFn(root,{workspace:m.workspace,task_token:m.task_token},resource):null;
   if(expectedObservedTarget)assert(observedTarget&&observedTarget.window_id===expectedObservedTarget.window_id&&
    observedTarget.cdp_page_id===expectedObservedTarget.cdp_page_id&&
    observedTarget.identity_sha256===expectedObservedTarget.identity_sha256,'UNSTARTED_PLAN_TARGET_CHANGED_NO_RETRY');
   const child=spawnFn(process.execPath,[workerScript,m.task_token],
    {cwd:CODE_ROOT,windowsHide:true,detached:true,stdio:'ignore',
     env:{...process.env,CONTROLLER_LOOP_ROOT:root,CONTROLLER_LOOP_CODE_ROOT:CODE_ROOT,
+     ...(isAgy?{CONTROLLER_LOOP_EXECUTOR:'agy-cli'}:{}),
      ...(resource?{CONTROLLER_LOOP_WORKER_ID:resource.worker_id,
     ...(observedTarget?{CONTROLLER_LOOP_WINDOW_ID:observedTarget.window_id,
      CONTROLLER_LOOP_CDP_PAGE_ID:observedTarget.cdp_page_id,
@@ -751,20 +779,62 @@ function recoverConfirmedPlan(m,e,{root=ROOT,inspectOnly=false}={}){
  });
 }
 
+function prepareAgyPlanBinding(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
+ assert(e.mode==='Plan'&&e.executor==='agy-cli','AGY_PLAN_BINDING_MODE_REQUIRED');
+ assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
+ const normalizedWorkspace=path.resolve(workspace);
+ const planSpec=agyContract.resolveAgyProfile(planProfile(m));
+ const buildSpec=agyContract.resolveAgyProfile(buildProfile(m));
+ const derivedBase=(m.build_scope_policy||m.build_mutation==='ALLOW')
+  ?derivedScope.saveBase(root,m.task_token,normalizedWorkspace):null;
+ const plansDirectory=path.join(root,'state','agy-plans');
+ const next={schema_version:1,executor:'agy-cli',state:'ARMED',no_retry:true,
+  task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,phase:'PlanReady',
+  expected_workspace:normalizedWorkspace,expected_model:planSpec.model,
+  plan_expected_model:planSpec.model,build_expected_model:buildSpec.model,
+  ...(derivedBase?{derived_scope_base:derivedBase}:{}),
+  plans_directory:plansDirectory,conversation_id:null,
+  task_started_utc:now().toISOString()};
+ if(poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
+ writeTaskBinding(root,next,{expectedTaskSha256:bindingDigest(readTaskBinding(root,m.task_token)),skipCompatPointer:true});
+ return {binding_file:taskBindingPath(root,m.task_token),executor:'agy-cli',expected_model:planSpec.model};
+}
+function selectExecutorForNewTask(root,m,e){
+ if(m.executor!=='agy-cli')return {selected_executor:'cursor',fallback_applied:false,reason:'DEFAULT_CURSOR'};
+ const quotaStatus=agyRunner.readQuotaStatus(root);
+ const taskUnused=!['dispatches','collections','reviews','state/cursor-focus-free','state/dispatch-auto']
+  .some(d=>fs.existsSync(path.join(root,d,m.task_token+'.json')))&&
+  !fs.existsSync(path.join(root,'state','agy-cli',m.task_token+'.plan.json'))&&
+  !fs.existsSync(path.join(root,'tasks',m.task_token+'.json'));
+ const leases=poolEnabled(root)?poolStore.readLeases(root):[];
+ const targetNorm=poolContract.normalizeWorkspace(e.workspace);
+ const activeOrUnknownLeaseOnWorkspace=leases.some(l=>
+  poolContract.normalizeWorkspace(l.workspace_path)===targetNorm&&
+  ['RESERVED','ACTIVE','UNKNOWN','DRAINING'].includes(l.state));
+ const decision=agyContract.canFallbackNextTaskToCursor({
+  manifest:m,quotaStatus,taskUnused,activeOrUnknownLeaseOnWorkspace
+ });
+ if(decision.allow){
+  return {selected_executor:'cursor',fallback_applied:true,reason:decision.reason,
+   prior_quota_event_sha256:decision.prior_quota_event_sha256};
+ }
+ return {selected_executor:'agy-cli',fallback_applied:false,reason:decision.reason,prior_quota_event_sha256:null};
+}
 function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWakeBinding,
  startWorkerFn=startSendWorker,observeTargetFn=observePoolTargetIdentity,
  ensureWindowFn=ensurePoolWorkspaceWindow}={}){
  // The official primary runner takes the same admission lease for preflight.
  // Do that first, then reacquire admission only for the durable intent. Holding
  // the lease around preflight deadlocks by contract: the child sees EEXIST.
+ const isAgy=e.executor==='agy-cli';
  const ready=preflightFn(m,e,{root});
  const resource=selectPoolResource(root,e);
-  const observedTarget=resource&&(process.env.CONTROLLER_LOOP_TARGET_OBSERVED==='1'||
+  const observedTarget=!isAgy&&resource&&(process.env.CONTROLLER_LOOP_TARGET_OBSERVED==='1'||
    fs.existsSync(path.join(root,'state','observed-target',resource.worker_id+'.json')))
    ?observeTargetFn(root,e,resource):null;
- const identityExtra=observedTarget?{observedTarget}:{};
+ const identityExtra={...(isAgy?{executor:'agy-cli'}:{}),...(observedTarget?{observedTarget}:{})};
   function guardPoolTarget(lease){
-   if(!resource||!lease||!observedTarget)return;
+   if(isAgy||!resource||!lease||!observedTarget)return;
    const observed=observeTargetFn(root,e,resource);
    for(const field of ['browser_key','target_key','window_id','cdp_page_id']){
     if(lease[field]&&observed[field]&&lease[field]!==observed[field])
@@ -778,12 +848,16 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
     guardPoolTarget(acquired.lease);
    }
   try{
-   if(e.mode==='Plan')prepareBindingFn(m,e,{root});
+   if(e.mode==='Plan'){
+    if(isAgy)prepareAgyPlanBinding(m,e,{root});
+    else prepareBindingFn(m,e,{root});
+   }
    // Persist intent BEFORE the official primary runner can alter the GUI.
    const intent=path.join(root,'state','dispatch-auto',m.task_token+'.json');
    fs.mkdirSync(path.dirname(intent),{recursive:true});
    fs.writeFileSync(intent,JSON.stringify({
     schema_version:1,task_token:m.task_token,task_id:m.task_id,
+    ...(isAgy?{executor:'agy-cli'}:{}),
     envelope_sha256:ready.sha256,requested_mode:e.mode,
     requested_model_profile:planProfile(m),requested_plan_model_profile:planProfile(m),
     requested_build_model_profile:buildProfile(m),
@@ -2570,8 +2644,25 @@ function derivedPlanEvidence(root,m,e,binding){
 }
 function freezeBuildScope(m,e,reviewSha,{root=ROOT,bootstrapHead=null}={}){
  return runtimeQuiescence.withAdmission(root,'controller-dispatch-task:freeze-build-scope',()=>{
- const binding=bindingForTask(root,m.task_token,e.workspace);
+  const binding=bindingForTask(root,m.task_token,e.workspace);
   assert(binding?.phase==='PlanReady','DERIVED_SCOPE_FREEZE_PHASE_INVALID');
+  if(e.executor==='agy-cli'){
+   assert(!fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')),
+    'DERIVED_SCOPE_BUILD_ALREADY_CLAIMED');
+   const journal=readMaybe(path.join(root,'state','agy-cli',m.task_token+'.plan.json'));
+   assert(journal?.status==='COMPLETED'&&journal.submission_state==='SUBMITTED'&&
+    agyContract.isValidUuid(journal.conversation_id)&&agyContract.isValidLocalInvocationId(journal.local_invocation_id)&&
+    journal.plan_file&&fs.existsSync(journal.plan_file)&&shaFile(journal.plan_file)===journal.plan_sha256,
+    'AGY_PLAN_EVIDENCE_NOT_PROVEN');
+   const expected={conversation:journal.conversation_id,generation:journal.provider_generation_id??null,
+    planFile:journal.plan_file,planSha:journal.plan_sha256};
+   const envelope=path.join(root,'envelopes',m.task_token+'.json');
+   const dispatch=readMaybe(path.join(root,'dispatches',m.task_token+'.json'));
+   assert(fs.existsSync(envelope)&&dispatch?.status==='SUBMITTED'&&dispatch.task_id===m.task_id&&
+    dispatch.envelope_sha256===shaFile(envelope)&&sha(JSON.stringify(e,null,2)+'\n')===shaFile(envelope),
+    'DERIVED_SCOPE_DISPATCH_MISMATCH');
+   return derivedScope.freeze(root,binding,m.build_scope_policy,expected,reviewSha,bootstrapHead);
+  }
   assert(!fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json')),
    'DERIVED_SCOPE_BUILD_ALREADY_CLAIMED');
   const expected=derivedPlanEvidence(root,m,e,binding);
@@ -2687,6 +2778,58 @@ function acceptedPlanClaimsAllowBuild(rawClaims,m){
 function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
  assert(e.mode==='Plan','BUILD_WAKE_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
+ if(e.executor==='agy-cli'){
+  const normalizedWorkspace=path.resolve(workspace);
+  const binding=readTaskBinding(root,m.task_token);
+  assert(binding&&binding.executor==='agy-cli'&&binding.state==='ARMED'&&binding.no_retry===true&&
+   ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.task_id===m.task_id&&
+   binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
+   canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(normalizedWorkspace),
+   'AGY_BUILD_BINDING_MISMATCH_NO_RETRY');
+  const journal=readMaybe(path.join(root,'state','agy-cli',m.task_token+'.plan.json'));
+  const collectionFile=path.join(root,'collections',m.task_token+'.json');
+  const reviewFile=path.join(root,'reviews',m.task_token+'.json');
+  const stateRecord=readMaybe(path.join(root,'state',m.task_token+'.json'));
+  const review=readMaybe(reviewFile);
+  assert(journal?.status==='COMPLETED'&&journal.submission_state==='SUBMITTED'&&
+   agyContract.isValidUuid(journal.conversation_id)&&agyContract.isValidLocalInvocationId(journal.local_invocation_id)&&
+   fs.existsSync(journal.plan_file)&&shaFile(journal.plan_file)===journal.plan_sha256&&
+   fs.existsSync(collectionFile)&&stateRecord?.state==='CONTROLLER_READY'&&
+   stateRecord.collection_commit?.status==='COMMITTED'&&
+   stateRecord.collection_sha256===shaFile(collectionFile)&&
+   review?.task_token===m.task_token&&review.task_id===m.task_id&&review.decision==='ACCEPTED'&&
+   review.collection_sha256===stateRecord.collection_sha256,'AGY_PLAN_REVIEW_REQUIRED_BEFORE_BUILD');
+  assert(!fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')),
+   'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
+  const expected={conversation:journal.conversation_id,generation:journal.provider_generation_id??null,
+   planFile:journal.plan_file,planSha:journal.plan_sha256};
+  const derived=m.build_scope_policy?frozenBuildProfile(root,m,e,binding,expected):null;
+  const approvedScope=derived?derived.write_scope:(m.build_mutation==='ALLOW'?(m.build_allowed_write_files||[]):[]);
+  if(!derived&&m.build_mutation==='ALLOW'&&binding.derived_scope_base){
+   const base=derivedScope.readBase(root,m.task_token,binding);
+   derivedScope.verifyBase(normalizedWorkspace,base,approvedScope.map(p=>({path:p,intent:'MODIFY'})));
+  }
+  const buildSpec=agyContract.resolveAgyProfile(buildProfile(m));
+  const armedAt=now().toISOString();
+  const next={...binding,phase:'BuildComplete',conversation_id:journal.conversation_id,
+   plan_local_invocation_id:journal.local_invocation_id,
+   plan_provider_generation_id:journal.provider_generation_id??null,
+   expected_model:buildSpec.model,build_expected_model:buildSpec.model,
+   build_plan_file:journal.plan_file,build_plan_sha256:journal.plan_sha256,
+   plan_review_sha256:shaFile(reviewFile),
+   ...(derived?{frozen_build_scope_sha256:derived.frozen_sha256}:{}),
+   approved_write_scope:approvedScope,
+   approved_write_scope_sha256:sha(JSON.stringify(approvedScope)),
+   plan_ready_confirmation:'REVIEWED_COMMITTED_PLAN_AGY_CLI',
+   build_armed_at:armedAt};
+  writeTaskBinding(root,next,{expectedTaskSha256:bindingDigest(binding),skipCompatPointer:true});
+  if(poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
+  return {stage:'BUILD_WAKE_ARMED',executor:'agy-cli',task_token:m.task_token,
+   conversation_id:journal.conversation_id,plan_local_invocation_id:journal.local_invocation_id,
+   plan_provider_generation_id:journal.provider_generation_id??null,
+   plan_sha256:journal.plan_sha256,plan_review_sha256:next.plan_review_sha256,
+   approved_write_scope:approvedScope,binding_file:taskBindingPath(root,m.task_token)};
+ }
  const normalizedWorkspace=path.resolve(workspace);
  const planExpectedModel=hookFor(m,'PlanReady',root),buildExpectedModel=hookFor(m,'BuildComplete',root,true);
 const bindingFile=activeBindingFileForTask(root,m.task_token);
@@ -2826,10 +2969,107 @@ function armBuildWakeBinding(m,e,options={}){
  return runtimeQuiescence.withAdmission(options.root||ROOT,'controller-dispatch-task:arm-build',
   ()=>armBuildWakeBindingUnlocked(m,e,options));
 }
-async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
- driverFactory=opts=>new PrimaryCursorCDPDriver(opts),buildGenerationEvidence=null,traceRoot=TRACE_ROOT}={}){
+async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
+ agyExe=null,promptDelivery=agyContract.DEFAULT_PROMPT_DELIVERY}={}){
  assert(e.mode==='Plan','BUILD_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
+ const prepared=await runtimeQuiescence.withAdmissionAsync(root,'controller-dispatch-task:invoke-build-agy',()=>{
+  const normalizedWorkspace=path.resolve(workspace);
+  const binding=readTaskBinding(root,m.task_token);
+  assert(binding&&binding.executor==='agy-cli'&&binding.state==='ARMED'&&binding.no_retry===true&&
+   binding.phase==='BuildComplete'&&binding.task_id===m.task_id&&binding.task_token===m.task_token&&
+   binding.plan_token===m.plan_token&&agyContract.isValidUuid(binding.conversation_id)&&
+   agyContract.isValidLocalInvocationId(binding.plan_local_invocation_id)&&
+   canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(normalizedWorkspace),
+   'AGY_BUILD_BINDING_MISMATCH_NO_RETRY');
+  const reviewFile=path.join(root,'reviews',m.task_token+'.json');
+  const review=readMaybe(reviewFile);
+  assert(review?.decision==='ACCEPTED'&&shaFile(reviewFile)===binding.plan_review_sha256,
+   'AGY_BUILD_PLAN_REVIEW_CHANGED_NO_RETRY');
+  assert(fs.existsSync(binding.build_plan_file)&&shaFile(binding.build_plan_file)===binding.build_plan_sha256,
+   'BUILD_PLAN_ARTIFACT_CHANGED_NO_RETRY');
+  const poolLease=poolEnabled(root)?assertPoolLease(root,e,{requireActive:true}):null;
+  let approvedFiles=[];
+  let base=null;
+  if(m.build_scope_policy){
+   const frozen=derivedScope.verifyFrozen(root,m.task_token,binding,m.build_scope_policy,{
+    conversation:binding.conversation_id,generation:binding.plan_provider_generation_id??null,
+    planFile:binding.build_plan_file,planSha:binding.build_plan_sha256});
+   assert(shaFile(derivedScope.frozenPath(root,m.task_token))===binding.frozen_build_scope_sha256,
+    'DERIVED_SCOPE_ARMED_HASH_MISMATCH');
+   base=derivedScope.readBase(root,m.task_token,binding);
+   derivedScope.verifyBase(normalizedWorkspace,base,frozen.proposal.files,frozen.reviewed_bootstrap_head||null);
+   approvedFiles=frozen.proposal.files;
+  }else if(m.build_mutation==='ALLOW'){
+   approvedFiles=(m.build_allowed_write_files||[]).map(p=>({path:p,intent:fs.existsSync(path.join(normalizedWorkspace,p))?'MODIFY':'ADD'}));
+   if(binding.derived_scope_base){
+    base=derivedScope.readBase(root,m.task_token,binding);
+    derivedScope.verifyBase(normalizedWorkspace,base,approvedFiles);
+   }
+  }
+  const buildSpec=agyContract.resolveAgyProfile(buildProfile(m));
+  const localInvocationId=agyContract.newLocalInvocationId();
+  const intentFile=path.join(root,'state','agy-build-invocations',m.task_token+'.json');
+  fs.mkdirSync(path.dirname(intentFile),{recursive:true});
+  const intentCreatedAt=now().toISOString();
+  const approvedPaths=approvedFiles.map(f=>f.path);
+  const intent={schema_version:1,executor:'agy-cli',task_id:m.task_id,task_token:m.task_token,
+   plan_token:m.plan_token,status:'BUILD_EXEC_INTENT_NO_RETRY',no_retry:true,
+   workspace:normalizedWorkspace,conversation_id:binding.conversation_id,
+   local_invocation_id:localInvocationId,plan_local_invocation_id:binding.plan_local_invocation_id,
+   plan_provider_generation_id:binding.plan_provider_generation_id??null,
+   requested_model:buildSpec.model,requested_effort:buildSpec.effort,
+   plan_file:binding.build_plan_file,plan_sha256:binding.build_plan_sha256,
+   plan_review_sha256:binding.plan_review_sha256,
+   approved_write_scope:approvedPaths,
+   approved_write_scope_sha256:sha(JSON.stringify(approvedPaths)),
+   ...(binding.frozen_build_scope_sha256?{frozen_build_scope_sha256:binding.frozen_build_scope_sha256}:{}),
+   ...(poolLease?{worker_id:poolLease.resource.worker_id,project_id:poolLease.resource.project_id,
+    controller_id:poolLease.resource.controller_id,identity_sha256:poolLease.lease.identity_sha256}:{}),
+   base_head:base?.head||null,runner_pid:process.pid,created_at:intentCreatedAt};
+  let fd;
+  try{fd=fs.openSync(intentFile,'wx',0o600);fs.writeFileSync(fd,JSON.stringify(intent,null,2)+'\n','utf8');fs.fsyncSync(fd)}
+  catch(error){if(error.code==='EEXIST')throw Error('BUILD_EXEC_ALREADY_CLAIMED_NO_RETRY');throw error}
+  finally{if(fd!==undefined)fs.closeSync(fd)}
+  const rawPlanText=fs.readFileSync(binding.build_plan_file,'utf8').trim();
+  const boundedPlanText=rawPlanText.length>6000?rawPlanText.slice(0,6000)+'\n[PLAN_TRUNCATED]':rawPlanText;
+  const buildPrompt=[
+   'TASK_TOKEN: '+m.task_token,
+   'TASK_ID: '+m.task_id,
+   'PLAN_TOKEN: '+m.plan_token,
+   'Execute the reviewed and accepted Plan (SHA-256 '+binding.build_plan_sha256+') in this same conversation.',
+   'Exact approved write scope: '+JSON.stringify(approvedPaths)+'.',
+   'Follow the exact file contents and deliverables specified in the approved Plan below.',
+   'Preserve all preexisting workspace edits outside the approved write scope. Do not use git reset/clean.',
+   'HEADLESS EXECUTION CONSTRAINT: Do NOT call run_command or any shell tool in this headless context. Use only file reading/editing tools and defer all command/test execution to the Controller. If any tool call is denied or unavailable, stop immediately and emit a visible final response reporting actual changes and limitations.',
+   '--- APPROVED PLAN ---',
+   boundedPlanText,
+   '--- END APPROVED PLAN ---',
+   'CRITICAL OUTPUT REQUIREMENT: The final line of your response MUST be plain unformatted text (no markdown, no backticks, no quotes, no bullets, no trailing punctuation, and no lines after it) matching this exact line:',
+   'TASK_TOKEN: '+m.task_token
+  ].join('\n');
+  return {binding,intentFile,intent,approvedFiles,base,buildPrompt};
+ });
+ const completed=await agyRunner.executeBuild({
+  root,e,binding:prepared.binding,intentFile:prepared.intentFile,intent:prepared.intent,
+  approvedFiles:prepared.approvedFiles,base:prepared.base,buildPrompt:prepared.buildPrompt,
+  agyExe,promptDelivery
+ });
+ return {stage:'AGY_BUILD_COMPLETED_NO_RETRY',executor:'agy-cli',task_token:m.task_token,
+  conversation_id:completed.observed_conversation_id,local_invocation_id:completed.local_invocation_id,
+  provider_generation_id:completed.provider_generation_id,
+  requested_model:completed.requested_model,observed_model:completed.observed_model,
+  usage_observed:completed.usage_observed,usage:completed.usage,
+  scope_diff_verdict:completed.scope_diff_verdict,intent_file:prepared.intentFile,no_retry:true};
+}
+async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
+ driverFactory=opts=>new PrimaryCursorCDPDriver(opts),buildGenerationEvidence=null,traceRoot=TRACE_ROOT,
+ agyExe=null,promptDelivery=agyContract.DEFAULT_PROMPT_DELIVERY}={}){
+ assert(e.mode==='Plan','BUILD_MODE_REQUIRED');
+ assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
+ if(e.executor==='agy-cli'){
+  return invokeAgyBuildOnce(m,e,{root,workspace,now,agyExe,promptDelivery});
+ }
  const envelopeFile=path.join(root,'envelopes',m.task_token+'.json');
  const dispatchReceipt=readMaybe(path.join(root,'dispatches',m.task_token+'.json'));
  const envelopeDigest=fs.existsSync(envelopeFile)?shaFile(envelopeFile):null;
@@ -3101,6 +3341,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  }finally{try{await driver?.close?.()}catch{}}
 }
 async function invokeBuildOnce(m,e,options={}){
+ if(e?.executor==='agy-cli')return invokeAgyBuildOnce(m,e,options);
  const lease=runtimeQuiescence.acquireAdmission(options.root||ROOT,'controller-dispatch-task:invoke-build');
  try{return await invokeBuildOnceUnlocked(m,e,options)}finally{lease.release()}
 }
@@ -3364,10 +3605,24 @@ async function main(argv){
  if(action==='settle-failed-build')return {ok:true,token,...settleFailedBuild(m,e)};
  if(action==='inspect-pre-submit-failure')return {ok:true,token,...inspectPreSubmitFailure(m,e)};
  if(action==='settle-pre-submit-failure')return {ok:true,token,...settlePreSubmitFailure(m,e)};
+ if(action==='settle-task-slot'){
+  assert(TOKEN.test(token||'')&&argv.length===2,'USAGE: settle-task-slot TOKEN');
+  const {m,e}=load(token);
+  const memberships=findCanonicalMembership(ROOT,token);
+  assert(memberships.length===1,'SETTLE_SLOT_BATCH_MEMBERSHIP_INVALID');
+  const {ledger,row}=memberships[0];
+  assert(ledger.status==='CLOSED'&&!!row.resolution,'SETTLE_SLOT_BATCH_NOT_CLOSED');
+  const result=atomicallySettleTaskSlot(ROOT,m,e,{disposition:'TASK_SETTLED_SLOT_RELEASED',state:'SETTLED'});
+  assert(result.ok,result.code);
+  return {ok:true,token,...result};
+ }
  if(action==='plan'){
   const state=checkBatch(m,true);
   const profiles=phaseProfiles(m);
-  return {ok:true,stage:'PLAN_ONLY_NO_MUTATIONS',token,model_profile:profiles.plan,
+  const fallback=m.executor==='agy-cli'?selectExecutorForNewTask(ROOT,m,e):null;
+  return {ok:true,stage:'PLAN_ONLY_NO_MUTATIONS',token,
+   ...(m.executor==='agy-cli'?{executor:'agy-cli',executor_selection:fallback}:{}),
+   model_profile:profiles.plan,
    plan_model_profile:profiles.plan,build_model_profile:profiles.build,
    phase_write_profiles:e.phase_write_profiles||{
     plan:{mutation:'READ_ONLY',write_scope:[]},build:{mutation:'READ_ONLY',write_scope:[]}},
@@ -3390,7 +3645,7 @@ if(require.main===module){
 }
 module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
- run,
+ run,prepareAgyPlanBinding,selectExecutorForNewTask,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
  invokeBuildOnce,reviewFirstHook,continueFirstHook,observedBuildDeviationEvidence,settleObservedBuild,hookModelId,matchesBuildHookBinding,modelProfileDigest,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
