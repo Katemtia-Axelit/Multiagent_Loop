@@ -2813,6 +2813,18 @@ function acceptedPlanClaimsAllowBuild(rawClaims,m){
  return rawClaims.every(c=>c.phase==='PlanReady'&&c.task_id===m.task_id&&
   c.task_token===m.task_token&&c.no_retry===true);
 }
+// A committed, independently reviewed collection can postdate the PlanReady
+// binding. The binding may lack the generation, but must never disagree with
+// the exact reviewed conversation/generation. The next binding records it.
+function assertCommittedPlanGeneration(binding,accepted,claim){
+ if(!accepted?.committed_plan_generation_id)return;
+ assert(binding.conversation_id===accepted.conversation_id&&
+  claim.conversation_id===accepted.conversation_id&&
+  claim.generation_id===accepted.committed_plan_generation_id&&
+  (binding.committed_plan_generation_id==null||
+   binding.committed_plan_generation_id===accepted.committed_plan_generation_id),
+  'COMMITTED_PLAN_GENERATION_MISMATCH_NO_RETRY');
+}
 function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
  assert(e.mode==='Plan','BUILD_WAKE_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
@@ -2932,9 +2944,7 @@ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
   selectBoundPlan(plans,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
   generationId:claim.generation_id,token:m.task_token});
   if(accepted)assert(selectedPlan&&shaFile(selectedPlan)===accepted.plan_sha256,'REVIEWED_PLAN_ARTIFACT_CHANGED');
-  if(accepted?.committed_plan_generation_id)
-   assert(binding.committed_plan_generation_id===accepted.committed_plan_generation_id,
-    'COMMITTED_PLAN_GENERATION_MISMATCH_NO_RETRY');
+  assertCommittedPlanGeneration(binding,accepted,claim);
   assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
   plans.splice(0,plans.length,selectedPlan);
  const planSha256=shaFile(plans[0]);
@@ -3181,9 +3191,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   selectBoundPlan(planFiles,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
   generationId:claim.generation_id,token:m.task_token});
   if(accepted)assert(selectedPlan&&shaFile(selectedPlan)===accepted.plan_sha256,'REVIEWED_PLAN_ARTIFACT_CHANGED');
-  if(accepted?.committed_plan_generation_id)
-   assert(binding.committed_plan_generation_id===accepted.committed_plan_generation_id,
-    'COMMITTED_PLAN_GENERATION_MISMATCH_NO_RETRY');
+ assertCommittedPlanGeneration(binding,accepted,claim);
   assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
   planFiles.splice(0,planFiles.length,selectedPlan);
  const planSha256=shaFile(planFiles[0]);

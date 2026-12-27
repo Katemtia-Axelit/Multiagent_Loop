@@ -564,7 +564,8 @@ async function run(){
    generation_id:earlierQuota,receiver_exit_code:4,receiver_send_attempted:false,
    event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,
     generation_id:earlierQuota,model:'claude-opus-5-5-xhigh-fast',workspace_roots:[f.workspace]}}));
-  binding.committed_plan_generation_id=generation;
+  // The original PlanReady snapshot may predate collection/review.
+  binding.committed_plan_generation_id=earlierQuota;
   binding.earlier_failed_generation_ids=[earlierQuota];
   binding.generation_isolation='REVIEWED_COMMITTED_PLAN_SEPARATED_FROM_EARLIER_FAILURE';
   binding.plan_ready_confirmation='DOT_SYSTEM_EVENT_REVIEWED';
@@ -598,6 +599,10 @@ async function run(){
   const dispatchRecord=JSON.parse(fs.readFileSync(f.receiptFile,'utf8'));
   dispatchRecord.verified_mode='Plan';dispatchRecord.conversation_id=conversation;
   fs.writeFileSync(f.receiptFile,JSON.stringify(dispatchRecord,null,2)+'\n');
+  await assert.rejects(()=>invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,{})}),/COMMITTED_PLAN_GENERATION_MISMATCH_NO_RETRY/);
+  delete binding.committed_plan_generation_id;
+  fs.writeFileSync(bindingFile,JSON.stringify(binding));
   const behavior={};
   const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
    driverFactory:makeDriver(f,behavior)});
