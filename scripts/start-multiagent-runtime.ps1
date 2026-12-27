@@ -99,7 +99,8 @@ if (!$DryRun) {
         catch { throw 'RUNTIME_PATH_SCOPE_BLOCKED' }
         $unrelated = @($scope.errors | Where-Object {
             $_ -ne 'ACTIVE_TASKS_PRESENT' -and $_ -ne 'ACTIVE_BINDING_IDENTITY_INCOMPLETE' -and
-            $_ -ne 'ACTIVE_BINDING_WORKSPACE_OUTSIDE_PROJECT_ROOT' -and $_ -ne 'RUNTIME_WORK_IN_FLIGHT'
+            $_ -ne 'ACTIVE_BINDING_WORKSPACE_OUTSIDE_PROJECT_ROOT' -and $_ -ne 'RUNTIME_WORK_IN_FLIGHT' -and
+            ($_ -ne 'ACTIVE_BINDING_UNREADABLE' -or $admission.archived_compatibility_pointer_verified -ne $true)
         })
         if ($unrelated.Count -gt 0 -or $admission.first_start_unmatched_send_intents -ne 0 -or
             $scope.maintenance.active_send_records -ne $admission.archived_stopped_send_records -or $scope.maintenance.running_receiver_claims -ne 0) {
