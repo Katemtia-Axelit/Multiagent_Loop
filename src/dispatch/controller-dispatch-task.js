@@ -1977,7 +1977,17 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
  try{config=JSON.parse(fs.readFileSync(hooksFile,'utf8'))}catch{fail('WAKE_HOOK_CONFIG_UNAVAILABLE')}
  const entries=config?.hooks?.afterAgentResponse;
  const consumer=path.join(codeRoot,'src','watchers','cursor-hook-wake-consumer.js');
- const hookAdapter=path.join(codeRoot,'src','watchers','cursor-lifecycle-hook.js');
+ const registeredRoot=registry.workspacePath('multiagent-loop');
+ const adapterAt=root=>path.join(root,'src','watchers','cursor-lifecycle-hook.js');
+ const commandTarget=x=>{
+  if(!Number.isInteger(x?.timeout)||x.timeout<720||typeof x.command!=='string')return null;
+  const match=x.command.match(/^(?:node|node\.exe)\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/i);
+  return match?path.resolve(workspace,match[1]||match[2]||match[3]):null;
+ };
+ const direct=Array.isArray(entries)&&entries.some(x=>commandTarget(x)?.toLowerCase()===adapterAt(codeRoot).toLowerCase());
+ const hookRoot=direct?codeRoot:(registeredRoot||codeRoot);
+ const sameRoot=path.resolve(hookRoot).toLowerCase()===path.resolve(codeRoot).toLowerCase();
+ const hookAdapter=adapterAt(hookRoot);
  const registered=Array.isArray(entries)&&entries.some(x=>{
   if(!Number.isInteger(x?.timeout)||x.timeout<720||typeof x.command!=='string')return false;
   const match=x.command.match(/^(?:node|node\.exe)\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/i);
@@ -2002,7 +2012,17 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
   const st=fs.lstatSync(file);
   assert(st.isFile()&&!st.isSymbolicLink(),'WAKE_RECEIVER_UNAVAILABLE');
  }
- return {hooks_file:hooksFile,consumer,hook_adapter:hookAdapter,receiver};
+ let pin={};
+ if(!sameRoot){
+  const lifecycle=require('../core/registered-hook-runtime.js');
+  const commit=cp.execFileSync('git',['-C',codeRoot,'rev-parse','HEAD'],
+   {encoding:'utf8',windowsHide:true,timeout:10000}).trim();
+  const verified=lifecycle.verifyPinnedRuntime(codeRoot,commit,hookAdapter);
+  assert(verified.consumer===consumer,'HOOK_RUNTIME_CONSUMER_MISMATCH');
+  pin={runtime_root:path.resolve(codeRoot),runtime_commit:commit,
+   runtime_consumer_sha256:verified.consumer_sha256};
+ }
+ return {hooks_file:hooksFile,consumer,hook_adapter:hookAdapter,receiver,...pin};
 }
 function provenNoSendPhaseClaim(prior,claim,phase){
  if(!['SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND','COMPOSER_NOT_EMPTY'].includes(claim.status))return false;
@@ -2574,6 +2594,8 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   plans_directory:plansDirectory,conversation_id:null,
   task_started_utc:now().toISOString(),preflight:{
    hook_config:hook.hooks_file,consumer:hook.consumer,receiver:hook.receiver,
+   ...(hook.runtime_root?{runtime_root:hook.runtime_root,runtime_commit:hook.runtime_commit,
+    runtime_consumer_sha256:hook.runtime_consumer_sha256}:{}),
    prior_task_id:prior.task_id,prior_disposition:priorDisposition,
    codex_wake_target_source:hasCodexThreadId?'MANIFEST_OVERRIDE':'INHERITED_BINDING',
    prior_task_resolution_token:m.resolves_prior_task_token||null
