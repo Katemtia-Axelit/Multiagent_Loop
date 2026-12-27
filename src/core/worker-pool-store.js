@@ -418,7 +418,59 @@ function settleTaskSlot(root, request, { now = () => new Date(), archive = null 
   });
 }
 
-// Release only a user-authorized, independently archived UNKNOWN task. Keep
+// An archived PlanReady task may still have its original ACTIVE lease. Only
+// release it when the archived source snapshot still proves the same stopped
+// Plan-only lifecycle. Never infer a failed or unsubmitted Build from ACTIVE.
+function archivedPlanOnlyLeaseEvidence(root, lease, binding, record) {
+  const snapshot = record?.source_snapshot;
+  const lifecycle = snapshot?.lifecycle;
+  if (lease.state !== 'ACTIVE' || lease.no_retry !== true ||
+      binding.phase !== 'PlanReady' || binding.build_armed_from_generation ||
+      record.authorization?.scope !== 'EXACT_TASK_FORCE_ARCHIVE_AND_RELEASE_BINDING' ||
+      record.observed_build || snapshot?.phase !== 'PlanReady' ||
+      lifecycle?.task_state !== 'CONTROLLER_READY' ||
+      lifecycle.dispatch_intent_status !== 'SEND_INTENT_NO_AUTO_RETRY' ||
+      lifecycle.runtime_status !== 'RECEIPT_CONFIRMED' || lifecycle.runner_exit_code !== 0 ||
+      lifecycle.receipt_status !== 'SUBMITTED' || lifecycle.claim_count !== 1 ||
+      lifecycle.claims?.length !== 1 || lifecycle.claims[0]?.phase !== 'PlanReady' ||
+      lifecycle.claims[0]?.status !== 'WAKE_CONFIRMED' || lifecycle.claims[0]?.no_retry !== true)
+    return false;
+  const token = lease.task_token;
+  if (fs.existsSync(path.join(root, 'state', 'cursor-build-invocations', token + '.json'))) return false;
+  const files = {
+    task: path.join(root, 'tasks', token + '.json'),
+    dispatch_intent: path.join(root, 'state', 'dispatch-auto', token + '.json'),
+    runtime: path.join(root, 'state', 'dispatch-auto-runtime', token + '.json'),
+    dispatch_receipt: path.join(root, 'dispatches', token + '.json'),
+    worker_log: path.join(root, 'logs', 'dispatch-workers', token + '.log')
+  };
+  try {
+    for (const [name, file] of Object.entries(files)) {
+      const expected = snapshot.sources?.[name];
+      const stat = fs.lstatSync(file);
+      if (!expected?.present || !stat.isFile() || stat.isSymbolicLink() ||
+          stat.size > 8 * 1024 * 1024 || stat.size !== expected.size_bytes ||
+          sha(fs.readFileSync(file)) !== expected.sha256) return false;
+    }
+    const state = readJsonMaybe(path.join(root, 'state', token + '.json'));
+    if (state?.task_token !== token || state.state !== 'CONTROLLER_READY' ||
+        (state.task_id !== undefined && state.task_id !== lease.task_id)) return false;
+    const dir = path.join(root, 'state', 'cursor-wake-event-claims');
+    const claims = [];
+    for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.json'))) {
+      const file = path.join(dir, name), stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024) return false;
+      const claim = readJsonMaybe(file);
+      if (claim?.task_token === token) claims.push(claim);
+    }
+    const claim = claims[0];
+    return claims.length === 1 && claim.task_id === lease.task_id &&
+      pool.normalizeWorkspace(claim.workspace) === pool.normalizeWorkspace(lease.workspace_path) &&
+      claim.phase === 'PlanReady' && claim.status === 'WAKE_CONFIRMED' && claim.no_retry === true;
+  } catch { return false; }
+}
+
+// Release only a user-authorized, independently archived task. Keep
 // the binding and its archive unchanged; never promote UNKNOWN to success.
 function releaseArchivedTaskSlot(root, request, { confirmation, probe, now = () => new Date() } = {}) {
   if (confirmation !== 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' || typeof probe !== 'function')
@@ -432,7 +484,7 @@ function releaseArchivedTaskSlot(root, request, { confirmation, probe, now = () 
     const archiveFile = store.forceArchivePath(root, lease.task_token);
     const record = readJsonMaybe(archiveFile);
     const lock = readWorkspaceLock(root, lease.workspace_path);
-    if (lease.state !== 'UNKNOWN' || lease.no_retry !== true || !binding ||
+    if (!['UNKNOWN', 'ACTIVE'].includes(lease.state) || lease.no_retry !== true || !binding ||
         binding.state !== 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY' || binding.no_retry !== true ||
         binding.task_id !== lease.task_id || binding.task_token !== lease.task_token ||
         pool.normalizeWorkspace(binding.expected_workspace) !== pool.normalizeWorkspace(lease.workspace_path) ||
@@ -444,6 +496,8 @@ function releaseArchivedTaskSlot(root, request, { confirmation, probe, now = () 
         !lock || lock.task_token !== lease.task_token || lock.worker_id !== lease.worker_id ||
         lock.lease_epoch !== lease.lease_epoch)
       return { ok: false, code: 'ARCHIVED_TASK_SLOT_IDENTITY_MISMATCH', no_retry: true };
+    if (lease.state === 'ACTIVE' && !archivedPlanOnlyLeaseEvidence(root, lease, binding, record))
+      return { ok: false, code: 'ARCHIVED_ACTIVE_PLAN_ONLY_NOT_PROVEN', no_retry: true };
     const occupancy = probe(root, lease.task_token);
     if (occupancy?.matching_task_process_count !== 0 || occupancy?.shared_ui_lease_available !== true)
       return { ok: false, code: 'ARCHIVED_TASK_SLOT_OCCUPANCY_UNPROVEN', no_retry: true };
