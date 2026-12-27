@@ -87,6 +87,19 @@ async function run(){
   network_failure_visible:false,agent_stopped_retrying_visible:false,resume_control_count:0,assistant_busy:false});
  equal(nativeWaiting.status,'WAITING_FOR_ANSWER');equal(nativeWaiting.question_surface,'CURSOR_QUESTIONNAIRE_DOM');
  equal(JSON.stringify(nativeWaiting).includes('private-choice-text'),false);
+ // The probe body is serialized into the Browser/CDP evaluation context: no
+ // module-scope helpers may be referenced (production failure: activationSurfaceFor is not defined).
+ const cleanActions={build:0,modelMenu:0};
+ const cleanPage=pageFor(tabs(true),cleanActions,{native:true,serialized:true});
+ const cleanArgs={conversationId,planName,taskId,taskToken,planToken,planSha256:'A'.repeat(64),
+  expectedModel,click:false};
+ const cleanProbe=await cleanPage.evaluate(strictPlanBuildPageProbe,cleanArgs);
+ equal(cleanProbe.ready,true);
+ equal(cleanProbe.activation_surface,'ORIGINAL_EDITOR_TOP_BUILD');
+ equal(cleanProbe.build_control_is_native_editor_top,true);
+ equal(cleanProbe.input_dispatch,'CDP_MOUSE_TRUSTED_POINTER');
+ equal(cleanProbe.element_click_count,0);
+ equal(cleanActions.build,0);
  const nativeNetwork=classifyNativeInteractionEvidence({conversation_tab_count:1,selected_conversation_count:1,
   question_label_visible:false,question_option_count:0,network_failure_visible:true,
   agent_stopped_retrying_visible:false,resume_control_count:1,assistant_busy:false});

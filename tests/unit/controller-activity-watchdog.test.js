@@ -815,3 +815,46 @@ test('multi-slot active leases never escalate observed continuation',()=>{
   }
  }finally{f.cleanup()}
 });
+
+test('watchdog binds wake target identity on mismatch without releasing slots or using option injection',()=>{
+ const f=fixture(1);
+ try{
+  const conv='11111111-1111-4111-8111-111111111111',gen='22222222-2222-4222-8222-222222222222';
+  const thread='33333333-3333-4333-8333-333333333333';
+  const b={schema_version:1,state:'ARMED',no_retry:true,
+   task_id:'DOT-LEARN-110-124-FRONTEND-CONTINUATION-20261227-0615',
+   task_token:'DOT_LEARN_110_124_FRONTEND_CONTINUATION_20261227_0615',phase:'BuildComplete',
+   expected_model:'claude-opus-5-6-high',expected_workspace:f.workspace,
+   codex_thread_id:thread,codex_thread_title:'学习控制器',
+   plan_token:'DOT_LEARN_110_124_FRONTEND_CONTINUATION_PLAN',plans_directory:f.root,conversation_id:conv};
+  bindingStore.writeActiveBinding(f.root,b);
+  const claim={schema_version:1,status:'TARGET_THREAD_OR_MODE_MISMATCH',no_retry:true,
+   task_id:b.task_id,task_token:b.task_token,phase:'BuildComplete',model:b.expected_model,
+   receiver_status:'TARGET_THREAD_OR_MODE_MISMATCH',receiver_exit_code:4,
+   receiver_send_attempted:false,receiver_ok:false,
+   receiver_stages:['target_thread_and_composer_verified'],
+   receiver_diagnostics:{observed_title:'观察',expected_title:'学习控制器'},
+   binding:{...b,codex_wake_target_source:'REGISTERED_TASK_BINDING'},
+   event:{hook_event_name:'afterAgentResponse',conversation_id:conv,generation_id:gen,model:b.expected_model}};
+  const cid=require('node:crypto').createHash('sha256')
+   .update([b.task_token,'BuildComplete',conv,gen].join('\n')).digest('hex');
+  write(path.join(f.root,'state','cursor-wake-event-claims',cid+'.json'),claim);
+  const result=w.cycle(f.root,now,false,{traceRoot:path.join(f.root,'traces'),
+   escalateContinuationRequired:()=>{throw Error('MUST_NOT_ESCALATE_MISMATCH')}});
+  const assessment=result.continuation_assessment;
+  assert.equal(assessment.wake_target.mismatch,true);
+  assert.equal(assessment.wake_target.codex_thread_id,thread);
+  assert.equal(assessment.wake_target.codex_thread_title,'学习控制器');
+  assert.equal(assessment.wake_target.workspace,f.workspace);
+  assert.equal(assessment.wake_target.conversation_id,conv);
+  assert.equal(assessment.wake_target.model,b.expected_model);
+  assert.equal(assessment.wake_target.observed_thread_title,'观察');
+  assert.equal(assessment.wake_target.wake_send_state,'NOT_SENT');
+  assert.equal(assessment.wake_target.recipient_received,false);
+  assert.equal(assessment.wake_target.select_or_click_wrong_thread,false);
+  assert.equal(assessment.wake_target.read_only,true);
+  assert.equal(assessment.wake_target.slot_scoped,true);
+  assert.equal(assessment.slot_released,false);
+  assert.equal(assessment.wake_sent,false);
+ }finally{f.cleanup()}
+});

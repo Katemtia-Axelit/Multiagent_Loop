@@ -116,11 +116,31 @@ function slotBindingForToken(root,token){
  if(!binding||binding.task_token!==token)return null;
  return {lease:null,binding};
 }
+function buildInvocationForTask(root,token){
+ if(!TOKEN.test(token||''))return null;
+ const file=path.join(root,'state','cursor-build-invocations',token+'.json');
+ try{
+  const stat=fs.lstatSync(file);
+  if(!stat.isFile()||stat.isSymbolicLink()||stat.size>128*1024)return null;
+  return JSON.parse(fs.readFileSync(file,'utf8'));
+ }catch{return null}
+}
 function terminalProofsFor(root,binding,{traceRoot,projectsRoot}={}){
  const result={session_end_proof:findSessionEndProof(root,binding).status,
   build_complete_proof:findBuildCompleteResponseProof(root,binding).status,
   reviewed_build_end_proof:findReviewedBuildEndProof(root,binding).status,
-  post_intent_response_count:null,transcript_terminal_status:null};
+  post_intent_response_count:null,transcript_terminal_status:null,
+  committed_plan_generation_id:binding?.committed_plan_generation_id||null,
+  earlier_failed_generation_ids:Array.isArray(binding?.earlier_failed_generation_ids)
+   ?binding.earlier_failed_generation_ids.slice():[],
+  generation_isolation:binding?.generation_isolation||null};
+ const invocation=buildInvocationForTask(root,binding?.task_token);
+ result.build_activation_surface=invocation?.activation_surface||null;
+ result.build_generation_confirmed=invocation?.status==='BUILD_CLICK_SUBMITTED'&&
+  invocation?.outcome==='GENERATION_START_OBSERVED'&&
+  UUID.test(invocation?.generation_evidence?.generation_id||'')||binding?.build_generation_confirmed===true;
+ result.build_generation_id=invocation?.generation_evidence?.generation_id||binding?.build_generation_id||null;
+ result.build_outcome=invocation?.outcome||null;
  if(!binding?.conversation_id||!UUID.test(binding.conversation_id))return result;
  const intentFloor=intentStartFor(binding,root);
  const traceDir=traceRoot?path.join(traceRoot,path.win32.basename(binding.expected_workspace||''),
@@ -185,12 +205,23 @@ function classifySlotContinuation(root,token,{traceRoot,projectsRoot}={}){
   .includes(proofs.session_end_proof)||['GENERATION_RESPONSE_END_PROVEN','REVIEWED_BUILD_RESPONSE_END_PROVEN']
   .includes(proofs.build_complete_proof)||proofs.reviewed_build_end_proof==='REVIEWED_BUILD_RESPONSE_END_PROVEN';
  const transcriptSuccess=proofs.transcript_terminal_status==='success';
+ const buildUncertain=proofs.build_outcome==='UNKNOWN_NO_GENERATION_START_PROOF'||
+  proofs.build_outcome==='UNKNOWN_NO_RETRY'||proofs.build_outcome==='GENERATION_START_UNVERIFIED';
  const detail={...base,worker_id:lease?.worker_id||null,project_id:lease?.project_id||null,
   conversation_id:binding.conversation_id,expected_model:binding.expected_model,
   expected_workspace:binding.expected_workspace,activation_surface:'TERMINAL_EVIDENCE_READ_ONLY',
+  build_activation_surface:proofs.build_activation_surface,
+  build_generation_confirmed:proofs.build_generation_confirmed,
+  build_generation_id:proofs.build_generation_id,
+  build_outcome:proofs.build_outcome,
+  committed_plan_generation_id:proofs.committed_plan_generation_id,
+  earlier_failed_generation_ids:proofs.earlier_failed_generation_ids,
+  generation_isolation:proofs.generation_isolation,
   terminal_proofs:proofs};
  if(responseCollision||(terminalProof&&transcriptSuccess===false))
   return {...detail,status:'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY',reason_code:'SLOT_GENERATION_COLLISION'};
+ if(buildUncertain)
+  return {...detail,status:'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY',reason_code:'SLOT_BUILD_GENERATION_UNPROVEN_UNKNOWN'};
  if(!terminalProof||!transcriptSuccess)
   return {...detail,status:'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY',reason_code:'SLOT_TERMINAL_PROOF_INCOMPLETE'};
  return {...detail,status:'SLOT_CONTINUATION_READY_FOR_REVIEW',reason_code:null};

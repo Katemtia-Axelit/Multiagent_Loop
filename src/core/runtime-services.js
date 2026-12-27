@@ -99,6 +99,15 @@ const SERVICES = [
           evidence: 'tests/unit/controller-activity-watchdog.test.js; tests/integration/wake-continuation-outbox.test.js; TASK_TOKEN: DOT_INFRA_1_2_DYNAMIC_BINDINGS_20261225_2304'
         },
         {
+          id: 'WATCHDOG_BOUND_WAKE_TARGET_IDENTITY',
+          covers: 'ALL',
+          legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',
+          current_sha256: '87C711CA1FF4B94F78B99D17FCC2819C41787B7A758B59D274BD9F3A10DB9ABB',
+          handoff_evidence: 'DOT-INFRA-32-36-86-LIVE-CONTINUATION-20261227-1115; tests/unit/controller-activity-watchdog.test.js; tests/unit/wake-failure-escalation.test.js',
+          reason: 'The repository watchdog binds wake continuation decisions to the registered project exact codex thread identity while remaining read-only and slot-scoped; failed wake escalations never release a slot or fabricate a receipt.',
+          evidence: 'tests/unit/controller-activity-watchdog.test.js; TASK_TOKEN: DOT_INFRA_32_36_86_LIVE_CONTINUATION_20261227_1115'
+        },
+        {
           id: 'WATCHDOG_PINNED_TRACE_SAMPLING_LATE_PLAN_AND_NATIVE_INTERACTION',
           covers: 'ALL',
           legacy_sha256: 'F5DA3FECB6BA3DEDBE54A5C9F40B1A60E934305DB5E60E5D6AE6C71B5E0EAFB1',

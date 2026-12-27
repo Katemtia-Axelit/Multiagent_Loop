@@ -263,3 +263,78 @@ test('classifySlotContinuation requires unique post-intent terminal evidence and
   const convCollision = evidence.classifySlotContinuation(root, binding.task_token, opts);
   assert.equal(convCollision.reason_code, 'SLOT_CONVERSATION_COLLISION');
 });
+
+test('classifySlotContinuation separates confirmed Build generation from UNKNOWN invocation and isolates slots', t => {
+  const { root, traceRoot, projectsRoot } = fixture(t);
+  const opts = { traceRoot, projectsRoot };
+  const isolated = { ...binding, committed_plan_generation_id: generation,
+    earlier_failed_generation_ids: ['f6666666-6666-4666-8666-666666666666'],
+    generation_isolation: 'REVIEWED_COMMITTED_PLAN_SEPARATED_FROM_EARLIER_FAILURE' };
+  bindings.writeTaskBinding(root, isolated);
+  writePool(root, [{ worker_id: 'worker-1', workspace_path: 'C:/workspace/repo',
+    task_token: binding.task_token, task_id: binding.task_id, state: 'ACTIVE' }]);
+  writeTranscript(root, projectsRoot, conversation, 'success');
+  assert.equal(evidence.recordTerminal(root, stop()).status, 'TERMINAL_EVIDENCE_RECORDED');
+  writeResponse(root, traceRoot, conversation, generation, '2026-12-22T12:01:00.000Z');
+  const invocations = path.join(root, 'state', 'cursor-build-invocations');
+  fs.mkdirSync(invocations, { recursive: true });
+  const invocationFile = path.join(invocations, binding.task_token + '.json');
+  const uncertain = { status: 'BUILD_CLICK_UNCERTAIN_NO_RETRY',
+    outcome: 'UNKNOWN_NO_GENERATION_START_PROOF',
+    activation_surface: 'ORIGINAL_EDITOR_TOP_BUILD', no_retry: true };
+  fs.writeFileSync(invocationFile, JSON.stringify(uncertain));
+  const unknown = evidence.classifySlotContinuation(root, binding.task_token, opts);
+  assert.equal(unknown.status, 'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY');
+  assert.equal(unknown.reason_code, 'SLOT_BUILD_GENERATION_UNPROVEN_UNKNOWN');
+  assert.equal(unknown.build_generation_confirmed, false);
+  assert.equal(unknown.build_activation_surface, 'ORIGINAL_EDITOR_TOP_BUILD');
+  assert.equal(unknown.build_outcome, 'UNKNOWN_NO_GENERATION_START_PROOF');
+  assert.equal(unknown.committed_plan_generation_id, generation);
+  assert.equal(unknown.no_retry, true);
+  assert.equal(unknown.wake_sent, false);
+  assert.equal(unknown.slot_released, false);
+  assert.equal(unknown.claim_created, false);
+  fs.writeFileSync(invocationFile, JSON.stringify({ status: 'BUILD_CLICK_SUBMITTED',
+    outcome: 'GENERATION_START_OBSERVED', activation_surface: 'ORIGINAL_EDITOR_TOP_BUILD',
+    generation_evidence: { generation_id: generation, generation_confirmed: true }, no_retry: true }));
+  const confirmed = evidence.classifySlotContinuation(root, binding.task_token, opts);
+  assert.equal(confirmed.status, 'SLOT_CONTINUATION_READY_FOR_REVIEW');
+  assert.equal(confirmed.build_generation_confirmed, true);
+  assert.equal(confirmed.build_generation_id, generation);
+  assert.equal(confirmed.build_activation_surface, 'ORIGINAL_EDITOR_TOP_BUILD');
+  assert.equal(confirmed.committed_plan_generation_id, generation);
+  assert.deepEqual(confirmed.earlier_failed_generation_ids, ['f6666666-6666-4666-8666-666666666666']);
+  assert.equal(confirmed.generation_isolation, 'REVIEWED_COMMITTED_PLAN_SEPARATED_FROM_EARLIER_FAILURE');
+  // A second independent slot has its own terminal proof and UNKNOWN Build generation.
+  const second = { ...binding, task_token: secondToken, task_id: 'TASK-TERMINAL-SECOND',
+    conversation_id: secondConversation, expected_workspace: 'C:/workspace/other' };
+  bindings.writeTaskBinding(root, second);
+  bindings.writeActiveBinding(root, second);
+  writePool(root, [
+    { worker_id: 'worker-1', workspace_path: 'C:/workspace/repo', task_token: binding.task_token,
+      task_id: binding.task_id, state: 'ACTIVE' },
+    { worker_id: 'worker-2', workspace_path: 'C:/workspace/other', task_token: secondToken,
+      task_id: second.task_id, state: 'ACTIVE' }
+  ]);
+  writeTranscript(root, projectsRoot, secondConversation, 'success');
+  assert.equal(evidence.recordTerminal(root, stop({ conversation_id: secondConversation,
+    generation_id: 'f6666666-6666-4666-8666-666666666666',
+    workspace_roots: ['C:/workspace/other'],
+    timestamp: '2026-12-22T12:02:00.000Z' })).status, 'TERMINAL_EVIDENCE_RECORDED');
+  writeResponse(root, traceRoot, secondConversation, 'f6666666-6666-4666-8666-666666666666',
+    '2026-12-22T12:02:00.000Z');
+  fs.writeFileSync(path.join(invocations, secondToken + '.json'),
+    JSON.stringify({ status: 'BUILD_CLICK_UNCERTAIN_NO_RETRY',
+      outcome: 'UNKNOWN_NO_GENERATION_START_PROOF',
+      activation_surface: 'ORIGINAL_EDITOR_TOP_BUILD', no_retry: true }));
+  const secondResult = evidence.classifySlotContinuation(root, secondToken, opts);
+  assert.equal(secondResult.status, 'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY');
+  assert.equal(secondResult.reason_code, 'SLOT_BUILD_GENERATION_UNPROVEN_UNKNOWN');
+  assert.equal(secondResult.build_generation_id, null);
+  bindings.writeActiveBinding(root, isolated);
+  const firstStill = evidence.classifySlotContinuation(root, binding.task_token, opts);
+  assert.equal(firstStill.status, 'SLOT_CONTINUATION_READY_FOR_REVIEW');
+  assert.equal(firstStill.build_generation_id, generation);
+  assert.equal(evidence.classifySlotContinuation(root, secondToken, opts).reason_code,
+    'GLOBAL_POINTER_NON_AUTHORITY');
+});

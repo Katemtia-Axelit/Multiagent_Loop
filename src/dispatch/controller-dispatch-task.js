@@ -970,12 +970,31 @@ function bindingClaimRows(root,binding){
  return binding.plan_ready_claim_selection?selectPlanReadyClaims(claims,binding).claims:claims;
 }
 function acceptedPlanWithoutWake(root,m,e,binding,claims,model){
+ // A quota-failed or pre-send-refused earlier Plan generation never displaces a
+ // later reviewed, committed Plan generation. Resolve the committed generation
+ // from the reviewed collection first; any non-matching claim is diagnostic only.
  const revisionCollection=readMaybe(path.join(root,'collections',m.task_token+'.json'));
- if(revisionCollection?.revision_evidence){
-  const proven=reviewedPlan({root,m,e,binding,expectedModel:model});
-  const revision=reviewedRevisionForBinding({root,m,e,expectedModel:model,claims,
-   binding:{...binding,conversation_id:proven.conversation_id,build_armed_from_generation:proven.generation_id}});
-  return {...revision,source:'COMMITTED_ACCEPTED_REVIEWED_REVISION'};
+ if(revisionCollection?.plan_artifact||revisionCollection?.revision_evidence){
+  try{
+   const proven=reviewedPlan({root,m,e,binding,expectedModel:model});
+   const earlierFailures=claims.filter(c=>c.phase==='PlanReady'&&c.generation_id&&
+    c.generation_id!==proven.generation_id&&c.no_retry===true);
+   const committedClaim=claims.find(c=>c.phase==='PlanReady'&&c.generation_id===proven.generation_id);
+   if(revisionCollection.revision_evidence){
+    const revision=reviewedRevisionForBinding({root,m,e,expectedModel:model,claims,
+     binding:{...binding,conversation_id:proven.conversation_id,build_armed_from_generation:proven.generation_id}});
+    return {...revision,source:'COMMITTED_ACCEPTED_REVIEWED_REVISION',
+     committed_plan_generation_id:proven.generation_id,
+     earlier_failed_generation_ids:earlierFailures.map(c=>c.generation_id),
+     generation_isolation:'REVIEWED_COMMITTED_PLAN_SEPARATED_FROM_EARLIER_FAILURE'};
+   }
+   return {...proven,source:'COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT',
+    committed_plan_generation_id:proven.generation_id,
+    earlier_failed_generation_ids:earlierFailures.map(c=>c.generation_id),
+    generation_isolation:committedClaim
+     ? 'REVIEWED_COMMITTED_PLAN_SEPARATED_FROM_EARLIER_FAILURE'
+     : 'REVIEWED_COMMITTED_PLAN_NO_WAKE'};
+  }catch{}
  }
  // A native written Plan may have two failed pre-send wake attempts, the
  // second for a tokenless background summary. Neither is a recipient receipt.
@@ -2556,13 +2575,13 @@ function buildExpectedModel(m,root,binding,targetCheck){
  const label=require('../core/cursor-model-profile.js').label(profile);
  return targetCheck?.build_model===label&&binding.first_hook_pending===true?firstHook.PENDING:null;
 }
-function readBuildGenerationEvidence(driver,result,{conversationId,planGenerationId,intentAt}={}){
+function readBuildGenerationEvidence(driver,result,{conversationId,planGenerationId,intentAt,traceRoot}={}){
  const fromResult=result?.generation_started===true?result:null;
  if(fromResult)return fromResult;
  if(typeof driver?.readBuildGenerationMarker==='function')
-  return driver.readBuildGenerationMarker({conversationId,planGenerationId,intentAt});
+  return driver.readBuildGenerationMarker({conversationId,planGenerationId,intentAt},{traceRoot:!!traceRoot});
  if(typeof driver?.readBuildGenerationEvidence==='function')
-  return driver.readBuildGenerationEvidence({conversationId,planGenerationId,intentAt});
+  return driver.readBuildGenerationEvidence({conversationId,planGenerationId,intentAt},{traceRoot:!!traceRoot});
  if(typeof driver?.getPage!=='function')return null;
  return driver.getPage().then(page=>page.evaluate(()=>{
   const stop=document.querySelector('[aria-label="Stop generating"],[title="Stop generating"]');
@@ -2657,9 +2676,12 @@ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
  const selectedPlan=accepted?plans.find(f=>path.resolve(f)===path.resolve(accepted.plan_file)):
   selectBoundPlan(plans,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
   generationId:claim.generation_id,token:m.task_token});
- if(accepted)assert(selectedPlan&&shaFile(selectedPlan)===accepted.plan_sha256,'REVIEWED_PLAN_ARTIFACT_CHANGED');
- assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
- plans.splice(0,plans.length,selectedPlan);
+  if(accepted)assert(selectedPlan&&shaFile(selectedPlan)===accepted.plan_sha256,'REVIEWED_PLAN_ARTIFACT_CHANGED');
+  if(accepted?.committed_plan_generation_id)
+   assert(binding.committed_plan_generation_id===accepted.committed_plan_generation_id,
+    'COMMITTED_PLAN_GENERATION_MISMATCH_NO_RETRY');
+  assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+  plans.splice(0,plans.length,selectedPlan);
  const planSha256=shaFile(plans[0]);
  const derived= m.build_scope_policy?frozenBuildProfile(root,m,e,binding,{
   conversation:claim.conversation_id,generation:claim.generation_id,planFile:plans[0],planSha:planSha256}):null;
@@ -2679,7 +2701,10 @@ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
    'BUILD_WAKE_CLAIM_CONFLICT_NO_RETRY');
   return {stage:'BUILD_WAKE_ALREADY_ARMED',task_token:m.task_token,
    conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,binding_file:bindingFile,
-   plan_sha256:binding.build_plan_sha256||null,plan_sha256_verified:binding.build_plan_sha256===planSha256};
+   plan_sha256:binding.build_plan_sha256||null,plan_sha256_verified:binding.build_plan_sha256===planSha256,
+   committed_plan_generation_id:accepted?.committed_plan_generation_id||binding.committed_plan_generation_id||null,
+   earlier_failed_generation_ids:accepted?.earlier_failed_generation_ids||binding.earlier_failed_generation_ids||[],
+   generation_isolation:accepted?.generation_isolation||binding.generation_isolation||null};
  }
  assert(claims.length===(accepted&&accepted.source!=='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?0:1),'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
  const armedAt=now().toISOString();
@@ -2693,6 +2718,10 @@ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
   first_hook_profile_sha256:buildExpectedModel===firstHook.PENDING?firstHook.profileHash(buildProfile(m)):null,
   task_started_utc:armedAt,build_armed_from_generation:claim.generation_id,build_armed_at:armedAt,
   build_plan_file:plans[0],build_plan_sha256:planSha256,
+  ...(accepted?.committed_plan_generation_id?{
+   committed_plan_generation_id:accepted.committed_plan_generation_id,
+   earlier_failed_generation_ids:accepted.earlier_failed_generation_ids||[],
+   generation_isolation:accepted.generation_isolation||null}:{}),
   plan_ready_confirmation:accepted?(accepted.source==='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?'DOT_SYSTEM_EVENT_REVIEWED':accepted.source==='COMMITTED_ACCEPTED_REVIEWED_REVISION'?'AUTOMATIC_WAKE_CONFIRMED':'REVIEWED_COMMITTED_PLAN_NO_WAKE'):autoConfirmed?'AUTOMATIC_WAKE_CONFIRMED':manualConfirmed?'MANUAL_USER_MESSAGE':
    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN',
   preflight:{...(binding.preflight||{}),plan_ready_generation:claim.generation_id,build_armed_at:armedAt,
@@ -2719,7 +2748,7 @@ function armBuildWakeBinding(m,e,options={}){
   ()=>armBuildWakeBindingUnlocked(m,e,options));
 }
 async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
- driverFactory=opts=>new PrimaryCursorCDPDriver(opts),buildGenerationEvidence=null}={}){
+ driverFactory=opts=>new PrimaryCursorCDPDriver(opts),buildGenerationEvidence=null,traceRoot=TRACE_ROOT}={}){
  assert(e.mode==='Plan','BUILD_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const envelopeFile=path.join(root,'envelopes',m.task_token+'.json');
@@ -2794,9 +2823,12 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  const selectedPlan=(accepted||revision)?planFiles.find(f=>path.resolve(f)===path.resolve((accepted||revision).plan_file)):
   selectBoundPlan(planFiles,{workspace:normalizedWorkspace,conversationId:claim.conversation_id,
   generationId:claim.generation_id,token:m.task_token});
- if(accepted)assert(selectedPlan&&shaFile(selectedPlan)===accepted.plan_sha256,'REVIEWED_PLAN_ARTIFACT_CHANGED');
- assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
- planFiles.splice(0,planFiles.length,selectedPlan);
+  if(accepted)assert(selectedPlan&&shaFile(selectedPlan)===accepted.plan_sha256,'REVIEWED_PLAN_ARTIFACT_CHANGED');
+  if(accepted?.committed_plan_generation_id)
+   assert(binding.committed_plan_generation_id===accepted.committed_plan_generation_id,
+    'COMMITTED_PLAN_GENERATION_MISMATCH_NO_RETRY');
+  assert(selectedPlan,'TASK_BOUND_PLAN_ARTIFACT_NOT_UNIQUE');
+  planFiles.splice(0,planFiles.length,selectedPlan);
  const planSha256=shaFile(planFiles[0]);
  if(m.build_scope_policy){
   const derived=frozenBuildProfile(root,m,e,binding,{conversation:claim.conversation_id,
@@ -2932,13 +2964,13 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   assert(result.activation_surface==='ORIGINAL_EDITOR_TOP_BUILD'&&
    result.input_dispatch==='CDP_MOUSE_TRUSTED_POINTER'&&result.element_click_count===0,
    'BUILD_ORIGINAL_EDITOR_TOP_CONTROL_UNPROVEN');
-  // The adapter returned from the single click attempt; this is not submission proof.
+   // The adapter returned from the single click attempt; this is not submission proof.
    writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_RETURNED_NO_RETRY',
     outcome:'GENERATION_START_UNVERIFIED',click_returned_at:now().toISOString(),
     target_check:targetCheck,click_evidence:result});
    const generationEvidence=buildGenerationEvidence||
     await readBuildGenerationEvidence(driver,result,{conversationId:claim.conversation_id,
-     planGenerationId:revision?.generation_id||claim.generation_id,intentAt:intentCreatedAt});
+     planGenerationId:revision?.generation_id||claim.generation_id,intentAt:intentCreatedAt,traceRoot});
    const generationStarted=generationEvidence?.generation_started===true&&
     generationEvidence.conversation_id===claim.conversation_id&&
     UUID.test(generationEvidence.generation_id||'')&&
@@ -2956,9 +2988,18 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
    writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_SUBMITTED',outcome:'GENERATION_START_OBSERVED',
     submitted_at:now().toISOString(),target_check:targetCheck,click_evidence:result,
     generation_evidence:generationEvidence});
+   try{
+    const updatedConfirmed={...binding,build_generation_confirmed:true,
+     build_generation_id:generationEvidence.generation_id,
+     build_generation_observed_at:generationEvidence.observed_at,
+     build_activation_surface:activationSurface};
+    writeBindingForTask(root,updatedConfirmed,{expectedSha:taskShaForCAS(root,m.task_token)});
+    Object.assign(binding,updatedConfirmed);
+   }catch{}
    return {stage:'BUILD_CLICK_SUBMITTED_NO_RETRY',task_token:m.task_token,
     conversation_id:claim.conversation_id,plan_generation_id:claim.generation_id,
     generation_id:generationEvidence.generation_id,
+    activation_surface:activationSurface,generation_confirmed:true,
     build_event_pending:true,no_retry:true,intent_file:intentFile};
  }catch(error){
   if(poolLease){

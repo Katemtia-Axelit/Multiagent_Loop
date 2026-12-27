@@ -111,6 +111,14 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
     `outcome: ${record.delivery_state}`,
     `notification_target: ${repo}#${issueNumber}`
   ];
+  if (eventType === 'runner-first-hook-review') {
+    let details; try { details = JSON.parse(record.original_body); } catch {}
+    for (const key of ['phase', 'task_token', 'conversation_id', 'generation_id', 'model',
+      'profile_sha256', 'evidence_sha256', 'candidate_sha256', 'wake_send_state', 'recommended_action']) {
+      const value = details?.[key];
+      if (typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value)) lines.push(key + ': ' + value);
+    }
+  }
   if (eventType === 'runner-wake-failure' || eventType === 'runner-phase-terminal' ||
       eventType === 'runner-continuation-required') {
     let details;
@@ -137,6 +145,13 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
         else if (label === 'receiver_exit_code' && Number.isInteger(value)) lines.push(`${label}: ${value}`);
         else if ((label === 'review_turn_id' || label === 'claim_id') && value === null)
           lines.push(`${label}: UNKNOWN`);
+      }
+      if (details.wake_target && typeof details.wake_target === 'object' && !Array.isArray(details.wake_target)) {
+        const target = details.wake_target;
+        lines.push('wake_send_state: ' + (['NOT_SENT', 'SEND_ATTEMPTED', 'UNKNOWN'].includes(target.wake_send_state)
+          ? target.wake_send_state : 'UNKNOWN'));
+        lines.push('recipient_received: ' + (target.recipient_received === true ? 'TRUE' : 'FALSE'));
+        lines.push('wake_target: ' + JSON.stringify(target));
       }
       if (typeof details.acting_controller_id === 'string' && /^[A-Za-z0-9_.-]{1,96}$/.test(details.acting_controller_id))
         lines.push('acting_controller_id: ' + details.acting_controller_id);
@@ -235,6 +250,36 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
         !require('../core/cursor-quota-evidence.js').verify(dataRoot,details,options))
       return {ok:false,code:'QUOTA_EVIDENCE_NOT_VERIFIED_NO_SEND'};
     eventType='runner-quota-exhausted';
+  }
+  else if (current.kind === 'system_event' && current.source?.role === 'runner' &&
+      current.source?.id === 'cursor-hook-wake-consumer' && current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&
+      (() => { try { return ['FIRST_HOOK_REVIEW_REQUIRED', 'FIRST_HOOK_MODEL_MISMATCH']
+        .includes(JSON.parse(current.original_body).event_type); } catch { return false; } })()) {
+    let details;
+    try { details = JSON.parse(current.original_body); } catch {}
+    if (current.target?.role !== 'dot' || current.target.id !== 'main-controller' ||
+        current.project_id !== 'Multiagent_Loop' || details?.schema_version !== 1 ||
+        details.task_id !== current.task_id || details.wake_send_state !== 'NOT_SENT' ||
+        !/^[A-Z0-9_]{12,110}$/.test(details.task_token || '') ||
+        !['PlanReady', 'BuildComplete'].includes(details.phase))
+      return { ok: false, code: 'FIRST_HOOK_NOTICE_IDENTITY_INVALID_NO_SEND' };
+    try {
+      const first = require('../core/first-hook-profile.js');
+      const b = require('../core/cursor-wake-binding-store.js').readTaskBinding(dataRoot, details.task_token);
+      if (!b || b.task_id !== current.task_id || b.task_token !== details.task_token)
+        return { ok: false, code: 'FIRST_HOOK_NOTICE_IDENTITY_INVALID_NO_SEND' };
+      const m = { task_id: b.task_id, task_token: b.task_token, plan_token: b.plan_token };
+      const e = JSON.parse(fs.readFileSync(path.join(dataRoot, 'envelopes', details.task_token + '.json'), 'utf8'));
+      const proof = first.reviewEvidence({ root: dataRoot, ...(options.traceRoot ? { traceRoot: options.traceRoot } : {}),
+        m, e, b, phase: details.phase, conversationId: details.conversation_id,
+        generationId: details.generation_id, inspectOnly: true });
+      if (m.task_id !== current.task_id || first.profileHash(proof.profile) !== details.profile_sha256 ||
+          proof.evidence_sha256 !== details.evidence_sha256 || proof.model !== details.model ||
+          first.sha(JSON.stringify(proof.candidate)) !== details.candidate_sha256 ||
+          (proof.familyMatches ? 'FIRST_HOOK_REVIEW_REQUIRED' : 'FIRST_HOOK_MODEL_MISMATCH') !== details.event_type)
+        return { ok: false, code: 'FIRST_HOOK_NOTICE_EVIDENCE_MISMATCH_NO_SEND' };
+      eventType = 'runner-first-hook-review';
+    } catch { return { ok: false, code: 'FIRST_HOOK_NOTICE_EVIDENCE_UNPROVEN_NO_SEND' }; }
   }
   else if (current.kind === 'system_event' && current.source?.role === 'runner' &&
       current.source?.id === 'cursor-hook-wake-consumer' && current.delivery_state === 'ACCEPTED_LOCAL_NOT_SENT' &&

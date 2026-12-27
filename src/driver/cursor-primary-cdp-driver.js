@@ -30,19 +30,26 @@ function requireExactPlanIdentity(planFile,planSha256,taskId,conversationId,task
  if(actualPlanSha256!==planSha256.toUpperCase())throw Error('BUILD_PLAN_CHANGED_BEFORE_CLICK');
  return {planName,planSha256:actualPlanSha256,planToken};
 }
-function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,planSha256,planToken,expectedModel,click,revisionMarker=null}){
- // Puppeteer serializes this callback; helpers must live in its page scope.
-function activationSurfaceFor(x, nativeBuild) {
- if (x === nativeBuild && nativeBuild) {
-  const ancestor = x.closest?.('.plan-breadcrumb-controls, [class*="breadcrumb"]');
-  const editorAncestor = x.closest?.('.monaco-workbench, .editor-instance, [class*="editor"]');
-  // Only the original editor-top Build control is trusted for activation.
-  // Breadcrumb-only / picker-adjacent controls are classified separately and refused.
-  const breadcrumbOnly = !!ancestor && !editorAncestor;
-  if (!breadcrumbOnly) return 'ORIGINAL_EDITOR_TOP_BUILD';
+function activationSurfaceFor(x,nativeBuild){
+ if(x===nativeBuild&&nativeBuild){
+  const ancestor=x.closest?.('.plan-breadcrumb-controls, [class*="breadcrumb"]');
+  const editorAncestor=x.closest?.('.monaco-workbench, .editor-instance, [class*="editor"]');
+  // Only the original editor-top Build control is trusted for activation;
+  // breadcrumb-only / picker-adjacent surfaces are classified separately and refused.
+  const breadcrumbOnly=!!ancestor&&!editorAncestor;
+  if(!breadcrumbOnly)return 'ORIGINAL_EDITOR_TOP_BUILD';
  }
  return 'PLAN_BREADCRUMB_BUILD';
 }
+function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,planSha256,planToken,expectedModel,click,revisionMarker=null}){
+ // Puppeteer serializes this callback; inline every helper so the probe body
+ // is self-contained in the Browser/CDP evaluation context.
+ const activationSurfaceFor=(x,nativeBuild)=>{
+  if(x!==nativeBuild||!nativeBuild)return 'PLAN_BREADCRUMB_BUILD';
+  const ancestor=x.closest?.('.plan-breadcrumb-controls, [class*="breadcrumb"]');
+  const editorAncestor=x.closest?.('.monaco-workbench, .editor-instance, [class*="editor"]');
+  return ancestor&&!editorAncestor?'PLAN_BREADCRUMB_BUILD':'ORIGINAL_EDITOR_TOP_BUILD';
+ };
  const all=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
  const chatTabs=all.filter(x=>x.getAttribute('data-resource-name')===conversationId);
  const planTabs=all.filter(x=>x.getAttribute('data-resource-name')===planName);
@@ -109,18 +116,21 @@ function activationSurfaceFor(x, nativeBuild) {
   throw Error('BUILD_CONTROL_NOT_UNIQUE:'+JSON.stringify({candidate_hits:hits}));
  if(document.querySelector('[aria-label="Stop generating"],[title="Stop generating"]'))
   throw Error('CURSOR_ALREADY_GENERATING_NO_RETRY');
+ const buildControl=ready[0].element;
  const editorReady=ready.filter(h=>activationSurfaceFor(h.element,nativeBuild)==='ORIGINAL_EDITOR_TOP_BUILD');
  if(click&&editorReady.length!==1)
   throw Error('BUILD_ORIGINAL_EDITOR_TOP_CONTROL_UNPROVEN:'+JSON.stringify({candidate_hits:hits}));
  // DOM .click() is untrusted and cannot be relied on to activate Build.
- // Only return the hit-tested pointer coordinate; checkPlanBuild performs
- // the single trusted mouse action after all guards have been re-checked.
+ // Only the native .plan-build-button in the original editor top area is the
+ // supported activation surface; all other Build hits are refused before any pointer.
+ const activationSurface=editorReady.length===1?'ORIGINAL_EDITOR_TOP_BUILD':'PLAN_BREADCRUMB_BUILD';
  return {ready:true,clicked:click,conversation_id:conversationId,plan_name:planName,task_id:taskId,
   plan_sha256:planSha256,plan_token:planToken,plan_tab_selected:true,requires_plan_selection:false,
   build_control_text:buildText,build_model:modelNames[0],matching_task_card_count:cards.length,
   task_card_virtualized:virtualized,model_menu_open:false,
-  activation_surface:editorReady.length===1?'ORIGINAL_EDITOR_TOP_BUILD':'PLAN_BREADCRUMB_BUILD',
+  activation_surface:activationSurface,
   input_dispatch:'CDP_MOUSE_TRUSTED_POINTER',element_click_count:0,
+  build_control_is_native_editor_top:buildControl===nativeBuild,
   hit_evidence:{candidate_count:candidates.length,unique_build_control:ready.length,
    build_point:ready[0].point,candidate_hits:hits}};
 }
@@ -688,6 +698,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    return this.checkPlanBuild({conversationId,planFile,planSha256,taskId,taskToken,planToken,click:true});
   }
   async readBuildGenerationEvidence({conversationId,planGenerationId,intentAt}={}){
+   const options=arguments[1]||{};
    const read=page=>page.evaluate(()=>{
     const visible=x=>{const r=x.getBoundingClientRect();return r.width>0&&r.height>0};
     const stop=[...document.querySelectorAll('[aria-label="Stop generating"],[title="Stop generating"]')].filter(visible);
@@ -725,17 +736,24 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
       r.conversation_id===observed.selected_conversation_ids[0]&&
       UUID.test(r.generation_id||'')&&r.generation_id!==planGenerationId&&
       (!intentAt||Date.parse(r.timestamp||'')>=Date.parse(intentAt)));
-     if(later.length===1)generationId=later[0].generation_id;
+     // A confirmed generation requires a unique post-intent response with real
+     // terminal work evidence; never accept an empty/tokenless summary.
+     if(later.length===1){
+      const norm=p=>String(p||'').replace(/^\/([a-z]):\//i,'$1:/').replace(/\//g,'\\').replace(/[\\/]+$/,'').toLowerCase();
+      const workspaceMatches=!later[0].workspace_root||norm(later[0].workspace_root)===norm(this.workspace);
+      if(workspaceMatches)generationId=later[0].generation_id;
+     }
      else if(later.length>1)return null;
     }
    }catch{}
    return {generation_started:true,generation_id:generationId,
     conversation_id:observed.selected_conversation_ids[0],
     observed_at:observed.observed_at,source:'CURSOR_DOM_GENERATION_START',
-    stop_generating_count:observed.stop_generating_count};
+    stop_generating_count:observed.stop_generating_count,
+    generation_confirmed:generationId!==null};
   }
-  async readBuildGenerationMarker({conversationId,planGenerationId,intentAt}={}){
-   const observed=await this.readBuildGenerationEvidence({conversationId,planGenerationId,intentAt});
+  async readBuildGenerationMarker({conversationId,planGenerationId,intentAt}={},options={}){
+   const observed=await this.readBuildGenerationEvidence({conversationId,planGenerationId,intentAt},options);
    return observed?.generation_id?observed:null;
   }
  async checkPlanBuild({conversationId,planFile,planSha256,taskId,taskToken,planToken,click}){
@@ -761,7 +779,8 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
   if(result?.ready!==true||result.clicked!==false||result.plan_tab_selected!==true||
     result.conversation_id!==conversationId||result.plan_name!==planName||result.task_id!==taskId||
     result.plan_sha256!==actualPlanSha256||result.plan_token!==planToken||
-    (click&&result.activation_surface!=='ORIGINAL_EDITOR_TOP_BUILD'))
+    (click&&(result.activation_surface!=='ORIGINAL_EDITOR_TOP_BUILD'||
+     result.build_control_is_native_editor_top!==true)))
    throw Error(click&&result.activation_surface!=='ORIGINAL_EDITOR_TOP_BUILD'?
     'BUILD_ORIGINAL_EDITOR_TOP_CONTROL_UNPROVEN':'BUILD_TARGET_NOT_READY');
   const point=result.hit_evidence?.build_point;
@@ -786,6 +805,7 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    const reprbed=await page.evaluate(strictPlanBuildPageProbe,{conversationId,planName,taskId,taskToken,
     planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click:false,revisionMarker:this.revisionMarker});
    if(reprbed?.ready!==true||reprbed.activation_surface!=='ORIGINAL_EDITOR_TOP_BUILD'||
+      reprbed.build_control_is_native_editor_top!==true||
       reprbed.hit_evidence?.build_point?.x!==point.x||
       reprbed.hit_evidence?.build_point?.y!==point.y)
     throw Error('BUILD_CLICK_TARGET_CHANGED_NO_RETRY');
@@ -804,4 +824,4 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
  }
 }
 module.exports={PrimaryCursorCDPDriver,EXPECTED_MODEL,classifyPlanBuildTabs,classifyNativeInteractionEvidence,
- classifyPendingQuestionMetadata,strictPlanBuildPageProbe};
+ classifyPendingQuestionMetadata,strictPlanBuildPageProbe,activationSurfaceFor};
