@@ -3,6 +3,7 @@
 const fs=require('fs'),path=require('path');
 const { DATA_ROOT: ROOT, PROJECTS_ROOT: PROJECTS } = require('../core/paths.js');
 const { readTaskBinding } = require('../core/cursor-wake-binding-store.js');
+const { classifySlotContinuation } = require('../core/cursor-terminal-evidence.js');
 const STATES=path.join(ROOT,'state'), REVIEWS=path.join(ROOT,'reviews'), TASKS=path.join(ROOT,'tasks');
 const terminal=new Set(['CONTROLLER_READY','DISPATCH_FAILED','NO_HANDOFF','DUPLICATE_HANDOFF','TOKEN_MISMATCH','POLICY_VIOLATION_INTERNAL_SUBAGENT','TIMEOUT','DISPATCH_EVIDENCE_MISMATCH']);
 function json(p){try{return JSON.parse(fs.readFileSync(p,'utf8'))}catch{return null}}
@@ -227,6 +228,8 @@ for(const sp of listJson(STATES)){const s=json(sp);if(!s?.task_token)continue;co
   }
   if(action)rows.push({task_token:token,state:s.state,action,review:review?.decision||null,
    question:liveQuestion?.input||s.detail?.question||null,native_interaction:nativeInteraction,
+   ...(['CONTROLLER_READY','DISPATCHED','RUNNING'].includes(s.state)?{
+    slot_continuation:classifySlotContinuation(ROOT,token,{traceRoot:undefined,projectsRoot:PROJECTS})}:{}),
    updated_at:s.updated_at||null})
 }
 rows.sort((a,b)=>String(a.updated_at).localeCompare(String(b.updated_at)));

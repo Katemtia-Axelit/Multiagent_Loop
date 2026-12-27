@@ -56,6 +56,9 @@ function makeDriver(f,behavior={}){
     plan_tab_selected:!behavior.unselected||behavior.selected===true,
     requires_plan_selection:!!behavior.unselected&&behavior.selected!==true,
     build_model:behavior.build_model||require('../../src/core/cursor-model-profile.js').label(profile),
+    activation_surface:behavior.activation_surface||'ORIGINAL_EDITOR_TOP_BUILD',
+    input_dispatch:behavior.input_dispatch||'CDP_MOUSE_TRUSTED_POINTER',
+    element_click_count:behavior.element_click_count??0,
     hit_evidence:behavior.hit_evidence||{candidate_count:1,unique_build_control:1,
      build_point:behavior.build_point||{x:20,y:20},candidate_hits:[]}}},
   async selectPlanBuildTab(args){behavior.selections=(behavior.selections||[]).concat([args]);
@@ -64,6 +67,9 @@ function makeDriver(f,behavior={}){
   async invokePlanBuild(args){behavior.calls=(behavior.calls||[]).concat([args]);
    if(behavior.error)throw Error('fixture uncertain');
    return {clicked:true,conversation_id:args.conversationId,
+    activation_surface:behavior.activation_surface||'ORIGINAL_EDITOR_TOP_BUILD',
+    input_dispatch:behavior.input_dispatch||'CDP_MOUSE_TRUSTED_POINTER',
+    element_click_count:behavior.element_click_count??0,
     generation_started:true,generation_id:behavior.generation_id||'c1b2c3d4-1234-4234-8234-123456789abc',
     conversation_id:args.conversationId,observed_at:new Date().toISOString(),
     source:'FIXTURE_GENERATION_START'}},
@@ -94,6 +100,10 @@ async function run(){
   assert.equal(behavior.calls.length,1);
   assert.equal(seenPoint.x,20);assert.equal(seenPoint.y,20);
   assert.equal(intentBeforeInvoke,true,'intent must be persisted before the single pointer action');
+  const persisted=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')));
+  assert.equal(persisted.activation_surface,'ORIGINAL_EDITOR_TOP_BUILD');
+  assert.equal(persisted.input_dispatch,'CDP_MOUSE_TRUSTED_POINTER');
+  assert.equal(persisted.element_click_count,0);
  });
  await test('reviewed derived scope arms and invokes once without changing the Plan evidence',async f=>{
   const {spawnSync}=require('node:child_process');
@@ -283,7 +293,8 @@ async function run(){
  await test('awaits generation evidence and preserves returned click if observation fails',async f=>{
   const behavior={};const base=makeDriver(f,behavior);let observed=false;
   const factory=()=>{const driver=base();delete driver.invokePlanBuild;
-   driver.invokePlanBuild=async()=>({clicked:true,conversation_id:conversation});
+   driver.invokePlanBuild=async()=>({clicked:true,conversation_id:conversation,
+    activation_surface:'ORIGINAL_EDITOR_TOP_BUILD',input_dispatch:'CDP_MOUSE_TRUSTED_POINTER',element_click_count:0});
    driver.readBuildGenerationMarker=async()=>{observed=true;await new Promise(r=>setTimeout(r,10));throw Error('detached frame')};
    return driver};
   await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,driverFactory:factory}),/BUILD_CLICK_UNCERTAIN_NO_RETRY/);
@@ -291,6 +302,13 @@ async function run(){
   const record=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')));
   assert.equal(record.click_evidence.clicked,true);assert.equal(record.error,'detached frame');
   assert.equal(record.no_retry,true);
+ });
+ await test('breadcrumb-only activation is refused before durable intent or any pointer',async f=>{
+  const behavior={activation_surface:'PLAN_BREADCRUMB_BUILD'};
+  await assert.rejects(invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)}),/BUILD_ORIGINAL_EDITOR_TOP_CONTROL_UNPROVEN/);
+  assert.equal((behavior.calls||[]).length,0);
+  assert.equal(fs.existsSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')),false);
  });
  await test('no generation-start proof is recorded as one uncertain non-retryable intent',async f=>{
   const behavior={generation_unverified:true};
