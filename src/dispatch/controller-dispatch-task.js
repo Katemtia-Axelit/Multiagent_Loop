@@ -1729,13 +1729,27 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
    fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json')))return null;
   const events=fs.readFileSync(eventsFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
   const init=events.filter(x=>x.type==='init'),results=events.filter(x=>x.type==='result');
-  if(init.length!==1||results.length!==1||init[0].conversation_id!==j.conversation_id||
+    if(init.length!==1||results.length!==1||init[0].conversation_id!==j.conversation_id||
    init[0].model!==j.observed_model||results[0].conversation_id!==j.conversation_id||
-   results[0].status!=='SUCCESS'||results[0].is_error!==false||results[0].response_chars!==0||
+     results[0].status!=='SUCCESS'||results[0].is_error!==false||
    events.some(x=>x.conversation_id&&x.conversation_id!==j.conversation_id))return null;
+    const result=results[0];
+    if(result.response_chars!==0){
+     // A complete, hash-verified response without the required footer is still
+     // a failed Plan, never a reviewed artifact or permission to retry it.
+     const visible=result.visible_response_sanitized;
+     if(!Number.isSafeInteger(result.response_chars)||result.response_chars<1||
+      result.visible_response_truncated!==false||typeof visible!=='string'||
+      visible.length!==result.response_chars||sha(visible)!==result.response_sha256||
+      !safePlanToken(j.plan_token)||visible.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+j.plan_token||
+      fs.existsSync(path.join(root,'state','agy-plans',m.task_token+'.plan.md'))||
+      fs.existsSync(path.join(root,'collections',m.task_token+'.json'))||
+      fs.existsSync(path.join(root,'collections',m.task_token+'.plan.json'))||
+      fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')))return null;
+    }
   const baseline=derivedScope.baseline(e.workspace);
   if(baseline.head!==j.baseline_head||baseline.dirty.length!==0)return null;
-  return {kind:'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN',conversation_id:j.conversation_id,
+    return {kind:result.response_chars===0?'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN':'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN',conversation_id:j.conversation_id,
    journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,baseline_head:baseline.head,
    delivery_outcome:'UNKNOWN',no_retry:true};
  }catch{return null}
