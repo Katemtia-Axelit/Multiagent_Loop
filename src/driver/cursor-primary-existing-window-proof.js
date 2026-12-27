@@ -263,6 +263,22 @@ function archivedBlankWindowIdentity(workspace, successorToken, view, rootDir = 
     if (leases.some(l => l.task_token !== successorToken || l.task_id !== next.task_id ||
         !['RESERVED','ACTIVE'].includes(l.state)) ||
         locks.some(l => l.task_token !== successorToken)) return null;
+    // A changed Plan may be archived with independently verified terminal
+    // evidence. This proves the selected old target only; it never authorizes
+    // sending into that conversation or replaying its Build.
+    if (selectedPrior && archive.reviewed_plan_terminal_evidence) {
+      const evidence=archive.reviewed_plan_terminal_evidence;
+      if (evidence.conversation_id!==view.selected[0] ||
+          (view.tabs||[]).filter(x=>x===evidence.conversation_id).length!==1 ||
+          fs.existsSync(file('state','cursor-build-invocations',token+'.json')) ||
+          b.build_armed_from_generation) return null;
+      const verified=require('../core/reviewed-plan-evidence').reviewedPlanForStoppedArchive({
+        root:rootDir,m:{task_id:b.task_id,task_token:token,plan_token:b.plan_token},
+        e:{workspace},binding:b
+      });
+      if (JSON.stringify(verified)!==JSON.stringify(evidence)) return null;
+      return {token,conversation_id:evidence.conversation_id};
+    }
     // An already selected prior is allowed only for an archived, uncollected
     // Plan without Build intent. Its successful native transcript must match.
     if (selectedPrior && (fs.existsSync(file('collections', token + '.json')) ||
