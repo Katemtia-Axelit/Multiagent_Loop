@@ -1543,6 +1543,36 @@ function verifyOperatorArchive(root,prior,resolvesPriorTaskToken){
   'PRIOR_OPERATOR_ARCHIVE_RECORD_MISMATCH');
  return 'PRIOR_TASK_OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY';
 }
+// Preserve an unbound send as UNKNOWN only after its exact dead lease was quarantined.
+function stoppedUnboundSendEvidence(root,token,binding,state,runtime,receipt,intent){
+ if(state?.state!=='READY'||state.task_token!==token||binding.conversation_id||binding.generation_id||
+    runtime?.status!=='RUNNER_RUNNING'||runtime.task_token!==token||runtime.task_id!==binding.task_id||
+    receipt||intent?.status!=='SEND_INTENT_NO_AUTO_RETRY'||intent.task_token!==token||
+    intent.task_id!==binding.task_id||!Number.isSafeInteger(runtime.runner_pid)||
+    !Number.isSafeInteger(runtime.supervisor_pid))return null;
+ const focusFile=path.join(root,'state','cursor-focus-free',token+'.json'),focus=readMaybe(focusFile);
+ if(focus?.task_token!==token||focus.state!=='MODE_CHANGE_INTENT')return null;
+ const dir=path.join(root,'state','runtime-admission-lock-evidence');
+ if(!fs.existsSync(dir))return null;
+ const recovery=require('../core/runtime-admission-recovery.js');
+ for(const name of fs.readdirSync(dir).filter(n=>/^[A-F0-9]{64}\.[0-9a-f-]+\.receipt\.json$/.test(n))){
+  const file=path.join(dir,name),r=readMaybe(file);
+  if(r?.code!=='DEAD_SEND_LEASE_QUARANTINED'||r.task_settled!==false||r.no_retry!==true||
+     r.evidence?.owner!=='cursor-primary-task-runner:send'||r.evidence.pid!==runtime.runner_pid)continue;
+  const lock=path.join(dir,name.replace(/\.receipt\.json$/,'.lock'));
+  if(!fs.existsSync(lock)||shaFile(lock)!==r.sha256)continue;
+  const original=readMaybe(lock);
+  if(original?.owner!==r.evidence.owner||original.pid!==runtime.runner_pid||
+     original.acquired_at!==r.evidence.acquired_at)continue;
+  if(![runtime.runner_pid,runtime.supervisor_pid].every(pid=>{
+   const i=recovery.inventory(pid);return i.complete&&i.matches===0&&recovery.signalAbsent(pid);
+  }))continue;
+  return {kind:'STOPPED_UNBOUND_SEND_UNKNOWN',quarantine_receipt_sha256:shaFile(file),
+   quarantined_lock_sha256:r.sha256,runner_pid:runtime.runner_pid,supervisor_pid:runtime.supervisor_pid,
+   focus_sha256:shaFile(focusFile)};
+ }
+ return null;
+}
 function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmation,
  occupancyProbe=probeOperatorArchiveOccupancy,now=()=>new Date()}={}){
  assert(confirmation==='USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY','OPERATOR_ARCHIVE_CONFIRMATION_REQUIRED');
@@ -1603,19 +1633,20 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
    catch(proofError){fail('OPERATOR_ARCHIVE_REVIEWED_PLAN_NOT_PROVEN: '+String(proofError.message||proofError))}
   }
  }
+ const stoppedUnbound=stoppedUnboundSendEvidence(root,m.task_token,binding,state,runtime,receipt,intent);
  const stoppedControllerReady=state?.state==='CONTROLLER_READY'&&
   (binding.phase==='BuildComplete'||stoppedReviewedPlan);
  assert(state?.task_token===m.task_token&&
   (state.task_id===undefined||state.task_id===m.task_id)&&
-  (state.state==='DISPATCHED'||stoppedControllerReady),
+  (state.state==='DISPATCHED'||stoppedControllerReady||!!stoppedUnbound),
   'OPERATOR_ARCHIVE_LIFECYCLE_IDENTITY_MISMATCH');
  assert(intent?.task_token===m.task_token&&intent.task_id===m.task_id&&
   intent.status==='SEND_INTENT_NO_AUTO_RETRY','OPERATOR_ARCHIVE_INTENT_MISMATCH');
- assert(runtime?.task_token===m.task_token&&runtime.task_id===m.task_id&&
-  runtime.status==='RECEIPT_CONFIRMED'&&runtime.runner_exit_code===0&&typeof runtime.runner_exited_at==='string',
+ assert(!!stoppedUnbound||(runtime?.task_token===m.task_token&&runtime.task_id===m.task_id&&
+  runtime.status==='RECEIPT_CONFIRMED'&&runtime.runner_exit_code===0&&typeof runtime.runner_exited_at==='string'),
   'OPERATOR_ARCHIVE_RUNNER_NOT_EXITED');
- assert(receipt?.task_token===m.task_token&&receipt.task_id===m.task_id&&receipt.status==='SUBMITTED'&&
-  path.resolve(receipt.workspace||'').toLowerCase()===path.resolve(requestedWorkspace).toLowerCase(),
+ assert(!!stoppedUnbound||(receipt?.task_token===m.task_token&&receipt.task_id===m.task_id&&receipt.status==='SUBMITTED'&&
+  path.resolve(receipt.workspace||'').toLowerCase()===path.resolve(requestedWorkspace).toLowerCase()),
   'OPERATOR_ARCHIVE_RECEIPT_MISMATCH');
  const occupancy=occupancyProbe(root,m.task_token);
  assert(occupancy?.matching_task_process_count===0,'OPERATOR_ARCHIVE_TASK_PROCESS_ACTIVE');
@@ -1625,7 +1656,7 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
   'OPERATOR_ARCHIVE_RECEIVER_ACTIVE');
  const archivedAt=now().toISOString();
  const record={schema_version:1,kind:'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY',
-  task_id:m.task_id,task_token:m.task_token,run_id:runtime.run_id||receipt.run_id||null,
+  task_id:m.task_id,task_token:m.task_token,run_id:runtime.run_id||receipt?.run_id||null,
   workspace:binding.expected_workspace,phase:binding.phase,delivery_outcome:'UNKNOWN',no_retry:true,
   authorization:{source:'USER_DIRECT',scope:'EXACT_TASK_FORCE_ARCHIVE_AND_RELEASE_BINDING',
    confirmation:'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY',recorded_at:archivedAt},
@@ -1633,6 +1664,7 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
    generation_bound:UUID.test(binding.generation_id||'')},
   binding_sha256:bindingDigest(binding),archived_at:archivedAt,
   ...(stoppedTerminalEvidence?{reviewed_plan_terminal_evidence:stoppedTerminalEvidence}:{}),
+  ...(stoppedUnbound?{stopped_unbound_send_evidence:stoppedUnbound}:{}),
   source_snapshot:operatorArchiveSourceSnapshot(root,m.task_token,binding,occupancy,now),
   };
  const result=archiveActiveBinding(root,{taskId:m.task_id,taskToken:m.task_token,
@@ -3319,4 +3351,4 @@ module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,mai
  inspectBindingScope,hookFor,knownHookModelId,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
- probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
+ stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
