@@ -342,6 +342,68 @@ function stoppedBeforeWrite(workspace, token = null) {
     j.no_retry === true && !j.submit_intent_at && !j.prepared_at && !j.verified_mode &&
     !fs.existsSync(data('dispatches', token + '.json'));
 }
+// A new, empty Agent tab has no predecessor conversation to prove. This
+// read-only proof is restricted to a registered resource and an unused task.
+// The native caller independently matches the unique HWND and CDP title.
+function freshRegisteredWindowIdentity(workspace, token, view, rootDir = root) {
+  try {
+    if (!/^[A-Z0-9_]{12,110}$/.test(token || '') || view.selectedLabel !== 'New Agent' ||
+        view.selected?.length !== 1 || view.empty !== true || view.busy !== false ||
+        !Array.isArray(view.workspaceChildren) || !view.workspaceChildren.some(name =>
+          typeof name === 'string' && name !== '.' && name !== '..' && !/[\\/]/.test(name) &&
+          fs.existsSync(path.join(workspace, name)))) return null;
+    const file = (...p) => path.join(rootDir, ...p);
+    const load = (...p) => read(file(...p));
+    const m = load('dispatch-plans', token + '.json'), e = load('envelopes', token + '.json');
+    if (!m || !e || m.task_token !== token || e.task_token !== token ||
+        !m.task_id || m.task_id !== e.task_id || norm(m.workspace) !== norm(workspace) ||
+        norm(e.workspace) !== norm(workspace) || m.resolves_prior_task_token ||
+        e.chat !== 'NEW' || !['Plan','Agent'].includes(e.mode) ||
+        !e.prompt?.startsWith('TASK_TOKEN: ' + token + '\nTASK_ID: ' + e.task_id + '\n')) return null;
+    const registry = require('../core/workspace-registry.js');
+    const pool = require('../core/worker-pool-store.js');
+    const workspaceId = registry.workspaceIdFor(workspace);
+    const resources = pool.readConfig(rootDir).resources.filter(r =>
+      r.workspace_id === workspaceId && norm(r.workspace_path) === norm(workspace) &&
+      (r.executor || 'cursor') === 'cursor' && (!e.worker_id || e.worker_id === r.worker_id));
+    if (!workspaceId || resources.length !== 1 || (resources[0].status || 'REGISTERED') !== 'REGISTERED') return null;
+    const resource = resources[0];
+    const leases = pool.readLeases(rootDir).filter(l =>
+      l.worker_id === resource.worker_id || norm(l.workspace_path) === norm(workspace));
+    const locks = pool.readWorkspaceLocks(rootDir).filter(l =>
+      l.worker_id === resource.worker_id || norm(l.workspace_path) === norm(workspace));
+    if (leases.length > 1 || locks.length > 1 || leases.length !== locks.length) return null;
+    const lease = leases[0], lock = locks[0];
+    if (lease && (lease.task_token !== token || lease.task_id !== e.task_id ||
+        lease.worker_id !== resource.worker_id || norm(lease.workspace_path) !== norm(workspace) ||
+        !['RESERVED','ACTIVE'].includes(lease.state) || lock.task_token !== token ||
+        lock.worker_id !== lease.worker_id || lock.lease_epoch !== lease.lease_epoch ||
+        lock.browser_key !== lease.browser_key || lock.target_key !== lease.target_key)) return null;
+    for (const dir of ['dispatches','collections','reviews','state/cursor-build-invocations',
+      'state/cursor-focus-free']) {
+      if (fs.existsSync(file(dir, token + '.json'))) return null;
+    }
+    const intent = load('state','dispatch-auto',token + '.json');
+    const runtime = load('state','dispatch-auto-runtime',token + '.json');
+    const binding = load('state','cursor-wake-bindings',token + '.json')?.binding;
+    for (const [dir, value] of [['state/dispatch-auto',intent],['state/dispatch-auto-runtime',runtime],
+      ['state/cursor-wake-bindings',binding]]) {
+      if (fs.existsSync(file(dir,token + '.json')) && !value) return null;
+    }
+    const envelopeSha = sha(file('envelopes', token + '.json'));
+    if (intent && (!lease || intent.task_token !== token || intent.task_id !== e.task_id ||
+        intent.envelope_sha256 !== envelopeSha || intent.status !== 'SEND_INTENT_NO_AUTO_RETRY' ||
+        intent.worker_id !== resource.worker_id)) return null;
+    if (runtime && (!intent || runtime.task_token !== token || runtime.task_id !== e.task_id ||
+        runtime.envelope_sha256 !== envelopeSha ||
+        !['STARTING','SUPERVISOR_RUNNING','RUNNER_STARTING','RUNNER_RUNNING'].includes(runtime.status))) return null;
+    if (binding && (!lease || binding.task_token !== token || binding.task_id !== e.task_id ||
+        binding.state !== 'ARMED' || binding.no_retry !== true || binding.conversation_id ||
+        binding.phase !== 'PlanReady' || norm(binding.expected_workspace) !== norm(workspace))) return null;
+    return { token, worker_id: resource.worker_id };
+  } catch { return null; }
+}
+
 async function prove(workspace, title, port, boundPageId = null, successorToken = null, pendingObservation = false) {
   const browser = await findPuppeteer().connect({
     browserURL: 'http://127.0.0.1:' + port, protocolTimeout: 10000
@@ -359,17 +421,23 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
     if (pages.length !== 1) throw Error('PAGE_NOT_UNIQUE');
     const { page, target } = pages[0];
     if (boundPageId) return { ok: true, code: 'PHYSICAL_PAGE_CONTINUITY', page_id: target };
-    const view = await page.evaluate(() => {
+    const view = await page.evaluate(workspace => {
       const tabs = [...document.querySelectorAll('[role="tab"][data-resource-name]')]
         .filter(e => /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(e.getAttribute('data-resource-name') || ''));
       const selected = tabs.filter(e => e.getAttribute('aria-selected') === 'true');
       const editors = [...document.querySelectorAll('.aislash-editor-input')];
-      return { tabs: tabs.map(e => e.getAttribute('data-resource-name')),
+      const norm = s => (s || '').replaceAll('/', '\\').toLowerCase().replace(/\\+$/, '');
+      const prefix = norm(workspace) + '\\';
+      const workspaceChildren = [...document.querySelectorAll('.monaco-icon-label.explorer-item[aria-label]')]
+        .filter(e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden')
+        .map(e => norm(e.getAttribute('aria-label'))).filter(s => s.startsWith(prefix))
+        .map(s => s.slice(prefix.length)).filter(s => s && !s.includes('\\'));
+      return { tabs: tabs.map(e => e.getAttribute('data-resource-name')), workspaceChildren,
         selected: selected.map(e => e.getAttribute('data-resource-name')),
         selectedLabel: selected.length === 1 ? (selected[0].getAttribute('aria-label') || '').split(', Chat Editors:')[0] : '',
         empty: editors.length === 1 && !(editors[0].innerText || '').trim(),
         busy: !!document.querySelector('[aria-label="Stop generating"],[title="Stop generating"],[aria-label="Stop"]') };
-    });
+    }, workspace);
     if (view.selected.length !== 1) throw Error('SELECTED_CHAT_NOT_UNIQUE');
     if (pendingObservation && /^[A-Z0-9_]{12,110}$/.test(successorToken || '')) {
       const envelope = read(data('envelopes', successorToken + '.json'));
@@ -390,6 +458,8 @@ async function prove(workspace, title, port, boundPageId = null, successorToken 
       if (blank) return { ok: true, code: 'EXISTING_SETTLED_WINDOW_BOUND', page_id: target, ...blank };
       const active = activeReviewedWindowIdentity(successorToken, workspace, view.selected[0]);
       if (active) return { ok: true, code: 'EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND', page_id: target, ...active };
+      const fresh = freshRegisteredWindowIdentity(workspace, successorToken, view);
+      if (fresh) return { ok: true, code: 'EXISTING_FRESH_REGISTERED_WINDOW_BOUND', page_id: target, ...fresh };
     }
     const matches = [];
     for (const file of fs.readdirSync(data('collections'))) {
@@ -429,4 +499,4 @@ if (require.main === module) prove(process.argv[2], process.argv[3], Number(proc
   .then(x => console.log(JSON.stringify(x)), e => {
     console.log(JSON.stringify({ ok: false, code: e.message })); process.exitCode = 1;
   });
-module.exports = { archivedBlankWindowIdentity, prove, settledWindowIdentity, snapshotArchiveIdentity, activeReviewedWindowIdentity, pendingTaskIdentity };
+module.exports = { archivedBlankWindowIdentity, prove, settledWindowIdentity, snapshotArchiveIdentity, activeReviewedWindowIdentity, pendingTaskIdentity, freshRegisteredWindowIdentity };

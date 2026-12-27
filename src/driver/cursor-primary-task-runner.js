@@ -371,7 +371,7 @@ function resolveObservedTarget(root,e,{ensureWindow=false,pendingObservation=fal
    observation={window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
     owner_pid:report.pid,process_started_at:report.process_started_at,
     browser_key:targetContract.browserIdentity(registry).browser_key,
-    evidence:report.identity_evidence,evidence_true:['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP'].includes(report.identity_evidence)||
+    evidence:report.identity_evidence,evidence_true:['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP','NATIVE_ENUM_FRESH_WORKSPACE_CDP'].includes(report.identity_evidence)||
      (pendingObservation&&report.identity_evidence==='NATIVE_ENUM_PENDING_TASK_CDP')};
    continue;
   }
