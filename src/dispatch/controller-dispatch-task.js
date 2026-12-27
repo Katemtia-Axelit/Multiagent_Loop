@@ -819,8 +819,12 @@ const SOL_62_HIGH_PROFILE_SHA256='26EFBAB76B9DA9C9B1D30CDA6BBAA756562B19D5DF0C25
 // #1208: exact Sol Medium 272K nonfast profile; native response 7bd52328
 // reported gpt-6.1-sol-medium. Other tuples remain unapproved.
 const SOL_61_MEDIUM_PROFILE_SHA256='C07659116703E098E53AA71C26D97774F3773321B9F6AA56E5BE4C546C93B154';
+// Composer 2.5 Fast: exact picker tuple and native sessionStart both identify
+// composer-2.5-fast. Response hooks still have to match the registered task.
+const COMPOSER_25_FAST_PROFILE_SHA256='0ACA34F7BEA5AB09298BAD6B433E60EFD3CE0DAE5EEDC3CAB670F92C55FB64C4';
 function exactReviewedHookModelId(profile){
  const hash=firstHook.profileHash(profile);
+ if(hash===COMPOSER_25_FAST_PROFILE_SHA256)return 'composer-2.5-fast';
  if(hash===SONNET_56_LOW_PROFILE_SHA256)return 'claude-sonnet-5-6-low';
  if(hash===SOL_62_HIGH_PROFILE_SHA256)return 'gpt-6.2-sol-high';
  if(hash===SOL_61_MEDIUM_PROFILE_SHA256)return 'gpt-6.1-sol-medium';
