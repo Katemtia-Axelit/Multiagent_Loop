@@ -871,7 +871,7 @@ test('withAdmissionAsync bounds BUSY contention timeout and never replays callba
 test('provider-group quota gating blocks Claude and shared/unknown scopes while allowing an evidenced Gemini group', () => {
   const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-quota-scope-'));
   const root = path.join(base, 'data');
-  const repo = require('../../src/core/workspace-registry.js').forRoot(null).workspacePath('main');
+  const repo = makeSyntheticRepo(base, 'ws-quota-scope');
   fs.mkdirSync(path.join(root, 'envelopes'), { recursive: true });
   fs.mkdirSync(path.join(root, 'state', 'agy-cli'), { recursive: true });
   const stub = makeFakeAgyStub(base);
@@ -993,7 +993,7 @@ test('Helium terminal protocol failures record structured verdicts without retry
   const token = 'DOT_AGY_HELIUM_VERDICT_01';
   const planToken = 'PLAN_AGY_HELIUM_VERDICT_01';
   const batchId = 'BATCH_AGY_HELIUM_VERDICT';
-  const repo = require('../../src/core/workspace-registry.js').forRoot(null).workspacePath('main');
+  const repo = makeSyntheticRepo(base, 'ws-helium-verdict');
   const env = {
     CONTROLLER_LOOP_ROOT: null,
     CONTROLLER_LOOP_WS_MAIN: repo,
