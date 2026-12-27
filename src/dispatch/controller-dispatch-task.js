@@ -493,6 +493,10 @@ function atomicallySettleTaskSlot(root,m,e,{disposition='TASK_SETTLED_SLOT_RELEA
  if(!resource)return {ok:true,code:'POOL_RESOURCE_NOT_REGISTERED'};
  return poolStore.settleTaskSlot(root,poolIdentityFromManifest(root,e,resource),{archive:{disposition,state}});
 }
+function directAgentReviewDisposition(decision,resolution){
+ return (decision==='ACCEPTED'&&resolution==='ACCEPTED')||
+  (decision==='NEEDS_FOLLOWUP'&&resolution==='COMPLETED_WITH_FOLLOWUP');
+}
 function reviewedDirectAgentEvidence(root,m,e,lease){
  try{
   if(e.mode!=='Agent'||(e.executor||'cursor')!=='cursor'||e.mutation!=='ALLOW'||
@@ -503,7 +507,7 @@ function reviewedDirectAgentEvidence(root,m,e,lease){
    dispatch=readMaybe(file('dispatches')),collection=readMaybe(file('collections')),review=readMaybe(file('reviews'));
   if(state?.task_token!==token||state.state!=='CONTROLLER_READY'||state.collection_commit?.status!=='COMMITTED'||
    state.collection_commit.task_id!==m.task_id||state.collection_sha256!==shaFile(file('collections'))||
-   state.collection_commit.collection_sha256!==state.collection_sha256||review?.decision!=='ACCEPTED'||
+   state.collection_commit.collection_sha256!==state.collection_sha256||!['ACCEPTED','NEEDS_FOLLOWUP'].includes(review?.decision)||
    review.task_token!==token||review.task_id!==m.task_id||review.collection_sha256!==state.collection_sha256||
    runtime?.task_token!==token||runtime.task_id!==m.task_id||runtime.status!=='RECEIPT_CONFIRMED'||
    runtime.runner_exit_code!==0||!runtime.runner_exited_at||dispatch?.status!=='SUBMITTED'||
@@ -523,11 +527,13 @@ function reviewedDirectAgentEvidence(root,m,e,lease){
    shaFile(transcript.path)!==transcript.sha256)return null;
   const memberships=findCanonicalMembership(root,token);
   if(memberships.length!==1||memberships[0].ledger.status!=='CLOSED'||
-   memberships[0].row.task_id!==m.task_id||memberships[0].row.resolution!=='ACCEPTED')return null;
+   memberships[0].row.task_id!==m.task_id||
+   !directAgentReviewDisposition(review.decision,memberships[0].row.resolution))return null;
   const occupancy=probeOperatorArchiveOccupancy(root,token);
   if(occupancy.matching_task_process_count!==0||occupancy.shared_ui_lease_available!==true)return null;
   return {kind:'REVIEWED_TERMINAL_DIRECT_AGENT',collection_sha256:state.collection_sha256,
-   review_sha256:shaFile(file('reviews')),transcript_sha256:transcript.sha256,
+   review_sha256:shaFile(file('reviews')),review_decision:review.decision,
+   batch_resolution:memberships[0].row.resolution,transcript_sha256:transcript.sha256,
    conversation_id:response.conversation_id,generation_id:response.generation_id,occupancy};
  }catch{return null}
 }
@@ -3807,7 +3813,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={reviewedDirectAgentEvidence,selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={directAgentReviewDisposition,reviewedDirectAgentEvidence,selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,prepareAgyPlanBinding,selectExecutorForNewTask,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
