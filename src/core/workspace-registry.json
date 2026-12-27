@@ -52,6 +52,11 @@
       "purpose": "Primary Cursor application used by the CDP cutover script",
       "env_override": "CONTROLLER_LOOP_TOOL_CURSOR"
     },
+    "agy": {
+      "path": "C:\\Users\\wn\\AppData\\Local\\agy\\bin\\agy.exe",
+      "purpose": "Antigravity CLI executable used by the thin agy-cli executor",
+      "env_override": "CONTROLLER_LOOP_TOOL_AGY"
+    },
     "clash": {
       "path": "D:\\Axelit\\com.tidalfast.client\\FlClash.exe",
       "purpose": "FlClash client used by the one-click dev environment",

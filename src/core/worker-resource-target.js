@@ -82,6 +82,27 @@ function browserIdentity(registry = {}, { cdp_port = DEFAULT_CDP_PORT, profile_p
 }
 
 /**
+ * Layer A identity for the headless Antigravity CLI executor.
+ * Uses registry-backed `tools.agy`; requires no browser profile, CDP port, or HWND.
+ */
+function cliExecutorIdentity(registry = {}) {
+  const exe = typeof registry.toolPath === 'function' ? registry.toolPath('agy') : null;
+  check(bounded(exe, 400), 'POOL_TARGET_AGY_TOOL_UNKNOWN');
+  const key = sha(JSON.stringify(['agy-cli', norm(exe)]));
+  return Object.freeze({
+    executor: 'agy-cli',
+    browser_key: key,
+    exe_path: exe,
+    profile_path: null,
+    cdp_host: null,
+    cdp_port: null,
+    owner_pid: null,
+    process_started_at: null,
+    registry_backed: true
+  });
+}
+
+/**
  * Validate one resource's Layer B fields against registry-backed identity.
  * `observed` supplies independently observed `{window_id, cdp_page_id}` evidence;
  * configured placeholder IDs are accepted only when `observed` explicitly
@@ -117,6 +138,33 @@ function validateTarget(resource, registry = {}, observed = null) {
     check(observedWindow !== null && observedPage !== null, 'POOL_TARGET_OBSERVATION_UNPROVEN');
     if (configuredWindow !== null) check(configuredWindow === observedWindow, 'POOL_TARGET_IDENTITY_MISMATCH');
     if (configuredPage !== null) check(configuredPage === observedPage, 'POOL_TARGET_IDENTITY_MISMATCH');
+  }
+  const executor = resource.executor || 'cursor';
+  if (executor === 'agy-cli') {
+    const layerA = cliExecutorIdentity(registry);
+    const slotId = resource.slot_id || resource.worker_id;
+    const controllerId = resource.controller_id;
+    const targetController = resource.target_controller_id || controllerId;
+    const key = sha(JSON.stringify([layerA.browser_key, slotId, actualWorkspace, controllerId, targetController]));
+    return Object.freeze({
+      executor: 'agy-cli',
+      target_key: resource.target_key || key,
+      slot_id: slotId,
+      worker_id: resource.worker_id,
+      workspace_id: resource.workspace_id,
+      workspace_path: registered,
+      browser_key: layerA.browser_key,
+      cdp_host: null,
+      cdp_port: null,
+      profile_path: null,
+      controller_id: controllerId,
+      target_controller_id: targetController,
+      exe_path: layerA.exe_path,
+      window_id: null,
+      cdp_page_id: null,
+      identity_observed: false,
+      registry_backed: true
+    });
   }
   const layerA = browserIdentity(registry, {
     cdp_port: resource.cdp_port === undefined ? DEFAULT_CDP_PORT : resource.cdp_port,
@@ -193,7 +241,8 @@ function validateTargets(config, registry = {}, observationsByWorker = null) {
     seenSlot.add(slotKey);
     seenKey.add(target.target_key);
   }
-  return { browser: browserIdentity(registry), resources };
+  const hasCursor = config.resources.length === 0 || config.resources.some(r => (r.executor || 'cursor') === 'cursor');
+  return { browser: hasCursor ? browserIdentity(registry) : cliExecutorIdentity(registry), resources };
 }
 
 /** Resolve one resource to its Layer A + Layer B bound target. */
@@ -227,7 +276,7 @@ function targetKeyHash(target) {
 }
 
 module.exports = {
-  DEFAULT_CDP_PORT, CDP_HOST, browserIdentity, validateTarget,
+  DEFAULT_CDP_PORT, CDP_HOST, browserIdentity, cliExecutorIdentity, validateTarget,
   validateTargets, resolveResourceTarget, resolveTargetForWorkspace, targetKeyHash,
   normalizeProfile, norm, validateWindowId, validateCdpPageId
 };

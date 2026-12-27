@@ -175,7 +175,12 @@ function taskPath(token) {
   return path.join(TASKS_DIR, sanitizeToken(token) + '.json');
 }
 
+function agyBuildPhase(token) {
+  return fs.existsSync(path.join(STATE_DIR, 'agy-build-invocations', sanitizeToken(token) + '.json'));
+}
+
 function collectionPath(token) {
+  if (agyBuildPhase(token)) return path.join(COLLECTIONS_DIR, sanitizeToken(token) + '.build.json');
   return phasePaths.resultPath(ROOT, 'collections', sanitizeToken(token));
 }
 
@@ -184,6 +189,7 @@ function dispatchPath(token) {
 }
 
 function reviewPath(token) {
+  if (agyBuildPhase(token)) return path.join(REVIEWS_DIR, sanitizeToken(token) + '.build.json');
   return phasePaths.resultPath(ROOT, 'reviews', sanitizeToken(token));
 }
 function derivedBuildPhase(token) {
@@ -213,7 +219,7 @@ function atomicWriteJsonStrict(target, obj) {
   fs.renameSync(temp, target);
 }
 function transitionAllowed(from, to, context = {}) {
-  if (from === 'CONTROLLER_READY' && to === 'RUNNING' && context.kind === 'DERIVED_BUILD_PHASE') return true;
+  if (from === 'CONTROLLER_READY' && to === 'RUNNING' && ['DERIVED_BUILD_PHASE', 'AGY_BUILD_PHASE'].includes(context.kind)) return true;
   if (!from) return to === 'READY';
   if (from === to) return ['READY', 'DISPATCHED', 'RUNNING',
     'NEEDS_CONTROLLER_DECISION', 'HANDOFF_FOUND', 'CONTROLLER_READY',
@@ -264,7 +270,7 @@ function writeStateUnlocked(token, state, detail, context = {}) {
       !['COLLECTION_COMMIT_COMPLETE', 'COLLECTION_RECOVERY_COMPLETE'].includes(context.kind)) {
     throw new Error('COLLECTION_COMMIT_PENDING');
   }
-  const derivedTransition = context.kind === 'DERIVED_BUILD_PHASE' && from === 'CONTROLLER_READY' &&
+  const derivedTransition = ['DERIVED_BUILD_PHASE', 'AGY_BUILD_PHASE'].includes(context.kind) && from === 'CONTROLLER_READY' &&
     state === 'RUNNING' && priorMarker?.status === 'COMMITTED' &&
     context.verified_plan_collection_sha256 === priorMarker.collection_sha256;
   if (priorMarker?.status === 'COMMITTED' && state !== 'CONTROLLER_READY' && !derivedTransition) {
@@ -871,7 +877,130 @@ function findCompletedPlanArtifact(token) {
   return { envelope, dispatch, dispatchFile, proof: proofs[0] };
 }
 
+function collectAgyPlan(token) {
+  sanitizeToken(token);
+  if (agyBuildPhase(token)) return fail('AGY_BUILD_PHASE_ALREADY_STARTED', 'Plan Collection remains preserved');
+  const taskFile = taskPath(token);
+  const dispatchFile = dispatchPath(token);
+  const journalFile = path.join(STATE_DIR, 'agy-cli', sanitizeToken(token) + '.plan.json');
+  const task = readJsonMaybe(taskFile);
+  const dispatch = readJsonMaybe(dispatchFile);
+  const journal = readJsonMaybe(journalFile);
+  if (!task || task.executor !== 'agy-cli' || task.mode !== 'Plan' ||
+      !dispatch || dispatch.status !== 'SUBMITTED' || dispatch.executor !== 'agy-cli' ||
+      dispatch.envelope_sha256 !== sha256File(taskFile) ||
+      !journal || journal.status !== 'COMPLETED' || journal.submission_state !== 'SUBMITTED' ||
+      journal.task_token !== token || journal.task_id !== task.task_id ||
+      journal.model_verified !== true || !journal.conversation_id || !journal.local_invocation_id ||
+      !journal.plan_file || !fs.existsSync(journal.plan_file) || sha256File(journal.plan_file) !== journal.plan_sha256 ||
+      !journal.events_file || !fs.existsSync(journal.events_file) || sha256File(journal.events_file) !== journal.events_sha256) {
+    return fail('AGY_PLAN_EVIDENCE_INVALID', 'AGY Plan evidence could not be verified', { task_token: token });
+  }
+  const match = {
+    path: journal.plan_file,
+    sha256: journal.plan_sha256,
+    conversation_id: journal.conversation_id,
+    generation_id: journal.provider_generation_id ?? null,
+    local_invocation_id: journal.local_invocation_id,
+    workspace: task.workspace,
+    final_response_time: journal.completed_at
+  };
+  let result;
+  try {
+    result = withLedgerMutationLock(ROOT, { operation: 'COLLECT_AGY_PLAN_COMMIT', task_token: token }, () => {
+      const membership = collectorMembershipLocked(token, task);
+      const prior = readStateIfExists(token);
+      const output = collectionPath(token);
+      if (prior?.state === 'CONTROLLER_READY' && fs.existsSync(output)) {
+        const existing = readJsonMaybe(output);
+        return { kind: 'READY', collection: existing, collection_path: output, collection_sha256: sha256File(output), state: prior, idempotent: true };
+      }
+      if (membership.ledger.status !== 'OPEN' || membership.row.resolution) {
+        return { kind: 'FAIL', code: 'LATE_HANDOFF_AFTER_TERMINAL_RESOLUTION' };
+      }
+      if (prior?.state !== 'RUNNING') writeStateUnlocked(token, 'RUNNING', { operation: 'collect-plan', executor: 'agy-cli' });
+      let derivedProposal = null;
+      if (task.derived_build_scope) {
+        try {
+          const scope = require('../transport/derived-build-scope-store.js');
+          derivedProposal = scope.parseProposal(fs.readFileSync(journal.plan_file, 'utf8'), task.derived_build_scope);
+        } catch (error) { return { kind: 'FAIL', code: error.message }; }
+      }
+      const collection = {
+        schema_version: 1,
+        executor: 'agy-cli',
+        task_token: token,
+        collected_at: nowIso(),
+        identity: {
+          workspace: task.workspace,
+          conversation_id: journal.conversation_id,
+          generation_id: journal.provider_generation_id ?? null,
+          provider_generation_id: journal.provider_generation_id ?? null,
+          local_invocation_id: journal.local_invocation_id
+        },
+        response_evidence: {
+          timestamp: journal.completed_at,
+          conversation_id: journal.conversation_id,
+          generation_id: journal.provider_generation_id ?? null,
+          requested_model: journal.requested_model,
+          observed_model: journal.observed_model,
+          model: journal.observed_model,
+          model_verified: journal.model_verified === true,
+          final_response_sha256: journal.response_sha256,
+          final_response_chars: journal.response_chars,
+          artifact_identity_source: 'AGY_CLI_PLAN_ARTIFACT',
+          token_in_plan_artifact: true
+        },
+        usage_evidence: {
+          usage_observed: journal.usage_observed === true,
+          usage: journal.usage_observed ? journal.usage : null
+        },
+        plan_artifact: {
+          path: journal.plan_file,
+          sha256: journal.plan_sha256,
+          bytes: fs.statSync(journal.plan_file).size,
+          token_verified: true,
+          mode: 'Plan'
+        },
+        tools_evidence: {
+          events_path: journal.events_file,
+          events_sha256: journal.events_sha256,
+          step_count: journal.step_count || 0,
+          steps: journal.step_updates || []
+        },
+        dispatch: { path: dispatchFile, ...dispatch },
+        envelope: {
+          path: taskFile, task_id: task.task_id, mode: task.mode, workspace: task.workspace,
+          mutation: task.mutation, subagent_policy: task.subagent_policy, executor: 'agy-cli'
+        },
+        ...(derivedProposal ? { derived_scope_proposal_sha256: require('../transport/derived-build-scope-store.js').hash(JSON.stringify(derivedProposal)) } : {}),
+        collection_policy: 'PLAN_ARTIFACT_IDENTIFIED_NOT_ACCEPTED',
+        review_required: true
+      };
+      const committed = commitCollectionLocked(token, membership, match, collection);
+      return { kind: 'READY', ...committed, idempotent: false, plan_artifact: collection.plan_artifact };
+    });
+  } catch (error) {
+    return fail(error.code || error.message || 'AGY_PLAN_COLLECTION_FAILED', 'AGY Plan Collection refused', { task_token: token });
+  }
+  if (result.kind === 'FAIL') return fail(result.code || 'AGY_PLAN_COLLECTION_FAILED', 'AGY Plan Collection refused', { task_token: token });
+  const event = ensureReadyEvent(token, result.collection_path, result.collection);
+  return ok({
+    code: result.idempotent ? 'ALREADY_READY' : 'CONTROLLER_READY',
+    executor: 'agy-cli',
+    task_token: token,
+    collection: result.collection_path,
+    collection_sha256: result.collection_sha256,
+    state: result.state,
+    event: event.path,
+    event_status: event.skipped || 'ENSURED',
+    plan_artifact: result.plan_artifact || result.collection.plan_artifact
+  });
+}
+
 function collectPlan(token) {
+  const env = readJsonMaybe(taskPath(token));
+  if (env?.executor === 'agy-cli') return collectAgyPlan(token);
   const info = findCompletedPlanArtifact(token);
   if (!info) return fail('PLAN_EVIDENCE_MISSING', 'No uniquely bound successful Plan artifact', { task_token:token });
   return collectPlanArtifact(token, info.proof);
@@ -1624,8 +1753,128 @@ function assessObservedContinuation(root=ROOT,options={}){
   ? options.assessContinuationRequired(root,options)
   : null;
 }
+function collectAgyBuild(token) {
+  sanitizeToken(token);
+  const taskFile = taskPath(token);
+  const dispatchFile = dispatchPath(token);
+  const invFile = path.join(STATE_DIR, 'agy-build-invocations', sanitizeToken(token) + '.json');
+  const task = readJsonMaybe(taskFile);
+  const dispatch = readJsonMaybe(dispatchFile);
+  const inv = readJsonMaybe(invFile);
+  if (!task || task.executor !== 'agy-cli' || !inv || inv.status !== 'BUILD_EXEC_COMPLETED' ||
+      inv.no_retry !== true || inv.task_token !== token || inv.task_id !== task.task_id ||
+      inv.observed_conversation_id !== inv.conversation_id || inv.model_verified !== true ||
+      !inv.local_invocation_id || !inv.events_file || !fs.existsSync(inv.events_file) ||
+      sha256File(inv.events_file) !== inv.events_sha256) {
+    return fail('AGY_BUILD_EVIDENCE_INVALID', 'AGY Build evidence could not be verified', { task_token: token });
+  }
+  const match = {
+    path: inv.events_file,
+    sha256: inv.events_sha256,
+    conversation_id: inv.conversation_id,
+    generation_id: inv.provider_generation_id ?? null,
+    local_invocation_id: inv.local_invocation_id,
+    workspace: task.workspace,
+    final_response_time: inv.completed_at
+  };
+  let result;
+  try {
+    result = withLedgerMutationLock(ROOT, { operation: 'COLLECT_AGY_BUILD_COMMIT', task_token: token }, () => {
+      const membership = collectorMembershipLocked(token, task);
+      let prior = readStateIfExists(token);
+      const output = collectionPath(token);
+      if (prior?.state === 'CONTROLLER_READY' && fs.existsSync(output)) {
+        const existing = readJsonMaybe(output);
+        return { kind: 'READY', collection: existing, collection_path: output, collection_sha256: sha256File(output), state: prior, idempotent: true };
+      }
+      if (membership.ledger.status !== 'OPEN' || membership.row.resolution) {
+        return { kind: 'FAIL', code: 'LATE_HANDOFF_AFTER_TERMINAL_RESOLUTION' };
+      }
+      if (prior?.state === 'CONTROLLER_READY' && prior.collection_commit?.collection_path &&
+          path.resolve(ROOT, prior.collection_commit.collection_path) === path.resolve(COLLECTIONS_DIR, token + '.json')) {
+        prior = writeStateUnlocked(token, 'RUNNING', {
+          operation: 'collect-build',
+          executor: 'agy-cli',
+          plan_collection_sha256: prior.collection_commit.collection_sha256,
+          build_local_invocation_id: inv.local_invocation_id
+        }, { kind: 'AGY_BUILD_PHASE', verified_plan_collection_sha256: prior.collection_commit.collection_sha256 });
+      } else if (prior?.state !== 'RUNNING') {
+        prior = writeStateUnlocked(token, 'RUNNING', { operation: 'collect-build', executor: 'agy-cli' });
+      }
+      const verdict = inv.scope_diff_verdict || { status: 'SCOPE_UNVERIFIED' };
+      const collection = {
+        schema_version: 1,
+        executor: 'agy-cli',
+        phase: 'BuildComplete',
+        task_token: token,
+        collected_at: nowIso(),
+        identity: {
+          workspace: task.workspace,
+          conversation_id: inv.conversation_id,
+          generation_id: inv.provider_generation_id ?? null,
+          provider_generation_id: inv.provider_generation_id ?? null,
+          local_invocation_id: inv.local_invocation_id,
+          plan_local_invocation_id: inv.plan_local_invocation_id
+        },
+        response_evidence: {
+          timestamp: inv.completed_at,
+          conversation_id: inv.conversation_id,
+          generation_id: inv.provider_generation_id ?? null,
+          requested_model: inv.requested_model,
+          observed_model: inv.observed_model,
+          model: inv.observed_model,
+          model_verified: inv.model_verified === true,
+          final_response_text: inv.visible_response || null,
+          final_response_sha256: inv.response_sha256,
+          final_response_chars: inv.response_chars,
+          token_present: true
+        },
+        usage_evidence: {
+          usage_observed: inv.usage_observed === true,
+          usage: inv.usage_observed ? inv.usage : null
+        },
+        tools_evidence: {
+          events_path: inv.events_file,
+          events_sha256: inv.events_sha256,
+          step_count: inv.step_count || 0,
+          steps: inv.step_updates || []
+        },
+        ...(inv.frozen_build_scope_sha256 ? { frozen_build_scope_sha256: inv.frozen_build_scope_sha256, derived_scope_verdict: verdict } : {}),
+        approved_build_scope_sha256: inv.approved_write_scope_sha256,
+        scope_diff_verdict: verdict,
+        dispatch: dispatch ? { path: dispatchFile, ...dispatch } : null,
+        envelope: {
+          path: taskFile, task_id: task.task_id, mode: task.mode, workspace: task.workspace,
+          mutation: task.mutation, subagent_policy: task.subagent_policy, executor: 'agy-cli'
+        },
+        review_required: true
+      };
+      const committed = commitCollectionLocked(token, membership, match, collection);
+      return { kind: 'READY', ...committed, idempotent: false };
+    });
+  } catch (error) {
+    return fail(error.code || error.message || 'AGY_BUILD_COLLECTION_FAILED', 'AGY Build Collection refused', { task_token: token });
+  }
+  if (result.kind === 'FAIL') return fail(result.code || 'AGY_BUILD_COLLECTION_FAILED', 'AGY Build Collection refused', { task_token: token });
+  const event = ensureReadyEvent(token, result.collection_path, result.collection);
+  return ok({
+    code: result.idempotent ? 'CONTROLLER_READY_ALREADY_COLLECTED' : 'CONTROLLER_READY',
+    executor: 'agy-cli',
+    idempotent: !!result.idempotent,
+    task_token: token,
+    collection: result.collection_path,
+    collection_sha256: result.collection_sha256,
+    state: result.state,
+    event: event.path,
+    event_status: event.skipped || 'ENSURED',
+    evidence: result.collection
+  });
+}
+
 function collect(token,options={}){
  sanitizeToken(token);
+ const env = readJsonMaybe(taskPath(token));
+ if (env?.executor === 'agy-cli' && agyBuildPhase(token)) return collectAgyBuild(token);
  const matches = findHandoffMatches(token);
   let result;
   try {
@@ -1817,6 +2066,10 @@ function reviewTaskLocked(token, decision, noteText) {
   if (decision === 'ACCEPTED' && collection.frozen_build_scope_sha256 &&
       collection.derived_scope_verdict?.status !== 'WITHIN_FROZEN_SCOPE') {
     return fail('DERIVED_BUILD_SCOPE_NOT_VERIFIED', 'Build changes require scope review', { task_token: token });
+  }
+  if (decision === 'ACCEPTED' && collection.approved_build_scope_sha256 &&
+      collection.scope_diff_verdict?.status !== 'WITHIN_FROZEN_SCOPE') {
+    return fail('AGY_BUILD_SCOPE_NOT_VERIFIED', 'Build changes exceeded approved scope or modified preexisting dirty files', { task_token: token });
   }
   const marker = state.collection_commit || null;
   if (marker?.status === 'PREPARED') return fail('COLLECTION_COMMIT_PENDING', 'Collection commit is not complete', { task_token: token });

@@ -1,0 +1,735 @@
+'use strict';
+/**
+ * agy-cli-contract.js
+ * ---------------------------------------------------------------------------
+ * Pure (`core`, zero I/O) contract for the thin Antigravity CLI executor.
+ *
+ * Responsibilities:
+ *   - Strict model/effort allowlist mapped from existing `model_profile`
+ *   - Fail-closed CLI argument construction & prompt secret guard
+ *   - Grounded `stream-json` event projection (`init`, `step_update`, `result`,
+ *     `error`) with recursive private-reasoning stripping and secret redaction
+ *   - Honest separation of `provider_generation_id` (nullable) vs.
+ *     `local_invocation_id`, `requested_model` vs. `observed_model`, and
+ *     present-only `usage` (`usage_observed` + `usage: object | null`)
+ *   - Honest failure classification (`QUOTA_EXHAUSTED` separate from
+ *     `NETWORK_ERROR`, `MODEL_ERROR`, `AUTH_ERROR`, `CLI_LOCAL_ERROR`,
+ *     `UNKNOWN_OUTCOME`) and safe next-task Cursor fallback predicate
+ */
+
+const crypto = require('node:crypto');
+
+const EXECUTOR_ID = 'agy-cli';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const LOCAL_INVOCATION_ID = /^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const TOKEN = /^[A-Z0-9_]{12,110}$/;
+const MAX_PROMPT_CHARS = 9500;
+const MAX_EVENT_LINE_BYTES = 512 * 1024;
+const MAX_EVENTS_FILE_BYTES = 4 * 1024 * 1024;
+
+const ALLOWED_MODELS = Object.freeze({
+  'gemini-4-neon-high': Object.freeze({ model: 'gemini-4-neon-high', effort: 'high' }),
+  'gemini-4-neon-low': Object.freeze({ model: 'gemini-4-neon-low', effort: 'low' })
+});
+
+const PROMPT_DELIVERY_MODES = Object.freeze(['argv_bounded', 'stdin']);
+const DEFAULT_PROMPT_DELIVERY = 'argv_bounded';
+
+const REASONING_KEY_RE = /^(?:thinking|thought|thoughts|reasoning|reasoning_content|chain_of_thought|internal_monologue|redacted_thinking|signature)$/i;
+const REASONING_BLOCK_TYPE_RE = /^(?:thinking|thought|reasoning|redacted_thinking)$/i;
+
+const SECRET_PATTERNS = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i,
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,})\b/,
+  /\b(?:api[_-]?key|password|secret|access[_-]?token)\b\s*[:=]\s*[^\s,;]{6,}/i
+];
+
+const QUOTA_PATTERNS = [
+  /\bRESOURCE_EXHAUSTED\b/i,
+  /\bQUOTA_EXHAUSTED\b/i,
+  /\binsufficient_quota\b/i,
+  /\bquota\s+(?:exceeded|exhausted|limit)\b/i,
+  /\brate\s+limit\s+(?:exceeded|reached)\b/i,
+  /\busage\s+limit\s+reached\b/i,
+  /\bHTTP\s*429\b|\bstatus[:=\s]+429\b|\b429\s+Too\s+Many\s+Requests\b/i
+];
+
+const NETWORK_PATTERNS = [
+  /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|ECONNABORTED|ERR_NETWORK)\b/i,
+  /\bsocket\s+hang\s+up\b/i,
+  /\b(?:TLS|SSL|certificate|proxy)\b.*(?:error|fail|handshake)/i,
+  /\bHTTP\s*(?:502|503|504)\b|\b(?:502|503|504)\s+(?:Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)\b/i
+];
+
+const AUTH_PATTERNS = [
+  /\b(?:UNAUTHENTICATED|AUTH_REQUIRED|LOGIN_REQUIRED|TOKEN_EXPIRED|INVALID_CREDENTIALS)\b/i,
+  /\b(?:not\s+authenticated|please\s+log\s*in|authentication\s+failed|invalid\s+api\s+key)\b/i,
+  /\bHTTP\s*(?:401|403)\b/i
+];
+
+const MODEL_PATTERNS = [
+  /\b(?:MODEL_NOT_FOUND|MODEL_UNAVAILABLE|UNSUPPORTED_MODEL|INVALID_MODEL|CONTEXT_LENGTH_EXCEEDED|CONTENT_FILTER)\b/i,
+  /\b(?:model\s+not\s+found|unknown\s+model|unsupported\s+model|context\s+length\s+exceeded)\b/i,
+  /\bHTTP\s*(?:400|404)\b.*\bmodel\b/i
+];
+
+const ALLOWED_USAGE_KEYS = Object.freeze([
+  'input_tokens',
+  'output_tokens',
+  'thinking_tokens',
+  'cache_read_tokens',
+  'total_tokens',
+  'cached_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+  'duration_ms'
+]);
+
+function sha256(value) {
+  return crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
+}
+
+function isValidUuid(value) {
+  return typeof value === 'string' && UUID.test(value);
+}
+
+function isValidLocalInvocationId(value) {
+  return typeof value === 'string' && LOCAL_INVOCATION_ID.test(value);
+}
+
+function newLocalInvocationId() {
+  return 'agy_inv_' + crypto.randomUUID();
+}
+
+function redactSecrets(value, maxLen = 400) {
+  return String(value || '')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_TOKEN]')
+    .replace(/\b(api[_-]?key|password|secret|access[_-]?token)\b(\s*[:=]\s*)([^\s,;]+)/gi, '$1$2[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+const MAX_VISIBLE_RESPONSE_EVENT_CHARS = 8000;
+
+function sanitizeVisibleResponse(value, maxLen = MAX_VISIBLE_RESPONSE_EVENT_CHARS) {
+  if (typeof value !== 'string') {
+    return { text: null, truncated: false };
+  }
+  const redacted = value
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_TOKEN]')
+    .replace(/\b(api[_-]?key|password|secret|access[_-]?token)\b(\s*[:=]\s*)([^\s,;]+)/gi, '$1$2[REDACTED]');
+  const truncated = redacted.length > maxLen;
+  return {
+    text: truncated ? redacted.slice(0, maxLen) : redacted,
+    truncated
+  };
+}
+
+function stripPrivateReasoning(value, depth = 0) {
+  if (depth > 16 || value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactSecrets(value, 4096);
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const item of value) {
+      if (item && typeof item === 'object' && typeof item.type === 'string' && REASONING_BLOCK_TYPE_RE.test(item.type)) {
+        continue;
+      }
+      out.push(stripPrivateReasoning(item, depth + 1));
+    }
+    return out;
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (REASONING_KEY_RE.test(k)) continue;
+    out[k] = stripPrivateReasoning(v, depth + 1);
+  }
+  return out;
+}
+
+/**
+ * Map an existing `model_profile` to the verified Antigravity CLI model & effort.
+ * Fails closed on any unsupported model, reasoning effort, context, or fast flag.
+ */
+function resolveAgyProfile(profile) {
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
+    throw new Error('AGY_MODEL_PROFILE_UNSUPPORTED');
+  }
+  if (profile.model !== 'Gemini 4 Neon' || profile.context !== 'default' || profile.fast !== false) {
+    throw new Error('AGY_MODEL_PROFILE_UNSUPPORTED');
+  }
+  if (profile.reasoning === 'High') return ALLOWED_MODELS['gemini-4-neon-high'];
+  if (profile.reasoning === 'Low') return ALLOWED_MODELS['gemini-4-neon-low'];
+  throw new Error('AGY_MODEL_PROFILE_UNSUPPORTED');
+}
+
+function scanPromptSecrets(prompt) {
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    return { ok: false, code: 'AGY_PROMPT_EMPTY' };
+  }
+  if (prompt.length > MAX_PROMPT_CHARS) {
+    return { ok: false, code: 'AGY_PROMPT_EXCEEDS_BOUND' };
+  }
+  for (const pattern of SECRET_PATTERNS) {
+    if (pattern.test(prompt)) {
+      return { ok: false, code: 'AGY_PROMPT_SECRET_REJECTED_NO_SEND' };
+    }
+  }
+  return { ok: true, code: 'OK' };
+}
+
+/**
+ * Build verified Antigravity CLI argv without shell interpolation.
+ * Does not assume stdin unless caller explicitly selects `'stdin'`.
+ */
+function buildAgyArgs({
+  phase,
+  model,
+  effort,
+  conversationId = null,
+  prompt,
+  promptDelivery = DEFAULT_PROMPT_DELIVERY
+} = {}) {
+  const mode = phase === 'build' ? 'accept-edits' : phase === 'plan' ? 'plan' : null;
+  if (!mode) throw new Error('AGY_PHASE_INVALID');
+  const spec = ALLOWED_MODELS[model];
+  if (!spec) throw new Error('AGY_MODEL_UNSUPPORTED');
+  if (effort !== spec.effort) throw new Error('AGY_MODEL_EFFORT_MISMATCH');
+  if (phase === 'build') {
+    if (!isValidUuid(conversationId)) throw new Error('AGY_BUILD_CONVERSATION_ID_REQUIRED');
+  } else if (conversationId !== null && conversationId !== undefined) {
+    throw new Error('AGY_PLAN_MUST_START_NEW_CONVERSATION');
+  }
+  if (promptDelivery === 'stdin') {
+    throw new Error('AGY_STDIN_DELIVERY_UNVERIFIED');
+  }
+  if (!PROMPT_DELIVERY_MODES.includes(promptDelivery)) {
+    throw new Error('AGY_PROMPT_DELIVERY_INVALID');
+  }
+  const secretCheck = scanPromptSecrets(prompt);
+  if (!secretCheck.ok) throw new Error(secretCheck.code);
+
+  const args = [
+    '--mode', mode,
+    '--model', spec.model,
+    '--effort', spec.effort
+  ];
+  if (phase === 'build') {
+    args.push('--conversation', conversationId);
+  }
+  args.push('--output-format', 'stream-json', '--print', prompt);
+  return {
+    args,
+    mode,
+    model: spec.model,
+    effort: spec.effort,
+    prompt_delivery: promptDelivery,
+    stdin_payload: null,
+    prompt_sha256: sha256(prompt),
+    prompt_chars: prompt.length
+  };
+}
+
+function normalizeTargetPathRel(rawPath, workspace) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
+  const trimmed = rawPath.trim();
+  const norm = (s) => s.replace(/\\/g, '/').replace(/\/+$/, '');
+  const ws = workspace ? norm(workspace).toLowerCase() : null;
+  const candidate = norm(trimmed);
+  if (ws && candidate.toLowerCase().startsWith(ws + '/')) {
+    return candidate.slice(ws.length + 1);
+  }
+  if (!/^[a-z]:\//i.test(candidate) && !candidate.startsWith('/')) {
+    return candidate.slice(0, 190);
+  }
+  return '[EXTERNAL_PATH]';
+}
+
+function sanitizeUsage(rawUsage) {
+  if (!rawUsage || typeof rawUsage !== 'object' || Array.isArray(rawUsage)) {
+    return { usage_observed: false, usage: null };
+  }
+  const clean = {};
+  let count = 0;
+  for (const key of ALLOWED_USAGE_KEYS) {
+    if (typeof rawUsage[key] === 'number' && Number.isFinite(rawUsage[key]) && rawUsage[key] >= 0) {
+      clean[key] = rawUsage[key];
+      count++;
+    }
+  }
+  if (count === 0) return { usage_observed: false, usage: null };
+  return { usage_observed: true, usage: clean };
+}
+
+/**
+ * Parse one `stream-json` line into a strictly allowlisted, reasoning-free record.
+ * Grounded in observed AGY CLI events: `init`, `step_update`, `result`, `error`.
+ */
+function parseStreamJsonLine(line, { workspace = null, seq = 0, nowIso = () => new Date().toISOString() } = {}) {
+  if (typeof line !== 'string') return null;
+  const trimmed = line.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return null;
+  if (Buffer.byteLength(trimmed, 'utf8') > MAX_EVENT_LINE_BYTES) {
+    return {
+      type: 'error',
+      timestamp: nowIso(),
+      error_code: 'AGY_STREAM_LINE_TOO_LARGE',
+      failure_category: 'CLI_LOCAL_ERROR',
+      sanitized_message: 'stream-json line exceeded bounded limit'
+    };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  const ts = typeof raw.timestamp === 'string' && Number.isFinite(Date.parse(raw.timestamp))
+    ? raw.timestamp
+    : nowIso();
+  const type = String(raw.event || raw.type || '').trim();
+
+  if (type === 'init') {
+    const initObj = raw.init && typeof raw.init === 'object' && !Array.isArray(raw.init) ? raw.init : raw;
+    const convRaw = raw.conversation_id ?? initObj.conversation_id;
+    const conv = typeof convRaw === 'string' && convRaw.trim() ? convRaw.trim() : null;
+    const modelRaw = initObj.model ?? raw.model;
+    const observedModel = typeof modelRaw === 'string' && modelRaw.trim() ? modelRaw.trim() : null;
+    const verRaw = initObj.cli_version ?? raw.cli_version;
+    const cliVersion = typeof verRaw === 'string' && verRaw.trim() ? verRaw.trim().slice(0, 64) : null;
+    return {
+      type: 'init',
+      timestamp: ts,
+      conversation_id: conv,
+      model: observedModel,
+      cli_version: cliVersion
+    };
+  }
+
+  if (type === 'step_update') {
+    const stepObj = raw.step_update && typeof raw.step_update === 'object' && !Array.isArray(raw.step_update) ? raw.step_update : raw;
+    const convRaw = stepObj.conversation_id ?? raw.conversation_id;
+    const conv = typeof convRaw === 'string' && convRaw.trim() ? convRaw.trim() : null;
+    const stepIndex = Number.isInteger(stepObj.step_index) ? stepObj.step_index : null;
+    const stepType = typeof stepObj.step_type === 'string' && stepObj.step_type.trim()
+      ? stepObj.step_type.trim().slice(0, 64)
+      : null;
+    const toolName = typeof stepObj.tool_name === 'string' && stepObj.tool_name.trim()
+      ? stepObj.tool_name.trim().slice(0, 80)
+      : null;
+    const state = typeof stepObj.state === 'string' && stepObj.state.trim()
+      ? stepObj.state.trim().slice(0, 64)
+      : null;
+    const targetPath = normalizeTargetPathRel(stepObj.target_path || stepObj.path || stepObj.file_path || null, workspace);
+    const isError = stepObj.is_error === true || /fail|error/i.test(state || '');
+    return {
+      type: 'step_update',
+      seq,
+      timestamp: ts,
+      conversation_id: conv,
+      step_index: stepIndex,
+      step_type: stepType,
+      tool_name: toolName,
+      state,
+      target_path_rel: targetPath,
+      is_error: isError
+    };
+  }
+
+  if (type === 'result') {
+    const resObj = raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result) ? raw.result : raw;
+    const convRaw = resObj.conversation_id ?? raw.conversation_id;
+    const conv = typeof convRaw === 'string' && convRaw.trim() ? convRaw.trim() : null;
+    const status = typeof resObj.status === 'string' && resObj.status.trim()
+      ? resObj.status.trim().slice(0, 64)
+      : (resObj.is_error === true ? 'ERROR' : 'UNKNOWN');
+    const isSuccess = resObj.is_error !== true && /^success$/i.test(status);
+    const responseText = typeof resObj.response === 'string' ? resObj.response : null;
+    const durationSeconds = typeof resObj.duration_seconds === 'number' && Number.isFinite(resObj.duration_seconds)
+      ? resObj.duration_seconds
+      : null;
+    const numTurns = Number.isInteger(resObj.num_turns) ? resObj.num_turns : null;
+    const providerGen = typeof resObj.generation_id === 'string' && resObj.generation_id.trim()
+      ? resObj.generation_id.trim().slice(0, 120)
+      : (typeof resObj.provider_generation_id === 'string' && resObj.provider_generation_id.trim()
+        ? resObj.provider_generation_id.trim().slice(0, 120)
+        : null);
+    const { usage_observed, usage } = sanitizeUsage(resObj.usage);
+    const errMsg = resObj.error ? redactSecrets(typeof resObj.error === 'string' ? resObj.error : JSON.stringify(stripPrivateReasoning(resObj.error)), 400) : null;
+    const visibleProjection = sanitizeVisibleResponse(responseText);
+    return {
+      type: 'result',
+      timestamp: ts,
+      conversation_id: conv,
+      status,
+      is_error: !isSuccess,
+      provider_generation_id: providerGen,
+      duration_seconds: durationSeconds,
+      num_turns: numTurns,
+      response_sha256: responseText !== null ? sha256(responseText) : null,
+      response_chars: responseText !== null ? responseText.length : 0,
+      visible_response_sanitized: visibleProjection.text,
+      visible_response_truncated: visibleProjection.truncated,
+      usage_observed,
+      usage,
+      error_message: errMsg,
+      _visible_response: responseText
+    };
+  }
+
+  if (type === 'error') {
+    const errObj = raw.error && typeof raw.error === 'object' && !Array.isArray(raw.error) ? raw.error : raw;
+    const rawCode = typeof errObj.code === 'string' && errObj.code.trim()
+      ? errObj.code.trim().replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)
+      : null;
+    const msg = redactSecrets(errObj.message || (typeof raw.error === 'string' ? raw.error : '') || 'AGY_CLI_ERROR', 400);
+    const category = classifyErrorText(msg, rawCode);
+    return {
+      type: 'error',
+      timestamp: ts,
+      error_code: rawCode || category,
+      failure_category: category,
+      sanitized_message: msg
+    };
+  }
+
+  return null;
+}
+
+function classifyErrorText(text, code = null) {
+  const combined = [code || '', text || ''].join(' ');
+  if (QUOTA_PATTERNS.some((re) => re.test(combined))) return 'QUOTA_EXHAUSTED';
+  if (AUTH_PATTERNS.some((re) => re.test(combined))) return 'AUTH_ERROR';
+  if (NETWORK_PATTERNS.some((re) => re.test(combined))) return 'NETWORK_ERROR';
+  if (MODEL_PATTERNS.some((re) => re.test(combined))) return 'MODEL_ERROR';
+  return 'UNKNOWN_OUTCOME';
+}
+
+function reduceStreamEvents(parsedEvents, {
+  requestedModel,
+  taskToken,
+  planToken = null,
+  phase = 'plan'
+} = {}) {
+  let conversationId = null;
+  let conversationMismatch = false;
+  let observedModel = null;
+  let cliVersion = null;
+  let providerGenerationId = null;
+  let resultStatus = null;
+  let resultIsError = false;
+  let durationSeconds = null;
+  let numTurns = null;
+  let visibleResponse = null;
+  let responseSha256 = null;
+  let responseChars = 0;
+  let usageObserved = false;
+  let usage = null;
+  const stepUpdates = [];
+  const errors = [];
+
+  for (const ev of parsedEvents || []) {
+    if (!ev || typeof ev !== 'object') continue;
+    if (ev.type === 'init') {
+      if (ev.conversation_id) {
+        if (!conversationId) conversationId = ev.conversation_id;
+        else if (conversationId !== ev.conversation_id) conversationMismatch = true;
+      }
+      if (ev.model && !observedModel) observedModel = ev.model;
+      if (ev.cli_version && !cliVersion) cliVersion = ev.cli_version;
+    } else if (ev.type === 'step_update') {
+      if (ev.conversation_id && conversationId && ev.conversation_id !== conversationId) {
+        conversationMismatch = true;
+      }
+      stepUpdates.push({
+        seq: ev.seq,
+        timestamp: ev.timestamp,
+        step_index: ev.step_index ?? null,
+        step_type: ev.step_type ?? null,
+        tool_name: ev.tool_name,
+        state: ev.state,
+        target_path_rel: ev.target_path_rel,
+        is_error: ev.is_error === true
+      });
+    } else if (ev.type === 'result') {
+      if (ev.conversation_id && conversationId && ev.conversation_id !== conversationId) {
+        conversationMismatch = true;
+      } else if (ev.conversation_id && !conversationId) {
+        conversationId = ev.conversation_id;
+      }
+      resultStatus = ev.status;
+      resultIsError = ev.is_error === true;
+      if (ev.duration_seconds !== undefined && ev.duration_seconds !== null) durationSeconds = ev.duration_seconds;
+      if (ev.num_turns !== undefined && ev.num_turns !== null) numTurns = ev.num_turns;
+      if (ev.provider_generation_id) providerGenerationId = ev.provider_generation_id;
+      if (ev._visible_response !== undefined && ev._visible_response !== null) {
+        visibleResponse = ev._visible_response;
+        responseSha256 = ev.response_sha256;
+        responseChars = ev.response_chars;
+      }
+      if (ev.usage_observed) {
+        usageObserved = true;
+        usage = ev.usage;
+      }
+      if (ev.error_message) {
+        errors.push({
+          error_code: ev.status || 'RESULT_ERROR',
+          failure_category: classifyErrorText(ev.error_message, ev.status),
+          sanitized_message: ev.error_message
+        });
+      }
+    } else if (ev.type === 'error') {
+      errors.push({
+        error_code: ev.error_code || 'AGY_ERROR',
+        failure_category: ev.failure_category || 'UNKNOWN_OUTCOME',
+        sanitized_message: ev.sanitized_message || ''
+      });
+    }
+  }
+
+  if (conversationMismatch) {
+    resultIsError = true;
+    errors.push({
+      error_code: 'AGY_STREAM_CONVERSATION_MISMATCH',
+      failure_category: 'UNKNOWN_OUTCOME',
+      sanitized_message: 'stream events reported conflicting conversation_id values'
+    });
+  }
+  if (resultStatus === null) {
+    resultIsError = true;
+  }
+
+  const trimmedResponse = typeof visibleResponse === 'string' ? visibleResponse.trimEnd() : '';
+  const lastLine = trimmedResponse ? trimmedResponse.split(/\r?\n/).at(-1).trim() : '';
+  const terminalTokenPresent = Boolean(taskToken && typeof visibleResponse === 'string' && visibleResponse.includes('TASK_TOKEN: ' + taskToken));
+  const terminalLastLineToken = Boolean(taskToken && lastLine === 'TASK_TOKEN: ' + taskToken);
+  const planTokenLastLine = Boolean(planToken && lastLine === 'PLAN_TOKEN: ' + planToken);
+  const modelVerified = Boolean(observedModel && requestedModel && observedModel === requestedModel);
+
+  return {
+    conversation_id: conversationMismatch ? null : conversationId,
+    conversation_mismatch: conversationMismatch,
+    provider_generation_id: providerGenerationId,
+    cli_version: cliVersion,
+    requested_model: requestedModel || null,
+    observed_model: observedModel,
+    model_verified: modelVerified,
+    step_updates: stepUpdates,
+    step_count: stepUpdates.length,
+    result_status: resultStatus,
+    result_is_error: resultIsError,
+    duration_seconds: durationSeconds,
+    num_turns: numTurns,
+    visible_response: visibleResponse,
+    response_sha256: responseSha256,
+    response_chars: responseChars,
+    terminal_token_present: terminalTokenPresent,
+    terminal_last_line_token: terminalLastLineToken,
+    plan_token_last_line: phase === 'plan' ? planTokenLastLine : null,
+    usage_observed: usageObserved,
+    usage,
+    errors
+  };
+}
+
+/**
+ * Honestly classify a non-successful AGY CLI execution.
+ * Distinguishes explicit `QUOTA_EXHAUSTED` from `NETWORK_ERROR`, `MODEL_ERROR`,
+ * `AUTH_ERROR`, `CLI_LOCAL_ERROR`, and `UNKNOWN_OUTCOME`.
+ * Never marks `NOT_SUBMITTED` if any tool step ran, visible output arrived,
+ * workspace changed, or process timed out / was killed ambiguously.
+ */
+function classifyAgyFailure({
+  exitCode = null,
+  signal = null,
+  timedOut = false,
+  spawnError = null,
+  stderr = '',
+  errors = [],
+  stepCount = 0,
+  hasVisibleOutput = false,
+  workspaceChanged = false
+} = {}) {
+  const safeStderr = redactSecrets(stderr, 400);
+  if (spawnError) {
+    const code = String(spawnError.code || 'SPAWN_FAILED').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64);
+    const preSpawn = ['ENOENT', 'EACCES', 'EPERM', 'EINVAL'].includes(code);
+    return {
+      failure_category: 'CLI_LOCAL_ERROR',
+      error_code: code,
+      submission_state: preSpawn && !workspaceChanged ? 'NOT_SUBMITTED' : 'UNKNOWN',
+      sanitized_message: redactSecrets(spawnError.message || code, 400),
+      quota_exhausted: false
+    };
+  }
+
+  if (timedOut || signal) {
+    return {
+      failure_category: 'UNKNOWN_OUTCOME',
+      error_code: timedOut ? 'AGY_CLI_TIMEOUT' : 'AGY_CLI_SIGNAL_' + String(signal).replace(/[^A-Z0-9_]/gi, '').slice(0, 32),
+      submission_state: 'UNKNOWN',
+      sanitized_message: timedOut ? 'agy cli timed out before terminal result' : 'agy cli terminated by signal',
+      quota_exhausted: false
+    };
+  }
+
+  const combinedText = [
+    safeStderr,
+    ...(Array.isArray(errors) ? errors.map((e) => [e.error_code, e.sanitized_message].filter(Boolean).join(' ')) : [])
+  ].filter(Boolean).join(' | ');
+
+  const zeroSideEffects = stepCount === 0 && !hasVisibleOutput && !workspaceChanged;
+
+  if (QUOTA_PATTERNS.some((re) => re.test(combinedText))) {
+    return {
+      failure_category: 'QUOTA_EXHAUSTED',
+      error_code: 'AGY_QUOTA_EXHAUSTED',
+      submission_state: zeroSideEffects ? 'NOT_SUBMITTED' : 'UNKNOWN',
+      sanitized_message: redactSecrets(combinedText || 'quota exhausted', 400),
+      quota_exhausted: true
+    };
+  }
+
+  if (AUTH_PATTERNS.some((re) => re.test(combinedText))) {
+    return {
+      failure_category: 'AUTH_ERROR',
+      error_code: 'AGY_AUTH_ERROR',
+      submission_state: zeroSideEffects ? 'NOT_SUBMITTED' : 'UNKNOWN',
+      sanitized_message: redactSecrets(combinedText || 'authentication error', 400),
+      quota_exhausted: false
+    };
+  }
+
+  if (NETWORK_PATTERNS.some((re) => re.test(combinedText))) {
+    return {
+      failure_category: 'NETWORK_ERROR',
+      error_code: 'AGY_NETWORK_ERROR',
+      submission_state: zeroSideEffects ? 'NOT_SUBMITTED' : 'UNKNOWN',
+      sanitized_message: redactSecrets(combinedText || 'network error', 400),
+      quota_exhausted: false
+    };
+  }
+
+  if (MODEL_PATTERNS.some((re) => re.test(combinedText))) {
+    return {
+      failure_category: 'MODEL_ERROR',
+      error_code: 'AGY_MODEL_ERROR',
+      submission_state: zeroSideEffects ? 'NOT_SUBMITTED' : 'UNKNOWN',
+      sanitized_message: redactSecrets(combinedText || 'model error', 400),
+      quota_exhausted: false
+    };
+  }
+
+  if (/unknown\s+option|invalid\s+argument|usage:/i.test(combinedText) && zeroSideEffects) {
+    return {
+      failure_category: 'CLI_LOCAL_ERROR',
+      error_code: 'AGY_CLI_ARGUMENT_ERROR',
+      submission_state: 'NOT_SUBMITTED',
+      sanitized_message: redactSecrets(combinedText, 400),
+      quota_exhausted: false
+    };
+  }
+
+  return {
+    failure_category: 'UNKNOWN_OUTCOME',
+    error_code: Number.isInteger(exitCode) ? 'AGY_EXIT_' + exitCode : 'AGY_OUTCOME_UNKNOWN',
+    submission_state: 'UNKNOWN',
+    sanitized_message: redactSecrets(combinedText || 'unclassified agy cli failure', 400),
+    quota_exhausted: false
+  };
+}
+
+/**
+ * Safe next-task Cursor fallback predicate.
+ * Allows selecting `'cursor'` ONLY for a fresh, unused subsequent task when:
+ *   1. Manifest explicitly opts in (`executor_fallback === 'CURSOR_NEXT_TASK_ONLY'`)
+ *   2. Prior `quotaStatus` proves `QUOTA_EXHAUSTED` with `overage_policy === 'DENY_PAID_OVERAGE'`
+ *   3. New task has zero prior runtime/dispatch/journal state (`taskUnused === true`)
+ *   4. No `UNKNOWN` or active lease blocks the target workspace
+ */
+function canFallbackNextTaskToCursor({
+  manifest,
+  quotaStatus,
+  taskUnused = false,
+  activeOrUnknownLeaseOnWorkspace = true
+} = {}) {
+  if (!manifest || manifest.executor !== EXECUTOR_ID) {
+    return { allow: false, reason: 'NOT_AGY_TASK', prior_quota_event_sha256: null };
+  }
+  if (manifest.executor_fallback !== 'CURSOR_NEXT_TASK_ONLY') {
+    return { allow: false, reason: 'FALLBACK_NOT_OPTED_IN', prior_quota_event_sha256: null };
+  }
+  if (!taskUnused) {
+    return { allow: false, reason: 'TASK_ALREADY_USED_NO_FALLBACK', prior_quota_event_sha256: null };
+  }
+  if (activeOrUnknownLeaseOnWorkspace) {
+    return { allow: false, reason: 'WORKSPACE_LEASE_ACTIVE_OR_UNKNOWN', prior_quota_event_sha256: null };
+  }
+  if (!quotaStatus || quotaStatus.status !== 'EXHAUSTED' ||
+      quotaStatus.failure_category !== 'QUOTA_EXHAUSTED' ||
+      quotaStatus.overage_policy !== 'DENY_PAID_OVERAGE' ||
+      quotaStatus.source_submission_state !== 'NOT_SUBMITTED' ||
+      !TOKEN.test(quotaStatus.source_task_token || '') ||
+      quotaStatus.source_task_token === manifest.task_token) {
+    return { allow: false, reason: 'QUOTA_EXHAUSTION_NOT_PROVEN', prior_quota_event_sha256: null };
+  }
+  return {
+    allow: true,
+    reason: 'AGY_QUOTA_EXHAUSTED_SAFE_NEXT_TASK_FALLBACK',
+    prior_quota_event_sha256: sha256(JSON.stringify(quotaStatus))
+  };
+}
+
+function validateAgyTaskContract(manifest, envelope) {
+  if (!manifest || manifest.executor !== EXECUTOR_ID) return [];
+  const issues = [];
+  if (manifest.executor_fallback !== undefined &&
+      !['NONE', 'CURSOR_NEXT_TASK_ONLY'].includes(manifest.executor_fallback)) {
+    issues.push('AGY_EXECUTOR_FALLBACK_INVALID');
+  }
+  if (!['Plan', 'Agent'].includes(envelope?.mode)) {
+    issues.push('AGY_UNSUPPORTED_MODE');
+  }
+  const planProfile = envelope?.phase_model_profiles?.plan || envelope?.model_profile;
+  const buildProfile = envelope?.phase_model_profiles?.build || envelope?.model_profile;
+  try { resolveAgyProfile(planProfile); } catch (e) { issues.push(e.message); }
+  try { resolveAgyProfile(buildProfile); } catch (e) { issues.push(e.message); }
+  const secretCheck = scanPromptSecrets(envelope?.prompt);
+  if (!secretCheck.ok) issues.push(secretCheck.code);
+  return [...new Set(issues)];
+}
+
+module.exports = {
+  EXECUTOR_ID,
+  UUID,
+  LOCAL_INVOCATION_ID,
+  TOKEN,
+  MAX_PROMPT_CHARS,
+  MAX_EVENT_LINE_BYTES,
+  MAX_EVENTS_FILE_BYTES,
+  ALLOWED_MODELS,
+  PROMPT_DELIVERY_MODES,
+  DEFAULT_PROMPT_DELIVERY,
+  sha256,
+  isValidUuid,
+  isValidLocalInvocationId,
+  newLocalInvocationId,
+  redactSecrets,
+  stripPrivateReasoning,
+  resolveAgyProfile,
+  scanPromptSecrets,
+  buildAgyArgs,
+  sanitizeUsage,
+  parseStreamJsonLine,
+  classifyErrorText,
+  reduceStreamEvents,
+  classifyAgyFailure,
+  canFallbackNextTaskToCursor,
+  validateAgyTaskContract
+};

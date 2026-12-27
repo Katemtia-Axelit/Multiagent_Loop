@@ -100,7 +100,7 @@ function readActiveBinding(root,{duringWrite=false}={}){
 function readActiveBindingForTask(root,token){
  return readTaskBinding(root,token);
 }
-function writeTaskBinding(root,binding,{expectedTaskSha256}={}){
+function writeTaskBinding(root,binding,{expectedTaskSha256,skipCompatPointer=false}={}){
  if(!binding||!TOKEN.test(binding.task_token||'')||typeof binding.task_id!=='string'||
    !binding.expected_workspace||!binding.phase)throw Error('WAKE_BINDING_SCOPE_REQUIRED');
  const lockFile=taskBindingPath(root,binding.task_token)+'.lock';
@@ -117,7 +117,7 @@ function writeTaskBinding(root,binding,{expectedTaskSha256}={}){
   if(previous&&!sameScope(previous,binding))throw Error('TASK_WAKE_BINDING_SCOPE_CONFLICT_NO_RETRY');
   const active={...binding,binding_scope_version:1};
   const written=writeTaskSnapshot(root,active);
-  syncCompatibilityPointer(root,active);
+  if(!skipCompatPointer)syncCompatibilityPointer(root,active);
   return {...written,binding:active,active_file:activeBindingPath(root)};
  }finally{fs.closeSync(fd);try{fs.unlinkSync(lockFile)}catch{}}
 }

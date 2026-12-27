@@ -22,7 +22,9 @@ function hasDurableDispatchEvidence(dataRoot, row) {
   const token = rowToken(row);
   if (!token) return false;
   if (fs.existsSync(path.join(dataRoot, 'dispatches', `${token}.json`)) ||
-      fs.existsSync(path.join(dataRoot, 'state', 'cursor-build-invocations', `${token}.json`))) return true;
+      fs.existsSync(path.join(dataRoot, 'state', 'cursor-build-invocations', `${token}.json`)) ||
+      fs.existsSync(path.join(dataRoot, 'state', 'agy-cli', `${token}.plan.json`)) ||
+      fs.existsSync(path.join(dataRoot, 'state', 'agy-build-invocations', `${token}.json`))) return true;
   const runtimeFile = path.join(dataRoot, 'state', 'dispatch-auto-runtime', `${token}.json`);
   let runtime = null;
   try { runtime = JSON.parse(fs.readFileSync(runtimeFile, 'utf8')); }
@@ -254,9 +256,9 @@ function inspectRuntimePathScope(options = {}) {
   if (maintenance.state === 'DRAINING') errors.push('RUNTIME_QUIESCENCE_IN_PROGRESS');
   if (maintenance.state === 'UNKNOWN' || maintenance.admission === 'UNKNOWN') errors.push('RUNTIME_QUIESCENCE_STATE_UNKNOWN');
   if (maintenance.active_send_records > 0 || maintenance.running_receiver_claims > 0 ||
-      maintenance.unmatched_send_intents > 0) errors.push('RUNTIME_WORK_IN_FLIGHT');
+      maintenance.unmatched_send_intents > 0 || (maintenance.active_agy_executions || 0) > 0) errors.push('RUNTIME_WORK_IN_FLIGHT');
   if (maintenance.unreadable_send_records > 0 || maintenance.unreadable_send_intents > 0 ||
-      maintenance.unreadable_receiver_claims > 0) errors.push('RUNTIME_WORK_STATE_UNKNOWN');
+      maintenance.unreadable_receiver_claims > 0 || (maintenance.unreadable_agy_executions || 0) > 0) errors.push('RUNTIME_WORK_STATE_UNKNOWN');
   if (activeTasks.count > 0) errors.push('ACTIVE_TASKS_PRESENT');
   if (activeTasks.errors?.length) errors.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
 

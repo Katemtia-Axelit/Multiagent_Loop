@@ -20,6 +20,7 @@ const TOKEN = /^[A-Z0-9_]{12,110}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SLOT_STATES = new Set(['FREE', 'RESERVED', 'ACTIVE', 'UNKNOWN', 'DRAINING']);
 const RESOURCE_STATUSES = new Set(['REGISTERED', 'BUSY', 'OFFLINE', 'UNKNOWN', 'DRAINING']);
+const EXECUTORS = new Set(['cursor', 'agy-cli']);
 const UUID_FIELDS = ['task_id', 'run_id', 'session_id', 'conversation_id', 'generation_id', 'event_id', 'controller_id', 'source_controller_id', 'target_controller_id'];
 
 const fail = code => { throw Error(code); };
@@ -66,6 +67,8 @@ function validateResource(resource, { registeredWorkspaces = [] } = {}) {
     check(bounded(resource.target_controller_id, 120), 'POOL_TARGET_CONTROLLER_INVALID');
   if (resource.session_scope !== undefined)
     check(bounded(resource.session_scope, 120), 'POOL_SESSION_SCOPE_INVALID');
+  if (resource.executor !== undefined)
+    check(EXECUTORS.has(resource.executor), 'POOL_EXECUTOR_INVALID');
   check(RESOURCE_STATUSES.has(resource.status || 'REGISTERED'), 'POOL_RESOURCE_STATUS_INVALID');
   if (Array.isArray(registeredWorkspaces) && registeredWorkspaces.length)
     check(registeredWorkspaces.includes(resource.workspace_id), 'POOL_WORKSPACE_NOT_REGISTERED');
@@ -111,6 +114,9 @@ function validateLease(lease) {
   if (lease.target_key !== undefined) check(bounded(lease.target_key, 160), 'POOL_LEASE_TARGET_KEY_INVALID');
   if (lease.window_id !== undefined && lease.window_id !== null) check(bounded(lease.window_id, 80), 'POOL_LEASE_WINDOW_INVALID');
   if (lease.cdp_page_id !== undefined && lease.cdp_page_id !== null) check(bounded(lease.cdp_page_id, 120), 'POOL_LEASE_PAGE_INVALID');
+  if (lease.executor !== undefined) check(EXECUTORS.has(lease.executor), 'POOL_LEASE_EXECUTOR_INVALID');
+  if (lease.local_invocation_id !== undefined && lease.local_invocation_id !== null)
+    check(bounded(lease.local_invocation_id, 120), 'POOL_LEASE_LOCAL_INVOCATION_ID_INVALID');
   check(lease.state !== undefined, 'POOL_LEASE_STATE_INVALID');
   check(SLOT_STATES.has(lease.state), 'POOL_LEASE_STATE_INVALID');
   check(Number.isSafeInteger(lease.lease_epoch) && lease.lease_epoch >= 1, 'POOL_LEASE_EPOCH_INVALID');
@@ -169,6 +175,8 @@ function canAdmit(config, leases, workspaceLocks, request, { registeredWorkspace
   const candidate = validated.resources.find(r => (request?.worker_id === undefined || r.worker_id === request.worker_id) &&
     (requestedWorkspace === null || normalizeWorkspace(r.workspace_path) === requestedWorkspace));
   if (!candidate) return { ok: false, code: 'POOL_WORKSPACE_NOT_REGISTERED', no_retry: true };
+  if (request?.executor !== undefined && (candidate.executor || 'cursor') !== request.executor)
+    return { ok: false, code: 'POOL_EXECUTOR_MISMATCH', no_retry: true };
   if (targets) {
     const target = targets.find(t => t.worker_id === candidate.worker_id);
     if (!target) return { ok: false, code: 'POOL_TARGET_NOT_REGISTERED', no_retry: true };
@@ -203,7 +211,7 @@ function assertWorkspaceWritable(workspaceLocks, { worker_id, task_token, worksp
 }
 
 module.exports = {
-  ID, TOKEN, UUID, SLOT_STATES, RESOURCE_STATUSES,
+  ID, TOKEN, UUID, SLOT_STATES, RESOURCE_STATUSES, EXECUTORS,
   normalizeWorkspace, resourceKey, validateConfig, validateResource,
   validateLease, validateWorkspaceLock, poolIdentityKey, capacityFor,
   canAdmit, assertWorkspaceWritable
