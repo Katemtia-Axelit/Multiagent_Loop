@@ -495,11 +495,21 @@ function atomicallySettleTaskSlot(root,m,e,{disposition='TASK_SETTLED_SLOT_RELEA
 }
 function directAgentReviewDisposition(decision,resolution){
  return (decision==='ACCEPTED'&&resolution==='ACCEPTED')||
-  (decision==='NEEDS_FOLLOWUP'&&resolution==='COMPLETED_WITH_FOLLOWUP');
+  (decision==='NEEDS_FOLLOWUP'&&['COMPLETED_WITH_FOLLOWUP','NEEDS_FOLLOWUP'].includes(resolution));
 }
 function directAgentTokenTail(text,token){
  const tail=String(text||'').trimEnd().split(/\r?\n/).at(-1);
  return tail===token||tail==='TASK_TOKEN: '+token;
+}
+function closedDirectAgentBatchMatches(root,ledger){
+ try{
+  if(ledger?.status!=='CLOSED'||!Array.isArray(ledger.tasks)||
+   !Array.isArray(ledger.closure_snapshot)||!ledger.closure_digest||
+   sha(JSON.stringify(ledger.closure_snapshot))!==ledger.closure_digest)return false;
+  const supervisor=require('../batch/batch-supervisor.js');
+  const current=ledger.tasks.map(row=>supervisor.validateResolutionEvidence(root,ledger,row,row.resolution,row.resolution_note));
+  return sha(JSON.stringify(current))===ledger.closure_digest;
+ }catch{return false}
 }
 function reviewedDirectAgentEvidence(root,m,e,lease){
  try{
@@ -533,6 +543,12 @@ function reviewedDirectAgentEvidence(root,m,e,lease){
   if(memberships.length!==1||memberships[0].ledger.status!=='CLOSED'||
    memberships[0].row.task_id!==m.task_id||
    !directAgentReviewDisposition(review.decision,memberships[0].row.resolution))return null;
+  // A legacy closed batch can use NEEDS_FOLLOWUP as its disposition. Accept
+  // that spelling only when its immutable closure still matches all live evidence.
+  const ledger=memberships[0].ledger;
+  if(memberships[0].row.resolution==='NEEDS_FOLLOWUP'){
+   if(!closedDirectAgentBatchMatches(root,ledger))return null;
+  }
   const occupancy=probeOperatorArchiveOccupancy(root,token);
   if(occupancy.matching_task_process_count!==0||occupancy.shared_ui_lease_available!==true)return null;
   return {kind:'REVIEWED_TERMINAL_DIRECT_AGENT',collection_sha256:state.collection_sha256,
@@ -3843,7 +3859,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,prepareAgyPlanBinding,selectExecutorForNewTask,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
