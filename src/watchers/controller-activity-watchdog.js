@@ -675,6 +675,25 @@ function assessContinuationRequired(root=ROOT,options={}){
  return assessments.length===1?assessments[0]:{status:'MULTI_TASK_CONTINUATION_ASSESSMENT',no_retry:true,
    task_count:assessments.length,assessments};
 }
+function registeredWakeTargetForBinding(binding, claim = null) {
+ const b = claim?.binding || binding || {};
+ const d = claim?.receiver_diagnostics || {};
+ const expectedThreadTitle = d.expected_title || b.codex_thread_title || null;
+ const observedThreadTitle = d.observed_title || null;
+ const mismatch = claim?.status === 'TARGET_THREAD_OR_MODE_MISMATCH' ||
+  claim?.receiver_status === 'TARGET_THREAD_OR_MODE_MISMATCH';
+ return { read_only: true, slot_scoped: true, no_retry: true,
+  codex_thread_id: b.codex_thread_id || null,
+  codex_thread_title: expectedThreadTitle,
+  workspace: b.expected_workspace || null,
+  conversation_id: claim?.conversation_id || claim?.event?.conversation_id || b.conversation_id || null,
+  model: claim?.model || claim?.event?.model || b.expected_model || null,
+  observed_thread_title: observedThreadTitle,
+  wake_send_state: claim?.receiver_send_attempted === true ? 'SEND_ATTEMPTED' : 'NOT_SENT',
+  recipient_received: false,
+  select_or_click_wrong_thread: false,
+  mismatch };
+}
 function assessContinuationForBinding(root,binding,activeLeases,options){
  const lease=activeLeases.find(l=>l.task_token===binding.task_token)||null;
  const claimDir=path.join(root,'state','cursor-wake-event-claims');
@@ -745,16 +764,18 @@ function assessContinuationForBinding(root,binding,activeLeases,options){
      recipient_received:false,recipient_processed:false};
   }
  };
+ const wakeTarget=registeredWakeTargetForBinding(binding,claims[0]?.claim||null);
  if(claims.length===0){
  const planArtifact=options.planArtifact===null?null:(options.planArtifact||planArtifactForBinding(root,binding,{dispatch,responses,plan_sha256:dispatch?.plan_sha256||binding?.preflight?.manual_receipt?.plan_sha256||null}));
   const sameTaskLeases=activeLeases.filter(l=>l.task_token===binding.task_token);
   const distinctLeaseTasks=new Set(activeLeases.map(l=>l.task_token));
+  const base={task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
+   already_attempted:alreadyAttempted,wake_target:wakeTarget,slot_released:false,wake_sent:false};
   const decision=continuationContract.classifyObservedContinuation({binding,lease:sameTaskLeases[0]||null,settlements,responses,
    transcript,handoffs,dispatch,task,planArtifact,claimPresent:false,
    observedFallbackOnly:sameTaskLeases.length>0&&distinctLeaseTasks.size>1});
   if(decision.status!=='CONTINUATION_UNCLAIMED_REAL_TERMINAL')
-   return {...decision,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
-     escalation_attempted:false,already_attempted:alreadyAttempted};
+   return {...base,...decision,escalation_attempted:false};
   const projectId=options.projectId||projectIdForWorkspace(binding.expected_workspace);
   const registeredTarget=options.registeredTarget===null?null:
     (options.registeredTarget||continuationContract.registeredTargetFromBinding(binding,projectId,
@@ -762,19 +783,20 @@ function assessContinuationForBinding(root,binding,activeLeases,options){
   const details=continuationContract.buildObservedContinuationDetails({binding,decision,
     registeredTarget:registeredTarget||undefined});
   if(!details||!details.registered_target||!continuationContract.observedEventMessageId(details))
-   return {...decision,task_id:binding.task_id,task_token:binding.task_token,
-    phase:binding.phase,status:'CONTINUATION_IDENTITY_INCOMPLETE_NO_SEND',escalation_attempted:false,
-    already_attempted:alreadyAttempted};
+   return {...base,...decision,status:'CONTINUATION_IDENTITY_INCOMPLETE_NO_SEND',escalation_attempted:false};
   const observedEventMessageId=continuationContract.observedEventMessageId(details);
-  return {...decision,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
-    observed_event_message_id:observedEventMessageId,already_attempted:alreadyAttempted,
+  return {...base,...decision,observed_event_message_id:observedEventMessageId,
     ...escalateContinuation(decision,{...details,observed_event_message_id:observedEventMessageId},registeredTarget)};
  }
  const {claim,file}=claims[0];
  const decision=continuationContract.classifyContinuation({claim,claimFile:file,binding,lease,settlements,responses,transcript});
  if(!['CONTINUATION_PRE_SEND_REFUSAL','CONTINUATION_UNCLAIMED_REAL_TERMINAL'].includes(decision.status))
-  return {...decision,escalation_attempted:false,already_attempted:alreadyAttempted};
- return {...decision,already_attempted:alreadyAttempted,...escalateContinuation(decision,null,file)};
+  return {...decision,task_id:binding.task_id,task_token:binding.task_token,phase:binding.phase,
+   escalation_attempted:false,already_attempted:alreadyAttempted,wake_target:wakeTarget,
+   slot_released:false,wake_sent:false};
+ return {...decision,already_attempted:alreadyAttempted,task_id:binding.task_id,task_token:binding.task_token,
+  phase:binding.phase,wake_target:wakeTarget,slot_released:false,wake_sent:false,
+  ...escalateContinuation(decision,null,file)};
 }
 function cycle(root=ROOT,now=Date.now(),dry=false,opts={}){
  const conversationBindingReconciliation=reconcilePendingConversationBindings(root,{...opts,dryRun:dry});

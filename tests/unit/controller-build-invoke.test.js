@@ -521,6 +521,93 @@ async function run(){
   assert.equal(JSON.parse(fs.readFileSync(built.intent_file,'utf8')).plan_ready_confirmation,
    'RECIPIENT_TURN_CONFIRMED_SENDER_UNCERTAIN');
  });
+ await test('confirmed post-intent generation is reported separately from UNKNOWN no-generation proof',async f=>{
+  const behavior={};let intentBeforeInvoke=false;
+  const traceRoot=fs.mkdtempSync(path.join(os.tmpdir(),'build-generation-trace-'));
+  const traceDir=path.join(traceRoot,path.basename(f.workspace),conversation);
+  fs.mkdirSync(traceDir,{recursive:true});
+  const newGeneration='c1b2c3d4-1234-4234-8234-123456789abc';
+  fs.writeFileSync(path.join(traceDir,'responses.jsonl'),JSON.stringify({
+   hook_event_name:'afterAgentResponse',conversation_id:conversation,
+   generation_id:newGeneration,workspace_root:f.workspace,
+   timestamp:'2026-12-27T11:20:00.000Z'})+'\n');
+  const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior),traceRoot,
+   buildGenerationEvidence:{generation_started:true,generation_id:newGeneration,
+    conversation_id:conversation,observed_at:'2026-12-27T11:20:00.000Z',
+    source:'CURSOR_TRACEROOT_POST_INTENT_RESPONSE',generation_confirmed:true},
+   now:()=>new Date('2026-12-27T11:19:00.000Z')});
+  assert.equal(out.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');
+  assert.equal(out.generation_confirmed,true);
+  assert.equal(out.generation_id,newGeneration);
+  assert.equal(out.activation_surface,'ORIGINAL_EDITOR_TOP_BUILD');
+  assert.equal(out.no_retry,true);
+  assert.equal(behavior.calls.length,1);
+  const persisted=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')));
+  assert.equal(persisted.status,'BUILD_CLICK_SUBMITTED');
+  assert.equal(persisted.outcome,'GENERATION_START_OBSERVED');
+  assert.equal(persisted.generation_evidence.generation_confirmed,true);
+  assert.equal(persisted.generation_evidence.generation_id,newGeneration);
+  const binding=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-wake-binding.json')));
+  assert.equal(binding.build_generation_confirmed,true);
+  assert.equal(binding.build_generation_id,newGeneration);
+  fs.rmSync(traceRoot,{recursive:true,force:true});
+ });
+ await test('a reviewed committed Plan supersedes an earlier quota-failed PlanReady generation without re-arming',async f=>{
+  const bindingFile=path.join(f.root,'state','cursor-wake-binding.json');
+  const binding=JSON.parse(fs.readFileSync(bindingFile));
+  const earlierQuota='d1b2c3d4-1234-4234-8234-123456789abc';
+  const claimDir=path.join(f.root,'state','cursor-wake-event-claims');
+  fs.writeFileSync(path.join(claimDir,'quota.json'),JSON.stringify({task_id:task.task_id,
+   task_token:task.task_token,phase:'PlanReady',status:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',no_retry:true,
+   workspace:f.workspace,model:'claude-opus-5-5-xhigh-fast',conversation_id:conversation,
+   generation_id:earlierQuota,receiver_exit_code:4,receiver_send_attempted:false,
+   event:{hook_event_name:'afterAgentResponse',conversation_id:conversation,
+    generation_id:earlierQuota,model:'claude-opus-5-5-xhigh-fast',workspace_roots:[f.workspace]}}));
+  binding.committed_plan_generation_id=generation;
+  binding.earlier_failed_generation_ids=[earlierQuota];
+  binding.generation_isolation='REVIEWED_COMMITTED_PLAN_SEPARATED_FROM_EARLIER_FAILURE';
+  binding.plan_ready_confirmation='DOT_SYSTEM_EVENT_REVIEWED';
+  fs.writeFileSync(bindingFile,JSON.stringify(binding));
+  const collectionFile=path.join(f.root,'collections',f.m.task_token+'.json');
+  const stateFile=path.join(f.root,'state',f.m.task_token+'.json');
+  const reviewFile=path.join(f.root,'reviews',f.m.task_token+'.json');
+  const transcriptFile=path.join(f.root,'state','transcript.jsonl');
+  const planSha=crypto.createHash('sha256').update(fs.readFileSync(f.planFile)).digest('hex').toUpperCase();
+  fs.writeFileSync(transcriptFile,'{"type":"assistant"}\n');
+  const collection={schema_version:1,task_token:f.m.task_token,envelope:{task_id:f.m.task_id,mode:'Plan'},
+   dispatch:{status:'SUBMITTED',envelope_sha256:JSON.parse(fs.readFileSync(f.receiptFile)).envelope_sha256},
+   identity:{conversation_id:conversation,generation_id:generation,workspace:f.workspace},
+   response_evidence:{conversation_id:conversation,generation_id:generation,model:binding.expected_model},
+   plan_artifact:{path:f.planFile,sha256:planSha,token_verified:true,mode:'Plan'},
+   transcript:{path:transcriptFile,sha256:crypto.createHash('sha256').update(fs.readFileSync(transcriptFile)).digest('hex').toUpperCase()},
+   collection_commit_transaction_id:'COMMIT_TXN_1'};
+  const collectionBytes=Buffer.from(JSON.stringify(collection,null,2)+'\n');
+  fs.mkdirSync(path.dirname(collectionFile),{recursive:true});
+  fs.writeFileSync(collectionFile,collectionBytes);
+  const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
+  const digest=sha(collectionBytes);
+  const commit={status:'COMMITTED',task_id:f.m.task_id,task_token:f.m.task_token,
+   collection_sha256:digest,transaction_id:'COMMIT_TXN_1',conversation_id:conversation,generation_id:generation};
+  fs.writeFileSync(stateFile,JSON.stringify({task_token:f.m.task_token,state:'CONTROLLER_READY',
+   collection_sha256:digest,collection_commit:commit}));
+  fs.mkdirSync(path.dirname(reviewFile),{recursive:true});
+  fs.writeFileSync(reviewFile,JSON.stringify({task_id:f.m.task_id,task_token:f.m.task_token,
+   decision:'ACCEPTED',collection_sha256:digest,collection_path:collectionFile}));
+  fs.unlinkSync(path.join(claimDir,'plan.json'));
+  const dispatchRecord=JSON.parse(fs.readFileSync(f.receiptFile,'utf8'));
+  dispatchRecord.verified_mode='Plan';dispatchRecord.conversation_id=conversation;
+  fs.writeFileSync(f.receiptFile,JSON.stringify(dispatchRecord,null,2)+'\n');
+  const behavior={};
+  const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
+   driverFactory:makeDriver(f,behavior)});
+  assert.equal(out.stage,'BUILD_CLICK_SUBMITTED_NO_RETRY');
+  assert.equal(out.plan_generation_id,generation);
+  assert.equal(behavior.calls.length,1);
+  const persisted=JSON.parse(fs.readFileSync(path.join(f.root,'state','cursor-build-invocations',f.m.task_token+'.json')));
+  assert.equal(persisted.plan_generation_id,generation);
+  assert.equal(persisted.plan_ready_confirmation,'DOT_SYSTEM_EVENT_REVIEWED');
+ });
  console.log('RESULT: '+passed+' passed, 0 failed');
 }
 run().catch(error=>{console.error(error.stack||error);process.exitCode=1});

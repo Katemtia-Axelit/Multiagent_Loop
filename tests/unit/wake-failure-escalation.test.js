@@ -366,3 +366,65 @@ test('unknown send and settled claims never produce a continuation event', () =>
     assert.equal(comments,1,'one authenticated event per identity marker; no resend on UNKNOWN');
   }finally{fs.rmSync(root,{recursive:true,force:true})}
 });
+
+test('TARGET_THREAD_OR_MODE_MISMATCH emits bounded no-send diagnostics with project-correct routing', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wake-target-mismatch-'));
+  try {
+    const thread = '01a2785c-625d-79a1-b728-68899efd09e7';
+    const claim = { schema_version: 1, status: 'TARGET_THREAD_OR_MODE_MISMATCH', no_retry: true,
+      task_id: 'DOT-LEARN-110-124-FRONTEND-CONTINUATION-20261227-0615',
+      task_token: 'DOT_LEARN_110_124_FRONTEND_CONTINUATION_20261227_0615',
+      phase: 'BuildComplete', model: 'claude-opus-5-6-high',
+      receiver_status: 'TARGET_THREAD_OR_MODE_MISMATCH', receiver_exit_code: 4,
+      receiver_send_attempted: false, receiver_ok: false,
+      receiver_stages: ['script_started', 'target_thread_and_composer_verified'],
+      receiver_diagnostics: { observed_title: '观察', expected_title: '学习控制器' },
+      binding: { task_id: 'DOT-LEARN-110-124-FRONTEND-CONTINUATION-20261227-0615',
+        task_token: 'DOT_LEARN_110_124_FRONTEND_CONTINUATION_20261227_0615', phase: 'BuildComplete', no_retry: true,
+        codex_thread_id: thread, codex_thread_title: '学习控制器',
+        codex_wake_target_source: 'REGISTERED_TASK_BINDING',
+        plan_token: 'DOT_LEARN_110_124_FRONTEND_CONTINUATION_PLAN', expected_workspace: 'D:\\workspace\\learning',
+        expected_model: 'claude-opus-5-6-high' },
+      event: { conversation_id: '971a311e-f7aa-47d1-a3fb-39a9f1377734',
+        generation_id: '8ad66825-99a4-432f-ba37-ec4761b92085' } };
+    const claimFile = writeClaim(root, claim);
+    let comments = 0, body;
+    const options = { dataRoot: root, issueNumber: 125, verifyTarget: () => ({ ok: true }),
+      postComment: (repo, issue, text) => {
+        comments++; body = text;
+        assert.equal(repo, 'Katemtia-Axelit/Multiagent_Loop');
+        assert.equal(issue, 125);
+        return { ok: true, comment_id: 9101,
+          url: 'https://github.com/Katemtia-Axelit/Multiagent_Loop/pull/125#issuecomment-9101' };
+      } };
+    const out = escalateWakeFailure(claim, claimFile, options);
+    assert.equal(out.ok, true, String(out.code));
+    assert.equal(out.wake_send_state, 'NOT_SENT');
+    assert.equal(out.recipient_received, false);
+    assert.equal(out.no_retry, true);
+    assert.equal(out.target_repo, 'Katemtia-Axelit/Multiagent_Loop');
+    assert.equal(out.target_pr, 125);
+    assert.equal(out.wake_target.mismatch, true);
+    assert.equal(out.wake_target.select_or_click_wrong_thread, false);
+    assert.equal(out.wake_target.expected_thread_id, thread);
+    assert.equal(out.wake_target.expected_thread_title, '学习控制器');
+    assert.equal(out.wake_target.observed_thread_title, '观察');
+    assert.equal(out.wake_target.no_retry, true);
+    assert.equal(comments, 1);
+    assert.match(body, /wake_target: \{/);
+    assert.match(body, /"wake_send_state":"NOT_SENT"/);
+    assert.match(body, /"select_or_click_wrong_thread":false/);
+    const stored = readMessage(out.event_message_id, { dataRoot: root });
+    assert.equal(stored.ok, true);
+    const details = JSON.parse(stored.record.original_body);
+    assert.equal(details.project_id, 'Multiagent_Loop');
+    assert.equal(details.task_id, claim.task_id);
+    assert.equal(details.wake_target.expected_thread_id, thread);
+    // Learning task identity is preserved in the authorized runner diagnostic
+    // route without posting to an infra feature PR or a learning PR.
+    assert.match(claim.task_id, /^DOT-LEARN-/);
+    const second = escalateWakeFailure(claim, claimFile, options);
+    assert.equal(second.code, 'SYSTEM_EVENT_ALREADY_ATTEMPTED_NO_RETRY');
+    assert.equal(comments, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

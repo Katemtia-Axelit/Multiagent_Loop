@@ -968,3 +968,71 @@ test('registered original controller route resolves any bound project while pres
     target:{role:'dot',id:'main-controller'},task_id:'DOT_LEARN_117_AR03_BACKEND_20261224_0140'},LEARNING,136);
   assert.equal(learning.issue,117);
 });
+
+test('learning and infra system events never cross project PR routes', () => {
+  const { messageRoute, INFRA, LEARNING } = require('../../src/core/dispatcher-notification-route.js');
+  const learningEvent = { schema_version: 1, kind: 'system_event',
+    source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+    target: { role: 'dot', id: 'main-controller' }, project_id: 'Multiagent_Loop',
+    task_id: 'DOT-LEARN-110-124-FRONTEND-CONTINUATION-20261227-0615',
+    body: JSON.stringify({ project_id: 'super-automation-learning-tool',
+      wake_target: { wake_send_state: 'NOT_SENT', recipient_received: false, no_retry: true } }) };
+  const learningRoute = messageRoute(learningEvent, INFRA, 125);
+  assert.equal(learningRoute.issue, 86);
+  assert.equal(messageRoute(learningEvent, LEARNING, 136), null);
+  const infraEvent = { ...learningEvent, task_id: 'DOT-INFRA-32-36-86-LIVE-CONTINUATION-20261227-1115',
+    body: JSON.stringify({ project_id: 'Multiagent_Loop',
+      wake_target: { wake_send_state: 'NOT_SENT', recipient_received: false, no_retry: true } }) };
+  const infraRoute = messageRoute(infraEvent, INFRA, 125);
+  assert.equal(infraRoute.issue, 86);
+  assert.equal(messageRoute(infraEvent, LEARNING, 136), null);
+});
+
+test('first-hook notices use the registered runner route and recheck evidence before publication', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'first-hook-route-'));
+  const first = require('../../src/core/first-hook-profile.js');
+  const store = require('../../src/core/cursor-wake-binding-store.js');
+  const { notifyFirstHook } = require('../../src/dispatcher/first-hook-notice.js');
+  const { INFRA, LEARNING, messageRoute } = require('../../src/core/dispatcher-notification-route.js');
+  const originalReview = first.reviewEvidence, originalRead = store.readTaskBinding;
+  const token = 'DOT_LEARN_60_CSS_THEME_INTEGRATION_20261227_1208';
+  const binding = { task_id: 'DOT-LEARN-60-CSS-THEME-INTEGRATION-20261227-1208',
+    task_token: token, plan_token: 'DOT_LEARN_60_CSS_THEME_INTEGRATION_PLAN_20261227_1208' };
+  const profile = { model: 'GPT-6.1 Sol', context: '272K', reasoning: 'Medium', fast: false };
+  const proof = { profile, model: 'gpt-6.1-sol-medium', candidate: { verified: true },
+    evidence_sha256: 'A'.repeat(64), familyMatches: true };
+  try {
+    fs.mkdirSync(path.join(root, 'envelopes'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'envelopes', token + '.json'), '{}');
+    first.reviewEvidence = () => proof;
+    store.readTaskBinding = () => binding;
+    let posts = 0, body;
+    const options = { publish: (id, repo, issue, opts) => publishSystemEvent(id, repo, issue, {
+      ...opts, verifyTarget: () => ({ ok: true }), postComment: (r, n, text) => {
+        posts++; body = text;
+        return { ok: true, comment_id: 123, url: `https://github.com/${r}/pull/${n}#issuecomment-123` };
+      }
+    }) };
+    const conv = '11111111-1111-4111-8111-111111111111', gen = '22222222-2222-4222-8222-222222222222';
+    const result = notifyFirstHook(root, binding, 'PlanReady', conv, gen, options);
+    assert.equal(result.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(result.target_repo, INFRA);
+    assert.equal(posts, 1);
+    assert.match(body, /runner-first-hook-review/);
+    const saved = readMessage(result.message_id, { dataRoot: root }).record;
+    assert.ok(messageRoute(saved, INFRA, 125));
+    assert.equal(messageRoute(saved, LEARNING, 136), null);
+    const forged = { ...JSON.parse(saved.original_body), candidate_sha256: 'B'.repeat(64) };
+    const id = '33333333-3333-4333-8333-333333333333';
+    assert.equal(ingestEnvelope({ schema_version: 1, message_id: id, kind: 'system_event',
+      source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+      target: { role: 'dot', id: 'main-controller' }, project_id: 'Multiagent_Loop',
+      task_id: binding.task_id, body: JSON.stringify(forged) }, { dataRoot: root }).ok, true);
+    const denied = publishSystemEvent(id, INFRA, 125, { dataRoot: root,
+      verifyTarget: () => ({ ok: true }), postComment: () => { throw Error('must not send'); } });
+    assert.equal(denied.code, 'FIRST_HOOK_NOTICE_EVIDENCE_MISMATCH_NO_SEND');
+  } finally {
+    first.reviewEvidence = originalReview; store.readTaskBinding = originalRead;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

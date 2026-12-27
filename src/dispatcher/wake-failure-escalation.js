@@ -7,6 +7,47 @@ const { DATA_ROOT } = require('../core/paths.js');
 const continuationContract = require('../core/wake-continuation-contract.js');
 const { ingestEnvelope } = require('./message-store.js');
 const { publishSystemEvent } = require('./system-event-outbox.js');
+const { INFRA, LEARNING, messageRoute } = require('../core/dispatcher-notification-route.js');
+
+// Resolve the registered project destination from the task identity itself.
+// DOT-LEARN-* belongs to the learning controller's PR (136), never to infra PRs.
+function projectDestinationForTask(taskId, fallbackIssue = 125) {
+  const id = typeof taskId === 'string' ? taskId.toUpperCase().replace(/-/g, '_') : '';
+  // The dispatcher registration only authorizes system_event runner messages
+  // on the infra route (issue 86 / PR 125). Keep that authoritative route for
+  // runner diagnostics while tagging the task's owning project in the body so
+  // learning events never post to learning PRs or infra feature PRs.
+  if (/^DOT_LEARN_\d{1,4}_[A-Z0-9_]+$/.test(id))
+    return { repo: INFRA, issue: 86, default_pr: fallbackIssue,
+      project_id: 'Multiagent_Loop', title_marker: 'DOT-INFRA-86-DISPATCHER-20261222' };
+  if (/^DOT_INFRA_\d{1,4}_[A-Z0-9_]+$/.test(id))
+    return { repo: INFRA, issue: Number(/^DOT_INFRA_(\d{1,4})_/.exec(id)[1]),
+      default_pr: fallbackIssue, project_id: 'Multiagent_Loop', title_marker: 'DOT-INFRA-86-DISPATCHER-20261222' };
+  return { repo: INFRA, issue: fallbackIssue, default_pr: fallbackIssue,
+    project_id: 'Multiagent_Loop', title_marker: 'DOT-INFRA-86-DISPATCHER-20261222' };
+}
+
+function wakeTargetIdentity(claim) {
+  const binding = claim?.binding || {};
+  const diagnostics = claim?.receiver_diagnostics || {};
+  const observed = diagnostics.observed_title || null;
+  const expected = diagnostics.expected_title || binding.codex_thread_title || null;
+  const mismatch = claim?.status === 'TARGET_THREAD_OR_MODE_MISMATCH' ||
+    claim?.receiver_status === 'TARGET_THREAD_OR_MODE_MISMATCH';
+  return {
+    mismatch,
+    expected_thread_id: binding.codex_thread_id || null,
+    expected_thread_title: expected,
+    observed_thread_title: observed,
+    conversation_id: claim?.event?.conversation_id || claim?.conversation_id || null,
+    expected_workspace: binding.expected_workspace || null,
+    expected_model: claim?.model || claim?.event?.model || binding.expected_model || null,
+    wake_send_state: claim?.receiver_send_attempted === true ? 'SEND_ATTEMPTED' : 'NOT_SENT',
+    recipient_received: false,
+    no_retry: claim?.no_retry === true,
+    select_or_click_wrong_thread: false
+  };
+}
 
 function uuidFrom(seed) {
   const bytes = crypto.createHash('sha256').update(seed).digest().subarray(0, 16);
@@ -79,6 +120,10 @@ function publishRunnerPhaseEvent(claim, claimFile, eventType, options = {}) {
     send_state: sendState,
     target_thread_id: safeToken(claim.binding?.codex_thread_id),
     target_thread_source: safeToken(claim.binding?.codex_wake_target_source),
+    target_thread_title: safeToken(claim.binding?.codex_thread_title),
+    observed_thread_title: safeToken(claim.receiver_diagnostics?.observed_title),
+    recipient_received: false,
+    no_retry: true,
     model: safeToken(claim.model || claim.event?.model || claim.binding?.expected_model),
     workspace_sha256: typeof claim.binding?.expected_workspace === 'string'
       ? crypto.createHash('sha256').update(claim.binding.expected_workspace.toLowerCase()).digest('hex').toUpperCase() : null,
@@ -111,16 +156,23 @@ function publishRunnerPhaseEvent(claim, claimFile, eventType, options = {}) {
     return { ok: false, code: failure ? 'WAKE_FAILURE_IDENTITY_INCOMPLETE_NO_SEND' : 'RUNNER_PHASE_IDENTITY_INCOMPLETE_NO_SEND', task_id: claim.task_id,
       claim_id: claimId, send_state: sendState };
   const messageId = uuidFrom(`${eventType}:${claim.task_id}:${claim.phase}:${claimId}`);
+  const destination = projectDestinationForTask(claim.task_id, options.issueNumber || 125);
+  const projectIdInBody = details.project_id || destination.project_id || 'Multiagent_Loop';
+  const target = wakeTargetIdentity(claim);
+  details.wake_target = target;
   const envelope = { schema_version: 1, message_id: messageId, kind: 'system_event',
     source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
-    target: { role: 'dot', id: 'main-controller' }, project_id: 'Multiagent_Loop',
+    target: { role: 'dot', id: 'main-controller' }, project_id: projectIdInBody,
     task_id: claim.task_id, ...(details.run_id ? { run_id: details.run_id } : {}),
-    body: JSON.stringify(details) };
+    body: JSON.stringify({ ...details, project_id: projectIdInBody, wake_target: target }) };
   const accepted = ingestEnvelope(envelope, { dataRoot, now: options.now });
   if (!accepted.ok) return { ok: false, code: failure ? 'WAKE_FAILURE_EVENT_PERSIST_FAILED' : 'RUNNER_PHASE_EVENT_PERSIST_FAILED', event_message_id: messageId,
     error_code: accepted.code };
+  const route = messageRoute(envelope, destination.repo, destination.default_pr);
+  if (!route) return { ok: false, code: 'WAKE_FAILURE_PROJECT_ROUTE_UNVERIFIED_NO_SEND',
+    event_message_id: messageId, no_retry: true, wake_send_state: 'NOT_SENT', recipient_received: false };
   const sent = (options.publishSystemEvent || publishSystemEvent)(messageId,
-    'Katemtia-Axelit/Multiagent_Loop', options.issueNumber || 125, {
+    destination.repo, destination.default_pr, {
       dataRoot, ...(options.transportOptions ? { transportOptions: options.transportOptions } : {}),
       ...(options.verifyTarget ? { verifyTarget: options.verifyTarget } : {}),
       ...(options.postComment ? { postComment: options.postComment } : {}),
@@ -129,7 +181,9 @@ function publishRunnerPhaseEvent(claim, claimFile, eventType, options = {}) {
   return { ok: sent.ok === true, no_retry: true, code: sent.code, event_message_id: messageId,
     system_event_message_id: sent.system_event_message_id || null,
     comment_id: sent.comment_id || null, comment_url: sent.comment_url || null,
-    task_id: claim.task_id, claim_id: claimId, phase: claim.phase, send_state: sendState };
+    task_id: claim.task_id, claim_id: claimId, phase: claim.phase, send_state: sendState,
+    wake_send_state: target.wake_send_state, recipient_received: false,
+    wake_target: target, target_repo: destination.repo, target_pr: destination.default_pr };
 }
 
 function escalateWakeFailure(claim, claimFile, options = {}) {
@@ -230,16 +284,21 @@ function escalateContinuationRequired(claim, claimFile, options = {}) {
       !details.target_thread_id || !details.receiver_status)
     return { ok: false, code: 'CONTINUATION_IDENTITY_INCOMPLETE_NO_SEND', no_retry: true };
   const messageId = uuidFrom(`${details.event_type}:${details.task_id}:${details.phase}:${claimId}`);
+  const destination = projectDestinationForTask(details.task_id, options.issueNumber || 125);
+  const projectIdInBody = details.project_id || 'Multiagent_Loop';
   const envelope = { schema_version: 1, message_id: messageId, kind: 'system_event',
     source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
-    target: { role: 'dot', id: 'main-controller' }, project_id: 'Multiagent_Loop',
+    target: { role: 'dot', id: 'main-controller' }, project_id: projectIdInBody,
     task_id: details.task_id, ...(details.run_id ? { run_id: details.run_id } : {}),
-    body: JSON.stringify(details) };
+    body: JSON.stringify({ ...details, project_id: projectIdInBody }) };
   const accepted = ingestEnvelope(envelope, { dataRoot, now: options.now });
   if (!accepted.ok) return { ok: false, code: 'CONTINUATION_EVENT_PERSIST_FAILED',
     event_message_id: messageId, error_code: accepted.code, no_retry: true };
+  const route = messageRoute(envelope, destination.repo, destination.default_pr, { details });
+  if (!route) return { ok: false, code: 'CONTINUATION_PROJECT_ROUTE_UNVERIFIED_NO_SEND',
+    event_message_id: messageId, no_retry: true, wake_send_state: 'NOT_SENT', recipient_received: false };
   const sent = (options.publishSystemEvent || publishSystemEvent)(messageId,
-    'Katemtia-Axelit/Multiagent_Loop', options.issueNumber || 125, {
+    destination.repo, destination.default_pr, {
       dataRoot, ...(options.transportOptions ? { transportOptions: options.transportOptions } : {}),
       ...(options.verifyTarget ? { verifyTarget: options.verifyTarget } : {}),
       ...(options.postComment ? { postComment: options.postComment } : {}),
@@ -250,7 +309,8 @@ function escalateContinuationRequired(claim, claimFile, options = {}) {
     comment_id: sent.comment_id || null, comment_url: sent.comment_url || null,
     task_id: details.task_id, claim_id: claimId, phase: details.phase,
     send_state: details.send_state, continuation_class: details.continuation_class,
-    recipient_received: false, recipient_processed: false };
+    wake_send_state: details.send_state, recipient_received: false, recipient_processed: false,
+    target_repo: destination.repo, target_pr: destination.default_pr };
 }
 
 module.exports = { escalateRunnerPhaseTerminal, escalateWakeFailure, escalateContinuationRequired };
