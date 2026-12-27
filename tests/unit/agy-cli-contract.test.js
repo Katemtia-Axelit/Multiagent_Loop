@@ -407,6 +407,8 @@ test('provider-group quota isolation separates evidenced Claude exhaustion from 
     source_task_token: 'DOT_INFRA_AGY_CLAUDE_FAILURE_GUIDE_20261228_0210',
     source_submission_state: 'UNKNOWN',
     model: 'claude-opus-5-5-medium',
+    model_group: c.providerGroupOf('claude-opus-5-5-medium'),
+    scope: c.QUOTA_SCOPE_PROVIDER_GROUP,
     error_code: 'AGY_QUOTA_EXHAUSTED'
   };
   assert.equal(c.providerGroupOf('claude-opus-5-5-medium'), 'claude-third-party');
@@ -472,6 +474,8 @@ test('multi-group quota evidence respects actual expiry and fails closed on miss
     schema_version: c.QUOTA_EVIDENCE_SCHEMA, executor: 'agy-cli',
     status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
     overage_policy: 'DENY_PAID_OVERAGE', scope: 'PROVIDER_GROUP',
+    model: groups[0]?.model || null,
+    model_group: c.providerGroupOf(groups[0]?.model || null),
     groups, ...extra
   });
 
@@ -493,9 +497,11 @@ test('multi-group quota evidence respects actual expiry and fails closed on miss
   // All expired means no active exhaustion; no reset time is invented.
   assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', status([entry('claude-opus-5-5-medium', past)]), { now }).allow, true);
 
-  // Legacy single-record read compatibility (no schema_version/groups).
+  // Legacy single-record read compatibility (no schema_version/groups) requires valid scope and matching group.
   const legacy = { status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
-    overage_policy: 'DENY_PAID_OVERAGE', model: 'claude-opus-5-5-medium' };
+    overage_policy: 'DENY_PAID_OVERAGE', scope: c.QUOTA_SCOPE_PROVIDER_GROUP,
+    model_group: c.providerGroupOf('claude-opus-5-5-medium'),
+    model: 'claude-opus-5-5-medium' };
   assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', legacy, { now }).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
   assert.equal(c.quotaScopeAllows('gemini-helium-high', legacy, { now }).allow, true);
   const legacyExpired = { ...legacy, reset_at: past };
@@ -526,6 +532,40 @@ test('multi-group quota evidence respects actual expiry and fails closed on miss
   assert.equal(c.quotaExpiryMs({ expires_at: future, reset_at: future }).ok, true);
   assert.equal(c.quotaExpiryMs({ expires_at: future, reset_at: past }).code, 'QUOTA_EXPIRY_CONTRADICTORY');
   assert.equal(c.quotaExpiryMs({ expires_at: 'nope' }).code, 'QUOTA_EXPIRY_INVALID');
+});
+
+test('exhausted legacy evidence with missing or BOGUS scope denies Gemini even with a known Claude model', () => {
+  const now = new Date('2026-12-28T05:00:00.000Z');
+  const base = {
+    status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE',
+    model: 'claude-opus-5-5-medium'
+  };
+  const scoped = {
+    ...base, scope: c.QUOTA_SCOPE_PROVIDER_GROUP,
+    model_group: c.providerGroupOf(base.model)
+  };
+
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', scoped, { now }).allow, true);
+  for (const bad of [
+    { ...base },
+    { ...base, scope: null },
+    { ...base, scope: 'BOGUS' },
+    { ...base, scope: c.QUOTA_SCOPE_SHARED },
+    { ...base, scope: c.QUOTA_SCOPE_PROVIDER_GROUP, model_group: 'BOGUS' },
+    { ...base, scope: c.QUOTA_SCOPE_PROVIDER_GROUP, model_group: 'gemini' }
+  ]) {
+    for (const requested of ['gemini-helium-high', 'claude-sonnet-5-5-medium', 'unlisted-model']) {
+      const verdict = c.quotaScopeAllows(requested, bad, { now });
+      assert.equal(verdict.allow, false, JSON.stringify({ bad, requested }));
+      assert.equal(verdict.code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+      assert.equal(verdict.quota_scope, c.QUOTA_SCOPE_SHARED);
+    }
+  }
+  // Paid overage denial remains intact: relaxing overage_policy never blocks.
+  assert.equal(c.quotaScopeAllows('gemini-helium-high',
+    { ...base, overage_policy: 'ALLOW_PAID' }, { now }).allow, true);
 });
 
 test('planTerminalProtocolVerdict classifies real Helium terminal shapes without repairing or retrying', () => {

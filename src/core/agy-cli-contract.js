@@ -141,11 +141,14 @@ function quotaEvidenceDeny(requestedModel, code, quota_model = null) {
 /**
  * Evaluate one legacy (single-record) or versioned (multi-group) quota status.
  *
- * Legacy compatibility: a single EXHAUSTED record without `schema_version: 1`
- * and without `groups` is still read, but scope is conservative. Multi-group
- * records persist independent provider-group exhaustion evidence; an expired
- * group is ignored, while an unexpired other group blocks and a group with
- * missing/invalid/contradictory scope, group, or expiry fails closed.
+ * Scope rules (conservative by default):
+ *   - A proven QUOTA_EXHAUSTED + DENY_PAID_OVERAGE record with missing or
+ *     invalid scope (or a contradictory/unknown group) blocks every provider,
+ *     even when `model` is allowlisted and known.
+ *   - Only a positively expired evidence entry may be ignored; unknown,
+ *     invalid, or contradictory expiry fails closed.
+ *   - Multi-group records persist independent provider-group exhaustion
+ *     evidence; an unexpired other group remains blocked.
  */
 function quotaScopeAllows(requestedModel, quotaStatus, { now = () => new Date() } = {}) {
   const requestedGroup = providerGroupOf(requestedModel);
@@ -163,10 +166,14 @@ function quotaScopeAllows(requestedModel, quotaStatus, { now = () => new Date() 
   if (nowMs === null) return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
 
   if (quotaStatus.schema_version === QUOTA_EVIDENCE_SCHEMA && Array.isArray(quotaStatus.groups)) {
-    if (quotaStatus.scope !== undefined && quotaStatus.scope !== QUOTA_SCOPE_PROVIDER_GROUP)
+    // Only a positively valid scoped record may carry independent group entries;
+    // missing/invalid scope fails closed even if `model` is allowlisted.
+    if (quotaStatus.scope !== QUOTA_SCOPE_PROVIDER_GROUP ||
+        !quotaStatus.model ||
+        providerGroupOf(quotaStatus.model) === QUOTA_SCOPE_SHARED ||
+        quotaStatus.model_group !== providerGroupOf(quotaStatus.model)) {
       return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
-    if (quotaStatus.scope === QUOTA_SCOPE_SHARED)
-      return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
+    }
     const groups = quotaStatus.groups;
     if (!groups.length) return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
     for (const entry of groups) {
@@ -204,10 +211,14 @@ function quotaScopeAllows(requestedModel, quotaStatus, { now = () => new Date() 
     };
   }
 
-  if (quotaStatus.scope === QUOTA_SCOPE_SHARED || !quotaStatus.model ||
+  // Legacy single-record compatibility requires valid scope and a matching
+  // provider group; exhausted evidence with missing/invalid scope is never
+  // promoted into an independent group allowance.
+  if (quotaStatus.scope !== QUOTA_SCOPE_PROVIDER_GROUP ||
+      !quotaStatus.model ||
       providerGroupOf(quotaStatus.model) === QUOTA_SCOPE_SHARED ||
       requestedGroup === QUOTA_SCOPE_SHARED ||
-      (quotaStatus.model_group !== undefined && quotaStatus.model_group !== providerGroupOf(quotaStatus.model))) {
+      quotaStatus.model_group !== providerGroupOf(quotaStatus.model)) {
     return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
   }
   const expiry = quotaExpiryMs(quotaStatus);

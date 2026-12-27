@@ -1125,6 +1125,162 @@ test('independent provider-group quota exhaustion persists in both orders, respe
   }
 });
 
+test('recording a group exhaustion preserves unexpired legacy unknown/global restrictions and discards only positively expired ones', () => {  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-quota-legacy-'));
+  const fixed = new Date('2026-12-28T05:00:00.000Z');
+  const future = '2026-12-28T09:00:00.000Z';
+  const past = '2026-12-28T04:00:00.000Z';
+  const now = () => fixed;
+  const legacy = (extra = {}) => ({
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'SHARED_OR_UNKNOWN',
+    model_group: 'SHARED_OR_UNKNOWN', model: null,
+    source_task_token: 'DOT_QUOTA_LEGACY_SHARED_01',
+    source_submission_state: 'UNKNOWN', ...extra
+  });
+  const recordClaude = (root) => agyRunner.recordQuotaExhausted(root, {
+    taskToken: 'DOT_QUOTA_CLAUDE_SHARED', model: 'claude-opus-5-5-medium',
+    errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
+    sanitizedMessage: '5-hour third-party usage limit reached', expiresAt: future, now
+  });
+  try {
+    // Legacy unknown record followed by Claude must not allow Gemini.
+    const legacyRoot = path.join(base, 'legacy-unknown');
+    fs.mkdirSync(path.join(legacyRoot, 'state', 'agy-cli'), { recursive: true });
+    fs.writeFileSync(agyRunner.quotaStatusPath(legacyRoot), JSON.stringify(legacy()));
+    const afterClaude = recordClaude(legacyRoot);
+    assert.equal(afterClaude.scope, 'SHARED_OR_UNKNOWN');
+    assert.ok(afterClaude.groups.some((g) => g.scope === 'SHARED_OR_UNKNOWN'));
+    assert.ok(afterClaude.groups.some((g) => g.model_group === 'claude-third-party'));
+    for (const model of ['claude-sonnet-5-5-medium', 'gemini-helium-high', 'unlisted-model']) {
+      assert.equal(agyContract.quotaScopeAllows(model, afterClaude, { now }).code,
+        'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+    }
+    assert.equal(agyRunner.readQuotaStatus(legacyRoot).scope, 'SHARED_OR_UNKNOWN');
+
+    // Reverse order: Claude group first, then legacy unknown arrives concurrently.
+    const reverseRoot = path.join(base, 'reverse-unknown');
+    const afterFirst = recordClaude(reverseRoot);
+    const merged = agyRunner.mergeQuotaExhaustionRecord(afterFirst,
+      legacy({ observed_at: '2026-12-28T04:30:00.000Z' }), fixed);
+    assert.equal(merged.scope, 'SHARED_OR_UNKNOWN');
+    assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', merged, { now }).allow, false);
+    assert.equal(agyContract.quotaScopeAllows('claude-sonnet-5-5-medium', merged, { now }).allow, false);
+
+    // Positively expired legacy unknown restriction may be discarded.
+    const expiredRoot = path.join(base, 'expired-unknown');
+    fs.mkdirSync(path.join(expiredRoot, 'state', 'agy-cli'), { recursive: true });
+    fs.writeFileSync(agyRunner.quotaStatusPath(expiredRoot), JSON.stringify(legacy({ expires_at: past, reset_at: past })));
+    const refreshed = recordClaude(expiredRoot);
+    assert.equal(refreshed.scope, 'PROVIDER_GROUP');
+    assert.equal(refreshed.groups.some((g) => g.scope === 'SHARED_OR_UNKNOWN'), false);
+    assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', refreshed, { now }).allow, true);
+    assert.equal(agyContract.quotaScopeAllows('claude-sonnet-5-5-medium', refreshed, { now }).code,
+      'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+
+    // Legacy evidence without a proven expiry is never discarded.
+    const noExpiryRoot = path.join(base, 'no-expiry-unknown');
+    fs.mkdirSync(path.join(noExpiryRoot, 'state', 'agy-cli'), { recursive: true });
+    fs.writeFileSync(agyRunner.quotaStatusPath(noExpiryRoot),
+      JSON.stringify(legacy({ scope: undefined, model: 'claude-opus-5-5-medium' })));
+    const noExpiry = recordClaude(noExpiryRoot);
+    assert.equal(noExpiry.scope, 'SHARED_OR_UNKNOWN');
+    assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', noExpiry, { now }).allow, false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('concurrent independent group writers survive a busy status lock and fail conservatively when the lock cannot be acquired', async () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-quota-lock-'));
+  const fixed = new Date('2026-12-28T05:00:00.000Z');
+  const now = () => fixed;
+  const expiresAt = '2026-12-28T09:00:00.000Z';
+  try {
+    // Deterministic busy-lock recovery: a held lock is released after two
+    // bounded retries, and a permanently held lock fails closed with LOCK_BUSY.
+    const heldRoot = path.join(base, 'held');
+    const lockPath = agyRunner.quotaStatusLockPath(heldRoot);
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    const holder = { nonce: null };
+    const sleepCalls = [];
+    let releaseAfter = 2;
+    const acquireWithRetry = () => agyRunner.recordQuotaExhausted(heldRoot, {
+      taskToken: 'DOT_QUOTA_BUSY_01', model: 'claude-opus-5-5-medium',
+      errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
+      sanitizedMessage: 'HTTP 429', expiresAt, now,
+      lockRetries: 2, lockRetryDelayMs: 0, lockSleep: () => {
+        sleepCalls.push(1);
+        if (--releaseAfter === 0) fs.unlinkSync(lockPath);
+      }
+    });
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce: 'external-holder' }));
+    const recovered = acquireWithRetry();
+    assert.deepEqual(sleepCalls, [1, 1]);
+    assert.equal(recovered.scope, 'PROVIDER_GROUP');
+    assert.ok(recovered.groups.some((g) => g.model_group === 'claude-third-party'));
+    assert.equal(fs.existsSync(lockPath), false);
+    assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', recovered, { now }).allow, true);
+
+    // Permanent lock contention must throw conservatively without overwriting state.
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce: 'external-holder' }));
+    assert.throws(() => agyRunner.recordQuotaExhausted(heldRoot, {
+      taskToken: 'DOT_QUOTA_BUSY_02', model: 'gemini-helium-high',
+      errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
+      sanitizedMessage: 'HTTP 429', expiresAt, now,
+      lockRetries: 1, lockRetryDelayMs: 0, lockSleep: () => {}
+    }), (error) => error.code === 'AGY_QUOTA_STATUS_LOCK_BUSY');
+    const unchanged = agyRunner.readQuotaStatus(heldRoot);
+    assert.equal(unchanged.groups.length, 1);
+    assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', unchanged, { now }).allow, true);
+    fs.unlinkSync(lockPath);
+
+    // Lost lock ownership (external deletion/replacement) must fail conservatively.
+    const stolenRoot = path.join(base, 'stolen');
+    fs.mkdirSync(path.dirname(agyRunner.quotaStatusLockPath(stolenRoot)), { recursive: true });
+    assert.throws(() => agyRunner.withQuotaStatusLock(stolenRoot, () => {
+      fs.writeFileSync(agyRunner.quotaStatusLockPath(stolenRoot), JSON.stringify({ nonce: 'other' }));
+      return 'inner';
+    }), /AGY_QUOTA_STATUS_LOCK_OWNERSHIP_LOST/);
+    assert.equal(fs.existsSync(agyRunner.quotaStatusPath(stolenRoot)), false);
+
+    // Real concurrent child processes with independent scope evidence.
+    const concurrentRoot = path.join(base, 'concurrent-processes');
+    const script = [
+      'const r = require("./src/driver/agy-primary-task-runner.js");',
+      'const now = () => new Date("2026-12-28T05:00:00.000Z");',
+      'const args = process.argv.slice(1);',
+      'r.recordQuotaExhausted(process.env.CONTROLLER_LOOP_ROOT, {',
+      '  taskToken: "DOT_CONC_LOCK_" + args[0], model: args[1],',
+      '  errorCode: "AGY_QUOTA_EXHAUSTED", submissionState: "UNKNOWN",',
+      '  sanitizedMessage: "HTTP 429", expiresAt: "2026-12-28T09:00:00.000Z", now });'
+    ].join('\n');
+    const children = [
+      ['a', 'claude-opus-5-5-medium'],
+      ['b', 'gemini-helium-high']
+    ].map(([tag, model]) => cp.spawn(process.execPath, ['-e', script, tag, model], {
+      cwd: CODE_ROOT, encoding: 'utf8', windowsHide: true,
+      env: { ...process.env, CONTROLLER_LOOP_ROOT: concurrentRoot }
+    }));
+    const childResults = await Promise.all(children.map((child) => new Promise((resolve, reject) => {
+      let stdout = '', stderr = '';
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.on('error', reject);
+      child.on('close', (code) => code === 0 ? resolve(stdout) : reject(new Error(stderr || 'exit ' + code)));
+    })));
+    assert.equal(childResults.length, 2);
+    const concurrent = agyRunner.readQuotaStatus(concurrentRoot);
+    assert.deepEqual(concurrent.groups.map((g) => g.model_group).sort(), ['claude-third-party', 'gemini']);
+    assert.equal(fs.existsSync(agyRunner.quotaStatusLockPath(concurrentRoot)), false);
+    for (const model of ['claude-sonnet-5-5-medium', 'gemini-4-neon-low']) {
+      assert.equal(agyContract.quotaScopeAllows(model, concurrent, { now }).code,
+        'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('Helium terminal protocol failures record structured verdicts without retry or fake success', () => {
   const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-helium-verdict-'));
   const stub = makeFakeAgyStub(base);
