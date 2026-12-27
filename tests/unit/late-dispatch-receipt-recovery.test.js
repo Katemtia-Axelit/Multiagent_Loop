@@ -73,7 +73,9 @@ function createFixture(taskToken,{batchStatus='OPEN',resolution=null,includeInte
  const transcriptPath=path.join(convDir,conversationId+'.jsonl');
  const transcript=[
   {role:'user',message:{content:[{type:'text',text:'<user_query>\n'+prompt+'\n</user_query>'}]}},
-  {role:'assistant',message:{content:[{type:'text',text:'Completed the read-only audit.\n'+taskToken}]}},
+  {role:'assistant',message:{content:[{type:'text',text:'First final response.\n'+taskToken}]}},
+  {type:'turn_ended',status:'success'},
+  {role:'assistant',message:{content:[{type:'text',text:'Final follow-up response.\n'+taskToken}]}},
   {type:'turn_ended',status:'success'}
  ];
  write(transcriptPath,transcript.map(x=>JSON.stringify(x)).join('\n')+'\n');
@@ -94,9 +96,9 @@ function createFixture(taskToken,{batchStatus='OPEN',resolution=null,includeInte
  fs.utimesSync(firstHandoff,firstTime,firstTime);
  fs.utimesSync(finalHandoff,finalTime,finalTime);
  const responses=[
-  {timestamp:completed1,conversation_id:conversationId,generation_id:g1,
+  {timestamp:completed1,conversation_id:conversationId,generation_id:g1,hook_event_name:'afterAgentResponse',
    transcript_path:transcriptPath,text:'First final response.\n'+taskToken},
-  {timestamp:completed2,conversation_id:conversationId,generation_id:g2,
+  {timestamp:completed2,conversation_id:conversationId,generation_id:g2,hook_event_name:'afterAgentResponse',
    transcript_path:transcriptPath,text:'Final follow-up response.\n'+taskToken}
  ];
  write(path.join(convDir,'responses.jsonl'),responses.map(x=>JSON.stringify(x)).join('\n')+'\n');
