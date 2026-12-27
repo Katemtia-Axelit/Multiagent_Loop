@@ -154,6 +154,71 @@ test('explicit archived UNKNOWN release preserves the other live slot and origin
   assert.equal(store.readWorkspaceLock(env.root, b.workspace_path).task_token, b.task_token);
 });
 
+test('archived ACTIVE Plan-only slot requires unchanged exact evidence and no Build', (t) => {
+  const env = envFor(2); t.after(env.cleanup);
+  const a = identity(env.resources[0], 1), b = identity(env.resources[1], 2);
+  for (const id of [a, b]) {
+    assert.equal(store.acquireSlotLease(env.root, id).ok, true);
+    bindingStore.writeTaskBinding(env.root, scopedBinding(id));
+    assert.equal(store.acquireWorkspaceWriteLock(env.root, id).ok, true);
+  }
+  const current = bindingStore.readTaskBinding(env.root, a.task_token);
+  const files = {
+    task: ['tasks', a.task_token + '.json'],
+    dispatch_intent: ['state', 'dispatch-auto', a.task_token + '.json'],
+    runtime: ['state', 'dispatch-auto-runtime', a.task_token + '.json'],
+    dispatch_receipt: ['dispatches', a.task_token + '.json'],
+    worker_log: ['logs', 'dispatch-workers', a.task_token + '.log']
+  };
+  const write = (parts, data) => {
+    const f = path.join(env.root, ...parts);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, typeof data === 'string' ? data : JSON.stringify(data));
+    return f;
+  };
+  const sources = {};
+  for (const [name, parts] of Object.entries(files)) {
+    const f = write(parts, { task_token: a.task_token });
+    const bytes = fs.readFileSync(f);
+    sources[name] = { present: true, size_bytes: bytes.length,
+      sha256: require('node:crypto').createHash('sha256').update(bytes).digest('hex').toUpperCase() };
+  }
+  write(['state', a.task_token + '.json'], { task_token: a.task_token, state: 'CONTROLLER_READY' });
+  write(['state', 'cursor-wake-event-claims', 'plan.json'], {
+    task_id: a.task_id, task_token: a.task_token, workspace: a.workspace_path,
+    phase: 'PlanReady', status: 'WAKE_CONFIRMED', no_retry: true
+  });
+  const archive = { schema_version: 1, kind: 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY',
+    task_id: a.task_id, task_token: a.task_token, workspace: a.workspace_path,
+    delivery_outcome: 'UNKNOWN', no_retry: true, archived_at: new Date().toISOString(),
+    binding_sha256: bindingStore.bindingDigest(current),
+    authorization: { source: 'USER_DIRECT', scope: 'EXACT_TASK_FORCE_ARCHIVE_AND_RELEASE_BINDING',
+      confirmation: 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' },
+    source_snapshot: { phase: 'PlanReady', sources, lifecycle: {
+      task_state: 'CONTROLLER_READY', dispatch_intent_status: 'SEND_INTENT_NO_AUTO_RETRY',
+      runtime_status: 'RECEIPT_CONFIRMED', runner_exit_code: 0, receipt_status: 'SUBMITTED',
+      claim_count: 1, claims: [{ phase: 'PlanReady', status: 'WAKE_CONFIRMED', no_retry: true }]
+    } } };
+  bindingStore.archiveActiveBinding(env.root, { taskId: a.task_id, taskToken: a.task_token,
+    expectedWorkspace: a.workspace_path, expectedActiveSha256: bindingStore.bindingDigest(current),
+    archiveRecord: archive });
+  const opts = { confirmation: 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY',
+    probe: () => ({ matching_task_process_count: 0, shared_ui_lease_available: true }) };
+  const build = write(['state', 'cursor-build-invocations', a.task_token + '.json'], {});
+  assert.equal(store.releaseArchivedTaskSlot(env.root, a, opts).code, 'ARCHIVED_ACTIVE_PLAN_ONLY_NOT_PROVEN');
+  fs.unlinkSync(build);
+  const task = path.join(env.root, ...files.task), original = fs.readFileSync(task);
+  fs.writeFileSync(task, 'changed');
+  assert.equal(store.releaseArchivedTaskSlot(env.root, a, opts).code, 'ARCHIVED_ACTIVE_PLAN_ONLY_NOT_PROVEN');
+  fs.writeFileSync(task, original);
+  assert.equal(store.releaseArchivedTaskSlot(env.root, a, { ...opts,
+    probe: () => ({ matching_task_process_count: 1, shared_ui_lease_available: true }) }).ok, false);
+  assert.equal(store.releaseArchivedTaskSlot(env.root, a, opts).code, 'POOL_ARCHIVED_TASK_SLOT_RELEASED_NO_RETRY');
+  assert.equal(store.readLease(env.root, a.worker_id), null);
+  assert.equal(store.readLease(env.root, b.worker_id).state, 'ACTIVE');
+  assert.equal(bindingStore.readTaskBinding(env.root, a.task_token).state, 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY');
+});
+
 test('capacity 3 is config-driven with three distinct workspaces and same-workspace conflict rejection', (t) => {
   const env = envFor(3);
   t.after(env.cleanup);
