@@ -602,7 +602,12 @@ async function run(){
   await assert.rejects(()=>invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
    driverFactory:makeDriver(f,{})}),/COMMITTED_PLAN_GENERATION_MISMATCH_NO_RETRY/);
   delete binding.committed_plan_generation_id;
+  // A reviewed committed Plan can precede the conversation binding as well.
+  binding.phase='PlanReady';binding.conversation_id=null;
+  delete binding.build_armed_from_generation;
   fs.writeFileSync(bindingFile,JSON.stringify(binding));
+  const armed=armBuildWakeBinding(f.m,f.e,{root:f.root,workspace:f.workspace});
+  assert.equal(armed.stage,'BUILD_WAKE_ARMED');
   const behavior={};
   const out=await invokeBuildOnce(f.m,f.e,{root:f.root,workspace:f.workspace,
    driverFactory:makeDriver(f,behavior)});

@@ -2957,7 +2957,7 @@ function acceptedPlanClaimsAllowBuild(rawClaims,m){
 // the exact reviewed conversation/generation. The next binding records it.
 function assertCommittedPlanGeneration(binding,accepted,claim){
  if(!accepted?.committed_plan_generation_id)return;
- assert(binding.conversation_id===accepted.conversation_id&&
+ assert((binding.conversation_id==null||binding.conversation_id===accepted.conversation_id)&&
   claim.conversation_id===accepted.conversation_id&&
   claim.generation_id===accepted.committed_plan_generation_id&&
   (binding.committed_plan_generation_id==null||
