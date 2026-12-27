@@ -169,22 +169,41 @@ function archiveDeadOwner(root, id, instance, expectedHash, confirmation, option
     const p = paths(root, id, instance);
     function inspect() {
       const owner = read(p.owner), version = read(p.version);
+      const registryRoot = require('./workspace-registry.js').workspacePath('multiagent-loop');
+      const ownerRoot = owner?.code_root && path.resolve(owner.code_root).toLowerCase();
+      const currentRoot = path.resolve(CODE_ROOT).toLowerCase();
+      const registeredRoot = registryRoot && path.resolve(registryRoot).toLowerCase();
       if (!owner || owner.service_id !== id || owner.instance_id !== instance ||
           !Number.isSafeInteger(owner.pid) || owner.pid < 1 || !owner.capture_installed ||
-          path.resolve(owner.code_root || '').toLowerCase() !== path.resolve(CODE_ROOT).toLowerCase() ||
+          !ownerRoot || (ownerRoot !== currentRoot && ownerRoot !== registeredRoot) ||
           !version || version.pid !== owner.pid || version.instance_id !== instance ||
           version.service_id !== id || version.started_at !== owner.started_at ||
           !/^[A-F0-9]{64}$/.test(version.source_tree_sha256 || '') ||
           hash(fs.readFileSync(p.owner)) !== expectedHash || fs.existsSync(p.request))
         throw Error('OBSERVER_DEAD_OWNER_IDENTITY_UNPROVEN_NO_WRITE');
       const processes = probe(), rows = processes.services?.filter(row => row.id === id);
+      // A versioned runtime can recover a dead owner from the registered
+      // repository only after checking that original entry point too.
+      if (ownerRoot !== currentRoot) {
+        const cutover=require('./cutover-cli.js');
+        const inventory=(options.originalInventory || cutover.enumerateNodeProcesses)();
+        const service=require('./runtime-services.js').SERVICES.find(s=>s.id===id);
+        if (!inventory.complete || !service ||
+            cutover.classifyServiceProcesses(service,inventory,owner.code_root,root).probe_status!=='PROVEN_ABSENT')
+          throw Error('OBSERVER_ORIGINAL_PROCESS_ABSENCE_UNPROVEN_NO_WRITE');
+      }
       const pid = pidProbe(owner.pid);
       const gate = quiescence.inspect(root), resources = pool.inspectPool(root);
+      const archivedSends=gate.active_send_records ?
+        require('./archived-stopped-send.js').inspectArchivedStoppedSends(root,options.sendChecks) :
+        {proven:0,unproven:0};
       if (processes.process_inventory_status !== 'COMPLETE' || rows?.length !== 1 ||
           rows[0].probe_status !== 'PROVEN_ABSENT' || !pid.complete || pid.matches !== 0 ||
           owner.pid === process.pid || !absent(owner.pid) ||
           gate.state !== 'OPEN' || gate.admission_lock !== 'ABSENT' ||
-          gate.active_send_records !== 0 || gate.unreadable_send_records !== 0 ||
+          archivedSends.unproven !== 0 || gate.active_send_records !== archivedSends.proven ||
+          gate.unreadable_send_records !== 0 || gate.active_agy_executions !== 0 ||
+          gate.unreadable_agy_executions !== 0 ||
           gate.running_receiver_claims !== 0 || gate.unreadable_receiver_claims !== 0 ||
           gate.shared_ui_lease !== 'ABSENT' || resources.active_leases !== 0 ||
           !Array.isArray(resources.leases) || !Array.isArray(resources.workspace_locks) ||
@@ -197,7 +216,7 @@ function archiveDeadOwner(root, id, instance, expectedHash, confirmation, option
       return { owner, version_sha256: hash(fs.readFileSync(p.version)),
         process_inventory: { status: processes.process_inventory_status, service: rows[0].probe_status,
           pid_matches: pid.matches, process_count: pid.count },
-        admission: gate.state, active_sends: 0, receiver_claims: 0,
+        admission: gate.state, active_sends: 0, archived_stopped_sends:archivedSends.proven, receiver_claims: 0,
         preserved_resources_sha256: hash(JSON.stringify([resources.leases, resources.workspace_locks])),
         unknown_leases: resources.unknown_leases, workspace_locks: resources.workspace_locks.length };
     }

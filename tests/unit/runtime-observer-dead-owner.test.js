@@ -24,6 +24,12 @@ test('dead observer archive requires exact absent identity and preserves evidenc
     fs.writeFileSync(base + '.stop.json', '{}');
     assert.throws(() => observer.archiveDeadOwner(root, id, instance, sha, confirm, options), /IDENTITY_UNPROVEN/);
     fs.unlinkSync(base + '.stop.json');
+    const sendDir=path.join(root,'state','dispatch-auto-runtime');
+    fs.mkdirSync(sendDir,{recursive:true});
+    const send=path.join(sendDir,'UNPROVEN_SEND.json');
+    fs.writeFileSync(send,JSON.stringify({task_token:'UNPROVEN_SEND',status:'RUNNER_RUNNING'}));
+    assert.throws(() => observer.archiveDeadOwner(root,id,instance,sha,confirm,options), /QUIESCENCE_UNPROVEN/);
+    fs.unlinkSync(send);
     const result = observer.archiveDeadOwner(root, id, instance, sha, confirm, options);
     assert.equal(result.code, 'DEAD_OWNER_ARCHIVED');
     assert.equal(digest(fs.readFileSync(result.archive)), sha);
