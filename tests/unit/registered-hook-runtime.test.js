@@ -8,7 +8,7 @@ const cp = require('node:child_process');
 const { verifyPinnedRuntime } = require('../../src/watchers/cursor-lifecycle-hook.js');
 
 test('registered hook accepts only a clean exact runtime with the installed adapter', t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-runtime-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hook-runtime-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dir = path.join(root, 'src', 'watchers');
   fs.mkdirSync(dir, { recursive: true });
@@ -21,10 +21,13 @@ test('registered hook accepts only a clean exact runtime with the installed adap
   fs.writeFileSync(installed, 'adapter');
   const git = (...args) => cp.execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
   git('init', '-q');
+  git('config', 'core.autocrlf', 'false');
   git('add', '.');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture');
   const commit = git('rev-parse', 'HEAD');
   git('update-ref', 'refs/remotes/origin/master', commit);
+  assert.equal(path.resolve(git('rev-parse', '--show-toplevel')).toLowerCase(), path.resolve(root).toLowerCase());
+  assert.equal(git('status', '--porcelain', '--untracked-files=normal'), '');
   assert.equal(verifyPinnedRuntime(root, commit, installed, root).consumer, consumer);
   assert.throws(() => verifyPinnedRuntime(root, '0'.repeat(40), installed, root), /HOOK_RUNTIME_VERSION_MISMATCH/);
   fs.writeFileSync(installed, 'foreign');
