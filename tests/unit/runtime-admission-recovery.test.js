@@ -21,7 +21,7 @@ test('pending-conversation observation uses the same exact dead-owner proof',()=
   } finally {fs.rmSync(f.root,{recursive:true,force:true});}
 });
 test('other admission owners remain ineligible',()=>{
-  const f=fixture('cursor-primary-task-runner:send');try {
+  const f=fixture('cursor-primary-task-runner:other');try {
     assert.throws(()=>recovery.quarantine(f.root,f.hash,recovery.CONFIRM,dead),/OWNER_NOT_SUPPORTED/);
     assert.deepEqual(fs.readFileSync(f.file),f.bytes);
   } finally {fs.rmSync(f.root,{recursive:true,force:true});}
@@ -53,5 +53,16 @@ test('a lease that changes during the second check is preserved',()=>{
       if(++calls===2)fs.appendFileSync(f.file,' ');return {complete:true,count:3,matches:0};
     }}),/SOURCE_CHANGED_NO_WRITE/);
     assert.equal(fs.existsSync(f.file),true);assert.notEqual(sha(fs.readFileSync(f.file)),f.hash);
+  } finally {fs.rmSync(f.root,{recursive:true,force:true});}
+});
+
+test('dead send admission requires separate confirmation and preserves unknown task',()=>{
+  const f=fixture('cursor-primary-task-runner:send');try {
+    assert.equal(recovery.inspect(f.root,dead).code,'DEAD_SEND_LEASE_PROVEN');
+    assert.throws(()=>recovery.quarantine(f.root,f.hash,recovery.CONFIRM,dead),/EXACT_CONFIRMATION_REQUIRED/);
+    assert.throws(()=>recovery.quarantine(f.root,f.hash,recovery.SEND_CONFIRM,{...dead,signalProbe:()=>false}),/IDENTITY_NOT_PROVEN/);
+    const out=recovery.quarantine(f.root,f.hash,recovery.SEND_CONFIRM,dead);
+    assert.equal(out.code,'DEAD_SEND_LEASE_QUARANTINED');assert.equal(out.task_settled,false);
+    assert.deepEqual(fs.readFileSync(out.archive),f.bytes);
   } finally {fs.rmSync(f.root,{recursive:true,force:true});}
 });
