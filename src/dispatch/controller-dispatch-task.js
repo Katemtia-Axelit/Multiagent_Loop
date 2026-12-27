@@ -28,7 +28,7 @@ const { DATA_ROOT: ROOT, CODE_ROOT, TRACE_ROOT, PROJECTS_ROOT } = require('../co
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
 const firstHook=require('../core/first-hook-profile.js');
-const {reviewedPlan,reviewedRevisionForBinding}=require('../core/reviewed-plan-evidence.js');
+const {reviewedPlan,reviewedRevisionForBinding,reviewedPlanForStoppedArchive}=require('../core/reviewed-plan-evidence.js');
 const continuationContract=require('../core/wake-continuation-contract.js');
 const {classifySlotContinuation}=require('../core/cursor-terminal-evidence.js');
 const phasePaths=require('../core/phase-result-paths.js');
@@ -1589,7 +1589,7 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
  const intent=readMaybe(path.join(root,'state','dispatch-auto',m.task_token+'.json'));
  // A reviewed Plan can stop before any Build was armed. Preserve its actual
  // collection and review; operator authorization and occupancy checks still apply.
- let stoppedReviewedPlan=false;
+ let stoppedReviewedPlan=false,stoppedTerminalEvidence=null;
  if(state?.state==='CONTROLLER_READY'&&binding.phase==='PlanReady'){
   assert(!binding.build_armed_from_generation&&
    !fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json')),
@@ -1597,7 +1597,11 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
   try{
    reviewedPlan({root,m,e,binding,expectedModel:binding.plan_expected_model});
    stoppedReviewedPlan=true;
-  }catch(error){fail('OPERATOR_ARCHIVE_REVIEWED_PLAN_NOT_PROVEN: '+String(error.message||error))}
+  }catch(error){
+   if(error.message!=='REVIEWED_PLAN_ARTIFACT_CHANGED')fail('OPERATOR_ARCHIVE_REVIEWED_PLAN_NOT_PROVEN: '+String(error.message||error));
+   try{stoppedTerminalEvidence=reviewedPlanForStoppedArchive({root,m,e,binding});stoppedReviewedPlan=true}
+   catch(proofError){fail('OPERATOR_ARCHIVE_REVIEWED_PLAN_NOT_PROVEN: '+String(proofError.message||proofError))}
+  }
  }
  const stoppedControllerReady=state?.state==='CONTROLLER_READY'&&
   (binding.phase==='BuildComplete'||stoppedReviewedPlan);
@@ -1628,6 +1632,7 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
   operator_observation:{status:'USER_CONFIRMED_STOPPED',conversation_bound:UUID.test(binding.conversation_id||''),
    generation_bound:UUID.test(binding.generation_id||'')},
   binding_sha256:bindingDigest(binding),archived_at:archivedAt,
+  ...(stoppedTerminalEvidence?{reviewed_plan_terminal_evidence:stoppedTerminalEvidence}:{}),
   source_snapshot:operatorArchiveSourceSnapshot(root,m.task_token,binding,occupancy,now),
   };
  const result=archiveActiveBinding(root,{taskId:m.task_id,taskToken:m.task_token,

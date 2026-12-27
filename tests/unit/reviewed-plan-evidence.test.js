@@ -25,6 +25,10 @@ test('accepted collection is independent of wake telemetry and remains bound to 
   const args={root,m:{task_id:id,task_token:token,plan_token:'PLAN_REVIEWED_1234'},e:{workspace},
    binding:{task_id:id,task_token:token,plan_token:'PLAN_REVIEWED_1234',codex_thread_id:thread,expected_workspace:workspace,plans_directory:plans},expectedModel:model};
   assert.equal(reviewedPlan(args).generation_id,gen);
+  const originalPlan=fs.readFileSync(plan);
+  fs.appendFileSync(plan,'changed');
+  assert.throws(()=>reviewedPlan({...args,archiveTerminal:true}),/REVIEWED_PLAN_ARTIFACT_CHANGED/);
+  fs.writeFileSync(plan,originalPlan);
   const dispatchFile=path.join(root,'dispatches',token+'.json'),dispatch=JSON.parse(fs.readFileSync(dispatchFile));
   put(dispatchFile,{...dispatch,conversation_id:null,conversation_binding_pending:true});
   assert.equal(reviewedPlan(args).generation_id,gen);

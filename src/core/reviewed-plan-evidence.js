@@ -2,6 +2,7 @@
 // A committed, accepted Plan is product evidence, even if its wake telemetry
 // was never captured. This path does not create a hook or recipient claim.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const ARCHIVE_TERMINAL=Symbol('archive-terminal');
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const check=(ok,code)=>{if(!ok)throw Error(code)};
@@ -23,7 +24,7 @@ function verifiedPlanBytes(content, expectedSha, completedBuild=false) {
  const restored=Buffer.from(front.replace(/status: completed/g,'status: pending')+text.slice(front.length));
  return sha(restored)===expectedSha?restored:null;
 }
-function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expectedDecision='ACCEPTED'}){
+function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expectedDecision='ACCEPTED',archiveTerminal=false}){
  check(/^[A-Z0-9_]{12,110}$/.test(m.task_token||'')&&binding?.task_id===m.task_id&&
   binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
   UUID.test(binding.codex_thread_id||'')&&workspace(binding.expected_workspace)===workspace(e.workspace),
@@ -54,8 +55,8 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expec
   'REVIEWED_PLAN_COLLECTION_NOT_PROVEN');
  check(p?.sha256&&p.token_verified===true&&p.mode==='Plan'&&
   workspace(path.dirname(path.resolve(p.path)))===workspace(binding.plans_directory)&&
-  !!verifiedPlanBytes(bytes(p.path,200000),p.sha256,completedBuild)&&
-  (completedBuild||sha(bytes(c.transcript.path))===c.transcript.sha256),
+  (archiveTerminal===ARCHIVE_TERMINAL||!!verifiedPlanBytes(bytes(p.path,200000),p.sha256,completedBuild))&&
+  (archiveTerminal===ARCHIVE_TERMINAL||completedBuild||sha(bytes(c.transcript.path))===c.transcript.sha256),
   'REVIEWED_PLAN_ARTIFACT_CHANGED');
  const body=bytes(p.path,200000).toString('utf8');
  check(body.includes(m.task_id)&&body.includes(m.task_token)&&
@@ -70,6 +71,50 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expec
   revision_marker:revision?.marker||null,
   plan_file:p.path,plan_sha256:p.sha256,collection_sha256:digest,
   source:expectedDecision==='ACCEPTED'?'COMMITTED_ACCEPTED_PLAN_COLLECTION_NO_WAKE':'COMMITTED_FOLLOWUP_PLAN_COLLECTION'};
+}
+
+// Archive-only evidence. The original accepted collection remains immutable.
+// A changed Plan never becomes an accepted Build or permission to send.
+function reviewedPlanForStoppedArchive({root,m,e,binding}) {
+ const original=reviewedPlan({root,m,e,binding,expectedModel:binding.plan_expected_model,archiveTerminal:ARCHIVE_TERMINAL});
+ const {TRACE_ROOT,PROJECTS_ROOT}=require('./paths.js');
+ const firstHook=require('./first-hook-profile.js');
+ const canonical=x=>{
+  if(typeof x!=='string'||!x)return null;
+  return workspace(x.replace(/^\/([a-z]):\//i,'$1:/'));
+ };
+ const readRows=file=>bytes(file,32*1024*1024).toString('utf8').replace(/^\0+/,'')
+  .split(/\r?\n/).filter(Boolean).map(x=>JSON.parse(x.replace(/^\uFEFF/,'')));
+ const trace=path.join(TRACE_ROOT,path.win32.basename(e.workspace),original.conversation_id);
+ const responses=readRows(path.join(trace,'responses.jsonl'));
+ const candidates=responses.filter(r=>r.hook_event_name==='afterAgentResponse'&&
+  r.conversation_id===original.conversation_id&&UUID.test(r.generation_id||'')&&
+  r.generation_id!==original.generation_id&&canonical(r.workspace_root)===canonical(e.workspace)&&
+  firstHook.validModel(r.model)&&Date.parse(r.timestamp)>Date.parse(binding.task_started_utc)&&
+  typeof r.text==='string'&&r.text.trimEnd().split(/\r?\n/).at(-1)==='TASK_TOKEN: '+m.task_token);
+ check(candidates.length===1,'ARCHIVE_TERMINAL_RESPONSE_NOT_UNIQUE');
+ const r=candidates[0],transcript=fs.realpathSync(r.transcript_path),projects=fs.realpathSync(PROJECTS_ROOT);
+ const relative=path.relative(projects,transcript);
+ check(relative&&relative!=='..'&&!relative.startsWith('..'+path.sep)&&!path.isAbsolute(relative)&&
+  path.win32.basename(transcript).toLowerCase()===original.conversation_id.toLowerCase()+'.jsonl',
+  'ARCHIVE_TERMINAL_TRANSCRIPT_INVALID');
+ const tx=readRows(transcript),text=x=>Array.isArray(x?.message?.content)?
+  x.message.content.filter(y=>y.type==='text').map(y=>y.text||'').join(''):'';
+ const hits=tx.map((x,i)=>x.role==='assistant'&&text(x)===r.text?i:-1).filter(i=>i>=0);
+ check(hits.length===1,'ARCHIVE_TERMINAL_TRANSCRIPT_AMBIGUOUS');
+ const end=tx.slice(hits[0]+1).find(x=>x.type==='turn_ended'||x.role==='assistant'||x.role==='user');
+ check(end?.type==='turn_ended'&&end.status==='success','ARCHIVE_TERMINAL_NOT_PROVEN');
+ const tools=readRows(path.join(trace,'tools.jsonl'));
+ check(!tools.some(x=>Date.parse(x.timestamp)>Date.parse(r.timestamp)),
+  'ARCHIVE_TERMINAL_LATER_ACTIVITY');
+ const current=bytes(original.plan_file,200000),body=current.toString('utf8');
+ check(body.includes(m.task_id)&&body.includes(m.task_token)&&
+  body.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token,'ARCHIVE_CURRENT_PLAN_IDENTITY_MISMATCH');
+ return {original_plan_sha256:original.plan_sha256,current_plan_sha256:sha(current),
+  collection_sha256:original.collection_sha256,conversation_id:original.conversation_id,
+  plan_generation_id:original.generation_id,terminal_generation_id:r.generation_id,
+  observed_model:r.model,response_sha256:sha(JSON.stringify(r)),terminal_sha256:sha(JSON.stringify(end)),
+  disposition:'ARCHIVE_ONLY_UNKNOWN_NO_RETRY'};
 }
 
 // A reviewed revision is a different native generation from the original
@@ -256,4 +301,4 @@ function closedPlanFollowup({root,token,expectedWorkspace,binding=null,successor
    plan_sha256:sha(bytes(plans[0],200000)),collection_sha256:digest,source:'CLOSED_REVIEWED_PLAN_NO_CLAIM'};
  } catch(error) {if(diagnostic)throw error;return null;}
 }
-module.exports={reviewedPlan,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};
+module.exports={reviewedPlanForStoppedArchive,reviewedPlan,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};
