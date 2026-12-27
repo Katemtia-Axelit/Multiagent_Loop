@@ -1,0 +1,38 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const cp=require('node:child_process'),crypto=require('node:crypto');
+const {stoppedAgyPlanEvidence}=require('../../src/dispatch/controller-dispatch-task.js');
+
+test('only an exact stopped empty AGY Plan can be archived as unknown',()=>{
+ const temp=fs.mkdtempSync(path.join(os.tmpdir(),'agy-stopped-archive-'));
+ try{
+  const workspace=path.join(temp,'workspace'),root=path.join(temp,'data');fs.mkdirSync(workspace);
+  const git=(...args)=>cp.execFileSync('git',args,{cwd:workspace,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+  git('init','-q');git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','baseline');
+  const head=git('rev-parse','HEAD'),token='DOT_TEST_AGY_ARCHIVE_20261227',id='DOT-TEST-AGY-ARCHIVE',
+   conv='0f986b84-323e-47bf-8980-c2d4f94328a8';
+  const put=(file,value,raw=false)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,raw?value:JSON.stringify(value));};
+  const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').toUpperCase();
+  const envelope=path.join(root,'envelopes',token+'.json');put(envelope,{});const envelopeHash=hash(envelope);
+  const dir=path.join(root,'state','agy-cli'),events=path.join(dir,token+'.plan.events.jsonl');
+  put(events,[{type:'init',conversation_id:conv,model:'gemini-helium-high'},
+   {type:'result',conversation_id:conv,status:'SUCCESS',is_error:false,response_chars:0}].map(x=>JSON.stringify(x)).join('\n')+'\n',true);
+  put(path.join(dir,token+'.plan.json'),{executor:'agy-cli',task_id:id,task_token:token,workspace,
+   status:'FAILED_UNKNOWN_NO_RETRY',no_retry:true,submission_state:'UNKNOWN',error_code:'AGY_RESPONSE_TOKEN_MISMATCH',
+   exit_code:0,model_verified:true,requested_model:'gemini-helium-high',observed_model:'gemini-helium-high',
+   conversation_id:conv,events_file:events,events_sha256:hash(events),baseline_head:head});
+  const m={task_id:id,task_token:token},e={executor:'agy-cli',mode:'Plan',workspace,
+   model_profile:{model:'Gemini Helium',fast:false,reasoning:'High',context:'default'}},
+   binding={executor:'agy-cli',phase:'PlanReady',state:'ARMED',no_retry:true},
+   state={task_token:token,state:'NEEDS_CONTROLLER_DECISION'},
+   runtime={task_token:token,task_id:id,state:'NEEDS_CONTROLLER_DECISION',runner_exit_code:2,
+    runner_exited_at:'2026-12-27T00:00:00Z',no_retry:true,envelope_sha256:envelopeHash},
+   intent={task_token:token,task_id:id,status:'SEND_INTENT_NO_AUTO_RETRY',envelope_sha256:envelopeHash};
+  const proof=(r=runtime,rec=null)=>stoppedAgyPlanEvidence(root,m,e,binding,state,r,rec,intent);
+  assert.equal(proof()?.kind,'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN');
+  assert.equal(proof({...runtime,runner_exit_code:0}),null);
+  assert.equal(proof(runtime,{status:'SUBMITTED'}),null);
+  put(path.join(workspace,'unexpected.txt'),'changed',true);assert.equal(proof(),null);
+ }finally{fs.rmSync(temp,{recursive:true,force:true});}
+});

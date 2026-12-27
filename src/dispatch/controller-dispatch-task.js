@@ -1663,6 +1663,45 @@ function stoppedUnboundSendEvidence(root,token,binding,state,runtime,receipt,int
  }
  return null;
 }
+function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
+ // A failed headless Plan can have a real CLI terminal result but no dispatch
+ // receipt. This proof permits archival only, never a retry or a successful Plan.
+ try{
+  if(e.executor!=='agy-cli'||e.mode!=='Plan'||binding.executor!=='agy-cli'||
+   binding.phase!=='PlanReady'||binding.state!=='ARMED'||binding.no_retry!==true||
+   binding.conversation_id||binding.build_armed_from_generation||receipt||
+   state?.task_token!==m.task_token||state.state!=='NEEDS_CONTROLLER_DECISION'||
+   runtime?.task_token!==m.task_token||runtime.task_id!==m.task_id||
+   runtime.state!=='NEEDS_CONTROLLER_DECISION'||runtime.runner_exit_code!==2||
+   !runtime.runner_exited_at||runtime.no_retry!==true||
+   intent?.task_token!==m.task_token||intent.task_id!==m.task_id||
+   intent.status!=='SEND_INTENT_NO_AUTO_RETRY'||!runtime.envelope_sha256||
+   intent.envelope_sha256!==runtime.envelope_sha256||
+   shaFile(path.join(root,'envelopes',m.task_token+'.json'))!==runtime.envelope_sha256)return null;
+  const dir=path.join(root,'state','agy-cli'),journalFile=path.join(dir,m.task_token+'.plan.json');
+  const j=readMaybe(journalFile),eventsFile=path.join(dir,m.task_token+'.plan.events.jsonl');
+  if(j?.executor!=='agy-cli'||j.task_id!==m.task_id||j.task_token!==m.task_token||
+   j.workspace!==e.workspace||j.status!=='FAILED_UNKNOWN_NO_RETRY'||j.no_retry!==true||
+   j.submission_state!=='UNKNOWN'||j.error_code!=='AGY_RESPONSE_TOKEN_MISMATCH'||
+   j.exit_code!==0||j.model_verified!==true||j.observed_model!==j.requested_model||
+   j.requested_model!==agyContract.resolveAgyProfile(e.phase_model_profiles?.plan||e.model_profile).model||
+   !UUID.test(j.conversation_id||'')||
+   j.events_file!==eventsFile||shaFile(eventsFile)!==j.events_sha256||
+   fs.existsSync(path.join(dir,m.task_token+'.build.json'))||
+   fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json')))return null;
+  const events=fs.readFileSync(eventsFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  const init=events.filter(x=>x.type==='init'),results=events.filter(x=>x.type==='result');
+  if(init.length!==1||results.length!==1||init[0].conversation_id!==j.conversation_id||
+   init[0].model!==j.observed_model||results[0].conversation_id!==j.conversation_id||
+   results[0].status!=='SUCCESS'||results[0].is_error!==false||results[0].response_chars!==0||
+   events.some(x=>x.conversation_id&&x.conversation_id!==j.conversation_id))return null;
+  const baseline=derivedScope.baseline(e.workspace);
+  if(baseline.head!==j.baseline_head||baseline.dirty.length!==0)return null;
+  return {kind:'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN',conversation_id:j.conversation_id,
+   journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,baseline_head:baseline.head,
+   delivery_outcome:'UNKNOWN',no_retry:true};
+ }catch{return null}
+}
 function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmation,
  occupancyProbe=probeOperatorArchiveOccupancy,now=()=>new Date()}={}){
  assert(confirmation==='USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY','OPERATOR_ARCHIVE_CONFIRMATION_REQUIRED');
@@ -1723,19 +1762,20 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
    catch(proofError){fail('OPERATOR_ARCHIVE_REVIEWED_PLAN_NOT_PROVEN: '+String(proofError.message||proofError))}
   }
  }
+ const stoppedAgy=stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent);
  const stoppedUnbound=stoppedUnboundSendEvidence(root,m.task_token,binding,state,runtime,receipt,intent);
  const stoppedControllerReady=state?.state==='CONTROLLER_READY'&&
   (binding.phase==='BuildComplete'||stoppedReviewedPlan);
  assert(state?.task_token===m.task_token&&
   (state.task_id===undefined||state.task_id===m.task_id)&&
-  (state.state==='DISPATCHED'||stoppedControllerReady||!!stoppedUnbound),
+  (state.state==='DISPATCHED'||stoppedControllerReady||!!stoppedUnbound||!!stoppedAgy),
   'OPERATOR_ARCHIVE_LIFECYCLE_IDENTITY_MISMATCH');
  assert(intent?.task_token===m.task_token&&intent.task_id===m.task_id&&
   intent.status==='SEND_INTENT_NO_AUTO_RETRY','OPERATOR_ARCHIVE_INTENT_MISMATCH');
- assert(!!stoppedUnbound||(runtime?.task_token===m.task_token&&runtime.task_id===m.task_id&&
+ assert(!!stoppedUnbound||!!stoppedAgy||(runtime?.task_token===m.task_token&&runtime.task_id===m.task_id&&
   runtime.status==='RECEIPT_CONFIRMED'&&runtime.runner_exit_code===0&&typeof runtime.runner_exited_at==='string'),
   'OPERATOR_ARCHIVE_RUNNER_NOT_EXITED');
- assert(!!stoppedUnbound||(receipt?.task_token===m.task_token&&receipt.task_id===m.task_id&&receipt.status==='SUBMITTED'&&
+ assert(!!stoppedUnbound||!!stoppedAgy||(receipt?.task_token===m.task_token&&receipt.task_id===m.task_id&&receipt.status==='SUBMITTED'&&
   path.resolve(receipt.workspace||'').toLowerCase()===path.resolve(requestedWorkspace).toLowerCase()),
   'OPERATOR_ARCHIVE_RECEIPT_MISMATCH');
  const occupancy=occupancyProbe(root,m.task_token);
@@ -1755,6 +1795,7 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
   binding_sha256:bindingDigest(binding),archived_at:archivedAt,
   ...(stoppedTerminalEvidence?{reviewed_plan_terminal_evidence:stoppedTerminalEvidence}:{}),
   ...(stoppedUnbound?{stopped_unbound_send_evidence:stoppedUnbound}:{}),
+  ...(stoppedAgy?{stopped_agy_plan_evidence:stoppedAgy}:{}),
   source_snapshot:operatorArchiveSourceSnapshot(root,m.task_token,binding,occupancy,now),
   };
  const result=archiveActiveBinding(root,{taskId:m.task_id,taskToken:m.task_token,
@@ -2834,6 +2875,9 @@ function assertCommittedPlanGeneration(binding,accepted,claim){
    binding.committed_plan_generation_id===accepted.committed_plan_generation_id),
   'COMMITTED_PLAN_GENERATION_MISMATCH_NO_RETRY');
 }
+function explicitAgyBuildFiles(workspace,paths){
+ return paths.map(p=>({path:p,intent:fs.existsSync(path.join(workspace,p))?'MODIFY':'ADD'}));
+}
 function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
  assert(e.mode==='Plan','BUILD_WAKE_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
@@ -2866,7 +2910,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   const approvedScope=derived?derived.write_scope:(m.build_mutation==='ALLOW'?(m.build_allowed_write_files||[]):[]);
   if(!derived&&m.build_mutation==='ALLOW'&&binding.derived_scope_base){
    const base=derivedScope.readBase(root,m.task_token,binding);
-   derivedScope.verifyBase(normalizedWorkspace,base,approvedScope.map(p=>({path:p,intent:'MODIFY'})));
+   derivedScope.verifyBase(normalizedWorkspace,base,explicitAgyBuildFiles(normalizedWorkspace,approvedScope));
   }
   const buildSpec=agyContract.resolveAgyProfile(buildProfile(m));
   const armedAt=now().toISOString();
@@ -3058,7 +3102,7 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    derivedScope.verifyBase(normalizedWorkspace,base,frozen.proposal.files,frozen.reviewed_bootstrap_head||null);
    approvedFiles=frozen.proposal.files;
   }else if(m.build_mutation==='ALLOW'){
-   approvedFiles=(m.build_allowed_write_files||[]).map(p=>({path:p,intent:fs.existsSync(path.join(normalizedWorkspace,p))?'MODIFY':'ADD'}));
+   approvedFiles=explicitAgyBuildFiles(normalizedWorkspace,m.build_allowed_write_files||[]);
    if(binding.derived_scope_base){
     base=derivedScope.readBase(root,m.task_token,binding);
     derivedScope.verifyBase(normalizedWorkspace,base,approvedFiles);
@@ -3706,5 +3750,5 @@ module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,mai
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
  inspectBindingScope,hookFor,knownHookModelId,
  resolveTaskToken,
- terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
+ terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,stoppedAgyPlanEvidence,explicitAgyBuildFiles,
  preClickMenuRecoveryEvidence,acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
