@@ -7,36 +7,7 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const { DATA_ROOT, CODE_ROOT } = require('../core/paths.js');
 const terminalEvidence = require('../core/cursor-terminal-evidence.js');
-const crypto = require('node:crypto');
-
-// A registered workspace can load this adapter from the canonical checkout
-// while the controller runs from an immutable release checkout. Only a clean,
-// exact commit with the identical adapter may supply the wake consumer.
-function verifyPinnedRuntime(root, commit, installedAdapter = __filename,
-  trustedRepo = require('../core/workspace-registry.js').workspacePath('multiagent-loop')) {
-  if (typeof root !== 'string' || !path.isAbsolute(root) ||
-      !/^[a-f0-9]{40}$/i.test(commit || '') ||
-      path.resolve(root).toLowerCase() !== fs.realpathSync(root).toLowerCase()) throw Error('HOOK_RUNTIME_IDENTITY_INVALID');
-  const git = args => cp.execFileSync('git', ['-C', root, ...args], {
-    encoding: 'utf8', windowsHide: true, timeout: 10000
-  }).trim();
-  if (path.resolve(git(['rev-parse', '--show-toplevel'])).toLowerCase() !== path.resolve(root).toLowerCase() ||
-      git(['rev-parse', 'HEAD']).toLowerCase() !== commit.toLowerCase() ||
-      git(['status', '--porcelain', '--untracked-files=normal'])) throw Error('HOOK_RUNTIME_VERSION_MISMATCH');
-  try {
-    cp.execFileSync('git', ['-C', trustedRepo, 'merge-base', '--is-ancestor', commit,
-      'refs/remotes/origin/master'], { windowsHide: true, timeout: 10000, stdio: 'ignore' });
-  } catch { throw Error('HOOK_RUNTIME_NOT_RELEASED'); }
-  const adapter = path.join(root, 'src', 'watchers', 'cursor-lifecycle-hook.js');
-  const consumer = path.join(root, 'src', 'watchers', 'cursor-hook-wake-consumer.js');
-  const digest = file => {
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.isSymbolicLink()) throw Error('HOOK_RUNTIME_FILE_INVALID');
-    return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').toUpperCase();
-  };
-  if (digest(adapter) !== digest(installedAdapter)) throw Error('HOOK_RUNTIME_ADAPTER_MISMATCH');
-  return { consumer, consumer_sha256: digest(consumer) };
-}
+const { verifyPinnedRuntime } = require('../core/registered-hook-runtime.js');
 
 function boundConsumer(event, root) {
   const pool = require('../core/worker-pool-store.js');
@@ -53,7 +24,7 @@ function boundConsumer(event, root) {
       (binding.conversation_id && binding.conversation_id !== event.conversation_id)) return null;
   const pin = binding.preflight;
   if (!pin?.runtime_root && !pin?.runtime_commit) return null;
-  const verified = verifyPinnedRuntime(pin.runtime_root, pin.runtime_commit);
+  const verified = verifyPinnedRuntime(pin.runtime_root, pin.runtime_commit, __filename);
   if (pin.consumer !== verified.consumer || pin.runtime_consumer_sha256 !== verified.consumer_sha256)
     throw Error('HOOK_RUNTIME_CONSUMER_MISMATCH');
   return verified.consumer;

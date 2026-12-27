@@ -2014,7 +2014,7 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
  }
  let pin={};
  if(!sameRoot){
-  const lifecycle=require('../watchers/cursor-lifecycle-hook.js');
+  const lifecycle=require('../core/registered-hook-runtime.js');
   const commit=cp.execFileSync('git',['-C',codeRoot,'rev-parse','HEAD'],
    {encoding:'utf8',windowsHide:true,timeout:10000}).trim();
   const verified=lifecycle.verifyPinnedRuntime(codeRoot,commit,hookAdapter);
