@@ -29,7 +29,12 @@ const MAX_EVENTS_FILE_BYTES = 4 * 1024 * 1024;
 
 const ALLOWED_MODELS = Object.freeze({
   'gemini-4-neon-high': Object.freeze({ model: 'gemini-4-neon-high', effort: 'high' }),
-  'gemini-4-neon-low': Object.freeze({ model: 'gemini-4-neon-low', effort: 'low' })
+  'gemini-4-neon-low': Object.freeze({ model: 'gemini-4-neon-low', effort: 'low' }),
+  'gemini-helium-high': Object.freeze({ model: 'gemini-helium-high', effort: 'high' }),
+  'gemini-helium-medium': Object.freeze({ model: 'gemini-helium-medium', effort: 'medium' }),
+  'gemini-4-hydrogen-high': Object.freeze({ model: 'gemini-4-hydrogen-high', effort: 'high' }),
+  'claude-opus-5-5-medium': Object.freeze({ model: 'claude-opus-5-5-medium', effort: 'medium' }),
+  'claude-sonnet-5-5-medium': Object.freeze({ model: 'claude-sonnet-5-5-medium', effort: 'medium' })
 });
 
 const PROMPT_DELIVERY_MODES = Object.freeze(['argv_bounded', 'stdin']);
@@ -159,11 +164,20 @@ function resolveAgyProfile(profile) {
   if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
     throw new Error('AGY_MODEL_PROFILE_UNSUPPORTED');
   }
-  if (profile.model !== 'Gemini 4 Neon' || profile.context !== 'default' || profile.fast !== false) {
+  if (Object.keys(profile).sort().join(',') !== 'context,fast,model,reasoning' ||
+      profile.context !== 'default' || profile.fast !== false) {
     throw new Error('AGY_MODEL_PROFILE_UNSUPPORTED');
   }
-  if (profile.reasoning === 'High') return ALLOWED_MODELS['gemini-4-neon-high'];
-  if (profile.reasoning === 'Low') return ALLOWED_MODELS['gemini-4-neon-low'];
+  const ids = {
+    'Gemini 4 Neon': { High: 'gemini-4-neon-high', Low: 'gemini-4-neon-low' },
+    'Gemini Helium': { High: 'gemini-helium-high', Medium: 'gemini-helium-medium' },
+    'Gemini Hydrogen': { High: 'gemini-4-hydrogen-high' },
+    'Claude Opus 5.5': { Medium: 'claude-opus-5-5-medium' },
+    'Claude Sonnet 5.5': { Medium: 'claude-sonnet-5-5-medium' }
+  };
+  const id = Object.hasOwn(ids, profile.model) && Object.hasOwn(ids[profile.model], profile.reasoning)
+    ? ids[profile.model][profile.reasoning] : null;
+  if (id) return ALLOWED_MODELS[id];
   throw new Error('AGY_MODEL_PROFILE_UNSUPPORTED');
 }
 

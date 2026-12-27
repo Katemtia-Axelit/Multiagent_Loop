@@ -21,6 +21,19 @@ const CONV_ID = '11111111-2222-4333-8444-555555555555';
 const TASK_TOKEN = 'DOT_AGY_TEST_TOKEN_20261227_01';
 const PLAN_TOKEN = 'PLAN_AGY_TEST_TOKEN_20261227_01';
 
+test('user AGY profiles map to the locally listed CLI IDs without broadening effort or context', () => {
+  for (const [model, reasoning, id, effort] of [
+    ['Gemini Helium', 'High', 'gemini-helium-high', 'high'],
+    ['Gemini Helium', 'Medium', 'gemini-helium-medium', 'medium'],
+    ['Gemini Hydrogen', 'High', 'gemini-4-hydrogen-high', 'high'],
+    ['Claude Opus 5.5', 'Medium', 'claude-opus-5-5-medium', 'medium'],
+    ['Claude Sonnet 5.5', 'Medium', 'claude-sonnet-5-5-medium', 'medium']
+  ]) assert.deepEqual(c.resolveAgyProfile({ model, reasoning, context: 'default', fast: false }), { model: id, effort });
+  assert.throws(() => c.resolveAgyProfile({ model: 'Gemini Hydrogen', reasoning: 'Max', context: 'default', fast: false }));
+  assert.throws(() => c.resolveAgyProfile({ model: 'Claude Sonnet 5.5', reasoning: 'Medium', context: '300K', fast: false }));
+  assert.throws(() => c.resolveAgyProfile({ model: 'Gemini Helium', reasoning: 'High', context: 'default', fast: true }));
+});
+
 test('resolveAgyProfile maps only verified Gemini 4 Neon High/Low profiles', () => {
   assert.deepEqual(
     c.resolveAgyProfile({ model: 'Gemini 4 Neon', context: 'default', reasoning: 'High', fast: false }),

@@ -107,13 +107,15 @@ function phaseProfiles(m){
  const plan=m.plan_model_profile||m.model_profile||m.build_model_profile;
  const build=m.build_model_profile||m.model_profile||m.plan_model_profile;
  assert(plan&&build,'MODEL_PROFILE_REQUIRED');
- checkProfile(plan);checkProfile(build);
+ if(m.executor==='agy-cli'){
+  agyContract.resolveAgyProfile(plan);agyContract.resolveAgyProfile(build);
+ }else{checkProfile(plan);checkProfile(build)}
  // Plan needs its own Hook identity. Build is checked before it is armed.
  if(m.first_hook_observation!==undefined)assert(m.mode==='Plan'&&Array.isArray(m.first_hook_observation)&&
   m.first_hook_observation.length>0&&m.first_hook_observation.length<=2&&
   new Set(m.first_hook_observation).size===m.first_hook_observation.length&&
   m.first_hook_observation.every(x=>['PlanReady','BuildComplete'].includes(x)),'FIRST_HOOK_OPT_IN_INVALID');
- if(m.mode==='Plan')hookFor(m,'PlanReady',ROOT,true)
+ if(m.mode==='Plan'&&m.executor!=='agy-cli')hookFor(m,'PlanReady',ROOT,true)
  if(m.mode!=='Plan')assert(!m.plan_model_profile&&!m.build_model_profile,
   'PHASE_MODEL_PROFILES_REQUIRE_PLAN_MODE');
  return {plan,build};
@@ -135,6 +137,12 @@ function parseManifest(raw,token){
  const m=JSON.parse(raw);
  assert(m&&typeof m==='object'&&!Array.isArray(m),'INVALID_MANIFEST');
  for(const k of Object.keys(m))assert(MANIFEST_FIELDS.has(k),'UNKNOWN_MANIFEST_KEY:'+k);
+ // These profiles are AGY-only. Existing Cursor and explicitly selected tasks
+ // retain their original executor; never switch a submitted task.
+ const requested=m.plan_model_profile||m.model_profile||m.build_model_profile;
+ if(m.executor===undefined&&requested?.context==='default'&&
+    ['Gemini Helium','Gemini Hydrogen','Claude Opus 5.5','Claude Sonnet 5.5'].includes(requested.model))
+  m.executor='agy-cli';
  assert(m.schema_version===1&&m.task_token===token,'MANIFEST_IDENTITY_MISMATCH');
  assert(typeof m.task_id==='string'&&TASK_ID.test(m.task_id),'INVALID_TASK_ID');
  assert(typeof m.batch_id==='string'&&BATCH.test(m.batch_id),'INVALID_BATCH_ID');
@@ -402,6 +410,7 @@ function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new 
  const stage=prepareFn(m,e);
  const isAgy=e.executor==='agy-cli';
  const poolResource=selectPoolResource(root,e);
+ assert(!poolEnabled(root)||poolResource,'POOL_EXECUTOR_RESOURCE_NOT_REGISTERED_NO_SEND');
  let observedTarget=null;
  try{
   if(poolResource&&!isAgy){
