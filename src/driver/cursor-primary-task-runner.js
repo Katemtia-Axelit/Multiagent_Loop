@@ -54,13 +54,14 @@ function validateTask(e){
    fail('DERIVED_SCOPE_REQUIRES_READONLY_PLAN');
  }
  if(e?.contract_version!==3)fail('CONTRACT_VERSION_3_REQUIRED');
- if(e?.model_profile!==undefined)try{checkProfile(e.model_profile)}catch(err){fail(err.message)}
+ const validateProfile=e?.executor==='agy-cli'?require('../core/agy-cli-contract.js').resolveAgyProfile:checkProfile;
+ if(e?.model_profile!==undefined)try{validateProfile(e.model_profile)}catch(err){fail(err.message)}
  if(e?.phase_model_profiles!==undefined){
   const profiles=e.phase_model_profiles;
   if(!profiles||typeof profiles!=='object'||Array.isArray(profiles)||
      Object.keys(profiles).sort().join(',')!=='build,plan'||e.mode!=='Plan')fail('PHASE_MODEL_PROFILES_INVALID');
   else try{
-   checkProfile(profiles.plan);checkProfile(profiles.build);
+   validateProfile(profiles.plan);validateProfile(profiles.build);
    if(!sameModelProfile(profiles.plan,e.model_profile))fail('PLAN_MODEL_PROFILE_MISMATCH');
   }catch(err){fail(err.message)}
  }
