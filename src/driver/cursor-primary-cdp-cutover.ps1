@@ -181,12 +181,12 @@ function Observe-Target([int]$ownerPid,[string]$expectedPath,[string]$workspaceL
    $proofText=& node (Join-Path $PSScriptRoot 'cursor-primary-existing-window-proof.js') @proofArgs
    if($LASTEXITCODE -eq 0){
     $proof=($proofText -join "`n")|ConvertFrom-Json
-    if($proof.ok -and ($proof.code -in @('EXISTING_SETTLED_WINDOW_BOUND','EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND') -or
+    if($proof.ok -and ($proof.code -in @('EXISTING_SETTLED_WINDOW_BOUND','EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND','EXISTING_FRESH_REGISTERED_WINDOW_BOUND') -or
        ($PendingObservation -and $proof.code -eq 'EXISTING_PENDING_TASK_WINDOW_BOUND')) -and
        [string]$proof.page_id -ceq [string]$pair.page.target_id){
      return @{ok=$true;code='TARGET_IDENTITY_OBSERVED';window_id=[string]$pair.win.handle;
       cdp_page_id=[string]$pair.page.target_id;observed_page_title=[string]$pair.page.title;
-      evidence=if($proof.code -eq 'EXISTING_PENDING_TASK_WINDOW_BOUND'){'NATIVE_ENUM_PENDING_TASK_CDP'}elseif($proof.code -eq 'EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND'){'NATIVE_ENUM_REVIEWED_ACTIVE_PLAN_CDP'}else{'NATIVE_ENUM_SETTLED_CDP'};
+      evidence=if($proof.code -eq 'EXISTING_PENDING_TASK_WINDOW_BOUND'){'NATIVE_ENUM_PENDING_TASK_CDP'}elseif($proof.code -eq 'EXISTING_REVIEWED_ACTIVE_WINDOW_BOUND'){'NATIVE_ENUM_REVIEWED_ACTIVE_PLAN_CDP'}elseif($proof.code -eq 'EXISTING_FRESH_REGISTERED_WINDOW_BOUND'){'NATIVE_ENUM_FRESH_WORKSPACE_CDP'}else{'NATIVE_ENUM_SETTLED_CDP'};
       window_count=$windows.Count;cdp_page_count=$cdp.Count}
     }
    }

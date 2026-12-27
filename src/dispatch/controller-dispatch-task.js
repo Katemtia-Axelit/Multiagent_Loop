@@ -544,8 +544,10 @@ function observePoolTargetIdentity(root,e,resource,extra={}){
  const line=String(raw).trim().split(/\r?\n/).pop()||'';
  let report=null;try{report=JSON.parse(line)}catch{}
  if(!report||report.ok!==true||report.code!=='ORIGINAL_PRIMARY_CDP_VERIFIED'||
-    !['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP'].includes(report.identity_evidence))
+    !['EXACT_WORKSPACE_PATH_AND_UIA_DOCUMENT_CORROBORATION','NATIVE_ENUM_SETTLED_CDP','NATIVE_ENUM_FRESH_WORKSPACE_CDP'].includes(report.identity_evidence))
   throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
+ if(extra.requireFresh)assert(report.identity_evidence==='NATIVE_ENUM_FRESH_WORKSPACE_CDP',
+  'FRESH_REGISTERED_WINDOW_REQUIRED');
  const observed={worker_id:resource.worker_id,window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
   workspace_path:resource.workspace_path,evidence:true};
  if(!observed.window_id||!observed.cdp_page_id)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
@@ -2547,19 +2549,32 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  const hook=verifyWakeHook(normalizedWorkspace,codeRoot);
  const bindingFile=activeBindingFileForTask(root,m.task_token);
   const prior=activePredecessorBinding(root,m,e)||activePoolScopeBinding(root,m,e);
-  if(!prior&&poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
-  assert(prior&&prior.schema_version===1&&
+ const fresh=!prior&&poolEnabled(root)&&hasCodexThreadId&&!m.resolves_prior_task_token;
+ if(!prior&&poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
+ if(fresh){
+  const resource=selectPoolResource(root,e);
+  assert(resource,'FRESH_REGISTERED_RESOURCE_REQUIRED');
+  observePoolTargetIdentity(root,e,resource,{requireFresh:true});
+  assert(!readTaskBinding(root,m.task_token)&&
+   !fs.existsSync(path.join(root,'state','dispatch-auto',m.task_token+'.json'))&&
+   !fs.existsSync(path.join(root,'dispatches',m.task_token+'.json')),'FRESH_TASK_ALREADY_USED_NO_RETRY');
+ }
+ assert(fresh||(prior&&prior.schema_version===1&&
   ['ARMED','OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY','SETTLED'].includes(prior.state)&&prior.no_retry===true&&
   ['BuildComplete','PlanReady'].includes(prior.phase)&&
   (prior.conversation_id==null||UUID.test(prior.conversation_id))&&
   UUID.test(prior.codex_thread_id||'')&&typeof prior.codex_thread_title==='string'&&
-  prior.codex_thread_title.trim()&&typeof prior.plans_directory==='string'&&prior.plans_directory.trim(),
+  prior.codex_thread_title.trim()&&typeof prior.plans_directory==='string'&&prior.plans_directory.trim()),
   'WAKE_TARGET_BINDING_UNAVAILABLE');
- assert(typeof prior.expected_workspace==='string'&&prior.expected_workspace.trim(),
+ if(!fresh)assert(typeof prior.expected_workspace==='string'&&prior.expected_workspace.trim(),
   'WAKE_TARGET_WORKSPACE_MISMATCH');
- const previousWorkspace=path.resolve(prior.expected_workspace);
+ const previousWorkspace=fresh?normalizedWorkspace:path.resolve(prior.expected_workspace);
  const crossWorkspace=previousWorkspace.toLowerCase()!==normalizedWorkspace.toLowerCase();
- let plansDirectory=prior.plans_directory;
+ let plansDirectory=fresh?path.resolve(cursorPlansDirectory):prior.plans_directory;
+ if(fresh){
+  const planStat=fs.lstatSync(plansDirectory);
+  assert(planStat.isDirectory()&&!planStat.isSymbolicLink(),'FRESH_PLAN_DIRECTORY_UNVERIFIED');
+ }
  if(crossWorkspace){
   assert(typeof workspaceIdForFn(normalizedWorkspace)==='string','WAKE_TARGET_WORKSPACE_NOT_REGISTERED');
   assert(hasCodexThreadId,'CROSS_WORKSPACE_CODEX_TARGET_REQUIRED');
@@ -2569,9 +2584,10 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   assert(planStat.isDirectory()&&!planStat.isSymbolicLink(),'CROSS_WORKSPACE_PLAN_DIRECTORY_UNVERIFIED');
   plansDirectory=expectedPlans;
  }
- const verificationPrior=prior.state==='SETTLED'?settledPredecessorForVerification(root,prior,m,e):prior;
- const priorDisposition=previousBindingSettled(root,verificationPrior,m.resolves_prior_task_token,m.task_token);
- if(prior.state==='SETTLED')assert(priorDisposition==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED',
+ const verificationPrior=prior?.state==='SETTLED'?settledPredecessorForVerification(root,prior,m,e):prior;
+ const priorDisposition=fresh?'FRESH_REGISTERED_WINDOW_NO_PREDECESSOR':
+  previousBindingSettled(root,verificationPrior,m.resolves_prior_task_token,m.task_token);
+ if(prior?.state==='SETTLED')assert(priorDisposition==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED',
   'SETTLED_PREDECESSOR_PROOF_INVALID');
  assert(claimRows(root,m.task_token).length===0,'WAKE_TASK_ALREADY_CLAIMED_NO_RETRY');
  const expectedModel=hookFor(m,'PlanReady',root,true);
@@ -2596,16 +2612,16 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
    hook_config:hook.hooks_file,consumer:hook.consumer,receiver:hook.receiver,
    ...(hook.runtime_root?{runtime_root:hook.runtime_root,runtime_commit:hook.runtime_commit,
     runtime_consumer_sha256:hook.runtime_consumer_sha256}:{}),
-   prior_task_id:prior.task_id,prior_disposition:priorDisposition,
+   prior_task_id:prior?.task_id||null,prior_disposition:priorDisposition,
    codex_wake_target_source:hasCodexThreadId?'MANIFEST_OVERRIDE':'INHERITED_BINDING',
    prior_task_resolution_token:m.resolves_prior_task_token||null
   }};
  // The caller owns the slot during binding preparation. Never acquire it twice.
  if(poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
  fs.mkdirSync(path.dirname(bindingFile),{recursive:true});
- if(prior.state!=='SETTLED'&&['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
+ if(prior&&prior.state!=='SETTLED'&&['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
     .includes(priorDisposition))archiveSettledBinding(root,prior);
- writeBindingForTask(root,next,{expectedSha:bindingRotationTargetSha(root,prior,m.task_token)});
+ writeBindingForTask(root,next,{expectedSha:fresh?bindingDigest(null):bindingRotationTargetSha(root,prior,m.task_token)});
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
 }
