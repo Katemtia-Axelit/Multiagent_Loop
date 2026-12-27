@@ -165,11 +165,12 @@ function parseEvent(raw){
   if(!value||typeof value!=='object'||Array.isArray(value))throw Error('HOOK_EVENT_INVALID');
   return value;
 }
-function loadBindingForEvent(root,event){
+function loadBindingForEvent(root,event,options={}){
   if(!fs.existsSync(poolStore.configPath(root)))return {binding:loadBinding(root),pool_isolated:false};
   const leases=poolStore.readLeases(root);
   const workspace=normalizeWorkspace(event?.workspace_roots?.length===1?event.workspace_roots[0]:'');
-  const candidates=leases.filter(l=>['RESERVED','ACTIVE'].includes(l.state)&&
+  const candidates=leases.filter(l=>(['RESERVED','ACTIVE'].includes(l.state)||
+    l.state==='UNKNOWN'&&l.no_retry===true&&l.unknown_reason_code==='BUILD_CLICK_UNCERTAIN')&&
     normalizeWorkspace(l.workspace_path)===workspace&&
     ['browser_key','target_key','window_id','cdp_page_id'].every(f=>!event[f]||!l[f]||event[f]===l[f])&&
     (!event.conversation_id||!l.conversation_id||l.conversation_id===event.conversation_id));
@@ -180,6 +181,22 @@ function loadBindingForEvent(root,event){
     return {binding:null,pool_isolated:true,ambiguous:false,identity_mismatch:true};
   }
   const source=readTaskBinding(root,lease.task_token);
+  // An uncertain click never reopens a slot or authorizes a retry. Only an
+  // independently proven terminal generation can resolve its hook target.
+  if(lease.state==='UNKNOWN'){
+   try{
+    const intent=readJson(path.join(root,'state','cursor-build-invocations',lease.task_token+'.json'));
+    if(source?.phase!=='BuildComplete'||source.state!=='ARMED'||source.no_retry!==true||
+       source.task_id!==lease.task_id||source.conversation_id!==event.conversation_id||
+       source.expected_model!==event.model||intent?.identity_sha256!==lease.identity_sha256||
+       intent.worker_id!==lease.worker_id||intent.controller_id!==lease.controller_id)
+      return {binding:null,pool_isolated:true};
+    const {proof}=require('../core/reviewed-build-evidence.js').observedBuildDeviationEvidence(root,source,
+      {traceRoot:options.traceRoot,projectsRoot:options.projectsRoot});
+    if(proof.kind!=='OBSERVED_TERMINAL_BUILD_UNKNOWN_DELIVERY'||proof.generation_id!==event.generation_id)
+      return {binding:null,pool_isolated:true};
+   }catch{return {binding:null,pool_isolated:true}}
+  }
   return {binding:source?.task_token===lease.task_token?{...source,expected_workspace:lease.workspace_path,
     expected_model:source.expected_model||null,plan_token:source.plan_token,
     codex_thread_id:source.codex_thread_id||lease.controller_id,
@@ -682,7 +699,7 @@ function consumeUnlocked(raw,options={}){
   const root=options.dataRoot||DATA_ROOT;
   const event=parseEvent(raw);
   const hookEntry=recordHookIngress(root,event,event.hook_event_name==='afterAgentResponse'?'HOOK_ENTRY_AFTER_AGENT_RESPONSE':'HOOK_ENTRY_IGNORED',null,options.now);
-  const selected=loadBindingForEvent(root,event);
+  const selected=loadBindingForEvent(root,event,options);
  const binding=selected.binding;
   if(!binding){
     if(event.hook_event_name!=='afterAgentResponse')return {status:'IGNORED_EVENT',hook_entry_recorded:hookEntry.recorded};
@@ -808,7 +825,7 @@ if(require.main===module){
   }
 }
 
-module.exports={normalizeWorkspace,traceRootForWorkspace,bindingPath,parseEvent,loadBinding,validate,wakerArgs,
+module.exports={normalizeWorkspace,traceRootForWorkspace,bindingPath,parseEvent,loadBinding,loadBindingForEvent,validate,wakerArgs,
   summarizeReceiverStages,summarizeReceiverDiagnostics,runClaim,consume,inspectPhaseOutcome,
   reconcileLatePlanClaims,isProvenPlanMissingNoSend,isProvenBusyTimeoutNoSend,
   continuationContract};

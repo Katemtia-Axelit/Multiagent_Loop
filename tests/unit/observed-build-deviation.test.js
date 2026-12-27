@@ -123,3 +123,24 @@ test('reviewed settlement with retained no-send claim never triggers a duplicate
   assert.equal(decision.settlement_excluded,true);
  }finally{f.close()}
 });
+
+test('unknown click delivery requires an exact independently terminal task and never asserts a click',()=>{
+ const f=fixture();try{
+  const intent={...f.inv,status:'BUILD_CLICK_UNCERTAIN_NO_RETRY',outcome:'UNKNOWN_NO_RETRY',
+   activation_surface:'ORIGINAL_EDITOR_TOP_BUILD',input_dispatch:'CDP_MOUSE_TRUSTED_POINTER',
+   element_click_count:0,build_intent_at:f.inv.created_at};
+  delete intent.click_evidence;
+  f.put(f.invFile,intent);f.response.model=f.b.build_expected_model;
+  f.put(f.rf,JSON.stringify(f.response)+'\n');
+  const opts={traceRoot:f.traceRoot,projectsRoot:f.root};
+  const proof=observedBuildDeviationEvidence(f.root,f.b,opts).proof;
+  assert.equal(proof.kind,'OBSERVED_TERMINAL_BUILD_UNKNOWN_DELIVERY');
+  assert.equal(proof.delivery_outcome,'UNKNOWN_NO_RETRY');
+  assert.equal(proof.generation_id,f.response.generation_id);
+  f.response.model='other-high';f.put(f.rf,JSON.stringify(f.response)+'\n');
+  assert.throws(()=>observedBuildDeviationEvidence(f.root,f.b,opts),/RESPONSE_NOT_UNIQUE/);
+  f.response.model=f.b.build_expected_model;f.put(f.rf,JSON.stringify(f.response)+'\n');
+  intent.input_dispatch='DOM_CLICK';f.put(f.invFile,intent);
+  assert.throws(()=>observedBuildDeviationEvidence(f.root,f.b,opts),/INVOCATION_INVALID/);
+ }finally{f.close()}
+});

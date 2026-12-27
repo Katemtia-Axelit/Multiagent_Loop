@@ -308,7 +308,7 @@ function isFenced(root, event) {
       const file=path.join(dir,name),stat=fs.lstatSync(file);
       if(!stat.isFile()||stat.isSymbolicLink()||stat.size>128*1024)return true;
       const record=JSON.parse(fs.readFileSync(file,'utf8'));
-      if(record.status==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY'&&
+      if(['REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY','REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_NO_REPLAY'].includes(record.status)&&
          record.no_retry===true&&record.evidence?.conversation_id===event.conversation_id&&
          record.evidence?.generation_id===event.generation_id)return true;
     }catch{return true}
@@ -410,10 +410,10 @@ function findReviewedBuildEndProof(root, binding, verify) {
   } catch (error) {
     return { status: error.code === 'ENOENT' ? 'NO_STOP_PROOF' : 'STOP_PROOF_RECORD_INVALID' };
   }
-  if (record.status !== 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY') return { status: 'NO_STOP_PROOF' };
+  if (!['REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY','REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_NO_REPLAY'].includes(record.status)) return { status: 'NO_STOP_PROOF' };
   try {
     const check = verify || ((r, b) => require('./reviewed-build-evidence.js').verifyReviewedBuildSettlement(r, b, record));
-    if (check(root, binding) !== 'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED' ||
+    if (!['REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED','REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_SETTLED'].includes(check(root, binding)) ||
         !UUID.test(record.evidence?.generation_id || '') || !Number.isFinite(Date.parse(record.settled_at)))
       return { status: 'STOP_PROOF_RECORD_INVALID' };
     return { status: 'REVIEWED_BUILD_RESPONSE_END_PROVEN', generation_id: record.evidence.generation_id,

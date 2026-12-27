@@ -97,19 +97,26 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
    c.generation_id===b.build_armed_from_generation&&c.model===(b.plan_expected_model||b.expected_model)&&c.no_retry===true&&
    canonicalWorkspacePath(c.workspace)===ws&&c.event?.hook_event_name==='afterAgentResponse'&&
    c.event.conversation_id===b.conversation_id&&c.event.generation_id===c.generation_id&&c.event.model===c.model)),'CLAIMS_CONFLICT');
- check(inv?.status==='BUILD_CLICK_SUBMITTED'&&inv.no_retry===true&&inv.task_id===b.task_id&&inv.task_token===token&&
+ const unknownIntent=inv?.status==='BUILD_CLICK_UNCERTAIN_NO_RETRY'&&
+  ['UNKNOWN_NO_RETRY','UNKNOWN_NO_GENERATION_START_PROOF'].includes(inv.outcome)&&
+  inv.activation_surface==='ORIGINAL_EDITOR_TOP_BUILD'&&inv.input_dispatch==='CDP_MOUSE_TRUSTED_POINTER'&&
+  inv.element_click_count===0&&Number.isFinite(Date.parse(inv.build_intent_at||''))&&
+  inv.build_intent_at===inv.created_at;
+ const submitted=inv?.status==='BUILD_CLICK_SUBMITTED'&&inv.click_evidence?.clicked===true&&
+  inv.click_evidence.task_id===b.task_id&&inv.click_evidence.conversation_id===b.conversation_id&&
+  inv.click_evidence.plan_tab_selected===true&&inv.click_evidence.plan_name===path.basename(b.build_plan_file);
+ check((unknownIntent||submitted)&&inv.no_retry===true&&inv.task_id===b.task_id&&inv.task_token===token&&
   inv.plan_token===b.plan_token&&inv.conversation_id===b.conversation_id&&
   canonicalWorkspacePath(inv.workspace)===ws&&inv.plan_file===b.build_plan_file&&inv.plan_sha256===b.build_plan_sha256&&
-  inv.plan_generation_id===b.build_armed_from_generation&&inv.expected_model===b.build_expected_model&&
-  inv.click_evidence?.clicked===true&&inv.click_evidence.task_id===b.task_id&&
-  inv.click_evidence.conversation_id===b.conversation_id&&inv.click_evidence.plan_tab_selected===true&&
-  inv.click_evidence.plan_name===path.basename(b.build_plan_file),'INVOCATION_INVALID');
+  inv.plan_generation_id===b.build_armed_from_generation&&inv.expected_model===b.build_expected_model,'INVOCATION_INVALID');
  const dir=path.join(traceRoot,path.win32.basename(b.expected_workspace),b.conversation_id);
  const responses=rows(path.join(dir,'responses.jsonl'));
  const exact=responses.filter(r=>r.hook_event_name==='afterAgentResponse'&&r.conversation_id===b.conversation_id&&
   UUID.test(r.generation_id||'')&&r.generation_id!==b.build_armed_from_generation&&r.generation_id!==revision?.generation_id&&
   canonicalWorkspacePath(r.workspace_root)===ws&&Date.parse(r.timestamp)>=Date.parse(inv.created_at)&&
-  typeof r.text==='string'&&(acceptedNoWake?firstHook.matchesProfileFamily(task.phase_model_profiles.build,r.model):
+  typeof r.text==='string'&&(unknownIntent?r.model===b.build_expected_model&&
+   r.text.trimEnd().split(/\r?\n/).at(-1)?.replace(/`/g,'')==='TASK_TOKEN: '+token:
+   acceptedNoWake?firstHook.matchesProfileFamily(task.phase_model_profiles.build,r.model):
    r.text.trimEnd().split(/\r?\n/).at(-1)==='TASK_TOKEN: '+token));
  check(acceptedNoWake?exact.length>=1&&exact.length<=2&&
   new Set(exact.map(x=>x.generation_id)).size===exact.length&&
@@ -119,7 +126,7 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
  const work=exact.filter(x=>x.text.trimEnd().split(/\r?\n/).at(-1)?.replace(/`/g,'')==='TASK_TOKEN: '+token);
  check(work.length===1||(work.length===0&&exact.length===1),'RESPONSE_WORK_GENERATION_AMBIGUOUS');
  const r=work[0]||exact[0];
- check(firstHook.validModel(r.model)&&(acceptedNoWake||r.model!==b.build_expected_model)&&typeof r.transcript_path==='string'&&
+ check(firstHook.validModel(r.model)&&(unknownIntent||acceptedNoWake||r.model!==b.build_expected_model)&&typeof r.transcript_path==='string'&&
   path.win32.basename(r.transcript_path).toLowerCase()===b.conversation_id.toLowerCase()+'.jsonl'&&
   path.win32.basename(path.win32.dirname(r.transcript_path)).toLowerCase()===b.conversation_id.toLowerCase(),'MODEL_OR_TRANSCRIPT_INVALID');
  const relative=path.relative(fs.realpathSync(projectsRoot),fs.realpathSync(r.transcript_path));
@@ -129,11 +136,13 @@ function observedBuildDeviationEvidence(root,b,{traceRoot=TRACE_ROOT,projectsRoo
  const prompts=tx.filter(x=>x.role==='user'&&
   (text(x).match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/)?.[1]||text(x)).replace(/\s+/g,'')===
    String(task.prompt||'').replace(/\s+/g,''));
- const hits=tx.map((x,i)=>x.role==='assistant'&&text(x)===r.text?i:-1).filter(i=>i>=0);
+ const hits=tx.map((x,i)=>x.role==='assistant'&&
+  (unknownIntent?text(x).trim()===r.text.trim():text(x)===r.text)?i:-1).filter(i=>i>=0);
  check(prompts.length>=1&&hits.length===1&&tx.findIndex(x=>x===prompts[0])<hits[0],'TRANSCRIPT_IDENTITY_AMBIGUOUS');
  const boundary=tx.slice(hits[0]+1).find(x=>x.type==='turn_ended'||x.role==='assistant'||x.role==='user');
  check(boundary?.type==='turn_ended'&&boundary.status==='success','TERMINAL_NOT_PROVEN');
- const proof={schema_version:1,kind:'OBSERVED_TERMINAL_BUILD_MODEL_DEVIATION',no_retry:true,task_id:b.task_id,
+ const proof={schema_version:1,kind:unknownIntent?'OBSERVED_TERMINAL_BUILD_UNKNOWN_DELIVERY':'OBSERVED_TERMINAL_BUILD_MODEL_DEVIATION',
+  ...(unknownIntent?{delivery_outcome:'UNKNOWN_NO_RETRY'}:{}),no_retry:true,task_id:b.task_id,
   task_token:token,plan_token:b.plan_token,conversation_id:b.conversation_id,generation_id:r.generation_id,
   workspace:b.expected_workspace,expected_model:b.build_expected_model,observed_model:r.model,
   plan_sha256:b.build_plan_sha256,current_plan_sha256:currentPlanSha,
@@ -157,13 +166,19 @@ function matchesReviewedEvidence(record,current){
  return serialized===JSON.stringify(legacy)&&record.evidence_sha256===sha(JSON.stringify(legacy));
 }
 function verifyReviewedBuildSettlement(root,b,record,{traceRoot=TRACE_ROOT,projectsRoot=PROJECTS_ROOT}={}){
- assert(record?.schema_version===1&&record.status==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY'&&
+ assert(record?.schema_version===1&&
+  (record.status==='REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_NO_REPLAY'||
+   record.status==='REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_NO_REPLAY'&&
+   record.evidence?.kind==='OBSERVED_TERMINAL_BUILD_UNKNOWN_DELIVERY')&&
   record.no_retry===true&&record.review?.source==='CONTROLLER_VERIFIED_CODEX_REVIEW'&&
   record.review.codex_thread_id===b.codex_thread_id&&UUID.test(record.review.turn_id||'')&&
   ['ACCEPTED','NEEDS_FOLLOWUP'].includes(record.review.decision),'OBSERVED_BUILD_REVIEW_INVALID');
  const current=observedBuildDeviationEvidence(root,b,{traceRoot,projectsRoot,allowSettled:true});
+ assert((record.status==='REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_NO_REPLAY')===
+  (current.proof.kind==='OBSERVED_TERMINAL_BUILD_UNKNOWN_DELIVERY'),'OBSERVED_BUILD_REVIEW_KIND_MISMATCH');
  assert(matchesReviewedEvidence(record,current),'OBSERVED_BUILD_EVIDENCE_CHANGED');
  return b.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'?
-  'REVIEWED_OBSERVED_BUILD_RECOVERY_SETTLED':'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED';
+  'REVIEWED_OBSERVED_BUILD_RECOVERY_SETTLED':record.status==='REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_NO_REPLAY'
+  ?'REVIEWED_TERMINAL_BUILD_UNKNOWN_DELIVERY_SETTLED':'REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED';
 }
 module.exports={observedBuildDeviationEvidence,verifyReviewedBuildSettlement,matchesReviewedEvidence};
