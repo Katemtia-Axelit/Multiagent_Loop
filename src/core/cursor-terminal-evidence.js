@@ -5,7 +5,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { scopedBinding, legacyActiveBinding, bindingDigest } = require('./cursor-wake-binding-store.js');
+const { scopedBinding, legacyActiveBinding, readCompatibilityPointer, bindingDigest } = require('./cursor-wake-binding-store.js');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN = /^[A-Z0-9_]{12,110}$/;
@@ -85,18 +85,115 @@ function validateTerminalEvent(event, binding, root) {
   }
   return null;
 }
+function poolLeases(root){
+ const pool=require('./worker-pool-store.js');
+ const configPath=pool.configPath(root);
+ if(!fs.existsSync(configPath))return [];
+ return pool.readLeases(root).filter(l=>['ACTIVE','RESERVED'].includes(l.state));
+}
 function bindingsForEvent(root,event){
- const poolPath=require('./worker-pool-store.js').configPath(root);
- const leases=fs.existsSync(poolPath)
-  ? require('./worker-pool-store.js').readLeases(root).filter(l=>['ACTIVE','RESERVED'].includes(l.state))
-  : [];
+ const leases=poolLeases(root);
  const candidates=leases.length
-  ? leases.map(l=>({lease:l,binding:scopedBinding(root,l.task_token)})).filter(x=>x.binding)
+  ? leases.map(l=>({lease:l,binding:scopedBinding(root,l.task_token)}))
+    .filter(x=>x.binding&&x.binding.task_token===x.lease.task_token)
   : (()=>{const active=require('./cursor-wake-binding-store.js').readActiveBinding(root);
       return active?[{lease:null,binding:active}]:[]})();
  if(!event?.conversation_id)return candidates;
  const exact=candidates.filter(c=>c.binding.conversation_id===event.conversation_id);
  return exact.length?exact:candidates;
+}
+function slotBindingForToken(root,token){
+ if(!TOKEN.test(token||''))return null;
+ const leases=poolLeases(root);
+ if(leases.length){
+  const lease=leases.find(l=>l.task_token===token);
+  if(!lease)return null;
+  const binding=scopedBinding(root,token);
+  if(!binding||binding.task_token!==token)return null;
+  return {lease,binding};
+ }
+ const binding=scopedBinding(root,token)||legacyActiveBinding(root,token);
+ if(!binding||binding.task_token!==token)return null;
+ return {lease:null,binding};
+}
+function terminalProofsFor(root,binding,{traceRoot,projectsRoot}={}){
+ const result={session_end_proof:findSessionEndProof(root,binding).status,
+  build_complete_proof:findBuildCompleteResponseProof(root,binding).status,
+  reviewed_build_end_proof:findReviewedBuildEndProof(root,binding).status,
+  post_intent_response_count:null,transcript_terminal_status:null};
+ if(!binding?.conversation_id||!UUID.test(binding.conversation_id))return result;
+ const intentFloor=intentStartFor(binding,root);
+ const traceDir=traceRoot?path.join(traceRoot,path.win32.basename(binding.expected_workspace||''),
+  binding.conversation_id):null;
+ if(traceDir){
+  try{
+   const rows=fs.readFileSync(path.join(traceDir,'responses.jsonl'),'utf8')
+    .split(/\r?\n/).filter(Boolean).map(x=>{try{return JSON.parse(x.replace(/^\uFEFF/,''))}catch{return null}}).filter(Boolean);
+   result.post_intent_response_count=rows.filter(r=>r.hook_event_name==='afterAgentResponse'&&
+    r.conversation_id===binding.conversation_id&&UUID.test(r.generation_id||'')&&
+    (!intentFloor||Number.isFinite(Date.parse(r.timestamp||''))&&Date.parse(r.timestamp)>=intentFloor)).length;
+  }catch{}
+ }
+ if(projectsRoot){
+  try{
+   const projectsReal=fs.realpathSync(projectsRoot);
+   const candidates=fs.readdirSync(projectsReal,{withFileTypes:true}).filter(e=>e.isDirectory())
+    .map(e=>path.join(projectsReal,e.name,'agent-transcripts',binding.conversation_id,binding.conversation_id+'.jsonl'));
+   const existing=[];
+   for(const p of candidates){try{if(fs.lstatSync(p).isFile())existing.push(fs.realpathSync(p))}catch{}}
+   if(existing.length===1){
+    const rel=path.relative(projectsReal,existing[0]);
+    if(rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel)){
+     const tail=fs.readFileSync(existing[0],'utf8').split(/\r?\n/).filter(Boolean).slice(-256);
+     let last=null;
+     for(const line of tail){try{const row=JSON.parse(line);if(row?.type==='turn_ended')last=row}catch{}}
+     if(last)result.transcript_terminal_status=last.status||null;
+    }
+   }
+  }catch{}
+ }
+ return result;
+}
+function classifySlotContinuation(root,token,{traceRoot,projectsRoot}={}){
+ const base={task_token:token,status:'SLOT_NO_TERMINAL_EVIDENCE',no_retry:true,
+  read_only:true,wake_sent:false,claim_created:false,slot_released:false};
+ if(!TOKEN.test(token||''))return {...base,status:'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY',
+  reason_code:'SLOT_TASK_TOKEN_INVALID'};
+ const slot=slotBindingForToken(root,token);
+ if(!slot)return {...base,status:'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY',
+  reason_code:'SLOT_BINDING_UNAVAILABLE'};
+ const {lease,binding}=slot;
+ const leases=poolLeases(root);
+ const proofs=terminalProofsFor(root,binding,{traceRoot,projectsRoot});
+ if(leases.length){
+  const sameConversation=leases.filter(l=>{
+   const b=scopedBinding(root,l.task_token);
+   return b?.task_token===l.task_token&&b.conversation_id===binding.conversation_id;
+  });
+  if(sameConversation.length>1)return {...base,status:'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY',
+   reason_code:'SLOT_CONVERSATION_COLLISION',worker_id:lease?.worker_id||null,
+   conversation_id:binding.conversation_id,terminal_proofs:proofs};
+  const global=readCompatibilityPointer(root);
+  if(global&&global.conversation_id!==binding.conversation_id&&global.task_token!==token)
+   return {...base,status:'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY',
+    reason_code:'GLOBAL_POINTER_NON_AUTHORITY',worker_id:lease?.worker_id||null,
+    conversation_id:binding.conversation_id,terminal_proofs:proofs};
+ }
+ const responseCollision=Number.isSafeInteger(proofs.post_intent_response_count)&&
+  proofs.post_intent_response_count>1;
+ const terminalProof=['SESSION_END_PROVEN','GENERATION_RESPONSE_END_PROVEN','REVIEWED_BUILD_RESPONSE_END_PROVEN']
+  .includes(proofs.session_end_proof)||['GENERATION_RESPONSE_END_PROVEN','REVIEWED_BUILD_RESPONSE_END_PROVEN']
+  .includes(proofs.build_complete_proof)||proofs.reviewed_build_end_proof==='REVIEWED_BUILD_RESPONSE_END_PROVEN';
+ const transcriptSuccess=proofs.transcript_terminal_status==='success';
+ const detail={...base,worker_id:lease?.worker_id||null,project_id:lease?.project_id||null,
+  conversation_id:binding.conversation_id,expected_model:binding.expected_model,
+  expected_workspace:binding.expected_workspace,activation_surface:'TERMINAL_EVIDENCE_READ_ONLY',
+  terminal_proofs:proofs};
+ if(responseCollision||(terminalProof&&transcriptSuccess===false))
+  return {...detail,status:'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY',reason_code:'SLOT_GENERATION_COLLISION'};
+ if(!terminalProof||!transcriptSuccess)
+  return {...detail,status:'SLOT_CONTINUATION_UNCERTAIN_NO_RETRY',reason_code:'SLOT_TERMINAL_PROOF_INCOMPLETE'};
+ return {...detail,status:'SLOT_CONTINUATION_READY_FOR_REVIEW',reason_code:null};
 }
 function recordTerminal(root, raw, { now = () => new Date(), binding: suppliedBinding } = {}) {
   const event = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -339,4 +436,4 @@ function inspectActiveTaskProofs(root, activeTasks) {
 }
 
 module.exports = { validateTerminalEvent, recordTerminal, isFenced, findSessionEndProof, findBuildCompleteResponseProof,
-  inspectActiveTaskProofs, findReviewedBuildEndProof, fileFor };
+  inspectActiveTaskProofs, findReviewedBuildEndProof, classifySlotContinuation, fileFor };

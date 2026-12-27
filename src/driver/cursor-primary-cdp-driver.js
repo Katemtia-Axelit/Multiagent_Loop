@@ -30,6 +30,17 @@ function requireExactPlanIdentity(planFile,planSha256,taskId,conversationId,task
  if(actualPlanSha256!==planSha256.toUpperCase())throw Error('BUILD_PLAN_CHANGED_BEFORE_CLICK');
  return {planName,planSha256:actualPlanSha256,planToken};
 }
+function activationSurfaceFor(x, nativeBuild) {
+ if (x === nativeBuild && nativeBuild) {
+  const ancestor = x.closest?.('.plan-breadcrumb-controls, [class*="breadcrumb"]');
+  const editorAncestor = x.closest?.('.monaco-workbench, .editor-instance, [class*="editor"]');
+  // Only the original editor-top Build control is trusted for activation.
+  // Breadcrumb-only / picker-adjacent controls are classified separately and refused.
+  const breadcrumbOnly = !!ancestor && !editorAncestor;
+  if (!breadcrumbOnly) return 'ORIGINAL_EDITOR_TOP_BUILD';
+ }
+ return 'PLAN_BREADCRUMB_BUILD';
+}
 function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,planSha256,planToken,expectedModel,click,revisionMarker=null}){
  const all=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
  const chatTabs=all.filter(x=>x.getAttribute('data-resource-name')===conversationId);
@@ -63,6 +74,7 @@ function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,plan
  });
  const menuOpen=popups.length>0||modelControls.some(x=>x.getAttribute('aria-expanded')==='true');
  const native=[...document.querySelectorAll('.plan-breadcrumb-controls .plan-build-button')];
+ const nativeBuild=native.length===1?native[0]:null;
  const candidates=native.length===1?native:[...document.querySelectorAll('button')].filter(x=>{
   const firstLine=(x.innerText||'').trim().split(/\r?\n/)[0].trim();
   return firstLine==='Build';
@@ -96,6 +108,9 @@ function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,plan
   throw Error('BUILD_CONTROL_NOT_UNIQUE:'+JSON.stringify({candidate_hits:hits}));
  if(document.querySelector('[aria-label="Stop generating"],[title="Stop generating"]'))
   throw Error('CURSOR_ALREADY_GENERATING_NO_RETRY');
+ const editorReady=ready.filter(h=>activationSurfaceFor(h.element,nativeBuild)==='ORIGINAL_EDITOR_TOP_BUILD');
+ if(click&&editorReady.length!==1)
+  throw Error('BUILD_ORIGINAL_EDITOR_TOP_CONTROL_UNPROVEN:'+JSON.stringify({candidate_hits:hits}));
  // DOM .click() is untrusted and cannot be relied on to activate Build.
  // Only return the hit-tested pointer coordinate; checkPlanBuild performs
  // the single trusted mouse action after all guards have been re-checked.
@@ -103,6 +118,8 @@ function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,plan
   plan_sha256:planSha256,plan_token:planToken,plan_tab_selected:true,requires_plan_selection:false,
   build_control_text:buildText,build_model:modelNames[0],matching_task_card_count:cards.length,
   task_card_virtualized:virtualized,model_menu_open:false,
+  activation_surface:editorReady.length===1?'ORIGINAL_EDITOR_TOP_BUILD':'PLAN_BREADCRUMB_BUILD',
+  input_dispatch:'CDP_MOUSE_TRUSTED_POINTER',element_click_count:0,
   hit_evidence:{candidate_count:candidates.length,unique_build_control:ready.length,
    build_point:ready[0].point,candidate_hits:hits}};
 }
@@ -742,8 +759,10 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click:false,revisionMarker:this.revisionMarker});
   if(result?.ready!==true||result.clicked!==false||result.plan_tab_selected!==true||
     result.conversation_id!==conversationId||result.plan_name!==planName||result.task_id!==taskId||
-    result.plan_sha256!==actualPlanSha256||result.plan_token!==planToken)
-   throw Error('BUILD_TARGET_NOT_READY');
+    result.plan_sha256!==actualPlanSha256||result.plan_token!==planToken||
+    (click&&result.activation_surface!=='ORIGINAL_EDITOR_TOP_BUILD'))
+   throw Error(click&&result.activation_surface!=='ORIGINAL_EDITOR_TOP_BUILD'?
+    'BUILD_ORIGINAL_EDITOR_TOP_CONTROL_UNPROVEN':'BUILD_TARGET_NOT_READY');
   const point=result.hit_evidence?.build_point;
   if(!point||!Number.isFinite(point.x)||!Number.isFinite(point.y))
    throw Error('BUILD_POINTER_HIT_UNPROVEN');
@@ -765,7 +784,8 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    if(!recheck.plan_selected)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
    const reprbed=await page.evaluate(strictPlanBuildPageProbe,{conversationId,planName,taskId,taskToken,
     planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click:false,revisionMarker:this.revisionMarker});
-   if(reprbed?.ready!==true||reprbed.hit_evidence?.build_point?.x!==point.x||
+   if(reprbed?.ready!==true||reprbed.activation_surface!=='ORIGINAL_EDITOR_TOP_BUILD'||
+      reprbed.hit_evidence?.build_point?.x!==point.x||
       reprbed.hit_evidence?.build_point?.y!==point.y)
     throw Error('BUILD_CLICK_TARGET_CHANGED_NO_RETRY');
   }
@@ -774,7 +794,8 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
    throw Error('BUILD_CLICK_FOCUS_STATE_CHANGED_NO_RETRY');
   if(result?.ready!==true)throw Error('BUILD_TARGET_NOT_READY');
   return {...result,clicked:click,focus_state_unchanged:true,main_is_foreground:after.main_is_foreground,
-   main_minimized:after.main_minimized};
+   main_minimized:after.main_minimized,activation_surface:result.activation_surface,
+   input_dispatch:result.input_dispatch,element_click_count:0};
  }
  async submit(e){
   this.assertStealthWindow();await this.guardModel();

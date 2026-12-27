@@ -21,15 +21,20 @@ function tabs(planSelected=false,duplicatePlan=false){
  if(duplicatePlan)result.push(make(planName,false));
  return result;
 }
-function element({tag='BUTTON',className='plan-build-button',text='Build',containsSelf=true,menu=false}={}){
+function element({tag='BUTTON',className='plan-build-button',text='Build',containsSelf=true,menu=false,surface='original'}={}){
  return {tagName:tag,className,innerText:text,textContent:text,disabled:false,getAttribute:()=>null,
   getBoundingClientRect:()=>({x:10,y:10,width:20,height:20}),
-  closest:(sel)=>menu&&/\[role="menu"\]/.test(sel)?{}:null,
+  closest:(sel)=>{
+   if(menu&&/\[role="menu"\]/.test(sel))return {};
+   if(/breadcrumb/.test(sel))return surface==='breadcrumb'?{}:null;
+   if(/editor|monaco|workbench/.test(sel))return surface==='original'?{}:null;
+   return null;
+  },
   contains:(x)=>containsSelf&&x===element,click(){},querySelector(){return null}};
 }
 function pageFor(tabRows,actions,options={}){
  const modelText={innerText:expectedModel};
- const build=element({text:options.buildText||'Build\nCtrl+⏎'});
+ const build=element({text:options.buildText||'Build\nCtrl+⏎',surface:options.surface||'original'});
  build.click=()=>{actions.build++};
  const modelButton={getAttribute:n=>n==='aria-expanded'&&options.expanded?'true':'false',querySelector:()=>modelText,getBoundingClientRect:()=>({x:100,y:10,width:80,height:20}),
   contains:(x)=>x===modelButton,click:()=>{actions.modelMenu++}};
@@ -143,7 +148,17 @@ async function run(){
   equal(invoked.ready,true);equal(invoked.clicked,true);equal(invoked.plan_tab_selected,true);
   equal(invoked.build_model,expectedModel);equal(invoked.plan_sha256,planSha256);
   equal(invoked.hit_evidence.candidate_hits[0].hit_ok,true);
+  equal(invoked.activation_surface,'ORIGINAL_EDITOR_TOP_BUILD');
+  equal(invoked.input_dispatch,'CDP_MOUSE_TRUSTED_POINTER');
+  equal(invoked.element_click_count,0);
   equal(tabRows[1].selected,true);equal(actions.build,1);equal(actions.modelMenu,0);
+  const breadcrumb=makeDriver(tabs(true),actions,{native:true,surface:'breadcrumb'});
+  await assert.rejects(breadcrumb.invokePlanBuild(args),/BUILD_ORIGINAL_EDITOR_TOP_CONTROL_UNPROVEN/);checks++;
+  equal(actions.build,1);
+  const breadcrumbInspect=await breadcrumb.inspectPlanBuild(args);
+  equal(breadcrumbInspect.activation_surface,'PLAN_BREADCRUMB_BUILD');
+  equal(breadcrumbInspect.input_dispatch,'CDP_MOUSE_TRUSTED_POINTER');
+  equal(breadcrumbInspect.element_click_count,0);
   const duplicate=makeDriver(tabs(false,true),actions);
   await assert.rejects(duplicate.invokePlanBuild(args),/BUILD_PLAN_TAB_NOT_UNIQUE/);checks++;
   equal(actions.build,1);

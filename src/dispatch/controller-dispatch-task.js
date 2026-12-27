@@ -30,6 +30,7 @@ const derivedScope=require('../transport/derived-build-scope-store.js');
 const firstHook=require('../core/first-hook-profile.js');
 const {reviewedPlan,reviewedRevisionForBinding}=require('../core/reviewed-plan-evidence.js');
 const continuationContract=require('../core/wake-continuation-contract.js');
+const {classifySlotContinuation}=require('../core/cursor-terminal-evidence.js');
 const phasePaths=require('../core/phase-result-paths.js');
 const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
@@ -2886,8 +2887,13 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   const intentFile=path.join(root,'state','cursor-build-invocations',m.task_token+'.json');
   fs.mkdirSync(path.dirname(intentFile),{recursive:true});
   const intentCreatedAt=now().toISOString();
+  const activationSurface=targetCheck.activation_surface||'PLAN_BREADCRUMB_BUILD';
+  const inputDispatch=targetCheck.input_dispatch||'UNPROVEN';
+  assert(activationSurface==='ORIGINAL_EDITOR_TOP_BUILD'&&inputDispatch==='CDP_MOUSE_TRUSTED_POINTER'&&
+   targetCheck.element_click_count===0,'BUILD_ORIGINAL_EDITOR_TOP_CONTROL_UNPROVEN');
   const intent={schema_version:1,task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,
    status:'BUILD_CLICK_INTENT_NO_RETRY',no_retry:true,workspace:normalizedWorkspace,
+   activation_surface:activationSurface,input_dispatch:inputDispatch,element_click_count:0,
    ...(poolLease?{worker_id:poolLease.resource.worker_id,project_id:poolLease.resource.project_id,
     controller_id:poolLease.resource.controller_id,identity_sha256:poolLease.lease.identity_sha256}:{}),
    ...(firstPickerProof?{first_hook_picker_proof:firstPickerProof,
@@ -2919,6 +2925,9 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
   const result=await driver.invokePlanBuild({conversationId:claim.conversation_id,planFile:planFiles[0],
     planSha256,taskId:m.task_id,taskToken:m.task_token,planToken:m.plan_token});
   assert(result?.clicked===true,'BUILD_POINTER_ACTION_NOT_CONFIRMED_NO_RETRY');
+  assert(result.activation_surface==='ORIGINAL_EDITOR_TOP_BUILD'&&
+   result.input_dispatch==='CDP_MOUSE_TRUSTED_POINTER'&&result.element_click_count===0,
+   'BUILD_ORIGINAL_EDITOR_TOP_CONTROL_UNPROVEN');
   // The adapter returned from the single click attempt; this is not submission proof.
    writeRuntime(intentFile,{...intent,status:'BUILD_CLICK_RETURNED_NO_RETRY',
     outcome:'GENERATION_START_UNVERIFIED',click_returned_at:now().toISOString(),
@@ -3166,6 +3175,12 @@ async function main(argv){
  if(action==='resolve-task-token'){
   assert(argv.length===2,'USAGE: resolve-task-token TASK_ID');
   return {ok:true,...resolveTaskToken(token)};
+ }
+ if(action==='inspect-slot-continuation'){
+  assert(argv.length===2&&TOKEN.test(token||''),'USAGE: inspect-slot-continuation TOKEN');
+  const packet=classifySlotContinuation(ROOT,token,{traceRoot:TRACE_ROOT,projectsRoot:PROJECTS_ROOT});
+  return {ok:true,token,stage:'SLOT_CONTINUATION_READ_ONLY_REVIEW',no_retry:true,
+   actions:[],wake_sent:false,claim_created:false,slot_released:false,...packet};
  }
  if(action==='release-archived-task-slot'){
   assert(TOKEN.test(token||'')&&argv.length===5&&TASK_ID.test(argv[2]||'')&&
