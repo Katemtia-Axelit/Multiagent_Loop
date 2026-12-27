@@ -110,6 +110,26 @@ test('capacity 3 config admits three independent resources with executed overlap
   } finally { env.cleanup(); }
 });
 
+test('reviewed direct Agent release requires proof and preserves independent leases', () => {
+  const env = tempEnv(2);
+  try {
+    const a = identity(env.resources[0], 1), b = identity(env.resources[1], 2);
+    assert.equal(store.acquireSlotLease(env.root, a).ok, true);
+    assert.equal(store.acquireSlotLease(env.root, b).ok, true);
+    const denied = store.releaseSlotLease(env.root, a, { verifyDirectAgent: () => null });
+    assert.equal(denied.code, 'DIRECT_AGENT_TERMINAL_NOT_PROVEN');
+    assert.equal(store.readLease(env.root, 'worker-1').task_token, a.task_token);
+    const released = store.releaseSlotLease(env.root, a, {
+      verifyDirectAgent: lease => lease.task_token === a.task_token ? { kind: 'SYNTHETIC_REVIEWED_AGENT' } : null
+    });
+    assert.equal(released.code, 'REVIEWED_DIRECT_AGENT_SLOT_RELEASED');
+    assert.equal(JSON.parse(fs.readFileSync(released.receipt, 'utf8')).task_token, a.task_token);
+    assert.equal(store.readLease(env.root, 'worker-1'), null);
+    assert.equal(store.readWorkspaceLock(env.root, env.dirs[0]), null);
+    assert.equal(store.readLease(env.root, 'worker-2').task_token, b.task_token);
+  } finally { env.cleanup(); }
+});
+
 test('same-workspace write conflict is rejected without half-written lease', () => {
   const env = tempEnv(2);
   try {
