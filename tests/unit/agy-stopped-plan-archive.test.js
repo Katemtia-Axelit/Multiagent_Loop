@@ -48,6 +48,10 @@ test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
   assert.equal(withResponse('Plan\nPLAN_TOKEN: DOT_TEST_AGY_PLAN_20261227'),null);
   assert.equal(withResponse('Incomplete',{visible_response_truncated:true}),null);
   assert.equal(withResponse('Changed',{response_sha256:'BAD'}),null);
+  assert.equal(withResponse('Bounded prefix',{visible_response_truncated:true,response_chars:20000,
+   response_sha256:'A'.repeat(64)})?.kind,'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN');
+  assert.equal(withResponse('Bounded prefix',{visible_response_truncated:true,response_chars:20000,
+   response_sha256:'BAD'}),null);
   assert.ok(withResponse('No valid plan.'));
   put(path.join(root,'state','agy-plans',token+'.plan.md'),'existing plan',true);
   assert.equal(proof(),null);
