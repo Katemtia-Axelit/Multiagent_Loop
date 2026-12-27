@@ -2913,6 +2913,9 @@ function assertCommittedPlanGeneration(binding,accepted,claim){
    binding.committed_plan_generation_id===accepted.committed_plan_generation_id),
   'COMMITTED_PLAN_GENERATION_MISMATCH_NO_RETRY');
 }
+function explicitAgyBuildFiles(workspace,paths){
+ return paths.map(p=>({path:p,intent:fs.existsSync(path.join(workspace,p))?'MODIFY':'ADD'}));
+}
 function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
  assert(e.mode==='Plan','BUILD_WAKE_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
@@ -2945,7 +2948,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   const approvedScope=derived?derived.write_scope:(m.build_mutation==='ALLOW'?(m.build_allowed_write_files||[]):[]);
   if(!derived&&m.build_mutation==='ALLOW'&&binding.derived_scope_base){
    const base=derivedScope.readBase(root,m.task_token,binding);
-   derivedScope.verifyBase(normalizedWorkspace,base,approvedScope.map(p=>({path:p,intent:'MODIFY'})));
+   derivedScope.verifyBase(normalizedWorkspace,base,explicitAgyBuildFiles(normalizedWorkspace,approvedScope));
   }
   const buildSpec=agyContract.resolveAgyProfile(buildProfile(m));
   const armedAt=now().toISOString();
@@ -3137,7 +3140,7 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    derivedScope.verifyBase(normalizedWorkspace,base,frozen.proposal.files,frozen.reviewed_bootstrap_head||null);
    approvedFiles=frozen.proposal.files;
   }else if(m.build_mutation==='ALLOW'){
-   approvedFiles=(m.build_allowed_write_files||[]).map(p=>({path:p,intent:fs.existsSync(path.join(normalizedWorkspace,p))?'MODIFY':'ADD'}));
+   approvedFiles=explicitAgyBuildFiles(normalizedWorkspace,m.build_allowed_write_files||[]);
    if(binding.derived_scope_base){
     base=derivedScope.readBase(root,m.task_token,binding);
     derivedScope.verifyBase(normalizedWorkspace,base,approvedFiles);
@@ -3793,5 +3796,5 @@ module.exports={reviewedDirectAgentEvidence,selectPlanReadyClaims,parseManifest,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
  inspectBindingScope,hookFor,knownHookModelId,
  resolveTaskToken,
- terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,stoppedAgyPlanEvidence,
+ terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,stoppedAgyPlanEvidence,explicitAgyBuildFiles,
  preClickMenuRecoveryEvidence,acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
