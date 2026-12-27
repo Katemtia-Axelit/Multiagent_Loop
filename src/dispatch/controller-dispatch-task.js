@@ -2651,6 +2651,10 @@ function recordBuildRefusal({root,m,e,binding,claim,planFile,planSha256,targetCh
   return {recorded:true,duplicate:false,file};
  }catch(error){if(error.code==='EEXIST')return {recorded:false,duplicate:true,file};throw error}
 }
+function acceptedPlanClaimsAllowBuild(rawClaims,m){
+ return rawClaims.every(c=>c.phase==='PlanReady'&&c.task_id===m.task_id&&
+  c.task_token===m.task_token&&c.no_retry===true);
+}
 function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date()}={}){
  assert(e.mode==='Plan','BUILD_WAKE_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
@@ -2747,7 +2751,12 @@ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
    earlier_failed_generation_ids:accepted?.earlier_failed_generation_ids||binding.earlier_failed_generation_ids||[],
    generation_isolation:accepted?.generation_isolation||binding.generation_isolation||null};
  }
- assert(claims.length===(accepted&&accepted.source!=='COMMITTED_ACCEPTED_PLAN_DOT_SYSTEM_EVENT'?0:1),'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
+ // An accepted Plan may already have its genuine PlanReady claim. It is
+ // not a BuildComplete claim. Never ignore a Build claim or prior invocation.
+ const priorBuildInvocation=fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json'));
+ assert(!priorBuildInvocation&&(!accepted?claims.length===1:
+  acceptedPlanClaimsAllowBuild(rawClaims,m)),
+  'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
  const armedAt=now().toISOString();
  const next={...binding,phase:'BuildComplete',conversation_id:claim.conversation_id,
   ...(derived?{frozen_build_scope_sha256:derived.frozen_sha256}:{}),
@@ -3355,4 +3364,4 @@ module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,mai
  inspectBindingScope,hookFor,knownHookModelId,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
- stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
+ acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
