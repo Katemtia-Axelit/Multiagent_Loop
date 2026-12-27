@@ -1,0 +1,38 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const cp = require('node:child_process');
+const { verifyPinnedRuntime } = require('../../src/watchers/cursor-lifecycle-hook.js');
+
+test('registered hook accepts only a clean exact runtime with the installed adapter', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-runtime-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'src', 'watchers');
+  fs.mkdirSync(dir, { recursive: true });
+  const adapter = path.join(dir, 'cursor-lifecycle-hook.js');
+  const consumer = path.join(dir, 'cursor-hook-wake-consumer.js');
+  const installed = path.join(os.tmpdir(), path.basename(root) + '-adapter.js');
+  t.after(() => fs.rmSync(installed, { force: true }));
+  fs.writeFileSync(adapter, 'adapter');
+  fs.writeFileSync(consumer, 'consumer');
+  fs.writeFileSync(installed, 'adapter');
+  const git = (...args) => cp.execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture');
+  const commit = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/master', commit);
+  assert.equal(verifyPinnedRuntime(root, commit, installed, root).consumer, consumer);
+  assert.throws(() => verifyPinnedRuntime(root, '0'.repeat(40), installed, root), /HOOK_RUNTIME_VERSION_MISMATCH/);
+  fs.writeFileSync(installed, 'foreign');
+  assert.throws(() => verifyPinnedRuntime(root, commit, installed, root), /HOOK_RUNTIME_ADAPTER_MISMATCH/);
+  fs.writeFileSync(installed, 'adapter');
+  fs.writeFileSync(consumer, 'changed');
+  assert.throws(() => verifyPinnedRuntime(root, commit, installed, root), /HOOK_RUNTIME_VERSION_MISMATCH/);
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'unreleased');
+  assert.throws(() => verifyPinnedRuntime(root, git('rev-parse', 'HEAD'), installed, root), /HOOK_RUNTIME_NOT_RELEASED/);
+});
