@@ -35,6 +35,28 @@ test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
   assert.equal(proof(runtime,{status:'SUBMITTED'}),null);
   const journal=path.join(dir,token+'.plan.json');
   const original=JSON.parse(fs.readFileSync(journal,'utf8'));
+  const quota='5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset.';
+  const failedResult={type:'result',conversation_id:conv,status:'ERROR',is_error:true,
+   response_chars:quota.length,visible_response_sanitized:quota,visible_response_truncated:false,
+   response_sha256:crypto.createHash('sha256').update(quota).digest('hex').toUpperCase(),error_message:quota};
+  const failedJournal={...original,plan_token:'DOT_TEST_AGY_PLAN_20261227',exit_code:3,
+   failure_category:'QUOTA_EXHAUSTED',error_code:'AGY_QUOTA_EXHAUSTED',step_count:17};
+  const putFailure=(result=failedResult,journalFields={})=>{
+   put(events,[{type:'init',conversation_id:conv,model:'gemini-helium-high'},result]
+    .map(x=>JSON.stringify(x)).join('\n')+'\n',true);
+   put(journal,{...failedJournal,...journalFields,events_sha256:hash(events)});
+   return proof();
+  };
+  assert.equal(putFailure()?.kind,'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN');
+  assert.equal(putFailure(failedResult,{error_code:'AGY_NETWORK_ERROR'}),null);
+  assert.equal(putFailure({...failedResult,conversation_id:'other'}),null);
+  assert.equal(putFailure({...failedResult,error_message:'unclassified failure'}),null);
+  assert.equal(putFailure(failedResult,{model_verified:false}),null);
+  assert.equal(putFailure(failedResult,{exit_code:0}),null);
+  assert.equal(putFailure(failedResult,{no_retry:false}),null);
+  put(path.join(root,'state','agy-build-invocations',token+'.json'),{});
+  assert.equal(putFailure(),null);
+  fs.unlinkSync(path.join(root,'state','agy-build-invocations',token+'.json'));
   const withResponse=(visible,extra={})=>{
    const result={type:'result',conversation_id:conv,status:'SUCCESS',is_error:false,
     response_chars:visible.length,visible_response_sanitized:visible,visible_response_truncated:false,

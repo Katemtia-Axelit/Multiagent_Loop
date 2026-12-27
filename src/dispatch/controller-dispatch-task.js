@@ -1726,20 +1726,35 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
   const j=readMaybe(journalFile),eventsFile=path.join(dir,m.task_token+'.plan.events.jsonl');
   if(j?.executor!=='agy-cli'||j.task_id!==m.task_id||j.task_token!==m.task_token||
    j.workspace!==e.workspace||j.status!=='FAILED_UNKNOWN_NO_RETRY'||j.no_retry!==true||
-   j.submission_state!=='UNKNOWN'||j.error_code!=='AGY_RESPONSE_TOKEN_MISMATCH'||
-   j.exit_code!==0||j.model_verified!==true||j.observed_model!==j.requested_model||
+   j.submission_state!=='UNKNOWN'||j.model_verified!==true||j.observed_model!==j.requested_model||
    j.requested_model!==agyContract.resolveAgyProfile(e.phase_model_profiles?.plan||e.model_profile).model||
    !UUID.test(j.conversation_id||'')||
    j.events_file!==eventsFile||shaFile(eventsFile)!==j.events_sha256||
    fs.existsSync(path.join(dir,m.task_token+'.build.json'))||
-   fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json')))return null;
+   fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json'))||
+   fs.existsSync(path.join(root,'state','agy-plans',m.task_token+'.plan.md'))||
+   fs.existsSync(path.join(root,'collections',m.task_token+'.json'))||
+   fs.existsSync(path.join(root,'collections',m.task_token+'.plan.json')))return null;
   const events=fs.readFileSync(eventsFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
   const init=events.filter(x=>x.type==='init'),results=events.filter(x=>x.type==='result');
     if(init.length!==1||results.length!==1||init[0].conversation_id!==j.conversation_id||
    init[0].model!==j.observed_model||results[0].conversation_id!==j.conversation_id||
-     results[0].status!=='SUCCESS'||results[0].is_error!==false||
    events.some(x=>x.conversation_id&&x.conversation_id!==j.conversation_id))return null;
     const result=results[0];
+    const tokenMismatch=j.error_code==='AGY_RESPONSE_TOKEN_MISMATCH'&&j.exit_code===0&&
+     result.status==='SUCCESS'&&result.is_error===false;
+    const terminalFailure=Number.isInteger(j.exit_code)&&j.exit_code>0&&
+     result.status==='ERROR'&&result.is_error===true&&typeof result.error_message==='string'&&
+     Number.isSafeInteger(j.step_count)&&j.step_count>=0;
+    if(!tokenMismatch){
+     if(!terminalFailure)return null;
+     const classified=agyContract.classifyAgyFailure({exitCode:j.exit_code,
+      errors:[{error_code:result.status,sanitized_message:result.error_message}],
+      stepCount:j.step_count,hasVisibleOutput:result.response_chars>0,workspaceChanged:false});
+     if(!['QUOTA_EXHAUSTED','AUTH_ERROR','NETWORK_ERROR','MODEL_ERROR'].includes(classified.failure_category)||
+      classified.failure_category!==j.failure_category||classified.error_code!==j.error_code||
+      classified.submission_state!=='UNKNOWN')return null;
+    }
     if(result.response_chars!==0){
      // A complete, hash-verified response without the required footer is still
      // a failed Plan, never a reviewed artifact or permission to retry it.
@@ -1751,11 +1766,8 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
      const bounded=typeof visible==='string'&&visible.length>0&&result.visible_response_truncated===true&&
       result.response_chars>visible.length&&/^[A-F0-9]{64}$/.test(result.response_sha256||'');
      if(!Number.isSafeInteger(result.response_chars)||result.response_chars<1||
-      (!full&&!bounded)||
+      (!full&&!(tokenMismatch&&bounded))||
       !safePlanToken(j.plan_token)||visible.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+j.plan_token||
-      fs.existsSync(path.join(root,'state','agy-plans',m.task_token+'.plan.md'))||
-      fs.existsSync(path.join(root,'collections',m.task_token+'.json'))||
-      fs.existsSync(path.join(root,'collections',m.task_token+'.plan.json'))||
       fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')))return null;
     }
   const baseline=derivedScope.baseline(e.workspace);
