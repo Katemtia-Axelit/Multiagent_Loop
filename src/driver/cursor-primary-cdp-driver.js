@@ -774,8 +774,21 @@ class PrimaryCursorCDPDriver extends CursorIsolatedCDPDriver{
     plan_tab_selected:false,requires_plan_selection:true,tab_match_count:tabState.plan_match_count};
   }
   if(!tabState.plan_selected)throw Error('BUILD_PLAN_TAB_NOT_SELECTED');
-  const result=await page.evaluate(strictPlanBuildPageProbe,{conversationId,planName,taskId,taskToken,
+  const probe=()=>page.evaluate(strictPlanBuildPageProbe,{conversationId,planName,taskId,taskToken,
    planSha256:actualPlanSha256,planToken,expectedModel:this.expectedModel,click:false,revisionMarker:this.revisionMarker});
+  let result;
+  try{result=await probe()}catch(error){
+   // Only dismiss a positively observed model popup during read-only inspection.
+   // Recheck the exact target and all hit guards after dismissal.
+   if(click||!String(error.message).includes('BUILD_MODEL_MENU_NOT_BUILD:'))throw error;
+   const popup=await page.evaluate(()=>[...document.querySelectorAll(
+    '[role="menu"],[role="listbox"],.vscode-model-picker__menu,.model-picker-menu')]
+    .some(x=>{const r=x.getBoundingClientRect();return r.width>0&&r.height>0&&
+      x.getAttribute('aria-hidden')!=='true'&&!x.closest('[aria-hidden="true"]')}));
+   if(!popup)throw error;
+   this.osGuard();await page.keyboard.press('Escape');
+   result=await probe();
+  }
   if(result?.ready!==true||result.clicked!==false||result.plan_tab_selected!==true||
     result.conversation_id!==conversationId||result.plan_name!==planName||result.task_id!==taskId||
     result.plan_sha256!==actualPlanSha256||result.plan_token!==planToken||

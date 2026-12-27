@@ -60,7 +60,7 @@ function canonicalWorkspacePath(value){
   :value;
  return path.resolve(normalized).toLowerCase();
 }
-const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build',
+const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build','recover-pre-click-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
  'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
@@ -2651,6 +2651,34 @@ function recordBuildRefusal({root,m,e,binding,claim,planFile,planSha256,targetCh
   return {recorded:true,duplicate:false,file};
  }catch(error){if(error.code==='EEXIST')return {recorded:false,duplicate:true,file};throw error}
 }
+function preClickMenuRecoveryEvidence(root,m,e){
+ const refusalFile=path.join(root,'state','cursor-build-refusals',m.task_token+'.json');
+ const refusal=readMaybe(refusalFile),binding=bindingForTask(root,m.task_token);
+ assert(refusal?.record_kind==='PRE_CLICK_REFUSAL'&&refusal.attempt==='PRE_CLICK'&&refusal.no_retry===true&&
+  typeof refusal.status==='string'&&refusal.status.startsWith('BUILD_MODEL_MENU_NOT_BUILD:')&&
+  refusal.status.includes('"menu_open":true')&&
+  refusal.task_id===m.task_id&&refusal.task_token===m.task_token&&refusal.plan_token===m.plan_token&&
+  canonicalWorkspacePath(refusal.workspace)===canonicalWorkspacePath(e.workspace)&&
+  binding?.state==='ARMED'&&binding.phase==='BuildComplete'&&binding.no_retry===true&&
+  binding.task_id===m.task_id&&binding.conversation_id===refusal.conversation_id&&
+  binding.build_armed_from_generation===refusal.plan_generation_id&&
+  binding.build_plan_sha256===refusal.plan_sha256&&binding.build_plan_file===refusal.plan_file&&
+  shaFile(refusal.plan_file)===refusal.plan_sha256&&
+  claimRows(root,m.task_token).every(c=>c.phase==='PlanReady'&&c.task_id===m.task_id)&&
+  !fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json')),
+  'PRE_CLICK_MENU_RECOVERY_NOT_PROVEN_NO_RETRY');
+ return {refusal_sha256:shaFile(refusalFile),plan_sha256:refusal.plan_sha256,
+  conversation_id:refusal.conversation_id,plan_generation_id:refusal.plan_generation_id};
+}
+async function recoverPreClickBuild(m,e,confirmation,root=ROOT){
+ assert(confirmation==='CONTROLLER_CONFIRMED_PRE_CLICK_MENU','PRE_CLICK_MENU_RECOVERY_CONFIRMATION_REQUIRED');
+ const evidence=preClickMenuRecoveryEvidence(root,m,e);
+ const file=path.join(root,'state','cursor-build-menu-recoveries',m.task_token+'.json');
+ fs.mkdirSync(path.dirname(file),{recursive:true});
+ fs.writeFileSync(file,JSON.stringify({schema_version:1,task_id:m.task_id,task_token:m.task_token,
+  status:'EXPLICIT_RECOVERY_NO_RETRY',evidence,created_at:new Date().toISOString()},null,2)+'\n',{flag:'wx'});
+ return invokeBuildOnce(m,e,{root});
+}
 function acceptedPlanClaimsAllowBuild(rawClaims,m){
  return rawClaims.every(c=>c.phase==='PlanReady'&&c.task_id===m.task_id&&
   c.task_token===m.task_token&&c.no_retry===true);
@@ -3313,6 +3341,10 @@ async function main(argv){
   return {ok:true,token,...reviewFirstHook(m,e,{phase:'PlanReady',conversationId:argv[2],generationId:argv[3],
    threadId:argv[4],turnId:argv[5],candidateSha:argv[6],controllerConfirmed:true,reviewOnly:true})};
  }
+ if(action==='recover-pre-click-build'){
+  assert(TOKEN.test(token||'')&&argv.length===3,'USAGE: recover-pre-click-build TOKEN CONTROLLER_CONFIRMED_PRE_CLICK_MENU');
+  const {m,e}=load(token);return {ok:true,token,...await recoverPreClickBuild(m,e,argv[2])};
+ }
  if(!TOKEN.test(token||'')&&TASK_ID.test(token||''))
   fail('TASK_ID_IS_NOT_RUNNER_TOKEN_USE_RESOLVE_TASK_TOKEN');
   assert(ACTIONS.has(action)&&action!=='guide'&&TOKEN.test(token)&&argv.length===2,
@@ -3353,7 +3385,7 @@ if(require.main===module){
  Promise.resolve().then(()=>main(process.argv.slice(2))).then(result=>{
   console.log(JSON.stringify(result,null,2));if(result?.ok===false)process.exitCode=1;
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
-  no_retry:['run','invoke-build'].includes(process.argv[2])}));process.exitCode=1});
+  no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
 }
 module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
@@ -3364,4 +3396,4 @@ module.exports={selectPlanReadyClaims,parseManifest,contract,load,checkBatch,mai
  inspectBindingScope,hookFor,knownHookModelId,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,
- acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
+ preClickMenuRecoveryEvidence,acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
