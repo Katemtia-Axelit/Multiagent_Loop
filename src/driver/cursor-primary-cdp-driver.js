@@ -30,6 +30,8 @@ function requireExactPlanIdentity(planFile,planSha256,taskId,conversationId,task
  if(actualPlanSha256!==planSha256.toUpperCase())throw Error('BUILD_PLAN_CHANGED_BEFORE_CLICK');
  return {planName,planSha256:actualPlanSha256,planToken};
 }
+function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,planSha256,planToken,expectedModel,click,revisionMarker=null}){
+ // Puppeteer serializes this callback; helpers must live in its page scope.
 function activationSurfaceFor(x, nativeBuild) {
  if (x === nativeBuild && nativeBuild) {
   const ancestor = x.closest?.('.plan-breadcrumb-controls, [class*="breadcrumb"]');
@@ -41,7 +43,6 @@ function activationSurfaceFor(x, nativeBuild) {
  }
  return 'PLAN_BREADCRUMB_BUILD';
 }
-function strictPlanBuildPageProbe({conversationId,planName,taskId,taskToken,planSha256,planToken,expectedModel,click,revisionMarker=null}){
  const all=[...document.querySelectorAll('[role="tab"][data-resource-name]')];
  const chatTabs=all.filter(x=>x.getAttribute('data-resource-name')===conversationId);
  const planTabs=all.filter(x=>x.getAttribute('data-resource-name')===planName);
