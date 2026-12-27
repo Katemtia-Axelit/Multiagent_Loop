@@ -20,17 +20,43 @@
  *   - resolve a workspace/tool path (manifest -> env override -> CODE_ROOT)
  *   - classify a workspace binding (allowlist / worktree / real directory)
  *   - validate a binding and return machine-readable issues
+ *   - read (never write) the versioned dynamic workspace sidecar
+ *     `DATA_ROOT/state/worker-pool/dynamic-registry.v1.json`
+ *
+ * Dynamic workspaces
+ * ------------------
+ * The public resolvers (workspacePath / workspaceIds / workspaceIdFor /
+ * describe / describeWorkspace / validateWorkspaceBinding / survey) resolve
+ * static manifest entries first, exactly as before, and then the strictly
+ * validated entries of the sidecar. A dynamic entry can never shadow a static
+ * ID or path, and any invalid entry is excluded (fail closed) and reported
+ * through `dynamicRegistryStatus()`. `forRoot(root)` returns the same API
+ * bound to an explicit root (tests); `forRoot(null)` is the legacy
+ * static-only view. Writing the sidecar belongs to worker-pool-store.js.
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { CODE_ROOT } = require('./paths.js');
+const { CODE_ROOT, DATA_ROOT } = require('./paths.js');
 
 const MANIFEST_FILE = path.join(__dirname, 'workspace-registry.json');
+const DYNAMIC_SCHEMA_VERSION = 1;
+const DYNAMIC_KIND = 'DYNAMIC_WORKSPACE_REGISTRY';
+const DYNAMIC_MAX_BYTES = 64 * 1024;
+const DYNAMIC_ID = /^[a-z0-9][a-z0-9-]{2,62}$/;
 
 /** Normalize a Windows path for comparison: lowercase, normalized separators. */
 const normWin = (value) => path.win32.normalize(String(value || '')).toLowerCase();
+
+/** A workspace cannot be nested in another workspace or contain one. */
+function overlappingPaths(left, right) {
+  const contains = (parent, child) => {
+    const relative = path.win32.relative(normWin(parent), normWin(child));
+    return relative === '' || (relative !== '..' && !relative.startsWith('..\\') && !path.win32.isAbsolute(relative));
+  };
+  return contains(left, right) || contains(right, left);
+}
 
 let cachedManifest = null;
 
@@ -81,14 +107,14 @@ function resolveEntry(kind, id) {
   return path.resolve(resolved);
 }
 
-/** Resolve a workspace path by id (e.g. 'main', 'ar03'). */
-const workspacePath = (id) => resolveEntry('workspace', id);
+/** Static (manifest) resolution. Never consults the dynamic sidecar. */
+const staticWorkspacePath = (id) => resolveEntry('workspace', id);
 
-/** Resolve an external tool path by id (e.g. 'edge', 'cursor'). */
+/** Resolve an external tool path by id (e.g. 'edge', 'cursor'). Static only. */
 const toolPath = (id) => resolveEntry('tool', id);
 
-/** Every registered workspace id, in manifest order. */
-function workspaceIds() {
+/** Every static workspace id, in manifest order. */
+function staticWorkspaceIds() {
   return Object.keys(manifest().workspaces);
 }
 
@@ -97,50 +123,279 @@ function toolIds() {
   return Object.keys(manifest().tools);
 }
 
-/** The registered workspace id whose resolved path equals `value`, if any. */
-function workspaceIdFor(value) {
+/** The static workspace id whose resolved path equals `value`, if any. */
+function staticWorkspaceIdFor(value) {
   const wanted = normWin(value);
-  for (const id of workspaceIds()) {
-    const resolved = workspacePath(id);
+  for (const id of staticWorkspaceIds()) {
+    const resolved = staticWorkspacePath(id);
     if (resolved && normWin(resolved) === wanted) return id;
   }
   return null;
 }
 
-/**
- * Describe a registered workspace by its manifest id.
- *
- * `kind` is one of:
- *   'repository'   - this repository (CODE_ROOT)
- *   'workspace'    - a plain allowlisted workspace directory
- *   'worktree'     - an allowlisted git worktree with an expected branch
- */
-function describe(id) {
+/** Describe a static workspace by its manifest id. */
+function staticDescribe(id) {
   const entry = manifest().workspaces && manifest().workspaces[id];
-  if (!entry) return { id: null, kind: 'unknown', path: null, branch: null };
+  if (!entry) return null;
   return {
     id,
     kind: entry.kind || 'workspace',
-    path: workspacePath(id),
+    path: staticWorkspacePath(id),
     branch: entry.branch || null,
     purpose: entry.purpose || null
   };
 }
 
-/**
- * Describe a workspace binding without touching the filesystem.
- *
- * `kind` is one of:
- *   'repository'   - this repository (CODE_ROOT)
- *   'workspace'    - a plain allowlisted workspace directory
- *   'worktree'     - an allowlisted git worktree with an expected branch
- *   'unknown'      - not registered
- */
-function describeWorkspace(value) {
-  const id = workspaceIdFor(value);
-  if (!id) return { id: null, kind: 'unknown', path: null, branch: null };
-  return describe(id);
+/** Resolve a path to its real form, falling back to the literal path. */
+function realpathOf(target) {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return target;
+  }
 }
+
+// ---------------------------------------------------------------------------
+// Dynamic sidecar (read + validate only)
+// ---------------------------------------------------------------------------
+
+/** Location of the versioned sidecar under a data root. */
+function dynamicRegistryPath(root) {
+  return path.join(root, 'state', 'worker-pool', 'dynamic-registry.v1.json');
+}
+
+/**
+ * Validate one dynamic workspace entry. Returns issue codes; [] means valid.
+ *
+ * `options.taken` is a Set of normalized paths already claimed by other
+ * dynamic entries (duplicate detection).
+ */
+function validateDynamicWorkspace(id, entry, options = {}) {
+  if (typeof id !== 'string' || !DYNAMIC_ID.test(id)) return ['DYNAMIC_WORKSPACE_ID_INVALID'];
+  const lower = id.toLowerCase();
+  if (staticWorkspaceIds().some((s) => s.toLowerCase() === lower)) {
+    return ['DYNAMIC_WORKSPACE_ID_SHADOWS_STATIC'];
+  }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return ['DYNAMIC_WORKSPACE_ENTRY_INVALID'];
+  if (entry.kind !== 'workspace') return ['DYNAMIC_WORKSPACE_KIND_INVALID'];
+  if (entry.executor !== 'agy-cli') return ['DYNAMIC_WORKSPACE_EXECUTOR_INVALID'];
+
+  const requested = entry.path;
+  if (typeof requested !== 'string' || !requested.trim() || requested.length > 400 ||
+      requested !== requested.trim() || !path.isAbsolute(requested) ||
+      requested.split(/[\\/]/).includes('..')) {
+    return ['DYNAMIC_WORKSPACE_PATH_NOT_ABSOLUTE'];
+  }
+
+  let stat;
+  try {
+    stat = fs.lstatSync(requested);
+  } catch {
+    return ['DYNAMIC_WORKSPACE_NOT_REAL_DIRECTORY'];
+  }
+  if (stat.isSymbolicLink()) return ['DYNAMIC_WORKSPACE_SYMLINK'];
+  if (!stat.isDirectory()) return ['DYNAMIC_WORKSPACE_NOT_REAL_DIRECTORY'];
+  let real;
+  try {
+    real = fs.realpathSync.native(requested);
+  } catch {
+    return ['DYNAMIC_WORKSPACE_NOT_REAL_DIRECTORY'];
+  }
+  if (normWin(real) !== normWin(requested)) return ['DYNAMIC_WORKSPACE_REALPATH_MISMATCH'];
+
+  for (const staticId of staticWorkspaceIds()) {
+    const resolved = staticWorkspacePath(staticId);
+    if (!resolved) continue;
+    if (overlappingPaths(resolved, requested) || overlappingPaths(realpathOf(resolved), real)) {
+      return ['DYNAMIC_WORKSPACE_PATH_SHADOWED'];
+    }
+  }
+  const taken = options.taken;
+  if (taken && [...taken].some(other => overlappingPaths(other, requested) || overlappingPaths(other, real))) {
+    return ['DYNAMIC_WORKSPACE_PATH_DUPLICATE'];
+  }
+  return [];
+}
+
+/**
+ * Read and validate the sidecar under `root`. Never throws and never writes.
+ *
+ * Returns { present, revision, workspaces, resources, issues }:
+ *   workspaces - only entries that passed validation (null-prototype map)
+ *   resources  - raw resource records; worker-pool-store validates them
+ *   issues     - file-level and per-entry problems (entries are excluded)
+ * A file-level problem yields an empty dynamic set.
+ */
+function readDynamicRegistry(root) {
+  const result = { present: false, revision: 0, workspaces: Object.create(null), resources: [], issues: [] };
+  if (!root) return result;
+  const file = dynamicRegistryPath(root);
+  let stat;
+  try {
+    stat = fs.lstatSync(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') return result;
+    result.present = true;
+    result.issues.push('DYNAMIC_REGISTRY_UNREADABLE');
+    return result;
+  }
+  result.present = true;
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > DYNAMIC_MAX_BYTES) {
+    result.issues.push('DYNAMIC_REGISTRY_UNREADABLE');
+    return result;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    result.issues.push('DYNAMIC_REGISTRY_UNREADABLE');
+    return result;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      parsed.schema_version !== DYNAMIC_SCHEMA_VERSION || parsed.kind !== DYNAMIC_KIND ||
+      !Number.isSafeInteger(parsed.revision) || parsed.revision < 1 ||
+      !parsed.workspaces || typeof parsed.workspaces !== 'object' || Array.isArray(parsed.workspaces) ||
+      !Array.isArray(parsed.resources)) {
+    result.issues.push('DYNAMIC_REGISTRY_SCHEMA_UNSUPPORTED');
+    return result;
+  }
+  result.revision = parsed.revision;
+  result.resources = parsed.resources;
+  const taken = new Set();
+  for (const id of Object.keys(parsed.workspaces)) {
+    const entry = parsed.workspaces[id];
+    const issues = validateDynamicWorkspace(id, entry, { taken });
+    if (issues.length) {
+      for (const code of issues) result.issues.push(code + ':' + String(id).slice(0, 63));
+      continue;
+    }
+    taken.add(normWin(entry.path));
+    taken.add(normWin(realpathOf(entry.path)));
+    result.workspaces[id] = entry;
+  }
+  return result;
+}
+
+/** Summarize the dynamic sidecar for diagnostics. */
+function dynamicRegistryStatus(root = DATA_ROOT) {
+  const reg = readDynamicRegistry(root);
+  return {
+    present: reg.present,
+    revision: reg.revision,
+    workspace_ids: Object.keys(reg.workspaces),
+    resources: reg.resources.length,
+    issues: reg.issues.slice()
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Views: the public API bound to one source of dynamic entries
+// ---------------------------------------------------------------------------
+
+const EMPTY_DYNAMIC = Object.freeze({
+  present: false, revision: 0, workspaces: Object.freeze(Object.create(null)), resources: [], issues: []
+});
+
+/** `source` returns a readDynamicRegistry()-shaped record on every call. */
+function makeView(source) {
+  const dyn = () => source() || EMPTY_DYNAMIC;
+  const dynamicEntry = (id) => {
+    const workspaces = dyn().workspaces;
+    return typeof id === 'string' && Object.prototype.hasOwnProperty.call(workspaces, id) ? workspaces[id] : null;
+  };
+
+  const workspacePath = (id) => {
+    const resolved = staticWorkspacePath(id);
+    if (resolved) return resolved;
+    if (manifest().workspaces[id]) return null; // static id that does not resolve: never fall through
+    const entry = dynamicEntry(id);
+    return entry ? path.resolve(entry.path) : null;
+  };
+
+  const workspaceIds = () => staticWorkspaceIds().concat(Object.keys(dyn().workspaces));
+
+  const workspaceIdFor = (value) => {
+    const staticId = staticWorkspaceIdFor(value);
+    if (staticId) return staticId;
+    const wanted = normWin(value);
+    for (const id of Object.keys(dyn().workspaces)) {
+      if (normWin(path.resolve(dyn().workspaces[id].path)) === wanted) return id;
+    }
+    return null;
+  };
+
+  /** Describe a registered workspace by id (static first, then dynamic). */
+  const describe = (id) => {
+    const staticEntry = staticDescribe(id);
+    if (staticEntry) return staticEntry;
+    const entry = dynamicEntry(id);
+    if (!entry) return { id: null, kind: 'unknown', path: null, branch: null };
+    return {
+      id,
+      kind: 'workspace',
+      path: path.resolve(entry.path),
+      branch: null,
+      purpose: entry.purpose || null,
+      dynamic: true
+    };
+  };
+
+  /** Describe a workspace binding by path without touching the filesystem. */
+  const describeWorkspace = (value) => {
+    const id = workspaceIdFor(value);
+    if (!id) return { id: null, kind: 'unknown', path: null, branch: null };
+    return describe(id);
+  };
+
+  const validateWorkspaceBinding = (value, options = {}) =>
+    validateBindingWith(describeWorkspace, value, options);
+
+  const survey = () => {
+    const workspaces = workspaceIds().map((id) => {
+      const isDynamic = !staticDescribe(id);
+      const descriptor = describe(id);
+      const issues = validateWorkspaceBinding(descriptor.path);
+      return {
+        id,
+        kind: descriptor.kind,
+        purpose: descriptor.purpose,
+        path: descriptor.path,
+        exists: !!descriptor.path && fs.existsSync(descriptor.path),
+        issues,
+        ...(isDynamic ? { dynamic: true } : {})
+      };
+    });
+    const tools = toolIds().map((id) => {
+      const resolved = toolPath(id);
+      return {
+        id,
+        purpose: manifest().tools[id].purpose,
+        path: resolved,
+        exists: !!resolved && fs.existsSync(resolved)
+      };
+    });
+    return { workspaces, tools, dynamic_registry_issues: dyn().issues.slice() };
+  };
+
+  return Object.freeze({
+    manifest, workspacePath, toolPath, workspaceIds, toolIds, workspaceIdFor,
+    describe, describeWorkspace, validateWorkspaceBinding, survey
+  });
+}
+
+/** Legacy static-only view when `root` is falsy; otherwise bound to `root`. */
+function forRoot(root) {
+  return makeView(root ? () => readDynamicRegistry(root) : () => EMPTY_DYNAMIC);
+}
+
+/** View over an already-read (or candidate) registry record. Pure. */
+function forRegistry(record) {
+  return makeView(() => record);
+}
+
+// ---------------------------------------------------------------------------
+// Binding validation
+// ---------------------------------------------------------------------------
 
 /**
  * Validate a workspace binding.
@@ -157,7 +412,7 @@ function describeWorkspace(value) {
  *   WORKTREE_BRANCH_MISMATCH         git branch is not the expected branch
  *   WORKTREE_NOT_REGISTERED          git does not list this worktree
  */
-function validateWorkspaceBinding(value, options = {}) {
+function validateBindingWith(describeWorkspace, value, options = {}) {
   const requested = normWin(value);
   if (!requested) return ['WORKSPACE_NOT_ALLOWLISTED'];
 
@@ -191,23 +446,14 @@ function validateWorkspaceBinding(value, options = {}) {
 
 /**
  * The repository a worktree belongs to. Declared in the manifest as
- * `worktree_base`, resolved to that workspace's path.
+ * `worktree_base`, resolved to that workspace's path. Worktrees are static only.
  */
 function worktreeBase(id) {
   const entry = manifest().workspaces[id];
   const baseId = entry && entry.worktree_base;
-  if (!baseId) return path.dirname(realpathOf(workspacePath(id)));
-  const base = workspacePath(baseId);
-  return base || path.dirname(realpathOf(workspacePath(id)));
-}
-
-/** Resolve a path to its real form, falling back to the literal path. */
-function realpathOf(target) {
-  try {
-    return fs.realpathSync.native(target);
-  } catch {
-    return target;
-  }
+  if (!baseId) return path.dirname(realpathOf(staticWorkspacePath(id)));
+  const base = staticWorkspacePath(baseId);
+  return base || path.dirname(realpathOf(staticWorkspacePath(id)));
 }
 
 /**
@@ -251,46 +497,29 @@ function defaultGit(args, cwd) {
     .trim();
 }
 
-/**
- * Report every registered workspace and tool with its resolution status.
- * Used by the diagnostics CLI and by the cutover runbook.
- */
-function survey() {
-  const workspaces = workspaceIds().map((id) => {
-    const descriptor = describeWorkspace(id);
-    const issues = validateWorkspaceBinding(descriptor.path);
-    return {
-      id,
-      kind: descriptor.kind,
-      purpose: descriptor.purpose,
-      path: descriptor.path,
-      exists: fs.existsSync(descriptor.path),
-      issues
-    };
-  });
-  const tools = toolIds().map((id) => {
-    const resolved = toolPath(id);
-    return {
-      id,
-      purpose: manifest().tools[id].purpose,
-      path: resolved,
-      exists: !!resolved && fs.existsSync(resolved)
-    };
-  });
-  return { workspaces, tools };
-}
+// The default view resolves the DATA_ROOT sidecar, so the public exports are
+// what the dispatcher and AGY callers already use.
+const defaultView = forRoot(DATA_ROOT);
 
 module.exports = {
   MANIFEST_FILE,
   normWin,
   manifest,
-  workspacePath,
+  workspacePath: defaultView.workspacePath,
   toolPath,
-  workspaceIds,
+  workspaceIds: defaultView.workspaceIds,
   toolIds,
-  workspaceIdFor,
-  describe,
-  describeWorkspace,
-  validateWorkspaceBinding,
-  survey
+  workspaceIdFor: defaultView.workspaceIdFor,
+  describe: defaultView.describe,
+  describeWorkspace: defaultView.describeWorkspace,
+  validateWorkspaceBinding: defaultView.validateWorkspaceBinding,
+  survey: defaultView.survey,
+  forRoot,
+  forRegistry,
+  dynamicRegistryPath,
+  readDynamicRegistry,
+  validateDynamicWorkspace,
+  dynamicRegistryStatus,
+  DYNAMIC_SCHEMA_VERSION,
+  DYNAMIC_KIND
 };
