@@ -858,6 +858,7 @@ test('maintenance quiescence fails closed on active or unreadable AGY execution 
       schema_version: 1,
       executor: 'agy-cli',
       phase: 'plan',
+      task_id: 'DOT-AGY-Q-PLAN',
       task_token: 'DOT_AGY_Q_PLAN',
       status: 'SPAWNING_NO_RETRY',
       no_retry: true
@@ -904,6 +905,7 @@ test('maintenance quiescence fails closed on active or unreadable AGY execution 
     fs.writeFileSync(buildFile, JSON.stringify({
       schema_version: 1,
       executor: 'agy-cli',
+      task_id: 'DOT-AGY-Q-BUILD',
       task_token: 'DOT_AGY_Q_BUILD',
       status: 'BUILD_EXEC_INTENT_NO_RETRY',
       no_retry: true
@@ -925,16 +927,25 @@ test('maintenance quiescence fails closed on active or unreadable AGY execution 
       schema_version: 1,
       executor: 'agy-cli',
       phase: 'plan',
+      task_id: 'DOT-AGY-Q-PLAN',
       task_token: 'DOT_AGY_Q_PLAN',
       status: 'COMPLETED',
-      no_retry: true
+      no_retry: true, submission_state: 'SUBMITTED', model_verified: true,
+      conversation_id: '11111111-2222-4333-8444-555555555555',
+      local_invocation_id: 'agy_inv_11111111-2222-4333-8444-555555555555',
+      runner_pid: null, completed_at: '2026-12-28T00:00:00.000Z'
     }, null, 2) + '\n');
     fs.writeFileSync(buildFile, JSON.stringify({
       schema_version: 1,
       executor: 'agy-cli',
+      task_id: 'DOT-AGY-Q-BUILD',
       task_token: 'DOT_AGY_Q_BUILD',
       status: 'BUILD_EXEC_COMPLETED',
-      no_retry: true
+      no_retry: true, submission_state: 'SUBMITTED', outcome: 'AGY_BUILD_STREAM_COMPLETED',
+      model_verified: true, conversation_id: '11111111-2222-4333-8444-555555555555',
+      observed_conversation_id: '11111111-2222-4333-8444-555555555555',
+      local_invocation_id: 'agy_inv_11111111-2222-4333-8444-555555555555',
+      runner_pid: null, completed_at: '2026-12-28T00:00:00.000Z'
     }, null, 2) + '\n');
 
     const statusCleared = runtimeQuiescence.inspect(root);
