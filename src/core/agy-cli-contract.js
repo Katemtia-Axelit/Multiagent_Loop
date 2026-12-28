@@ -460,19 +460,47 @@ function redactSecrets(value, maxLen = 400) {
 const MAX_VISIBLE_RESPONSE_EVENT_CHARS = 8000;
 const MAX_VISIBLE_STREAM_CHARS = 65536;
 
-function sanitizeVisibleResponse(value, maxLen = MAX_VISIBLE_RESPONSE_EVENT_CHARS) {
-  if (typeof value !== 'string') {
-    return { text: null, truncated: false };
-  }
-  const redacted = value
+function redactVisibleText(value) {
+  return String(value)
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_TOKEN]')
     .replace(/\b(api[_-]?key|password|secret|access[_-]?token)\b(\s*[:=]\s*)([^\s,;]+)/gi, '$1$2[REDACTED]');
+}
+
+function sanitizeVisibleResponse(value, maxLen = MAX_VISIBLE_RESPONSE_EVENT_CHARS) {
+  if (typeof value !== 'string') {
+    return { text: null, truncated: false };
+  }
+  const redacted = redactVisibleText(value);
   const truncated = redacted.length > maxLen;
   return {
     text: truncated ? redacted.slice(0, maxLen) : redacted,
     truncated
+  };
+}
+
+/**
+ * Produce a bounded, secret-redacted head/tail diagnostic excerpt for visible
+ * responses that exceeded disk projection caps or failed terminal validation.
+ * Never carries private reasoning and must never be promoted to a complete
+ * deliverable or token-verified terminal output.
+ */
+function sanitizeVisibleExcerpt(value, { headChars = 4000, tailChars = 4000 } = {}) {
+  if (typeof value !== 'string') {
+    return { head: null, tail: null, truncated: false, original_chars: 0 };
+  }
+  const safeHead = Number.isInteger(headChars) && headChars >= 0 ? headChars : 4000;
+  const safeTail = Number.isInteger(tailChars) && tailChars >= 0 ? tailChars : 4000;
+  const redacted = redactVisibleText(value);
+  if (redacted.length <= safeHead + safeTail) {
+    return { head: redacted, tail: null, truncated: false, original_chars: redacted.length };
+  }
+  return {
+    head: safeHead > 0 ? redacted.slice(0, safeHead) : '',
+    tail: safeTail > 0 ? redacted.slice(-safeTail) : '',
+    truncated: true,
+    original_chars: redacted.length
   };
 }
 
@@ -815,6 +843,7 @@ function reduceStreamEvents(parsedEvents, {
   const stepUpdates = [];
   const errors = [];
   const responseSteps = new Map();
+  const streamInvalidReasons = new Set();
   let streamChars = 0;
   let streamInvalid = false;
   let lastToolIndex = -1;
@@ -825,37 +854,53 @@ function reduceStreamEvents(parsedEvents, {
   for (const ev of parsedEvents || []) {
     if (!ev || typeof ev !== 'object') continue;
     if (ev.type === 'init') {
-      if (initialized) streamInvalid = true;
+      if (initialized) { streamInvalid = true; streamInvalidReasons.add('DUPLICATE_INIT'); }
       initialized = true;
       if (ev.conversation_id) {
         if (!conversationId) conversationId = ev.conversation_id;
-        else if (conversationId !== ev.conversation_id) conversationMismatch = true;
+        else if (conversationId !== ev.conversation_id) {
+          conversationMismatch = true;
+          streamInvalidReasons.add('CONVERSATION_MISMATCH');
+        }
       }
       if (ev.model && !observedModel) observedModel = ev.model;
       if (ev.cli_version && !cliVersion) cliVersion = ev.cli_version;
     } else if (ev.type === 'step_update') {
-      if (resultCount) streamInvalid = true;
+      if (resultCount) { streamInvalid = true; streamInvalidReasons.add('STEP_AFTER_RESULT'); }
       if (/^(?:tool|tool_call)$/i.test(ev.step_type || '')) {
-        if (!Number.isInteger(ev.step_index)) streamInvalid = true;
-        else lastToolIndex = Math.max(lastToolIndex, ev.step_index);
+        if (!Number.isInteger(ev.step_index)) {
+          streamInvalid = true;
+          streamInvalidReasons.add('TOOL_STEP_INDEX_INVALID');
+        } else {
+          lastToolIndex = Math.max(lastToolIndex, ev.step_index);
+        }
       }
       if (/^agent_response$/i.test(ev.step_type || '')) {
         if (!conversationId || ev.conversation_id !== conversationId || !Number.isInteger(ev.step_index) ||
             !/^(?:ACTIVE|DONE)$/i.test(ev.state || '') || ev.visible_delta_truncated) {
           streamInvalid = true;
+          streamInvalidReasons.add(ev.visible_delta_truncated ? 'OVERSIZED_VISIBLE_DELTA' : 'AGENT_RESPONSE_STEP_INVALID');
         } else {
           const step = responseSteps.get(ev.step_index) || { text: '', done: false };
-          if (step.done) streamInvalid = true;
+          if (step.done) {
+            streamInvalid = true;
+            streamInvalidReasons.add('AGENT_RESPONSE_DUPLICATE_DONE');
+          }
           const delta = ev._visible_delta || '';
           streamChars += delta.length;
-          if (streamChars > MAX_VISIBLE_STREAM_CHARS) streamInvalid = true;
-          else step.text += delta;
+          if (streamChars > MAX_VISIBLE_STREAM_CHARS) {
+            streamInvalid = true;
+            streamInvalidReasons.add('OVERSIZED_VISIBLE_STREAM');
+          } else {
+            step.text += delta;
+          }
           step.done = /^DONE$/i.test(ev.state || '');
           responseSteps.set(ev.step_index, step);
         }
       }
       if (ev.conversation_id && conversationId && ev.conversation_id !== conversationId) {
         conversationMismatch = true;
+        streamInvalidReasons.add('CONVERSATION_MISMATCH');
       }
       stepUpdates.push({
         seq: ev.seq,
@@ -869,9 +914,10 @@ function reduceStreamEvents(parsedEvents, {
       });
     } else if (ev.type === 'result') {
       resultCount++;
-      if (resultCount > 1) streamInvalid = true;
+      if (resultCount > 1) { streamInvalid = true; streamInvalidReasons.add('MULTIPLE_RESULTS'); }
       if (ev.conversation_id && conversationId && ev.conversation_id !== conversationId) {
         conversationMismatch = true;
+        streamInvalidReasons.add('CONVERSATION_MISMATCH');
       } else if (ev.conversation_id && !conversationId) {
         conversationId = ev.conversation_id;
       }
@@ -908,6 +954,7 @@ function reduceStreamEvents(parsedEvents, {
 
   if (conversationMismatch) {
     resultIsError = true;
+    streamInvalidReasons.add('CONVERSATION_MISMATCH');
     errors.push({
       error_code: 'AGY_STREAM_CONVERSATION_MISMATCH',
       failure_category: 'UNKNOWN_OUTCOME',
@@ -916,12 +963,19 @@ function reduceStreamEvents(parsedEvents, {
   }
   if (resultStatus === null) {
     resultIsError = true;
+    streamInvalidReasons.add('MISSING_TERMINAL_RESULT');
   }
 
   if (responseSteps.size || streamInvalid) {
     const finalSteps = [...responseSteps.entries()].filter(([index]) => index > lastToolIndex);
     const finalStep = finalSteps.length === 1 ? finalSteps[0][1] : null;
     const anyToolError = stepUpdates.some((step) => step.is_error);
+    if (!initialized) streamInvalidReasons.add('STREAM_INITIALIZATION_MISSING');
+    if (anyToolError) streamInvalidReasons.add('TOOL_STEP_ERROR_WITH_STREAM_DELTAS');
+    if (!finalStep || !finalStep.done) streamInvalidReasons.add('FINAL_RESPONSE_STEP_AMBIGUOUS');
+    if (visibleResponse && finalStep?.text && visibleResponse !== finalStep.text) {
+      streamInvalidReasons.add('RESULT_DELTA_CONFLICT');
+    }
     if (!initialized || !conversationId || resultCount !== 1 || streamInvalid || anyToolError || errors.length ||
         !finalStep || !finalStep.done || (visibleResponse && finalStep.text && visibleResponse !== finalStep.text)) {
       resultIsError = true;
@@ -942,6 +996,12 @@ function reduceStreamEvents(parsedEvents, {
   const terminalLastLineToken = Boolean(taskToken && lastLine === 'TASK_TOKEN: ' + taskToken);
   const planTokenLastLine = Boolean(planToken && lastLine === 'PLAN_TOKEN: ' + planToken);
   const modelVerified = Boolean(observedModel && requestedModel && observedModel === requestedModel);
+  const visibleResponseComplete = Boolean(
+    typeof visibleResponse === 'string' &&
+    visibleResponse.length === responseChars &&
+    !visibleResponseTruncated &&
+    !streamInvalid
+  );
 
   return {
     conversation_id: conversationMismatch ? null : conversationId,
@@ -960,6 +1020,8 @@ function reduceStreamEvents(parsedEvents, {
     visible_response: visibleResponse,
     visible_response_source: visibleSource,
     visible_response_truncated: visibleResponseTruncated,
+    visible_response_complete: visibleResponseComplete,
+    stream_anomaly_reasons: [...streamInvalidReasons].sort(),
     response_sha256: responseSha256,
     response_chars: responseChars,
     terminal_token_present: terminalTokenPresent,
@@ -968,6 +1030,57 @@ function reduceStreamEvents(parsedEvents, {
     usage_observed: usageObserved,
     usage,
     errors
+  };
+}
+
+/**
+ * Pure diagnostic summary for AGY visible stream truncation or ambiguity.
+ * Never exposes private reasoning and never promotes ambiguous runs to PASS.
+ */
+function summarizeStreamAnomaly(parsedEvents, reduced, {
+  eventsTruncated = false,
+  eventsDroppedCount = 0,
+  firstTruncatedSeq = null
+} = {}) {
+  const steps = Array.isArray(reduced?.step_updates) ? reduced.step_updates : [];
+  const toolErrorCount = steps.filter((s) => s && s.is_error === true).length;
+  const agentResponseStepCount = steps.filter((s) => s && /^agent_response$/i.test(s.step_type || '')).length;
+  const resultCount = Array.isArray(parsedEvents)
+    ? parsedEvents.filter((ev) => ev && ev.type === 'result').length
+    : (reduced?.result_status !== null && reduced?.result_status !== undefined ? 1 : 0);
+  const reasons = new Set(Array.isArray(reduced?.stream_anomaly_reasons) ? reduced.stream_anomaly_reasons : []);
+  if (reduced?.visible_response_truncated === true) reasons.add('TRUNCATED_DISK_PROJECTION');
+  if (eventsTruncated === true) reasons.add('TRUNCATED_EVENTS_FILE');
+  if (Array.isArray(reduced?.errors)) {
+    for (const err of reduced.errors) {
+      if (err && typeof err.error_code === 'string' && err.error_code.trim()) {
+        reasons.add(err.error_code.trim());
+      }
+    }
+  }
+  const streamAmbiguous = Boolean(
+    reduced?.result_is_error === true ||
+    reduced?.conversation_mismatch === true ||
+    reduced?.visible_response_truncated === true ||
+    eventsTruncated === true ||
+    reasons.size > 0
+  );
+  return {
+    stream_ambiguous: streamAmbiguous,
+    reason_codes: [...reasons].sort(),
+    step_count: Number.isInteger(reduced?.step_count) ? reduced.step_count : steps.length,
+    tool_error_count: toolErrorCount,
+    agent_response_step_count: agentResponseStepCount,
+    result_count: resultCount,
+    result_status: reduced?.result_status ?? null,
+    visible_response_source: reduced?.visible_response_source ?? 'result',
+    visible_response_chars: typeof reduced?.visible_response === 'string' ? reduced.visible_response.length : 0,
+    response_chars: Number.isInteger(reduced?.response_chars) ? reduced.response_chars : 0,
+    disk_projection_truncated: reduced?.visible_response_truncated === true,
+    events_truncated: eventsTruncated === true,
+    events_dropped_count: Number.isInteger(eventsDroppedCount) && eventsDroppedCount >= 0 ? eventsDroppedCount : 0,
+    first_truncated_seq: Number.isInteger(firstTruncatedSeq) ? firstTruncatedSeq : null,
+    recoverable_from_local_evidence: !streamAmbiguous && reduced?.result_is_error === false
   };
 }
 
@@ -1130,7 +1243,13 @@ function canFallbackNextTaskToCursor({
  *     `MAX_VISIBLE_RESPONSE_EVENT_CHARS = 8000`), where the true tail is
  *     unobservable and therefore unrecoverable from local evidence.
  */
-function planTerminalProtocolVerdict(reduced, { model = null, phase = 'plan', planToken = null, taskToken = null } = {}) {
+function planTerminalProtocolVerdict(reduced, {
+  model = null,
+  phase = 'plan',
+  planToken = null,
+  taskToken = null,
+  allowInMemoryFull = false
+} = {}) {
   const visible = typeof reduced?.visible_response === 'string' ? reduced.visible_response : '';
   const truncated = reduced?.visible_response_truncated === true;
   const responseChars = Number.isSafeInteger(reduced?.response_chars) ? reduced.response_chars : 0;
@@ -1163,14 +1282,14 @@ function planTerminalProtocolVerdict(reduced, { model = null, phase = 'plan', pl
     return { ...base, code: 'UNKNOWN_PROTOCOL_OUTCOME',
       reason: 'Stream did not end in a verified success result' };
   }
+  if (truncated && !(allowInMemoryFull && visible.length === responseChars && responseChars > 0)) {
+    return { ...base, code: 'TRUNCATED_PROJECTION',
+      reason: 'Visible response projection was bounded at MAX_VISIBLE_RESPONSE_EVENT_CHARS; terminal tail is unobservable' };
+  }
   if (typeof planToken === 'string' && TOKEN.test(planToken) &&
       visible.trimEnd().split(/\r?\n/).at(-1).trim() === 'PLAN_TOKEN: ' + planToken) {
     return { ...base, code: 'VALID', reason: 'Strict plain-text PLAN_TOKEN final line present',
       recoverable_from_local_evidence: true, no_retry: false };
-  }
-  if (truncated) {
-    return { ...base, code: 'TRUNCATED_PROJECTION',
-      reason: 'Visible response projection was bounded at MAX_VISIBLE_RESPONSE_EVENT_CHARS; terminal tail is unobservable' };
   }
   if (responseChars === 0 || visible.length === 0) {
     return { ...base, code: 'INCOMPLETE_PREFIX',
@@ -1242,6 +1361,8 @@ module.exports = {
   MAX_VISIBLE_RESPONSE_EVENT_CHARS,
   MAX_VISIBLE_STREAM_CHARS,
   sanitizeVisibleResponse,
+  sanitizeVisibleExcerpt,
+  summarizeStreamAnomaly,
   providerGroupOf,
   quotaScopeAllows,
   quotaExpiryMs,

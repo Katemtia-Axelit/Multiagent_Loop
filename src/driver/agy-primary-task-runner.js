@@ -30,6 +30,7 @@ const poolStore = require('../core/worker-pool-store.js');
 const poolContract = require('../core/worker-resource-pool.js');
 const bindingStore = require('../core/cursor-wake-binding-store.js');
 const derivedScope = require('../transport/derived-build-scope-store.js');
+const runInheritance = require('../transport/run-artifact-inheritance.js');
 const { validateTask, gateBatch } = require('./cursor-primary-task-runner.js');
 const agyDriver = require('./agy-cli-driver.js');
 
@@ -795,6 +796,26 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     const approvedScopeSha256 = isDirectAgent ? sha256(JSON.stringify(e.write_scope)) : null;
     const lease = isDirectAgent ? findPoolLeaseForTask(root, e, e.worker_id || process.env.CONTROLLER_LOOP_WORKER_ID || null) : null;
 
+    let inheritanceCheck = null;
+    if (e.run_artifact_inheritance) {
+      inheritanceCheck = runInheritance.verifyInheritanceOnDisk({
+        root,
+        spec: e.run_artifact_inheritance,
+        workspace: e.workspace,
+        currentTaskToken: token,
+        baselineFn: derivedScope.baseline,
+        safeFileFn: derivedScope.safeFile,
+        taskContractContext: {
+          mutation: e.mutation,
+          writeScope: e.write_scope,
+          buildAllowedWriteFiles: e.phase_write_profiles?.build?.write_scope
+        }
+      });
+      check(inheritanceCheck.ok, inheritanceCheck.code);
+      const snapshot = runInheritance.verifyInheritanceSnapshot({ root, spec: e.run_artifact_inheritance, taskToken: token });
+      inheritanceCheck.snapshot_sha256 = snapshot.sha256;
+    }
+
     const taskFile = path.join(root, 'tasks', token + '.json');
     writeOnce(taskFile, e);
     invokeController(root, ['register', taskFile]);
@@ -820,6 +841,13 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       } : {
         plan_token: planToken
       }),
+      ...(inheritanceCheck ? {
+        inheritance_contract_sha256: inheritanceCheck.contract_sha256,
+        inheritance_snapshot_sha256: inheritanceCheck.snapshot_sha256,
+        source_task_token: e.run_artifact_inheritance.source_task_token,
+        inheritance_status: inheritanceCheck.status,
+        inheritance_degradation_reason: inheritanceCheck.degradation_reason || null
+      } : {}),
       workspace: path.resolve(e.workspace),
       local_invocation_id: localInvocationId,
       provider_generation_id: null,
@@ -870,11 +898,23 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
   const afterBase = safeBaseline(e.workspace);
   const reduced = runResult.reduced;
 
+  const lockedInheritancePaths = e.run_artifact_inheritance
+    ? [
+        ...(e.run_artifact_inheritance.completed_artifacts || []).map((a) => a.path),
+        ...(e.run_artifact_inheritance.preexisting_user_dirty || []).map((d) => d.path)
+      ]
+    : undefined;
+
   let scopeDiffVerdict = null;
   let workspaceChanged = false;
   if (isDirectAgent) {
     try {
-      scopeDiffVerdict = derivedScope.inspectBuildDiff(e.workspace, beforeBase, approvedFiles);
+      scopeDiffVerdict = derivedScope.inspectBuildDiff(
+        e.workspace,
+        beforeBase,
+        approvedFiles,
+        lockedInheritancePaths ? { lockedPaths: lockedInheritancePaths } : {}
+      );
       workspaceChanged = scopeDiffVerdict.changed_paths.length > 0 || scopeDiffVerdict.status !== 'WITHIN_FROZEN_SCOPE';
     } catch (err) {
       scopeDiffVerdict = {
@@ -889,6 +929,15 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
   } else {
     workspaceChanged = Boolean(beforeBase && afterBase && !baselinesEqual(beforeBase, afterBase));
   }
+
+  const inheritancePostCheck = e.run_artifact_inheritance
+    ? runInheritance.verifyInheritedPostRun({
+        root,
+        spec: e.run_artifact_inheritance,
+        workspace: e.workspace,
+        safeFileFn: derivedScope.safeFile
+      })
+    : null;
 
   if (e.mode === 'Plan' && workspaceChanged) {
     const failedJournal = {
@@ -927,8 +976,15 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     reduced.errors.some((err) => /headless mode cannot prompt|auto-denied|permission/i.test(err.sanitized_message || ''))
   );
   const hasToolStepError = isDirectAgent && reduced.step_updates.some((s) => s.is_error === true);
-  const streamTruncated = isDirectAgent && (runResult.events_truncated === true || reduced.visible_response_truncated === true);
+  // The persisted event projection is bounded, but an in-memory Plan may
+  // still be complete. Only accept it when its full length and hash agree.
+  const completePlanResponse = e.mode === 'Plan' && typeof reduced.visible_response === 'string' &&
+    reduced.visible_response.length === reduced.response_chars &&
+    sha256(reduced.visible_response) === reduced.response_sha256;
+  const streamTruncated = runResult.events_truncated === true ||
+    (reduced.visible_response_truncated === true && !completePlanResponse);
   const scopeWithin = isDirectAgent && scopeDiffVerdict?.status === 'WITHIN_FROZEN_SCOPE';
+  const inheritancePreserved = !inheritancePostCheck || inheritancePostCheck.ok === true;
 
   const succeeded = isDirectAgent
     ? (
@@ -947,7 +1003,8 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       typeof reduced.visible_response === 'string' &&
       reduced.visible_response.length > 0 &&
       reduced.terminal_last_line_token === true &&
-      scopeWithin
+      scopeWithin &&
+      inheritancePreserved
     )
     : (
       !runResult.spawn_error &&
@@ -956,16 +1013,31 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       !reduced.result_is_error &&
       agyContract.isValidUuid(reduced.conversation_id) &&
       reduced.model_verified === true &&
+      !streamTruncated &&
       typeof reduced.visible_response === 'string' &&
       reduced.terminal_token_present &&
-      (e.mode !== 'Plan' || reduced.plan_token_last_line === true)
+      (e.mode !== 'Plan' || reduced.plan_token_last_line === true) &&
+      inheritancePreserved
     );
 
   if (!succeeded) {
     let failure;
-    if (!runResult.spawn_error && !runResult.timed_out && !runResult.signal &&
+    if (!inheritancePreserved) {
+      failure = {
+        failure_category: 'UNKNOWN_OUTCOME',
+        error_code: 'AGY_INHERITANCE_CONSTRAINT_VIOLATION',
+        submission_state: 'UNKNOWN',
+        sanitized_message: (inheritancePostCheck?.violations || []).join('; ').slice(0, 300) || 'inheritance post-run check failed',
+        quota_exhausted: false
+      };
+    } else if (!runResult.spawn_error && !runResult.timed_out && !runResult.signal &&
         runResult.exit_code === 0 && !reduced.result_is_error &&
         (!isDirectAgent || /^success$/i.test(reduced.result_status || ''))) {
+      const planTokenMissing = !isDirectAgent && (
+        typeof reduced.visible_response !== 'string' ||
+        !reduced.terminal_token_present ||
+        (e.mode === 'Plan' && reduced.plan_token_last_line !== true)
+      );
       const code = !agyContract.isValidUuid(reduced.conversation_id) || reduced.conversation_mismatch
         ? 'AGY_CONVERSATION_ID_MISSING'
         : !reduced.observed_model
@@ -976,11 +1048,15 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
               ? 'AGY_DIRECT_AGENT_PERMISSION_DENIED'
               : hasToolStepError
                 ? 'AGY_DIRECT_AGENT_TOOL_ERROR'
-                : streamTruncated
+                : (isDirectAgent && streamTruncated)
                   ? 'AGY_DIRECT_AGENT_STREAM_TRUNCATED'
                   : (isDirectAgent && !scopeWithin)
                     ? 'AGY_DIRECT_AGENT_SCOPE_VIOLATION'
-                    : 'AGY_RESPONSE_TOKEN_MISMATCH';
+                    : planTokenMissing
+                      ? 'AGY_RESPONSE_TOKEN_MISMATCH'
+                      : (!isDirectAgent && streamTruncated)
+                        ? 'AGY_PLAN_STREAM_TRUNCATED'
+                        : 'AGY_RESPONSE_TOKEN_MISMATCH';
       failure = {
         failure_category: code.includes('MODEL') ? 'MODEL_ERROR' : 'UNKNOWN_OUTCOME',
         error_code: code,
@@ -1028,11 +1104,14 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       events_file: runResult.events_file,
       events_sha256: runResult.events_sha256,
       events_truncated: runResult.events_truncated === true,
+      events_dropped_count: runResult.events_dropped_count || 0,
       visible_response_truncated: reduced.visible_response_truncated === true,
+      stream_anomaly: runResult.stream_anomaly || null,
       step_count: reduced.step_count,
       exit_code: runResult.exit_code,
       ...(isDirectAgent ? { scope_diff_verdict: scopeDiffVerdict } : {}),
-      ...(!isDirectAgent && failure.error_code === 'AGY_RESPONSE_TOKEN_MISMATCH'
+      ...(inheritancePostCheck ? { inheritance_post_check: inheritancePostCheck } : {}),
+      ...(!isDirectAgent
         ? { protocol_verdict: agyContract.planTerminalProtocolVerdict(reduced, {
           model: planSpec.model, phase: 'plan', planToken, taskToken: token
         }) }
@@ -1125,6 +1204,8 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     step_updates: reduced.step_updates,
     events_file: runResult.events_file,
     events_sha256: runResult.events_sha256,
+    stream_anomaly: runResult.stream_anomaly || null,
+    ...(inheritancePostCheck ? { inheritance_post_check: inheritancePostCheck } : {}),
     completed_at: new Date().toISOString()
   };
   writeAtomic(journalPath, completedJournal);
@@ -1237,20 +1318,53 @@ async function executeBuild({
   });
 
   const reduced = runResult.reduced;
-  const diffVerdict = base ? derivedScope.inspectBuildDiff(e.workspace, base, approvedFiles) : null;
+  const lockedPaths = e.run_artifact_inheritance
+    ? [
+        ...(e.run_artifact_inheritance.completed_artifacts || []).map((a) => a.path),
+        ...(e.run_artifact_inheritance.preexisting_user_dirty || []).map((d) => d.path)
+      ]
+    : undefined;
+  const diffVerdict = base
+    ? derivedScope.inspectBuildDiff(
+        e.workspace,
+        base,
+        approvedFiles,
+        lockedPaths ? { lockedPaths } : {}
+      )
+    : null;
+  const inheritancePostCheck = e.run_artifact_inheritance
+    ? runInheritance.verifyInheritedPostRun({
+        root,
+        spec: e.run_artifact_inheritance,
+        workspace: e.workspace,
+        safeFileFn: derivedScope.safeFile
+      })
+    : null;
+  const streamTruncated = runResult.events_truncated === true || reduced.visible_response_truncated === true;
   const conversationMatches = reduced.conversation_id === binding.conversation_id;
+  const inheritancePreserved = !inheritancePostCheck || inheritancePostCheck.ok === true;
   const succeeded =
     !runResult.spawn_error &&
     !runResult.timed_out &&
     runResult.exit_code === 0 &&
     !reduced.result_is_error &&
+    !streamTruncated &&
     conversationMatches &&
     reduced.model_verified === true &&
     typeof reduced.visible_response === 'string' &&
-    reduced.terminal_last_line_token === true;
+    reduced.terminal_last_line_token === true &&
+    inheritancePreserved;
 
   if (!succeeded) {
-    const failure = (!runResult.spawn_error && !runResult.timed_out && runResult.exit_code === 0 && !reduced.result_is_error)
+    const failure = !inheritancePreserved
+      ? {
+          failure_category: 'UNKNOWN_OUTCOME',
+          error_code: 'AGY_INHERITANCE_CONSTRAINT_VIOLATION',
+          submission_state: 'UNKNOWN',
+          sanitized_message: (inheritancePostCheck?.violations || []).join('; ').slice(0, 300) || 'inheritance post-run check failed',
+          quota_exhausted: false
+        }
+      : (!runResult.spawn_error && !runResult.timed_out && runResult.exit_code === 0 && !reduced.result_is_error)
       ? {
           failure_category: !conversationMatches ? 'UNKNOWN_OUTCOME' : !reduced.model_verified ? 'MODEL_ERROR' : 'UNKNOWN_OUTCOME',
           error_code: !conversationMatches
@@ -1259,7 +1373,9 @@ async function executeBuild({
               ? 'AGY_MODEL_OBSERVATION_MISSING'
               : !reduced.model_verified
                 ? 'AGY_MODEL_BINDING_MISMATCH'
-                : 'AGY_BUILD_RESPONSE_TOKEN_MISMATCH',
+                : streamTruncated
+                  ? 'AGY_BUILD_STREAM_TRUNCATED'
+                  : 'AGY_BUILD_RESPONSE_TOKEN_MISMATCH',
           submission_state: 'UNKNOWN',
           sanitized_message: 'build verification failed',
           quota_exhausted: false
@@ -1300,8 +1416,13 @@ async function executeBuild({
       usage: reduced.usage,
       events_file: runResult.events_file,
       events_sha256: runResult.events_sha256,
+      events_truncated: runResult.events_truncated === true,
+      events_dropped_count: runResult.events_dropped_count || 0,
+      visible_response_truncated: reduced.visible_response_truncated === true,
+      stream_anomaly: runResult.stream_anomaly || null,
       step_count: reduced.step_count,
       scope_diff_verdict: diffVerdict,
+      ...(inheritancePostCheck ? { inheritance_post_check: inheritancePostCheck } : {}),
       failed_at: new Date().toISOString()
     };
     writeAtomic(intentFile, failedRecord);
@@ -1317,6 +1438,11 @@ async function executeBuild({
     });
   }
 
+  const sanitizedBuildVisible = agyContract.sanitizeVisibleResponse(
+    reduced.visible_response,
+    agyContract.MAX_VISIBLE_STREAM_CHARS
+  ).text;
+
   const completedRecord = {
     ...intent,
     status: 'BUILD_EXEC_COMPLETED',
@@ -1331,12 +1457,16 @@ async function executeBuild({
     result_status: reduced.result_status,
     response_sha256: reduced.response_sha256,
     response_chars: reduced.response_chars,
-    visible_response: reduced.visible_response,
+    events_truncated: runResult.events_truncated === true,
+    visible_response_truncated: reduced.visible_response_truncated === true,
+    visible_response: sanitizedBuildVisible,
+    stream_anomaly: runResult.stream_anomaly || null,
     step_count: reduced.step_count,
     step_updates: reduced.step_updates,
     events_file: runResult.events_file,
     events_sha256: runResult.events_sha256,
     scope_diff_verdict: diffVerdict,
+    ...(inheritancePostCheck ? { inheritance_post_check: inheritancePostCheck } : {}),
     completed_at: new Date().toISOString()
   };
   writeAtomic(intentFile, completedRecord);

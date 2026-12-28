@@ -119,3 +119,48 @@ test('explicit reviewed bootstrap permits only the controller file at the exact 
   assert.throws(()=>scope.verifyBase(tmp,base,files,scope.baseline(tmp).head),/BASE_CHANGED/);
  } finally {fs.rmSync(tmp,{recursive:true,force:true})}
 });
+
+test('opt-in inheritedArtifacts permits exact hash-verified dirty/ADD files while lockedPaths blocks locked edits', () => {
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'scope-inherited-'));
+ const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:tmp,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','pipe']});
+ try{
+  git('init');git('config','user.name','Test');git('config','user.email','test@example.invalid');
+  fs.mkdirSync(path.join(tmp,'src'),{recursive:true});
+  fs.writeFileSync(path.join(tmp,'src/mod.js'),'base\n');
+  fs.writeFileSync(path.join(tmp,'src/done.js'),'base-done\n');
+  fs.writeFileSync(path.join(tmp,'user.txt'),'committed\n');
+  git('add','.');git('commit','-m','base');
+  fs.writeFileSync(path.join(tmp,'src/mod.js'),'partial-work\n');
+  fs.writeFileSync(path.join(tmp,'src/new.js'),'added-partial\n');
+  fs.writeFileSync(path.join(tmp,'src/done.js'),'completed-work\n');
+  fs.writeFileSync(path.join(tmp,'user.txt'),'user-dirty\n');
+
+  const base=scope.baseline(tmp);
+  const partialSha=scope.hash(fs.readFileSync(path.join(tmp,'src/mod.js')));
+  const newSha=scope.hash(fs.readFileSync(path.join(tmp,'src/new.js')));
+  const files=[{path:'src/mod.js',intent:'MODIFY'},{path:'src/new.js',intent:'ADD'}];
+
+  // Default strict mode still refuses preexisting dirty/ADD targets.
+  assert.throws(()=>scope.verifyBase(tmp,base,files),/EXISTING_CHANGE/);
+  // Opt-in inheritedArtifacts allows exact matching SHA-256 only.
+  assert.doesNotThrow(()=>scope.verifyBase(tmp,base,files,null,{
+   inheritedArtifacts:[
+    {path:'src/mod.js',intent:'MODIFY',sha256:partialSha},
+    {path:'src/new.js',intent:'ADD',sha256:newSha}
+   ]
+  }));
+  // Bad hash fails closed.
+  assert.throws(()=>scope.verifyBase(tmp,base,files,null,{
+   inheritedArtifacts:[
+    {path:'src/mod.js',intent:'MODIFY',sha256:'0'.repeat(64)},
+    {path:'src/new.js',intent:'ADD',sha256:newSha}
+   ]
+  }),/INHERITED_HASH_MISMATCH/);
+
+  // inspectBuildDiff catches edits to lockedPaths even if inside or outside files.
+  fs.writeFileSync(path.join(tmp,'src/done.js'),'tampered-done\n');
+  const verdict=scope.inspectBuildDiff(tmp,base,files,{lockedPaths:['src/done.js','user.txt']});
+  assert.equal(verdict.status,'SCOPE_VIOLATION');
+  assert.deepEqual(verdict.locked_violations,['src/done.js']);
+ }finally{fs.rmSync(tmp,{recursive:true,force:true})}
+});

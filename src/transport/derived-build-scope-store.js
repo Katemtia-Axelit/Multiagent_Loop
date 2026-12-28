@@ -78,18 +78,46 @@ function verifyCommittedScope(workspace, from, to, files, bootstrapHead = null, 
     changes.every(p => (Array.isArray(bootstrapPath) ? bootstrapPath : [bootstrapPath]).includes(p))),
     'DERIVED_SCOPE_BASE_CHANGED');
 }
-function verifyBase(workspace, base, files, bootstrapHead = null) {
+function inheritedHashMap(inheritedArtifacts) {
+  if (!inheritedArtifacts) return null;
+  check(Array.isArray(inheritedArtifacts) && inheritedArtifacts.length <= MAX_WRITE_SCOPE_FILES * 2,
+    'DERIVED_SCOPE_INHERITED_LIST_INVALID');
+  const map = new Map();
+  for (const item of inheritedArtifacts) {
+    check(item && typeof item === 'object' && !Array.isArray(item), 'DERIVED_SCOPE_INHERITED_ENTRY_INVALID');
+    check(checkBoundedFile(item.path) === item.path, 'DERIVED_SCOPE_FILE_INVALID');
+    check(/^[A-F0-9]{64}$/.test(item.sha256 || ''), 'DERIVED_SCOPE_INHERITED_HASH_INVALID');
+    check(['ADD', 'MODIFY'].includes(item.intent), 'DERIVED_SCOPE_INHERITED_INTENT_INVALID');
+    const key = item.path.toLowerCase();
+    check(!map.has(key), 'DERIVED_SCOPE_INHERITED_DUPLICATE');
+    map.set(key, { path: item.path, sha256: item.sha256, intent: item.intent });
+  }
+  return map;
+}
+
+function verifyBase(workspace, base, files, bootstrapHead = null, options = {}) {
   const current = baseline(workspace);
   check(base, 'DERIVED_SCOPE_BASE_CHANGED');
   verifyCommittedScope(workspace, base.head, current.head, files, bootstrapHead);
   const currentDirty = new Map(current.dirty.map(x => [x.path, x.sha256]));
   check(base.dirty.every(x => currentDirty.get(x.path) === x.sha256), 'DERIVED_SCOPE_BASE_CHANGED');
+  const inherited = inheritedHashMap(options?.inheritedArtifacts);
   const dirty = new Set([...base.dirty, ...current.dirty].map(x => x.path.toLowerCase()));
   for (const file of files) {
-    check(!dirty.has(file.path.toLowerCase()), 'DERIVED_SCOPE_EXISTING_CHANGE');
+    const key = file.path.toLowerCase();
     const absolute = safeFile(workspace, file.path);
     let stat = null;
     try { stat = fs.lstatSync(absolute); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const expectedInherited = inherited ? inherited.get(key) : null;
+    if (expectedInherited) {
+      check(file.intent !== 'DELETE', 'DERIVED_SCOPE_FILE_INTENT_MISMATCH');
+      check(stat?.isFile() && !stat.isSymbolicLink() && stat.size <= 16 * 1024 * 1024,
+        'DERIVED_SCOPE_INHERITED_HASH_MISMATCH');
+      check(hash(fs.readFileSync(absolute)) === expectedInherited.sha256,
+        'DERIVED_SCOPE_INHERITED_HASH_MISMATCH');
+      continue;
+    }
+    check(!dirty.has(key), 'DERIVED_SCOPE_EXISTING_CHANGE');
     check(file.intent === 'ADD' ? !stat : stat?.isFile(), 'DERIVED_SCOPE_FILE_INTENT_MISMATCH');
   }
 }
@@ -263,7 +291,7 @@ function buildPhaseEvidence(root, token, envelope) {
   'DERIVED_SCOPE_BUILD_INTENT_MISMATCH');
   return { intent, record, binding };
 }
-function inspectBuildDiff(workspace, base, files) {
+function inspectBuildDiff(workspace, base, files, options = {}) {
   const current = baseline(workspace);
   const changedNames = git(workspace, ['diff', '--name-only', '--no-renames', '-z', base.head]).split('\0').filter(Boolean);
   const currentDirty = new Map(current.dirty.map(x => [x.path, x.sha256]));
@@ -271,8 +299,11 @@ function inspectBuildDiff(workspace, base, files) {
   const names = new Set([...changedNames, ...currentDirty.keys(), ...initial.keys()]);
   const changed = [...names].filter(name => (currentDirty.get(name) || 'CLEAN') !== (initial.get(name) || 'CLEAN') ||
     (current.head !== base.head && changedNames.includes(name)));
+  const lockedList = Array.isArray(options?.lockedPaths) ? options.lockedPaths : [];
+  const lockedSet = new Set(lockedList.map(x => String(x).toLowerCase()));
+  const lockedViolations = changed.filter(name => lockedSet.has(name.toLowerCase()));
   const allowed = new Set(files.map(x => x.path.toLowerCase()));
-  const violations = changed.filter(name => !allowed.has(name.toLowerCase()));
+  const violations = changed.filter(name => !allowed.has(name.toLowerCase()) || lockedSet.has(name.toLowerCase()));
   const changedSet = new Set(changed.map(x => x.toLowerCase()));
   const intentViolations = files.filter(file => {
     if (!changedSet.has(file.path.toLowerCase())) return false;
@@ -283,8 +314,9 @@ function inspectBuildDiff(workspace, base, files) {
       return file.intent === 'DELETE' ? !!stat : !stat?.isFile();
     } catch { return true; }
   }).map(file => file.path);
-  return { status: violations.length || intentViolations.length ? 'SCOPE_VIOLATION' : 'WITHIN_FROZEN_SCOPE',
-    changed_paths: changed.sort(), violations: violations.sort(), intent_violations: intentViolations.sort(),
+  return { status: violations.length || intentViolations.length || lockedViolations.length ? 'SCOPE_VIOLATION' : 'WITHIN_FROZEN_SCOPE',
+    changed_paths: changed.sort(), violations: [...new Set(violations)].sort(), intent_violations: intentViolations.sort(),
+    ...(options?.lockedPaths !== undefined ? { locked_violations: lockedViolations.sort() } : {}),
     base_head: base.head, current_head: current.head };
 }
 

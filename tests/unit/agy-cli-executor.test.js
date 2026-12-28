@@ -91,6 +91,22 @@ if (scenario === 'helium-truncated') {
   }) + '\\n');
   process.exit(0);
 }
+if (scenario === 'ar05-ambiguous-exit0') {
+  process.stdout.write(JSON.stringify({
+    type: 'init', conversation_id: conv, model: model, thinking: 'PRIVATE_AR05_THOUGHT'
+  }) + '\\n');
+  process.stdout.write(JSON.stringify({
+    type: 'step_update', step_index: 1, step_type: 'tool', tool_name: 'read_file', state: 'ERROR', is_error: true, path: 'src/app.js'
+  }) + '\\n');
+  process.stdout.write(JSON.stringify({
+    type: 'step_update', step_index: 2, step_type: 'agent_response', state: 'DONE', text_delta: 'partial'
+  }) + '\\n');
+  process.stdout.write(JSON.stringify({
+    type: 'result', status: 'success', conversation_id: conv,
+    response: 'HEAD_START ' + 'B'.repeat(8500) + ' TAIL_END_MARKER'
+  }) + '\\n');
+  process.exit(0);
+}
 if (scenario === 'network') {
   process.stderr.write('connect ECONNRESET\\n');
   process.exit(1);
@@ -123,7 +139,7 @@ if (mode === 'plan') {
   const planText = [
     'TASK_ID: ' + taskId,
     'TASK_TOKEN: ' + token,
-    ...(process.env.FAKE_AGY_SUPPLEMENT || process.env.FAKE_AGY_LONG_PLAN ? ['x'.repeat(6500), 'PLAN_END_SENTINEL'] : []),
+    ...(process.env.FAKE_AGY_SUPPLEMENT || process.env.FAKE_AGY_LONG_PLAN ? ['x'.repeat(9000), 'PLAN_END_SENTINEL'] : []),
     '\`\`\`build-scope-proposal-v1',
     JSON.stringify(proposal, null, 2),
     '\`\`\`',
@@ -2199,6 +2215,75 @@ test('AGY executeSend and executeBuild emit original-controller continuation wit
     });
     assert.equal(child.status, 0, child.stdout + child.stderr);
     assert.equal(fs.existsSync(bindingStore.taskBindingPath(root, token2)), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('AR05-like exit-0 ambiguous truncated Plan stream preserves FAILED_UNKNOWN_NO_RETRY, records diagnostic summary without reasoning, and refuses collection', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-ar05-anomaly-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeSyntheticRepo(base, 'ws-main');
+  const stub = makeFakeAgyStub(base);
+  const token = 'DOT_AGY_AR05_ANOMALY_20261228';
+  const planToken = 'PLAN_AGY_AR05_ANOMALY_20261228';
+  const batchId = 'BATCH_AGY_AR05_ANOMALY';
+  const env = {
+    CONTROLLER_LOOP_ROOT: root,
+    CONTROLLER_LOOP_WS_MAIN: repo,
+    CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1',
+    FAKE_AGY_SCENARIO: 'ar05-ambiguous-exit0'
+  };
+
+  try {
+    fs.mkdirSync(path.join(root, 'envelopes'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+    const prompt = 'TASK_TOKEN: ' + token + '\nTASK_ID: DOT-AGY-AR05-001\nPLAN_TOKEN: ' + planToken + '\n' +
+      'Inspect src/app.js in read-only plan mode. '.repeat(8) + '\nPLAN_TOKEN: ' + planToken + '\nTASK_TOKEN: ' + token;
+    fs.writeFileSync(path.join(root, 'envelopes', token + '.json'), JSON.stringify({
+      schema_version: 1, contract_version: 3, executor: 'agy-cli',
+      mode: 'Plan', mutation: 'READ_ONLY', chat: 'NEW',
+      subagent_policy: 'DENY_INTERNAL', handoff_policy: 'HISTORICAL_BY_TASK_TOKEN',
+      write_scope: [], deliverables: ['src/app.js'],
+      execution_budget: { max_tool_calls: 10, max_debug_cycles: 0 },
+      purpose: 'Verify AR05 exit-0 ambiguous truncated Plan preservation',
+      task_token: token, task_id: 'DOT-AGY-AR05-001', batch_id: batchId,
+      workspace: repo, prompt,
+      model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false }
+    }));
+    fs.writeFileSync(path.join(root, 'dispatch-plans', token + '.json'), JSON.stringify({
+      plan_token: planToken, executor: 'agy-cli', task_token: token
+    }));
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'AR05 Anomaly Test'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, token, 'DOT-AGY-AR05-001', 'Verify AR05 anomaly'], env).status, 0);
+
+    const out = runNode('src/driver/agy-primary-task-runner.js', ['send', token], env);
+    assert.notEqual(out.status, 0);
+    assert.equal(out.json.ok, false);
+    assert.equal(out.json.submission_state, 'UNKNOWN');
+    assert.equal(out.json.no_retry, true);
+
+    const journal = JSON.parse(fs.readFileSync(path.join(root, 'state', 'agy-cli', token + '.plan.json'), 'utf8'));
+    assert.equal(journal.status, 'FAILED_UNKNOWN_NO_RETRY');
+    assert.equal(journal.exit_code, 0);
+    assert.equal(journal.model_verified, true);
+    assert.equal(journal.visible_response_truncated, true);
+    assert.equal(journal.stream_anomaly.stream_ambiguous, true);
+    assert.equal(journal.stream_anomaly.tool_error_count, 1);
+    assert.equal(journal.protocol_verdict.code, 'UNKNOWN_PROTOCOL_OUTCOME');
+    assert.equal(journal.protocol_verdict.recoverable_from_local_evidence, false);
+
+    const eventsRaw = fs.readFileSync(path.join(root, 'state', 'agy-cli', token + '.plan.events.jsonl'), 'utf8');
+    assert.equal(eventsRaw.includes('PRIVATE_AR05_THOUGHT'), false);
+    assert.equal(eventsRaw.includes('"visible_diagnostic_summary"'), true);
+    assert.equal(eventsRaw.includes('TAIL_END_MARKER'), true);
+    assert.equal(fs.existsSync(path.join(root, 'state', 'agy-plans', token + '.plan.md')), false);
+
+    const col = runNode('src/collect/controller-loop.js', ['collect-plan', token], env);
+    assert.notEqual(col.status, 0);
+    assert.equal(fs.existsSync(path.join(root, 'collections', token + '.json')), false);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

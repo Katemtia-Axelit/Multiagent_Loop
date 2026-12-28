@@ -11,6 +11,7 @@ const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.
 const { DATA_ROOT: ROOT, CODE_ROOT, TRACE_ROOT } = require('../core/paths.js');
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../core/derived-build-scope.js');
+const runInheritance=require('../transport/run-artifact-inheritance.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
 const {readTaskBinding}=require('../core/cursor-wake-binding-store.js');
 const poolStore=require('../core/worker-pool-store.js');
@@ -107,10 +108,20 @@ function validateTask(e){
  if(!Number.isInteger(budget.max_tool_calls)||budget.max_tool_calls<5||budget.max_tool_calls>80)fail('TOOL_BUDGET_INVALID');
  if(!Number.isInteger(budget.max_debug_cycles)||budget.max_debug_cycles<0||budget.max_debug_cycles>5)fail('DEBUG_BUDGET_INVALID');
  if(typeof e?.purpose!=='string'||e.purpose.length<12||e.purpose.length>350)fail('PURPOSE_INVALID');
- if(typeof e?.prompt!=='string'||e.prompt.length<300||e.prompt.length>9500)fail('PROMPT_INVALID');
+ if(typeof e?.prompt!=='string'||e.prompt.length<300||e.prompt.length>(e.run_artifact_inheritance?100000:9500))fail('PROMPT_INVALID');
  else {
   if(!e.prompt.startsWith('TASK_TOKEN: '+e.task_token+'\nTASK_ID: '+e.task_id+'\n'))fail('PROMPT_HEADER_INVALID');
   if(e.prompt.trimEnd().split(/\r?\n/).at(-1)!=='TASK_TOKEN: '+e.task_token)fail('PROMPT_TERMINAL_TOKEN_INVALID');
+ }
+ if(e?.run_artifact_inheritance!==undefined){
+  const checkRes=runInheritance.validateInheritanceContract(e.run_artifact_inheritance,{
+   currentTaskToken:e.task_token,
+   currentWorkspace:e.workspace,
+   mutation:e.mutation,
+   writeScope:e.write_scope,
+   buildAllowedWriteFiles:e.phase_write_profiles?.build?.write_scope
+  });
+  if(!checkRes.ok)for(const issue of checkRes.issues)fail(issue);
  }
  return [...new Set(problems)];
 }
