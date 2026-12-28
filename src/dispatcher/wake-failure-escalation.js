@@ -7,7 +7,8 @@ const { DATA_ROOT } = require('../core/paths.js');
 const continuationContract = require('../core/wake-continuation-contract.js');
 const { ingestEnvelope } = require('./message-store.js');
 const { queueAgyContinuation } = require('./message-store.js');
-const { publishSystemEvent } = require('./system-event-outbox.js');
+const { publishSystemEvent, readAgyLedgerEntries,
+  verifyAgyOriginalControllerPlanPrerequisite } = require('./system-event-outbox.js');
 const { INFRA, LEARNING, LEARNING_ROUTE_REGISTRY, messageRoute, agyOriginalControllerRoute } = require('../core/dispatcher-notification-route.js');
 const agyContract = require('../core/agy-cli-contract.js');
 const poolStore = require('../core/worker-pool-store.js');
@@ -220,25 +221,12 @@ function loadAndVerifyAgyTerminalEvidence(eventType, options = {}) {
     : (sendState === 'NOT_SENT' ? 'AGY_CLI_NOT_SUBMITTED_NO_RETRY' : 'AGY_CLI_UNKNOWN_NO_RETRY');
   const ledgerDirName = options.ledgerDirName || 'agy-terminal-wake-events';
   const ledgerDir = path.join(dataRoot, 'state', ledgerDirName);
-  let ledger = [];
-  try { ledger = fs.readdirSync(ledgerDir).filter(n => n.endsWith('.json'))
-    .map(n => JSON.parse(fs.readFileSync(path.join(ledgerDir, n), 'utf8')))
-    .filter(r => r.task_token === record.task_token); }
-  catch (error) { if (error?.code !== 'ENOENT') return { ok: false, code: 'AGY_WAKE_LEDGER_UNREADABLE_NO_SEND' }; }
+  const ledgerRead = readAgyLedgerEntries(ledgerDir, record.task_token);
+  if (!ledgerRead.ok) return { ok: false, code: ledgerRead.code };
+  const ledger = ledgerRead.entries;
   if (ledger.some(r => (confirmed && r.receiver_status === receiverStatus) ||
       r.local_invocation_id === localInvocationId))
     return { ok: false, code: 'AGY_WAKE_DUPLICATE_NO_SEND', receiver_status: receiverStatus };
-  if (confirmed && phase === 'BuildComplete') {
-    if (ledgerDirName === 'agy-terminal-wake-events' && ledger.length !== 1)
-      return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', observed_count: ledger.length };
-    if (ledgerDirName === 'agy-original-controller-continuations' && ledger.length === 0) {
-      let planRecord = null;
-      try { planRecord = JSON.parse(fs.readFileSync(journalPath, 'utf8')); } catch {}
-      const planConfirmed = planRecord?.status === 'COMPLETED' && planRecord?.submission_state === 'SUBMITTED';
-      if (!planConfirmed)
-        return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', observed_count: ledger.length };
-    }
-  }
 
   const errorCode = confirmed ? null : (record.error_code || record.outcome ||
     (sendState === 'NOT_SENT' ? 'AGY_SUBMISSION_NOT_SUBMITTED_NO_RETRY' : 'AGY_SUBMISSION_UNKNOWN_NO_RETRY'));
@@ -285,6 +273,34 @@ function loadAndVerifyAgyTerminalEvidence(eventType, options = {}) {
   const projectId = learningRule ? learningRule.project_id
     : (lease?.project_id && /^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/.test(lease.project_id)
       ? lease.project_id : 'Multiagent_Loop');
+  if (confirmed && phase === 'BuildComplete') {
+    if (ledgerDirName === 'agy-original-controller-continuations') {
+      const prereq = verifyAgyOriginalControllerPlanPrerequisite({
+        dataRoot,
+        taskToken: record.task_token,
+        taskId: record.task_id,
+        projectId,
+        workspace,
+        workspaceSha256,
+        conversationId,
+        targetThreadId,
+        targetThreadSource,
+        buildLocalInvocationId: localInvocationId,
+        planToken,
+        planSha256,
+        originalLedgerEntries: ledger
+      });
+      if (!prereq.ok)
+        return { ...prereq, observed_count: prereq.observed_count ?? ledger.length };
+    } else if (ledgerDirName === 'agy-terminal-wake-events') {
+      // A queue entry is not evidence of a legacy GitHub delivery.
+      if (ledger.length !== 1 || ledger[0].phase !== 'PlanReady' ||
+          ledger[0].receiver_status !== 'AGY_CLI_PLAN_READY_CONFIRMED' ||
+          ledger[0].local_invocation_id === localInvocationId) {
+        return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', observed_count: ledger.length };
+      }
+    }
+  }
   return { ok: true, dataRoot, phase, record, binding, lease, learningRule, projectId,
     targetThreadId, receiverStatus, localInvocationId, details, ledgerDir, evidenceSource };
 }
@@ -416,6 +432,11 @@ function continueAgyToOriginalController(eventType, options = {}) {
           local_invocation_id: localInvocationId,
           conversation_id: details.conversation_id,
           target_thread_id: targetThreadId,
+          target_thread_source: details.target_thread_source ?? null,
+          model: details.model ?? null,
+          workspace_sha256: details.workspace_sha256 ?? null,
+          plan_token: details.plan_token ?? null,
+          plan_sha256: details.plan_sha256 ?? null,
           event_message_id: messageId,
           delivery_state: sent.code,
           send_adapter: 'CODEX_QUEUE_ORIGINAL_CONTROLLER',

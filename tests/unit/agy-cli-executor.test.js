@@ -437,28 +437,19 @@ for (const supplemental of [false, true]) test(supplemental
     assert.equal(sendOut.json.ok, true);
     assert.equal(sendOut.json.provider_generation_id, null);
     assert.equal(agyContract.isValidLocalInvocationId(sendOut.json.local_invocation_id), true);
-    // Synthetic subprocesses run in CONTROLLER_LOOP_WAKE_OFFLINE=1: every
-    // verifyTarget/postComment stub fails closed before any gh CLI call.
-    // The exact identity-bound envelope is still persisted and can be verified.
-    assert.equal(sendOut.json.terminal_wake && typeof sendOut.json.terminal_wake, 'object');
-    assert.equal(sendOut.json.terminal_wake.claim_id, null);
+    // Only the original-controller route is selected. Offline transport cannot send.
+    assert.equal(sendOut.json.terminal_wake.code, 'AGY_LEGACY_WAKE_NOT_SELECTED_NO_SEND');
     assert.equal(sendOut.json.terminal_wake.no_retry, true);
-    assert.equal(sendOut.json.terminal_wake.wake_no_retry, true);
-    assert.equal(sendOut.json.terminal_wake.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
-    assert.equal(sendOut.json.terminal_wake.send_state, 'CONFIRMED');
-    assert.equal(sendOut.json.terminal_wake.receiver_status, 'AGY_CLI_PLAN_READY_CONFIRMED');
-    assert.equal(sendOut.json.terminal_wake.conversation_id, sendOut.json.conversation_id);
-    assert.equal(sendOut.json.terminal_wake.local_invocation_id, sendOut.json.local_invocation_id);
-    assert.equal(sendOut.json.terminal_wake.target_thread_id, '01a2785c-625d-79a1-b728-68899efd09e7');
-    assert.equal(sendOut.json.terminal_wake.target_repo, 'Katemtia-Axelit/Multiagent_Loop');
-    assert.equal(sendOut.json.terminal_wake.target_pr, 125);
-    assert.equal(sendOut.json.terminal_wake.recipient_received, false);
+    const planContinuation = sendOut.json.controller_continuation;
+    assert.equal(planContinuation.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+    assert.equal(planContinuation.phase, 'PlanReady');
+    assert.equal(planContinuation.conversation_id, sendOut.json.conversation_id);
+    assert.equal(planContinuation.local_invocation_id, sendOut.json.local_invocation_id);
+    assert.equal(planContinuation.recipient_received, false);
     const planWake = JSON.parse(fs.readFileSync(
-      path.join(root, 'dispatcher', 'messages', sendOut.json.terminal_wake.event_message_id + '.json'), 'utf8'));
+      path.join(root, 'dispatcher', 'messages', planContinuation.event_message_id + '.json'), 'utf8'));
     assert.equal(planWake.kind, 'system_event');
-    assert.equal(planWake.source.id, 'cursor-hook-wake-consumer');
     assert.equal(JSON.parse(planWake.original_body).executor, 'agy-cli');
-    assert.equal(JSON.parse(planWake.original_body).claim_id, null);
     assert.equal(planWake.transport_observations.at(-1).code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
     assert.equal(fs.existsSync(path.join(root, 'state', 'cursor-wake-event-claims')), false);
 
@@ -529,28 +520,13 @@ for (const supplemental of [false, true]) test(supplemental
     assert.equal(built.status, 0, built.stdout + built.stderr);
     assert.equal(built.json.conversation_id, sendOut.json.conversation_id);
     assert.equal(built.json.scope_diff_verdict.status, 'WITHIN_FROZEN_SCOPE');
-    assert.equal(built.json.terminal_wake && typeof built.json.terminal_wake, 'object');
-    assert.equal(built.json.terminal_wake.claim_id, null);
+    assert.equal(built.json.terminal_wake.code, 'AGY_LEGACY_WAKE_NOT_SELECTED_NO_SEND');
     assert.equal(built.json.terminal_wake.no_retry, true);
-    assert.equal(built.json.terminal_wake.wake_no_retry, true);
-    assert.equal(built.json.terminal_wake.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
-    assert.equal(built.json.terminal_wake.send_state, 'CONFIRMED');
-    assert.equal(built.json.terminal_wake.receiver_status, 'AGY_CLI_BUILD_COMPLETE_CONFIRMED');
-    assert.equal(built.json.terminal_wake.conversation_id, built.json.conversation_id);
-    assert.equal(built.json.terminal_wake.local_invocation_id, built.json.local_invocation_id);
-    assert.equal(built.json.terminal_wake.target_thread_id, '01a2785c-625d-79a1-b728-68899efd09e7');
-    assert.equal(built.json.terminal_wake.target_repo, 'Katemtia-Axelit/Multiagent_Loop');
-    assert.equal(built.json.terminal_wake.target_pr, 125);
-    assert.equal(built.json.terminal_wake.recipient_received, false);
-    assert.equal(built.json.controller_continuation && typeof built.json.controller_continuation, 'object');
-    assert.equal(built.json.controller_continuation.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
-    assert.equal(built.json.controller_continuation.recipient_received, false);
-    assert.equal(built.json.controller_continuation.recipient_processed, false);
-    assert.notEqual(built.json.terminal_wake.event_message_id, sendOut.json.terminal_wake.event_message_id);
-    const buildWake = JSON.parse(fs.readFileSync(
-      path.join(root, 'dispatcher', 'messages', built.json.terminal_wake.event_message_id + '.json'), 'utf8'));
-    assert.equal(buildWake.transport_observations.at(-1).code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
-    assert.equal(fs.readdirSync(path.join(root, 'state', 'agy-terminal-wake-events')).length, 2);
+    const buildContinuation = built.json.controller_continuation;
+    // The offline Plan was not queued, so the Build cannot claim a prior wake.
+    assert.equal(buildContinuation.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+    assert.equal(buildContinuation.no_retry, true);
+    assert.equal(fs.existsSync(path.join(root, 'state', 'agy-terminal-wake-events')), false);
     assert.equal(fs.existsSync(path.join(root, 'state', 'cursor-wake-event-claims')), false);
 
     // Verify preexisting dirty file is byte-identical and scoped file updated.
@@ -842,7 +818,7 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
     for (const result of [planA, planB]) {
       const parsed = JSON.parse(result.stdout.trim());
       assert.equal(parsed.ok, true);
-      assert.equal(parsed.terminal_wake.code, 'AGY_WAKE_PROJECT_ROUTE_UNVERIFIED_NO_SEND');
+      assert.equal(parsed.terminal_wake.code, 'AGY_LEGACY_WAKE_NOT_SELECTED_NO_SEND');
       assert.equal(parsed.terminal_wake.no_retry, true);
     }
     assert.equal(runtimeQuiescence.inspect(root).active_agy_executions, 0);
@@ -867,8 +843,8 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
     assert.equal(buildB.status, 0, buildB.stdout + buildB.stderr);
     for (const result of [buildA, buildB]) {
       const parsed = JSON.parse(result.stdout.trim());
-      assert.equal(parsed.terminal_wake.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
-      assert.equal(parsed.terminal_wake.observed_count, 0);
+      assert.equal(parsed.terminal_wake.code, 'AGY_LEGACY_WAKE_NOT_SELECTED_NO_SEND');
+      assert.equal(parsed.controller_continuation.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
     }
     assert.equal(runtimeQuiescence.inspect(root).active_agy_executions, 0);
 
@@ -2188,7 +2164,7 @@ test('AGY executeSend and executeBuild emit original-controller continuation wit
       ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-cont-1'
     });
     assert.equal(offlineSend.status, 0, offlineSend.stdout + offlineSend.stderr);
-    assert.equal(offlineSend.json.terminal_wake.code, 'AGY_WAKE_PROJECT_ROUTE_UNVERIFIED_NO_SEND');
+    assert.equal(offlineSend.json.terminal_wake.code, 'AGY_LEGACY_WAKE_NOT_SELECTED_NO_SEND');
     assert.equal(offlineSend.json.terminal_wake.no_retry, true);
     assert.equal(offlineSend.json.controller_continuation.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
     assert.equal(offlineSend.json.controller_continuation.phase, 'DirectAgent');
