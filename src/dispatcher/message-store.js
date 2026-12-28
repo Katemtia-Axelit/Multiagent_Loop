@@ -758,7 +758,19 @@ function queueAgyContinuation(messageId, options = {}) {
   let details;
   try { details = JSON.parse(current.original_body); } catch { details = null; }
   const route = agyOriginalControllerRoute(current, details);
-  if (!route)
+  const wakeTarget = details?.wake_target;
+  const wakeTargetValid = wakeTarget === undefined || (wakeTarget && typeof wakeTarget === 'object' &&
+    !Array.isArray(wakeTarget) &&
+    wakeTarget.mismatch !== true &&
+    wakeTarget.select_or_click_wrong_thread !== true &&
+    wakeTarget.expected_thread_id === route?.target_thread_id &&
+    (wakeTarget.conversation_id ?? null) === (route?.conversation_id ?? null) &&
+    wakeTarget.local_invocation_id === route?.local_invocation_id &&
+    (wakeTarget.expected_workspace === undefined ||
+      (typeof wakeTarget.expected_workspace === 'string' &&
+       hash(wakeTarget.expected_workspace.toLowerCase()) === route?.workspace_sha256)));
+  if (!route || route.project_id !== current.project_id || route.task_id !== current.task_id ||
+      route.target_thread_id !== current.target.id || !wakeTargetValid)
     return { ok: false, code: 'AGY_CONTINUATION_IDENTITY_INVALID_NO_SEND', message_id: messageId };
   if (current.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT')
     return { ok: false, code: 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY', message_id: messageId,

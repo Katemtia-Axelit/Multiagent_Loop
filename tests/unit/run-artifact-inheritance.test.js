@@ -601,3 +601,90 @@ test('Cursor historical disconnect/quota failure uses the same inheritance contr
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('1435 18,059-char public Plan inheritance preserves SHA-256, full plan boundaries, remaining items, and reports AGY 9500-char prompt bound', () => {
+  const agyContract = require('../../src/core/agy-cli-contract.js');
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'inherit-1435-plan-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeRepo(base, 'ws-1435');
+  const srcToken = 'DOT_INFRA_86_1435_SOURCE_20261228';
+  const srcTaskId = 'DOT-INFRA-86-1435-SOURCE-20261228';
+  const succToken = 'DOT_INFRA_86_1435_SUCC_20261228';
+
+  try {
+    const baseSpec = seedAgyFailedSource(root, repo, srcToken, srcTaskId, { truncated: true });
+    const planRel = `state/agy-cli/${srcToken}.public-plan.md`;
+    const planPath = path.join(root, planRel);
+
+    // Construct an exact 18,059-character public Plan matching 1435's preserved Plan length
+    const head = `# Plan 1435 Public Projection\nTASK_ID: ${srcTaskId}\nTASK_TOKEN: ${srcToken}\n`;
+    const mid = '## Middle Architectural Section\n- Preserve completed part1.\n';
+    const tail = '\n## Remaining Items Tail Boundary: ITEM-2 src/part2.js\nPLAN_TOKEN: DOT_INFRA_86_1435_PLAN\n';
+    const padLen = 18059 - (head.length + mid.length + tail.length);
+    assert.ok(padLen > 0);
+    const fillerLine = 'Line padding for synthetic 1435 long public plan projection verification.\n';
+    const repeats = Math.floor(padLen / fillerLine.length);
+    const rem = padLen - repeats * fillerLine.length;
+    const halfRepeats = Math.floor(repeats / 2);
+    const planContent = head + fillerLine.repeat(halfRepeats) + mid +
+      fillerLine.repeat(repeats - halfRepeats) + 'x'.repeat(rem) + tail;
+    assert.equal(planContent.length, 18059);
+    fs.writeFileSync(planPath, planContent, 'utf8');
+    const planSha = shaFile(planPath);
+
+    const spec = {
+      ...baseSpec,
+      source_evidence: baseSpec.source_evidence.map((ev) =>
+        ev.kind === 'plan' ? { ...ev, sha256: planSha } : ev
+      )
+    };
+
+    const verified = runInheritance.verifyInheritanceOnDisk({
+      root,
+      spec,
+      workspace: repo,
+      currentTaskToken: succToken,
+      baselineFn: derivedScope.baseline,
+      safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(verified.ok, true);
+    assert.equal(verified.status, 'DEGRADED_INSUFFICIENT_EVIDENCE');
+    assert.equal(verified.degradation_reason, 'SOURCE_STREAM_TRUNCATED_OR_AMBIGUOUS_DISK_HASHES_VERIFIED');
+
+    const snapshot = runInheritance.persistInheritanceSnapshot({
+      root,
+      spec,
+      workspace: repo,
+      taskToken: succToken
+    });
+    verified.snapshot_sha256 = snapshot.sha256;
+    assert.equal(runInheritance.verifyInheritanceSnapshot({ root, spec, taskToken: succToken }).sha256, snapshot.sha256);
+    assert.equal(shaFile(planPath), planSha);
+    assert.equal(shaFile(path.join(root, 'state', 'run-artifact-inheritance', 'blobs', planSha + '.bin')), planSha);
+
+    const section = runInheritance.renderInheritancePromptSection(spec, verified, { root, taskToken: succToken });
+    assert.equal(section.includes('> # Plan 1435 Public Projection'), true);
+    assert.equal(section.includes('> ## Middle Architectural Section'), true);
+    assert.equal(section.includes('> ## Remaining Items Tail Boundary: ITEM-2 src/part2.js'), true);
+    assert.equal(section.includes('Remaining Write Scope ONLY: ["src/part2.js"]'), true);
+    assert.equal(section.includes('- [ITEM-2] Finish exports.two = 2 in src/part2.js -> ["src/part2.js"]'), true);
+    assert.equal(section.includes('Degradation Notice: SOURCE_STREAM_TRUNCATED_OR_AMBIGUOUS_DISK_HASHES_VERIFIED'), true);
+
+    // Confirm existing AGY direct-Agent contract bound (MAX_PROMPT_CHARS = 9500) rejects oversized rendered prompts fail-closed
+    const agyIssues = agyContract.validateAgyTaskContract(
+      { executor: 'agy-cli' },
+      {
+        executor: 'agy-cli',
+        mode: 'Agent',
+        mutation: 'ALLOW',
+        write_scope: ['src/part2.js'],
+        model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+        prompt: section + '\n\nTASK_TOKEN: ' + succToken
+      }
+    );
+    assert.deepEqual(agyIssues, ['AGY_PROMPT_EXCEEDS_BOUND']);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
