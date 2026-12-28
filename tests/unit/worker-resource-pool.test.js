@@ -212,3 +212,25 @@ test('slot admission is blocked by global DRAINING while unrelated slots stay ad
     assert.equal(store.acquireSlotLease(env.root, identity(env.resources[1], 11)).ok, true);
   } finally { env.cleanup(); }
 });
+
+test('reviewed AGY lease recovery preserves unknown evidence and requires exact proof', () => {
+  const env = tempEnv(1);
+  try {
+    env.resources[0].executor = 'agy-cli';
+    store.writeConfig(env.root, { ...env.config, resources: env.resources });
+    const req = { ...identity(env.resources[0], 1748), executor: 'agy-cli' };
+    assert.equal(store.acquireSlotLease(env.root, req).ok, true);
+    assert.equal(store.markSlotUnknown(env.root, req, { reason_code: 'AGY_RESPONSE_TOKEN_MISMATCH' }).ok, true);
+    const options = { confirmation: 'CONTROLLER_CONFIRMED', verify: () => null };
+    assert.equal(store.resumeReviewedAgyLease(env.root, req, options).code, 'REVIEWED_AGY_LEASE_PROOF_REQUIRED');
+    assert.equal(store.readLease(env.root, req.worker_id).state, 'UNKNOWN');
+    options.verify = () => ({ occupancy: { matching_task_process_count: 1, shared_ui_lease_available: true } });
+    assert.equal(store.resumeReviewedAgyLease(env.root, req, options).ok, false);
+    options.verify = () => ({ occupancy: { matching_task_process_count: 0, shared_ui_lease_available: true } });
+    const result = store.resumeReviewedAgyLease(env.root, req, options);
+    assert.equal(result.ok, true);
+    assert.equal(JSON.parse(fs.readFileSync(result.receipt, 'utf8')).prior_lease.state, 'UNKNOWN');
+    assert.equal(store.readLease(env.root, req.worker_id).state, 'ACTIVE');
+    assert.equal(store.resumeReviewedAgyLease(env.root, req, options).ok, false);
+  } finally { env.cleanup(); }
+});

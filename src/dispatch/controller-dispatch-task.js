@@ -4073,6 +4073,30 @@ function routingAdvice(m,e){
 }
 async function main(argv){
  const [action,token]=argv;
+ if(action==='resume-reviewed-agy-lease'){
+  assert(TOKEN.test(token||'')&&argv.length===4&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
+   argv[3]==='CONTROLLER_CONFIRMED','USAGE: resume-reviewed-agy-lease TOKEN SUPPLEMENT_SHA CONTROLLER_CONFIRMED');
+  const {m,e}=load(token);
+  return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:resume-reviewed-agy-lease',()=>{
+   const {resource}=assertPoolLease(ROOT,e);
+   return poolStore.resumeReviewedAgyLease(ROOT,poolIdentityFromManifest(ROOT,e,resource),{
+    confirmation:'CONTROLLER_CONFIRMED',verify:(lease)=>{
+     const binding=readTaskBinding(ROOT,token),journal=readEffectiveAgyPlan(ROOT,token,m);
+     const supplement=agySupplement.readSupplement({root:ROOT,m,e,binding});
+     assert(binding?.executor==='agy-cli'&&binding.state==='ARMED'&&binding.no_retry===true&&
+      ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.conversation_id===journal.conversation_id&&
+      binding.plan_local_invocation_id===journal.local_invocation_id&&journal.recovery_evidence_file&&
+      supplement?.sha256===argv[2]&&!fs.existsSync(path.join(ROOT,'state','agy-build-invocations',token+'.json')),
+      'REVIEWED_AGY_LEASE_PROOF_MISMATCH');
+     const status=cp.spawnSync('git',['-C',e.workspace,'status','--porcelain=v1','--untracked-files=all'],
+      {encoding:'utf8',windowsHide:true,timeout:15000});
+     assert(status.status===0&&!status.stdout.trim(),'REVIEWED_AGY_WORKSPACE_CHANGED');
+     return {task_id:m.task_id,task_token:token,plan_sha256:journal.plan_sha256,
+      conversation_id:journal.conversation_id,local_invocation_id:journal.local_invocation_id,
+      supplement_sha256:supplement.sha256,occupancy:probeOperatorArchiveOccupancy(ROOT,token)};
+    }});
+  });
+ }
  if(action==='bind-recovered-agy-plan'){
   assert(TOKEN.test(token||'')&&argv.length===5&&[argv[2],argv[3]].every(x=>/^[A-F0-9]{64}$/.test(x||''))&&
    argv[4]==='CONTROLLER_CONFIRMED','USAGE: bind-recovered-agy-plan TOKEN PLAN_SHA COLLECTION_SHA CONTROLLER_CONFIRMED');

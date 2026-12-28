@@ -664,6 +664,38 @@ function archivedPlanOnlyLeaseEvidence(root, lease, binding, record) {
   } catch { return false; }
 }
 
+// Reopen only the exact isolated lease whose public Plan was independently
+// recovered and reviewed. This never retries the uncertain Plan or a Build.
+function resumeReviewedAgyLease(root, request, { confirmation, verify, now = () => new Date() } = {}) {
+  if (confirmation !== 'CONTROLLER_CONFIRMED' || typeof verify !== 'function')
+    throw Error('REVIEWED_AGY_LEASE_CONFIRMATION_REQUIRED');
+  return withPoolTransaction(root, { operation: 'RESUME_REVIEWED_AGY_LEASE',
+    task_token: request?.task_token, worker_id: request?.worker_id }, () => {
+    const checked = verifyIdentity(root, request);
+    if (!checked.ok) return checked;
+    const lease = checked.lease, lock = readWorkspaceLock(root, lease.workspace_path);
+    if (lease.executor !== 'agy-cli' || lease.state !== 'UNKNOWN' || lease.no_retry !== true ||
+        lease.unknown_reason_code !== 'AGY_RESPONSE_TOKEN_MISMATCH' || !lock ||
+        lock.worker_id !== lease.worker_id || lock.task_token !== lease.task_token ||
+        lock.lease_epoch !== lease.lease_epoch)
+      return { ok: false, code: 'REVIEWED_AGY_LEASE_IDENTITY_MISMATCH', no_retry: true };
+    const proof = verify(lease, lock);
+    if (!proof || proof.occupancy?.matching_task_process_count !== 0 ||
+        proof.occupancy?.shared_ui_lease_available !== true)
+      return { ok: false, code: 'REVIEWED_AGY_LEASE_PROOF_REQUIRED', no_retry: true };
+    const dir = path.join(poolDir(root), 'recovery-evidence');
+    fs.mkdirSync(dir, { recursive: true });
+    const receipt = path.join(dir, lease.worker_id + '.' + crypto.randomUUID() + '.reviewed-plan.json');
+    durableNew(receipt, { schema_version: 1, code: 'REVIEWED_AGY_LEASE_RESUMED',
+      at: now().toISOString(), prior_lease: lease, lock_sha256: sha(fs.readFileSync(workspaceLockPath(root, lease.workspace_path))),
+      proof, no_retry: true });
+    const next = { ...lease, state: 'ACTIVE', updated_at: now().toISOString() };
+    pool.validateLease(next);
+    writeAtomic(leasePath(root, lease.worker_id), next);
+    return { ok: true, code: 'REVIEWED_AGY_LEASE_RESUMED', receipt, no_retry: true };
+  });
+}
+
 // Release only a user-authorized, independently archived task. Keep
 // the binding and its archive unchanged; never promote UNKNOWN to success.
 function releaseArchivedTaskSlot(root, request, { confirmation, probe, workspaceBaseline, now = () => new Date() } = {}) {
@@ -918,5 +950,5 @@ module.exports = {
   withPoolLock, withPoolTransaction, acquireSlotLease, verifyIdentity, renewSlotLease,
   releaseSlotLease, settleTaskSlot, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,
   inspectPool, readBindingForTask, drainAndRecover, releaseArchivedTaskSlot, archivedAgyRegistrationLeaseEvidence,
-  archivedAgyUninvokedBuildEvidence
+  archivedAgyUninvokedBuildEvidence, resumeReviewedAgyLease
 };
