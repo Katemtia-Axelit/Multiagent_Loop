@@ -584,30 +584,226 @@ function connectLoopbackListener(options = {}) {
   });
 }
 
+const DEFAULT_RUN_MONITOR_INTERVAL_MS = 60 * 1000;
+
+function isFatalPreflightRecovery(result) {
+  if (!result || typeof result !== 'object') return false;
+  if (result.mutation_state === 'UNKNOWN' || result.mutation_state === 'PENDING' || result.no_retry === true)
+    return true;
+  const code = String(result.code || '');
+  return code === 'SCOPED_SWITCH_OUTCOME_UNKNOWN' ||
+    code === 'RECOVERY_EXECUTION_FAILED' ||
+    code === 'DEV_PROXY_SCOPE_CHANGED_NO_SWITCH' ||
+    code === 'MIHOMO_PIPE_NOT_FOUND' ||
+    code === 'MIHOMO_READ_ONLY_QUERY_FAILED' ||
+    code === 'DEV_LISTENER_NOT_LISTENING' ||
+    code.startsWith('DEV_GROUP_') ||
+    code.startsWith('DEV_LISTENER_CONFIG_');
+}
+
+function shouldStopMonitoringAfterRecovery(result) {
+  if (isFatalPreflightRecovery(result)) return true;
+  const code = String(result?.code || '');
+  return code === 'DEV_SERVICE_ACCESS_DENIED_NO_SWITCH' ||
+    code === 'RECOVERY_BUDGET_EXHAUSTED' ||
+    code === 'DEV_FALLBACK_PINNING_REFUSED' ||
+    code === 'DEV_HEALTHY_CANDIDATES_EXHAUSTED' ||
+    code === 'RECOVERY_EXECUTION_FAILED';
+}
+
+function recordRecoverySummary(summary, result) {
+  summary.checks++;
+  summary.last_state = result?.state || 'UNKNOWN';
+  summary.last_code = result?.code || 'UNKNOWN';
+  summary.last_reason = result?.listener_reason || null;
+  summary.consecutive_unproven = result?.code === 'DEV_LISTENER_CONFIG_UNKNOWN' &&
+    String(result?.listener_reason || '').startsWith('CONNECTION_PROOF_')
+    ? (summary.consecutive_unproven || 0) + 1 : 0;
+  if (result?.mutated === true) summary.mutated = true;
+  else if (result?.mutated === null && summary.mutated !== true) summary.mutated = null;
+  if (result?.ok === true && result?.state === 'RECOVERED') summary.recovered_count++;
+}
+
 async function runDevelopmentCommand(command, args = [], options = {}) {
   if (typeof command !== 'string' || !command.trim() || !Array.isArray(args) || args.some(arg => typeof arg !== 'string'))
     return { ok: false, code: 'DEV_COMMAND_ARGUMENTS_INVALID' };
   const found = (options.discoverPipe || discoverMihomoPipe)();
   if (!found?.ok) return { ok: false, code: found?.code || 'MIHOMO_PIPE_NOT_FOUND' };
+  const now = options.now || (() => new Date().toISOString());
   const snapshot = await inspectMihomo(found.pipePath, { getJson: options.getJson,
-    now: options.now || (() => new Date().toISOString()), includePlanningData: true });
+    now, includePlanningData: true });
   const group = developmentGroupInfo(snapshot);
-  const listenerConfig = developmentListenerInfo(snapshot);
-  if (!snapshot.ok || group.state !== 'CONFIGURED' || listenerConfig.state !== 'CONFIGURED')
+  const listenerConfig = snapshot.ok
+    ? await resolveListenerEvidence(found.pipePath, snapshot, options)
+    : { state: 'UNKNOWN', reason: snapshot.code };
+  if (!snapshot.ok || group.state !== 'CONFIGURED' || !isDevListenerProvenForMutation(listenerConfig))
     return { ok: false, code: !snapshot.ok ? snapshot.code : group.state !== 'CONFIGURED'
       ? `DEV_GROUP_${group.state}` : `DEV_LISTENER_CONFIG_${listenerConfig.state}` };
   const listening = await connectLoopbackListener(options);
   if (listening !== true) return { ok: false, code: 'DEV_LISTENER_NOT_LISTENING' };
+
+  const autoRecover = options.autoRecover !== false;
+  const recoveryFn = options.recoverProxy || recoverDevelopmentProxy;
+  const recoveryOptions = {
+    dataRoot: options.dataRoot || DATA_ROOT,
+    apply: true,
+    transportOnly: true,
+    ...(options.services !== undefined ? { services: options.services } : {}),
+    now,
+    discoverPipe: () => found,
+    ...(options.getJson ? { getJson: options.getJson } : {}),
+    ...(options.putJson ? { putJson: options.putJson } : {}),
+    ...(options.connect ? { connect: options.connect } : {}),
+    ...(options.probeSpawnSync ? { spawnSync: options.probeSpawnSync } : {}),
+    ...(options.effectiveListenerConfig !== undefined ? { effectiveListenerConfig: options.effectiveListenerConfig } : {}),
+    ...(options.proveListenerConnection ? { proveListenerConnection: options.proveListenerConnection } : {})
+  };
+  const recoverySummary = {
+    enabled: autoRecover,
+    checks: 0,
+    recovered_count: 0,
+    mutated: false,
+    last_state: null,
+    last_code: null,
+    last_reason: null,
+    consecutive_unproven: 0,
+    monitor_active: false,
+    stopped_reason: autoRecover ? null : 'AUTO_RECOVER_DISABLED'
+  };
+
+  if (autoRecover) {
+    let preflight;
+    try {
+      preflight = await recoveryFn(recoveryOptions);
+    } catch {
+      preflight = { ok: false, code: 'RECOVERY_EXECUTION_FAILED', state: 'BLOCKED', mutated: false };
+    }
+    recordRecoverySummary(recoverySummary, preflight);
+    if (isFatalPreflightRecovery(preflight)) {
+      recoverySummary.stopped_reason = preflight.code || 'PREFLIGHT_RECOVERY_BLOCKED';
+      return {
+        ok: false,
+        code: preflight.code || 'PREFLIGHT_RECOVERY_BLOCKED',
+        ...(preflight.mutation_state ? { mutation_state: preflight.mutation_state } : {}),
+        ...(preflight.no_retry === true ? { no_retry: true } : {}),
+        recovery: recoverySummary
+      };
+    }
+    if (shouldStopMonitoringAfterRecovery(preflight))
+      recoverySummary.stopped_reason = preflight.code || 'RECOVERY_MONITOR_STOPPED';
+  }
+
   const env = { ...process.env, HTTP_PROXY: `http://127.0.0.1:${DEV_LISTENER_PORT}`,
     HTTPS_PROXY: `http://127.0.0.1:${DEV_LISTENER_PORT}`, ALL_PROXY: `http://127.0.0.1:${DEV_LISTENER_PORT}`,
     http_proxy: `http://127.0.0.1:${DEV_LISTENER_PORT}`, https_proxy: `http://127.0.0.1:${DEV_LISTENER_PORT}`,
     all_proxy: `http://127.0.0.1:${DEV_LISTENER_PORT}`, NO_PROXY: 'localhost,127.0.0.1,::1',
     no_proxy: 'localhost,127.0.0.1,::1', NODE_USE_ENV_PROXY: '1' };
-  const child = (options.spawnSync || cp.spawnSync)(command, args, { env, windowsHide: true,
-    stdio: 'inherit', encoding: 'utf8', timeout: options.timeoutMs || 30 * 60 * 1000 });
-  if (child.error) return { ok: false, code: 'DEV_CHILD_LAUNCH_FAILED', error_code: child.error.code || 'SPAWN_FAILED' };
-  return { ok: true, code: 'DEV_CHILD_EXITED', exit_code: Number.isInteger(child.status) ? child.status : null,
-    signal: child.signal || null };
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs : 30 * 60 * 1000;
+
+  if (typeof options.spawnSync === 'function' && typeof options.spawn !== 'function') {
+    const child = options.spawnSync(command, args, { env, windowsHide: true,
+      stdio: 'inherit', encoding: 'utf8', timeout: timeoutMs });
+    if (child.error) return { ok: false, code: 'DEV_CHILD_LAUNCH_FAILED',
+      error_code: child.error.code || 'SPAWN_FAILED', recovery: recoverySummary };
+    return { ok: true, code: 'DEV_CHILD_EXITED',
+      exit_code: Number.isInteger(child.status) ? child.status : null,
+      signal: child.signal || null, recovery: recoverySummary };
+  }
+
+  const spawnFn = options.spawn || cp.spawn;
+  const intervalMs = options.monitorIntervalMs === undefined
+    ? DEFAULT_RUN_MONITOR_INTERVAL_MS : Number(options.monitorIntervalMs);
+  const shouldMonitor = autoRecover && options.monitor !== false &&
+    recoverySummary.stopped_reason === null &&
+    Number.isFinite(intervalMs) && intervalMs > 0;
+
+  return new Promise(resolve => {
+    let settled = false;
+    let checkInFlight = null;
+    let monitorStopped = false;
+    let monitorTimer = null;
+    let timeoutTimer = null;
+
+    const stopMonitor = (reason) => {
+      if (monitorStopped) return;
+      monitorStopped = true;
+      recoverySummary.monitor_active = false;
+      if (monitorTimer !== null) {
+        clearInterval(monitorTimer);
+        monitorTimer = null;
+      }
+      if (reason && recoverySummary.stopped_reason === null)
+        recoverySummary.stopped_reason = reason;
+    };
+
+    const clearAllTimers = (reason) => {
+      stopMonitor(reason);
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+    };
+
+    const finish = async (result) => {
+      if (settled) return;
+      settled = true;
+      clearAllTimers('CHILD_EXITED');
+      // A switch already issued must finish its verification or rollback.
+      // Do not let a recovery outlive the command without observing its result.
+      if (checkInFlight) await checkInFlight;
+      resolve({ ...result, recovery: recoverySummary });
+    };
+
+    const runMonitorCheck = () => {
+      if (settled || monitorStopped || checkInFlight) return;
+      checkInFlight = Promise.resolve().then(() => recoveryFn({
+        ...recoveryOptions, isCancelled: () => settled || monitorStopped
+      })).then(result => {
+        recordRecoverySummary(recoverySummary, result);
+        if (settled) return;
+        // An incomplete read-only connection proof never permits a switch.
+        // Retry observation on the normal interval, but stop after three misses.
+        if (recoverySummary.consecutive_unproven > 0 && recoverySummary.consecutive_unproven < 3) return;
+        if (shouldStopMonitoringAfterRecovery(result))
+          stopMonitor(result?.code || 'RECOVERY_MONITOR_STOPPED');
+      }).catch(() => {
+        recordRecoverySummary(recoverySummary, { ok: false, state: 'BLOCKED', code: 'RECOVERY_EXECUTION_FAILED', mutated: false });
+        if (settled) return;
+        stopMonitor('RECOVERY_EXECUTION_FAILED');
+      }).finally(() => {
+        checkInFlight = null;
+      });
+    };
+
+    let child;
+    try {
+      child = spawnFn(command, args, { env, windowsHide: true, stdio: 'inherit' });
+    } catch (error) {
+      finish({ ok: false, code: 'DEV_CHILD_LAUNCH_FAILED', error_code: error?.code || 'SPAWN_FAILED' });
+      return;
+    }
+
+    if (shouldMonitor) {
+      recoverySummary.monitor_active = true;
+      monitorTimer = setInterval(runMonitorCheck, intervalMs);
+      if (typeof monitorTimer.unref === 'function') monitorTimer.unref();
+    }
+
+    timeoutTimer = setTimeout(() => {
+      try { if (child && typeof child.kill === 'function') child.kill(); } catch {}
+    }, timeoutMs);
+    if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref();
+
+    child.once('error', error => {
+      finish({ ok: false, code: 'DEV_CHILD_LAUNCH_FAILED', error_code: error?.code || 'SPAWN_FAILED' });
+    });
+    child.once('close', (exitCode, signal) => {
+      finish({ ok: true, code: 'DEV_CHILD_EXITED',
+        exit_code: Number.isInteger(exitCode) ? exitCode : null,
+        signal: signal || null });
+    });
+  });
 }
 
 function normalizeServiceList(services) {
@@ -1462,6 +1658,13 @@ async function recoverDevelopmentProxy(options = {}) {
     egressState: probeResult.event?.state || 'UNKNOWN', serviceResults
   });
 
+  if (options.transportOnly === true &&
+      (!['SERVICE_UNREACHABLE:TIMEOUT', 'SERVICE_UNREACHABLE:DNS_OR_CONNECT'].includes(egressFault) ||
+       Object.values(serviceResults || {}).some(item =>
+         item?.state !== 'REACHABLE' && !/^(?:PROBE_TIMEOUT|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT)$/.test(item?.reason || ''))))
+    return { ok: false, code: 'DEV_SERVICE_FAILURE_NOT_TRANSPORT_NO_SWITCH', state: 'BLOCKED', mode,
+      fault_attribution: egressFault, observed_at: now(), mutated: false, verified: false, services: serviceResults };
+
   if (scopeDetails.group_type === 'fallback') {
     const rankedFallback = rankHealthyCandidates(snapshot, { source: 'dev_group' });
     const result = {
@@ -1579,6 +1782,10 @@ async function recoverDevelopmentProxy(options = {}) {
       return { ok: false, code: 'DEV_PROXY_SCOPE_CHANGED_NO_SWITCH', state: 'BLOCKED', mode,
         mutated: false, verified: false };
 
+    if (typeof options.isCancelled === 'function' && options.isCancelled())
+      return { ok: false, code: 'DEV_COMMAND_ENDED_NO_SWITCH', state: 'CANCELLED', mode,
+        mutated: false, verified: false };
+
     // Persist intent before a write. A crash or failed readback must not trigger another switch.
     const pending = sanitizeRecoveryEvent({
       state: 'BLOCKED', code: 'SCOPED_SWITCH_OUTCOME_UNKNOWN', mode,
@@ -1644,7 +1851,8 @@ async function recoverDevelopmentProxy(options = {}) {
   }
 }
 
-module.exports = { CANDIDATE_DELAY_TIMEOUT_MS, CANDIDATE_HEALTH_URL, DEV_LISTENER_PORT, DEV_SERVICE_TARGETS,
+module.exports = { CANDIDATE_DELAY_TIMEOUT_MS, CANDIDATE_HEALTH_URL, DEFAULT_RUN_MONITOR_INTERVAL_MS,
+  DEV_LISTENER_PORT, DEV_SERVICE_TARGETS,
   MAX_CANDIDATE_REFRESH_CONCURRENCY, MAX_CANDIDATE_REFRESH_COUNT, classifyDevProxyFault, developmentListenerInfo,
   discoverMihomoPipe, inspectMihomo, latestProbeStatus, latestRecoveryStatus, planDevListener, probeDevelopmentEgress,
   parseEffectiveVergeListeners, proveLoopbackListenerViaConnection, putJson, rankHealthyCandidates, readMihomoPanelStatus, readVergeScriptStage,

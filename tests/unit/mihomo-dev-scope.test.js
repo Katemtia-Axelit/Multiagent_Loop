@@ -281,23 +281,37 @@ test('explicit stage refresh archives an uninstalled owned candidate and refuses
 });
 
 test('explicit development command is refused unless the exact routed listener is present, then env is child-scoped', async () => {
-  const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
-  let spawnCount = 0;
-  const base = { discoverPipe: () => ({ ok: true, pipePath: pipe }),
-    getJson: async (_pipe, endpoint) => probeResponses({ group: true })[endpoint],
-    connect: (_host, _port, done) => done(true),
-    spawnSync: (command, args, options) => { spawnCount++; assert.equal(command, 'git');
-      assert.deepEqual(args, ['status']); assert.equal(options.env.HTTPS_PROXY, 'http://127.0.0.1:17897');
-      assert.equal(options.env.NODE_USE_ENV_PROXY, '1'); assert.equal(options.stdio, 'inherit');
-      return { status: 0, signal: null }; } };
-  const allowed = await runDevelopmentCommand('git', ['status'], base);
-  assert.deepEqual(allowed, { ok: true, code: 'DEV_CHILD_EXITED', exit_code: 0, signal: null });
-  assert.equal(spawnCount, 1);
-  const mismatch = await runDevelopmentCommand('git', ['status'], { ...base,
-    getJson: async (_pipe, endpoint) => ({ ...probeResponses({ group: true })[endpoint],
-      ...(endpoint === '/configs' ? { listeners: [{ name: 'different', listen: '127.0.0.1', port: 17897, proxy: 'MAL-DEV-PROXY' }] } : {}) }) });
-  assert.equal(mismatch.code, 'DEV_LISTENER_CONFIG_NOT_CONFIGURED');
-  assert.equal(spawnCount, 1);
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-run-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    let spawnCount = 0;
+    const base = { dataRoot,
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => probeResponses({ group: true })[endpoint],
+      connect: (_host, _port, done) => done(true),
+      probeSpawnSync: () => ({ status: 0, stdout: '{"status":200,"ok":true}' }),
+      spawnSync: (command, args, options) => { spawnCount++; assert.equal(command, 'git');
+        assert.deepEqual(args, ['status']); assert.equal(options.env.HTTPS_PROXY, 'http://127.0.0.1:17897');
+        assert.equal(options.env.NODE_USE_ENV_PROXY, '1'); assert.equal(options.stdio, 'inherit');
+        return { status: 0, signal: null }; } };
+    const allowed = await runDevelopmentCommand('git', ['status'], base);
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.code, 'DEV_CHILD_EXITED');
+    assert.equal(allowed.exit_code, 0);
+    assert.equal(allowed.signal, null);
+    assert.equal(allowed.recovery.enabled, true);
+    assert.equal(allowed.recovery.checks, 1);
+    assert.equal(allowed.recovery.last_state, 'HEALTHY');
+    assert.equal(allowed.recovery.last_code, 'DEV_PROXY_HEALTHY');
+    assert.equal(allowed.recovery.mutated, false);
+    assert.equal(spawnCount, 1);
+    const mismatch = await runDevelopmentCommand('git', ['status'], { ...base,
+      getJson: async (_pipe, endpoint) => ({ ...probeResponses({ group: true })[endpoint],
+        ...(endpoint === '/configs' ? { listeners: [{ name: 'different', listen: '127.0.0.1', port: 17897, proxy: 'MAL-DEV-PROXY' }] } : {}) }) });
+    assert.equal(mismatch.code, 'DEV_LISTENER_CONFIG_NOT_CONFIGURED');
+    assert.equal(spawnCount, 1);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
 });
 
 function selectorResponses({
@@ -1365,4 +1379,345 @@ test('effective Verge listener extraction accepts only a unique simple listener 
   assert.equal(parseEffectiveVergeListeners(config.replace('  proxy: MAL-DEV-PROXY', '  proxy: *alias')), null);
   assert.equal(parseEffectiveVergeListeners(config.replace('  udp: true', '  proxy: DIRECT')), null);
   assert.equal(parseEffectiveVergeListeners(config.replace('listeners:', '<<: *defaults\nlisteners:')), null);
+});
+
+test('CLI run triggers automatic bounded recovery for healthy and recoverable transport faults while preserving exit code', async () => {
+  const { EventEmitter } = require('node:events');
+  const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+  const makeFakeSpawn = (exitCode = 0, capturedEnv = []) => () => {
+    const child = new EventEmitter();
+    child.kill = () => {};
+    capturedEnv.push(exitCode);
+    setImmediate(() => child.emit('close', exitCode, null));
+    return child;
+  };
+
+  // 1) Healthy preflight: no switch, child runs and exit code 0 is preserved.
+  const drHealthy = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-run-healthy-'));
+  try {
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    const puts = [];
+    const envSeen = [];
+    const res = await cliMain(['run', '--', 'node', '-v'], {
+      dataRoot: drHealthy,
+      runOptions: {
+        now: () => '2026-12-28T10:00:00.000Z',
+        discoverPipe: () => ({ ok: true, pipePath: pipe }),
+        getJson: async (_pipe, endpoint) => endpoint === '/proxies/MAL-DEV-PROXY'
+          ? responses['/proxies'].proxies['MAL-DEV-PROXY'] : responses[endpoint],
+        putJson: async (_pipe, endpoint, body) => { puts.push({ endpoint, body }); },
+        connect: (_host, _port, done) => done(true),
+        probeSpawnSync: () => ({ status: 0, stdout: '{"status":200,"ok":true}' }),
+        spawn: (_cmd, _args, opts) => {
+          envSeen.push(opts.env);
+          const child = new EventEmitter();
+          child.kill = () => {};
+          setImmediate(() => child.emit('close', 0, null));
+          return child;
+        },
+        monitorIntervalMs: 5000
+      }
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.code, 'DEV_CHILD_EXITED');
+    assert.equal(res.exit_code, 0);
+    assert.equal(res.recovery.last_state, 'HEALTHY');
+    assert.equal(res.recovery.last_code, 'DEV_PROXY_HEALTHY');
+    assert.equal(res.recovery.mutated, false);
+    assert.equal(res.recovery.monitor_active, false);
+    assert.equal(res.recovery.stopped_reason, 'CHILD_EXITED');
+    assert.equal(puts.length, 0);
+    assert.equal(envSeen[0].HTTPS_PROXY, 'http://127.0.0.1:17897');
+    assert.equal(envSeen[0].NODE_USE_ENV_PROXY, '1');
+  } finally { fs.rmSync(drHealthy, { recursive: true, force: true }); }
+
+  // 2) Recoverable transport fault: switches ONLY MAL-DEV-PROXY, verifies health, preserves non-zero child exit code.
+  const drRecover = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-run-recover-'));
+  try {
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    const puts = [];
+    const res = await cliMain(['run', '--', 'npm', 'test'], {
+      dataRoot: drRecover,
+      runOptions: {
+        now: () => '2026-12-28T10:00:00.000Z',
+        discoverPipe: () => ({ ok: true, pipePath: pipe }),
+        getJson: async (_pipe, endpoint) => endpoint === '/proxies/MAL-DEV-PROXY'
+          ? responses['/proxies'].proxies['MAL-DEV-PROXY'] : responses[endpoint],
+        putJson: async (_pipe, endpoint, body) => {
+          puts.push({ endpoint, body });
+          responses['/proxies'].proxies['MAL-DEV-PROXY'].now = body.name;
+        },
+        connect: (_host, _port, done) => done(true),
+        probeSpawnSync: () => responses['/proxies'].proxies['MAL-DEV-PROXY'].now === 'node-fast'
+          ? { status: 0, stdout: '{"status":200,"ok":true}' }
+          : { status: 0, stdout: '{"error_code":"ETIMEDOUT"}' },
+        spawn: makeFakeSpawn(7),
+        monitorIntervalMs: 5000
+      }
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.code, 'DEV_CHILD_EXITED');
+    assert.equal(res.exit_code, 7);
+    assert.equal(res.recovery.last_state, 'RECOVERED');
+    assert.equal(res.recovery.last_code, 'DEV_PROXY_RECOVERED_VERIFIED');
+    assert.equal(res.recovery.recovered_count, 1);
+    assert.equal(res.recovery.mutated, true);
+    assert.deepEqual(puts, [{ endpoint: '/proxies/MAL-DEV-PROXY', body: { name: 'node-fast' } }]);
+    assert.equal(responses['/proxies'].proxies['PRIVATE-DEFAULT'].now, 'node-orig');
+    assert.equal(responses['/proxies'].proxies['STEAM-GAME'].now, 'node-backup');
+  } finally { fs.rmSync(drRecover, { recursive: true, force: true }); }
+});
+
+test('runDevelopmentCommand prevents overlapping monitor checks and stops monitoring on exit', async () => {
+  const { EventEmitter } = require('node:events');
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-run-monitor-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    let callCount = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let childRef;
+    let releaseSlowCheck;
+
+    const runPromise = runDevelopmentCommand('node', ['long-task.js'], {
+      dataRoot,
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => responses[endpoint],
+      connect: (_host, _port, done) => done(true),
+      monitorIntervalMs: 15,
+      recoverProxy: async () => {
+        callCount++;
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        try {
+          if (callCount === 1) return { ok: true, state: 'HEALTHY', code: 'DEV_PROXY_HEALTHY', mutated: false };
+          await new Promise(resolve => { releaseSlowCheck = resolve; });
+          return { ok: true, state: 'RECOVERED', code: 'DEV_PROXY_RECOVERED_VERIFIED', mutated: true };
+        } finally {
+          inFlight--;
+        }
+      },
+      spawn: () => {
+        childRef = new EventEmitter();
+        childRef.kill = () => {};
+        return childRef;
+      }
+    });
+
+    // Wait long enough for several 15ms intervals while the 2nd check is blocked.
+    await new Promise(resolve => setTimeout(resolve, 90));
+    assert.equal(callCount, 2);
+    assert.equal(maxInFlight, 1);
+
+    // Release slow check and close child; confirm no further checks fire after exit.
+    releaseSlowCheck();
+    childRef.emit('close', 0, null);
+    const result = await runPromise;
+    assert.equal(result.ok, true);
+    assert.equal(result.recovery.monitor_active, false);
+    assert.equal(result.recovery.stopped_reason, 'CHILD_EXITED');
+    const checksAtExit = callCount;
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(callCount, checksAtExit);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('runDevelopmentCommand stops on unknown write or unsafe scope and does not switch on access denial', async () => {
+  const { EventEmitter } = require('node:events');
+  const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+
+  // 1) Unknown write blocks launch and never retries.
+  const drUnknown = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-run-unknown-'));
+  try {
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    let puts = 0;
+    let spawns = 0;
+    const opts = {
+      dataRoot: drUnknown,
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => endpoint === '/proxies/MAL-DEV-PROXY'
+        ? responses['/proxies'].proxies['MAL-DEV-PROXY'] : responses[endpoint],
+      putJson: async () => { puts++; throw new Error('synthetic timeout'); },
+      connect: (_host, _port, done) => done(true),
+      probeSpawnSync: () => ({ status: 0, stdout: '{"error_code":"ETIMEDOUT"}' }),
+      spawn: () => { spawns++; const c = new EventEmitter(); c.kill = () => {}; setImmediate(() => c.emit('close', 0, null)); return c; },
+      monitorIntervalMs: 5000
+    };
+    const first = await runDevelopmentCommand('git', ['status'], opts);
+    assert.equal(first.ok, false);
+    assert.equal(first.code, 'SCOPED_SWITCH_OUTCOME_UNKNOWN');
+    assert.equal(first.mutation_state, 'UNKNOWN');
+    assert.equal(first.no_retry, true);
+    assert.equal(spawns, 0);
+    assert.equal(puts, 1);
+
+    const second = await runDevelopmentCommand('git', ['status'], opts);
+    assert.equal(second.ok, false);
+    assert.equal(second.code, 'SCOPED_SWITCH_OUTCOME_UNKNOWN');
+    assert.equal(spawns, 0);
+    assert.equal(puts, 1);
+  } finally { fs.rmSync(drUnknown, { recursive: true, force: true }); }
+
+  // 2) Access denial never rotates and disables monitoring while letting the command run.
+  const drDenied = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-run-denied-'));
+  try {
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    let puts = 0;
+    let spawns = 0;
+    const res = await runDevelopmentCommand('git', ['status'], {
+      dataRoot: drDenied,
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => responses[endpoint],
+      putJson: async () => { puts++; },
+      connect: (_host, _port, done) => done(true),
+      probeSpawnSync: () => ({ status: 0, stdout: '{"status":403,"ok":false}' }),
+      spawn: () => { spawns++; const c = new EventEmitter(); c.kill = () => {}; setImmediate(() => c.emit('close', 0, null)); return c; },
+      monitorIntervalMs: 15
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.exit_code, 0);
+    assert.equal(spawns, 1);
+    assert.equal(puts, 0);
+    assert.equal(res.recovery.last_code, 'DEV_SERVICE_ACCESS_DENIED_NO_SWITCH');
+    assert.equal(res.recovery.stopped_reason, 'DEV_SERVICE_ACCESS_DENIED_NO_SWITCH');
+    assert.equal(res.recovery.monitor_active, false);
+  } finally { fs.rmSync(drDenied, { recursive: true, force: true }); }
+
+  // 3) Omitted /configs.listeners without effective config refuses launch (unsafe / unproven scope).
+  const drUnsafe = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-run-unsafe-'));
+  try {
+    const omitted = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    delete omitted['/configs'].listeners;
+    let spawns = 0;
+    const res = await runDevelopmentCommand('git', ['status'], {
+      dataRoot: drUnsafe,
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => omitted[endpoint],
+      connect: (_host, _port, done) => done(true),
+      proveListenerConnection: async () => ({
+        ok: true,
+        identity: { sourceIP: '127.0.0.1', sourcePort: 51234, statusCode: 200 },
+        connectionsPayload: {
+          connections: [{
+            metadata: {
+              sourceIP: '127.0.0.1', sourcePort: '51234', inboundName: 'mal-dev-loopback',
+              inboundPort: 17897, host: 'www.gstatic.com'
+            },
+            chains: ['node-orig', 'MAL-DEV-PROXY']
+          }]
+        }
+      }),
+      spawn: () => { spawns++; const c = new EventEmitter(); c.kill = () => {}; setImmediate(() => c.emit('close', 0, null)); return c; }
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'DEV_LISTENER_CONFIG_UNKNOWN');
+    assert.equal(spawns, 0);
+  } finally { fs.rmSync(drUnsafe, { recursive: true, force: true }); }
+});
+
+test('a command ending during a monitor check waits for its outcome and cancels new switching', async () => {
+  const { EventEmitter } = require('node:events');
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-run-close-'));
+  try {
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    let child, release, cancelled, calls = 0, finished = false;
+    const run = runDevelopmentCommand('git', ['status'], {
+      dataRoot,
+      discoverPipe: () => ({ ok: true, pipePath: String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef` }),
+      getJson: async (_pipe, endpoint) => responses[endpoint],
+      connect: (_host, _port, done) => done(true),
+      monitorIntervalMs: 10,
+      recoverProxy: async options => {
+        if (++calls === 1) return { ok: true, state: 'HEALTHY', code: 'DEV_PROXY_HEALTHY' };
+        await new Promise(resolve => { release = resolve; });
+        cancelled = options.isCancelled();
+        return { ok: false, state: 'CANCELLED', code: 'DEV_COMMAND_ENDED_NO_SWITCH', mutated: false };
+      },
+      spawn: () => (child = new EventEmitter())
+    }).then(result => { finished = true; return result; });
+    for (let i = 0; i < 100 && !release; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(release);
+    child.emit('close', 0, null);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(finished, false);
+    release();
+    const result = await run;
+    assert.equal(cancelled, true);
+    assert.equal(result.recovery.last_code, 'DEV_COMMAND_ENDED_NO_SWITCH');
+    assert.equal(result.recovery.monitor_active, false);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('a cancelled recovery cannot issue a selector write', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-cancel-'));
+  try {
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    let writes = 0;
+    const result = await recoverDevelopmentProxy({
+      dataRoot, apply: true, services: ['npm'],
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef` }),
+      getJson: async (_pipe, endpoint) => endpoint === '/proxies/MAL-DEV-PROXY'
+        ? responses['/proxies'].proxies['MAL-DEV-PROXY'] : responses[endpoint],
+      putJson: async () => { writes++; },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => ({ status: 0, stdout: '{"error_code":"ETIMEDOUT"}' }),
+      isCancelled: () => true
+    });
+    assert.equal(result.code, 'DEV_COMMAND_ENDED_NO_SWITCH');
+    assert.equal(writes, 0);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('monitor retries only bounded read-only connection proof failures', async () => {
+  const { EventEmitter } = require('node:events');
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-proof-retry-'));
+  try {
+    const responses = selectorResponses({ groupType: 'Selector' });
+    let child, calls = 0;
+    const run = runDevelopmentCommand('git', ['status'], {
+      dataRoot,
+      discoverPipe: () => ({ ok: true, pipePath: String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef` }),
+      getJson: async (_pipe, endpoint) => responses[endpoint],
+      connect: (_host, _port, done) => done(true),
+      monitorIntervalMs: 10,
+      recoverProxy: async () => ++calls === 1
+        ? { ok: true, state: 'HEALTHY', code: 'DEV_PROXY_HEALTHY' }
+        : { ok: false, state: 'BLOCKED', code: 'DEV_LISTENER_CONFIG_UNKNOWN',
+          listener_reason: 'CONNECTION_PROOF_NOT_FOUND', mutated: false },
+      spawn: () => (child = new EventEmitter())
+    });
+    for (let i = 0; i < 100 && calls < 4; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(calls, 4);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(calls, 4);
+    child.emit('close', 0, null);
+    const result = await run;
+    assert.equal(result.recovery.stopped_reason, 'DEV_LISTENER_CONFIG_UNKNOWN');
+    assert.equal(result.recovery.mutated, false);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('automatic recovery does not rotate for service errors without transport evidence', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-service-error-'));
+  try {
+    const responses = selectorResponses({ groupType: 'Selector' });
+    let writes = 0;
+    const result = await recoverDevelopmentProxy({
+      dataRoot, apply: true, transportOnly: true, services: ['npm'],
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef` }),
+      getJson: async (_pipe, endpoint) => responses[endpoint],
+      putJson: async () => { writes++; },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => ({ status: 0, stdout: '{"status":503,"ok":false}' })
+    });
+    assert.equal(result.code, 'DEV_SERVICE_FAILURE_NOT_TRANSPORT_NO_SWITCH');
+    assert.equal(writes, 0);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
 });
