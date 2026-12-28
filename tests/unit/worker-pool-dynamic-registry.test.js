@@ -601,3 +601,174 @@ test('dynamic sidecar opt-in capabilities fail closed when invalid while keeping
   assert.deepEqual(fs.readFileSync(store.leasePath(root, 'legacy-train-w')), leaseBytes);
   assert.deepEqual(registry.dynamicRegistryStatus(root).retired_workspace_ids, ['agy-cap-retired']);
 });
+
+test('registerDynamicWorkspace persists explicit opt-in capabilities identically on entry and resource with capability-aware idempotence', () => {
+  const root = newRoot();
+  const dirDefault = mk('agy-cap-default');
+  const dirTop = mk('agy-cap-top');
+  const dirRes = mk('agy-cap-res');
+  const configBytes = sha(store.configPath(root));
+  const caps = { executors: ['cursor', 'agy-cli'] };
+
+  // Default registration keeps existing AGY-only behavior with no capabilities property.
+  const defResult = store.registerDynamicWorkspace(root, request('agy-cap-default', dirDefault, 'agy-cap-def-w'), guard(0));
+  assert.equal(defResult.ok, true);
+  assert.equal(defResult.revision, 1);
+
+  // Explicit capabilities on top-level request persist identically on both entry and resource.
+  const topReq = { ...request('agy-cap-top', dirTop, 'agy-cap-top-w'), capabilities: caps };
+  const topResult = store.registerDynamicWorkspace(root, topReq, guard(1));
+  assert.equal(topResult.ok, true);
+  assert.equal(topResult.code, 'DYNAMIC_WORKSPACE_REGISTERED');
+  assert.equal(topResult.revision, 2);
+
+  // Explicit capabilities on resource persist identically on both entry and resource.
+  const resReq = request('agy-cap-res', dirRes, 'agy-cap-res-w');
+  resReq.resource.capabilities = caps;
+  const resResult = store.registerDynamicWorkspace(root, resReq, guard(2));
+  assert.equal(resResult.ok, true);
+  assert.equal(resResult.revision, 3);
+
+  const reg = registry.readDynamicRegistry(root);
+  assert.deepEqual(reg.issues, []);
+  assert.equal(reg.workspaces['agy-cap-default'].capabilities, undefined);
+  assert.equal(reg.resources.find(r => r.worker_id === 'agy-cap-def-w').capabilities, undefined);
+  for (const [id, wid] of [['agy-cap-top', 'agy-cap-top-w'], ['agy-cap-res', 'agy-cap-res-w']]) {
+    assert.equal(reg.workspaces[id].executor, 'agy-cli');
+    assert.deepEqual(reg.workspaces[id].capabilities, caps);
+    const res = reg.resources.find(r => r.worker_id === wid);
+    assert.equal(res.executor, 'agy-cli');
+    assert.deepEqual(res.capabilities, caps);
+  }
+  assert.equal(sha(store.configPath(root)), configBytes);
+
+  // Idempotent retry with identical capability set (including reordered executors) is a no-op.
+  const bytes = sha(sidecar(root));
+  const retrySame = store.registerDynamicWorkspace(root,
+    { ...request('agy-cap-top', dirTop, 'agy-cap-top-w'), capabilities: { executors: ['agy-cli', 'cursor'] } },
+    guard(0));
+  assert.equal(retrySame.ok, true);
+  assert.equal(retrySame.code, 'DYNAMIC_WORKSPACE_ALREADY_REGISTERED');
+  assert.equal(retrySame.no_op, true);
+  assert.equal(retrySame.revision, 3);
+  assert.equal(sha(sidecar(root)), bytes);
+
+  // Retrying with different/widened/narrowed capabilities never returns no-op and never mutates.
+  assert.equal(store.registerDynamicWorkspace(root,
+    { ...request('agy-cap-default', dirDefault, 'agy-cap-def-w'), capabilities: caps },
+    guard(3)).code, 'DYNAMIC_WORKSPACE_ID_DUPLICATE');
+  assert.equal(store.registerDynamicWorkspace(root,
+    request('agy-cap-top', dirTop, 'agy-cap-top-w'),
+    guard(0)).code, 'DYNAMIC_REGISTRY_REVISION_CONFLICT');
+  assert.equal(store.registerDynamicWorkspace(root,
+    { ...request('agy-cap-top', dirTop, 'agy-cap-top-w'), capabilities: { executors: ['agy-cli'] } },
+    guard(3)).code, 'DYNAMIC_WORKSPACE_ID_DUPLICATE');
+  assert.equal(sha(sidecar(root)), bytes);
+});
+
+test('guarded retire and re-register of idle dynamic workspace with opt-in capabilities requires real Cursor window evidence', () => {
+  const root = newRoot();
+  const dir = mk('agy-cap-cycle');
+  const otherRetiredDir = mk('agy-cap-other-retired');
+  const legacyLease = store.acquireSlotLease(root, leaseReq('legacy-train-w', '000101'));
+  assert.equal(legacyLease.ok, true);
+  const legacyLeaseFile = store.leasePath(root, 'legacy-train-w');
+  const legacyLockFile = store.workspaceLockPath(root, trainingWs);
+  const beforeConfig = fs.readFileSync(store.configPath(root));
+  const beforeLease = fs.readFileSync(legacyLeaseFile);
+  const beforeLock = fs.readFileSync(legacyLockFile);
+
+  const otherReq = request('agy-cap-other-retired', otherRetiredDir, 'agy-cap-other-w');
+  assert.equal(store.registerDynamicWorkspace(root, otherReq, guard(0)).ok, true);
+  const retireResource = (id, wid, rev) => {
+    const reg = registry.readDynamicRegistry(root);
+    const resource = reg.resources.find(r => r.worker_id === wid);
+    const expectedResourceSha256 = crypto.createHash('sha256').update(JSON.stringify(resource)).digest('hex').toUpperCase();
+    return store.retireDynamicWorkspace(root, { workspace_id: id, worker_id: wid, retired_by: 'unit-test' }, {
+      confirmation: 'DYNAMIC_WORKSPACE_RETIRE_AUTHORIZED', expectedRevision: rev, expectedResourceSha256,
+      reason: 'OPERATOR_IDLE_RESOURCE_RETIREMENT'
+    });
+  };
+  assert.equal(retireResource('agy-cap-other-retired', 'agy-cap-other-w', 1).ok, true);
+
+  // Register initially without capabilities, then retire and re-register with opt-in Cursor + AGY capabilities.
+  const baseReq = request('agy-cap-cycle', dir, 'agy-cap-cycle-w');
+  assert.equal(store.registerDynamicWorkspace(root, baseReq, guard(2)).ok, true);
+  assert.equal(retireResource('agy-cap-cycle', 'agy-cap-cycle-w', 3).ok, true);
+  assert.deepEqual(registry.dynamicRegistryStatus(root).retired_workspace_ids,
+    ['agy-cap-other-retired', 'agy-cap-cycle']);
+
+  const caps = { executors: ['cursor', 'agy-cli'] };
+  const reregReq = { ...baseReq, capabilities: caps, resource: { ...baseReq.resource, capabilities: caps } };
+  const revived = store.registerDynamicWorkspace(root, reregReq, guard(4));
+  assert.equal(revived.ok, true);
+  assert.equal(revived.revision, 5);
+  assert.deepEqual(registry.dynamicRegistryStatus(root).retired_workspace_ids, ['agy-cap-other-retired']);
+
+  // Cursor cross-executor acquisition fails closed without real window observation.
+  const unproven = store.acquireSlotLease(root, { ...leaseReq('agy-cap-cycle-w', '000102'), executor: 'cursor' });
+  assert.equal(unproven.ok, false);
+  assert.equal(unproven.code, 'POOL_TARGET_OBSERVATION_UNPROVEN');
+
+  // With valid observation, acquires a Cursor cross-executor lease while preserving legacy evidence and retired entries.
+  const proven = store.acquireSlotLease(root, { ...leaseReq('agy-cap-cycle-w', '000103'), executor: 'cursor' }, {
+    observationsByWorker: [{ worker_id: 'agy-cap-cycle-w', window_id: '789012', cdp_page_id: 'CURSORPAGE5678',
+      workspace_path: dir, evidence: true }]
+  });
+  assert.equal(proven.ok, true);
+  assert.equal(proven.lease.executor, 'cursor');
+  assert.equal(proven.lease.cross_executor, true);
+  assert.equal(proven.lease.resource_executor, 'agy-cli');
+  assert.deepEqual(fs.readFileSync(store.configPath(root)), beforeConfig);
+  assert.deepEqual(fs.readFileSync(legacyLeaseFile), beforeLease);
+  assert.deepEqual(fs.readFileSync(legacyLockFile), beforeLock);
+  assert.deepEqual(registry.dynamicRegistryStatus(root).retired_workspace_ids, ['agy-cap-other-retired']);
+});
+
+test('registerDynamicWorkspace rejects malformed, contradictory capabilities and active leases without writing', () => {
+  const root = newRoot();
+  const dir = mk('agy-cap-neg');
+  const code = (req, g = guard(0)) => store.registerDynamicWorkspace(root, req, g).code;
+
+  const badCaps = [
+    null, {}, [], 'cursor',
+    { executors: [] },
+    { executors: ['cursor', 'invalid'] },
+    { executors: ['cursor', 'cursor'] },
+    { executors: ['cursor', 'agy-cli'], extra: true },
+    { executors: ['cursor'] } // contradicts AGY-executor dynamic registration; never silently widened
+  ];
+  for (const capabilities of badCaps) {
+    assert.equal(code({ ...request('agy-cap-neg', dir, 'agy-cap-neg-w'), capabilities }),
+      'DYNAMIC_WORKSPACE_CAPABILITIES_INVALID');
+    const resReq = request('agy-cap-neg', dir, 'agy-cap-neg-w');
+    resReq.resource.capabilities = capabilities;
+    assert.equal(code(resReq), 'DYNAMIC_WORKSPACE_CAPABILITIES_INVALID');
+  }
+
+  // Contradictory top-level vs resource capability sets.
+  const mismatch = request('agy-cap-neg', dir, 'agy-cap-neg-w');
+  mismatch.capabilities = { executors: ['agy-cli'] };
+  mismatch.resource.capabilities = { executors: ['cursor', 'agy-cli'] };
+  assert.equal(code(mismatch), 'DYNAMIC_WORKSPACE_CAPABILITIES_MISMATCH');
+
+  // Contradictory executor declarations on registration.
+  assert.equal(code({ ...request('agy-cap-neg', dir, 'agy-cap-neg-w'), executor: 'cursor' }),
+    'DYNAMIC_WORKSPACE_EXECUTOR_INVALID');
+  const badResExec = request('agy-cap-neg', dir, 'agy-cap-neg-w');
+  badResExec.resource.executor = 'cursor';
+  assert.equal(code(badResExec), 'DYNAMIC_RESOURCE_EXECUTOR_INVALID');
+  assert.equal(fs.existsSync(sidecar(root)), false);
+
+  // Active lease blocks capability registration without writing sidecar.
+  const activeDir = mk('agy-cap-active');
+  const activeLease = { schema_version: 1, worker_id: 'agy-cap-active-w', project_id: 'proj-agy',
+    workspace_id: 'agy-cap-active', workspace_path: activeDir, task_token: 'TOKEN_UNIT_TEST_ACTIVE_CAP',
+    task_id: 'task-active-cap', controller_id: 'ctl-active', state: 'ACTIVE', lease_epoch: 1 };
+  pool.validateLease(activeLease);
+  fs.mkdirSync(path.dirname(store.leasePath(root, 'agy-cap-active-w')), { recursive: true });
+  fs.writeFileSync(store.leasePath(root, 'agy-cap-active-w'), JSON.stringify(activeLease));
+  assert.equal(code({ ...request('agy-cap-active', activeDir, 'agy-cap-active-w'),
+    capabilities: { executors: ['cursor', 'agy-cli'] } }), 'DYNAMIC_REGISTRATION_ACTIVE_LEASE');
+  assert.equal(fs.existsSync(sidecar(root)), false);
+});
