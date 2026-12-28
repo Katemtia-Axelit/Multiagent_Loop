@@ -441,6 +441,7 @@ function redactSecrets(value, maxLen = 400) {
 }
 
 const MAX_VISIBLE_RESPONSE_EVENT_CHARS = 8000;
+const MAX_VISIBLE_STREAM_CHARS = 65536;
 
 function sanitizeVisibleResponse(value, maxLen = MAX_VISIBLE_RESPONSE_EVENT_CHARS) {
   if (typeof value !== 'string') {
@@ -665,7 +666,11 @@ function parseStreamJsonLine(line, { workspace = null, seq = 0, nowIso = () => n
       ? stepObj.state.trim().slice(0, 64)
       : null;
     const targetPath = normalizeTargetPathRel(stepObj.target_path || stepObj.path || stepObj.file_path || null, workspace);
-    const isError = stepObj.is_error === true || /fail|error/i.test(state || '');
+    const isError = stepObj.is_error === true || Boolean(stepObj.tool_info?.error) || /fail|error/i.test(state || '');
+    // Only the documented visible response field is eligible. Never project
+    // other step payloads, tool arguments, or reasoning fields.
+    const delta = /^agent_response$/i.test(stepType || '') && typeof stepObj.text_delta === 'string'
+      ? stepObj.text_delta : null;
     return {
       type: 'step_update',
       seq,
@@ -676,7 +681,9 @@ function parseStreamJsonLine(line, { workspace = null, seq = 0, nowIso = () => n
       tool_name: toolName,
       state,
       target_path_rel: targetPath,
-      is_error: isError
+      is_error: isError,
+      _visible_delta: delta === null ? null : delta.slice(0, MAX_VISIBLE_STREAM_CHARS),
+      visible_delta_truncated: delta !== null && delta.length > MAX_VISIBLE_STREAM_CHARS
     };
   }
 
@@ -772,10 +779,19 @@ function reduceStreamEvents(parsedEvents, {
   let usage = null;
   const stepUpdates = [];
   const errors = [];
+  const responseSteps = new Map();
+  let streamChars = 0;
+  let streamInvalid = false;
+  let lastToolIndex = -1;
+  let resultCount = 0;
+  let initialized = false;
+  let visibleSource = 'result';
 
   for (const ev of parsedEvents || []) {
     if (!ev || typeof ev !== 'object') continue;
     if (ev.type === 'init') {
+      if (initialized) streamInvalid = true;
+      initialized = true;
       if (ev.conversation_id) {
         if (!conversationId) conversationId = ev.conversation_id;
         else if (conversationId !== ev.conversation_id) conversationMismatch = true;
@@ -783,6 +799,26 @@ function reduceStreamEvents(parsedEvents, {
       if (ev.model && !observedModel) observedModel = ev.model;
       if (ev.cli_version && !cliVersion) cliVersion = ev.cli_version;
     } else if (ev.type === 'step_update') {
+      if (resultCount) streamInvalid = true;
+      if (/^(?:tool|tool_call)$/i.test(ev.step_type || '')) {
+        if (!Number.isInteger(ev.step_index)) streamInvalid = true;
+        else lastToolIndex = Math.max(lastToolIndex, ev.step_index);
+      }
+      if (/^agent_response$/i.test(ev.step_type || '')) {
+        if (!conversationId || ev.conversation_id !== conversationId || !Number.isInteger(ev.step_index) ||
+            !/^(?:ACTIVE|DONE)$/i.test(ev.state || '') || ev.visible_delta_truncated) {
+          streamInvalid = true;
+        } else {
+          const step = responseSteps.get(ev.step_index) || { text: '', done: false };
+          if (step.done) streamInvalid = true;
+          const delta = ev._visible_delta || '';
+          streamChars += delta.length;
+          if (streamChars > MAX_VISIBLE_STREAM_CHARS) streamInvalid = true;
+          else step.text += delta;
+          step.done = /^DONE$/i.test(ev.state || '');
+          responseSteps.set(ev.step_index, step);
+        }
+      }
       if (ev.conversation_id && conversationId && ev.conversation_id !== conversationId) {
         conversationMismatch = true;
       }
@@ -797,6 +833,8 @@ function reduceStreamEvents(parsedEvents, {
         is_error: ev.is_error === true
       });
     } else if (ev.type === 'result') {
+      resultCount++;
+      if (resultCount > 1) streamInvalid = true;
       if (ev.conversation_id && conversationId && ev.conversation_id !== conversationId) {
         conversationMismatch = true;
       } else if (ev.conversation_id && !conversationId) {
@@ -845,6 +883,24 @@ function reduceStreamEvents(parsedEvents, {
     resultIsError = true;
   }
 
+  if (responseSteps.size || streamInvalid) {
+    const finalSteps = [...responseSteps.entries()].filter(([index]) => index > lastToolIndex);
+    const finalStep = finalSteps.length === 1 ? finalSteps[0][1] : null;
+    const anyToolError = stepUpdates.some((step) => step.is_error);
+    if (!initialized || !conversationId || resultCount !== 1 || streamInvalid || anyToolError || errors.length ||
+        !finalStep || !finalStep.done || (visibleResponse && finalStep.text && visibleResponse !== finalStep.text)) {
+      resultIsError = true;
+      errors.push({ error_code: 'AGY_VISIBLE_STREAM_AMBIGUOUS', failure_category: 'UNKNOWN_OUTCOME',
+        sanitized_message: 'Visible response stream could not be bound uniquely to the terminal result' });
+    } else if (!visibleResponse && finalStep.text) {
+      visibleResponse = finalStep.text;
+      responseSha256 = sha256(visibleResponse);
+      responseChars = visibleResponse.length;
+      visibleResponseTruncated = false;
+      visibleSource = 'agent_response';
+    }
+  }
+
   const trimmedResponse = typeof visibleResponse === 'string' ? visibleResponse.trimEnd() : '';
   const lastLine = trimmedResponse ? trimmedResponse.split(/\r?\n/).at(-1).trim() : '';
   const terminalTokenPresent = Boolean(taskToken && typeof visibleResponse === 'string' && visibleResponse.includes('TASK_TOKEN: ' + taskToken));
@@ -867,6 +923,7 @@ function reduceStreamEvents(parsedEvents, {
     duration_seconds: durationSeconds,
     num_turns: numTurns,
     visible_response: visibleResponse,
+    visible_response_source: visibleSource,
     visible_response_truncated: visibleResponseTruncated,
     response_sha256: responseSha256,
     response_chars: responseChars,
@@ -1139,6 +1196,7 @@ module.exports = {
   QUOTA_SCOPE_SHARED,
   QUOTA_SCOPE_PROVIDER_GROUP,
   MAX_VISIBLE_RESPONSE_EVENT_CHARS,
+  MAX_VISIBLE_STREAM_CHARS,
   sanitizeVisibleResponse,
   providerGroupOf,
   quotaScopeAllows,
