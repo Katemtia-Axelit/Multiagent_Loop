@@ -45,6 +45,7 @@ const DYNAMIC_SCHEMA_VERSION = 1;
 const DYNAMIC_KIND = 'DYNAMIC_WORKSPACE_REGISTRY';
 const DYNAMIC_MAX_BYTES = 64 * 1024;
 const DYNAMIC_ID = /^[a-z0-9][a-z0-9-]{2,62}$/;
+const DYNAMIC_WORKSPACE_STATES = new Set(['ACTIVE', 'RETIRED']);
 
 /** Normalize a Windows path for comparison: lowercase, normalized separators. */
 const normWin = (value) => path.win32.normalize(String(value || '')).toLowerCase();
@@ -177,8 +178,18 @@ function validateDynamicWorkspace(id, entry, options = {}) {
     return ['DYNAMIC_WORKSPACE_ID_SHADOWS_STATIC'];
   }
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return ['DYNAMIC_WORKSPACE_ENTRY_INVALID'];
+  const retired = entry.workspace_state === 'RETIRED';
+  if (options.allowRetired !== true && retired) return ['DYNAMIC_WORKSPACE_RETIRED'];
   if (entry.kind !== 'workspace') return ['DYNAMIC_WORKSPACE_KIND_INVALID'];
   if (entry.executor !== 'agy-cli') return ['DYNAMIC_WORKSPACE_EXECUTOR_INVALID'];
+  if (entry.workspace_state !== undefined && !DYNAMIC_WORKSPACE_STATES.has(entry.workspace_state)) {
+    return ['DYNAMIC_WORKSPACE_STATE_INVALID'];
+  }
+  if (retired && (
+      typeof entry.retired_at !== 'string' || !Number.isFinite(Date.parse(entry.retired_at)) ||
+      typeof entry.retirement_reason !== 'string' || !entry.retirement_reason.trim())) {
+    return ['DYNAMIC_WORKSPACE_RETIREMENT_EVIDENCE_INVALID'];
+  }
 
   const requested = entry.path;
   if (typeof requested !== 'string' || !requested.trim() || requested.length > 400 ||
@@ -220,14 +231,16 @@ function validateDynamicWorkspace(id, entry, options = {}) {
 /**
  * Read and validate the sidecar under `root`. Never throws and never writes.
  *
- * Returns { present, revision, workspaces, resources, issues }:
- *   workspaces - only entries that passed validation (null-prototype map)
+ * Returns { present, revision, workspaces, retired, resources, issues }:
+ *   workspaces - only ACTIVE entries that passed validation (null-prototype map)
+ *   retired    - validated RETIRED entries retained for audit only (no resolution)
  *   resources  - raw resource records; worker-pool-store validates them
  *   issues     - file-level and per-entry problems (entries are excluded)
  * A file-level problem yields an empty dynamic set.
  */
 function readDynamicRegistry(root) {
-  const result = { present: false, revision: 0, workspaces: Object.create(null), resources: [], issues: [] };
+  const result = { present: false, revision: 0, workspaces: Object.create(null),
+    retired: Object.create(null), resources: [], issues: [] };
   if (!root) return result;
   const file = dynamicRegistryPath(root);
   let stat;
@@ -261,9 +274,17 @@ function readDynamicRegistry(root) {
   }
   result.revision = parsed.revision;
   result.resources = parsed.resources;
+  result.retired = Object.create(null);
+  for (const [id, entry] of Object.entries(parsed.workspaces)) {
+    if (entry && entry.workspace_state === 'RETIRED' &&
+        validateDynamicWorkspace(id, entry, { allowRetired: true }).length === 0) {
+      result.retired[id] = entry;
+    }
+  }
   const taken = new Set();
   for (const id of Object.keys(parsed.workspaces)) {
     const entry = parsed.workspaces[id];
+    if (entry && entry.workspace_state === 'RETIRED') continue;
     const issues = validateDynamicWorkspace(id, entry, { taken });
     if (issues.length) {
       for (const code of issues) result.issues.push(code + ':' + String(id).slice(0, 63));
@@ -283,6 +304,7 @@ function dynamicRegistryStatus(root = DATA_ROOT) {
     present: reg.present,
     revision: reg.revision,
     workspace_ids: Object.keys(reg.workspaces),
+    retired_workspace_ids: Object.keys(reg.retired),
     resources: reg.resources.length,
     issues: reg.issues.slice()
   };
@@ -293,7 +315,8 @@ function dynamicRegistryStatus(root = DATA_ROOT) {
 // ---------------------------------------------------------------------------
 
 const EMPTY_DYNAMIC = Object.freeze({
-  present: false, revision: 0, workspaces: Object.freeze(Object.create(null)), resources: [], issues: []
+  present: false, revision: 0, workspaces: Object.freeze(Object.create(null)),
+  retired: Object.freeze(Object.create(null)), resources: [], issues: []
 });
 
 /** `source` returns a readDynamicRegistry()-shaped record on every call. */
@@ -521,5 +544,6 @@ module.exports = {
   validateDynamicWorkspace,
   dynamicRegistryStatus,
   DYNAMIC_SCHEMA_VERSION,
-  DYNAMIC_KIND
+  DYNAMIC_KIND,
+  DYNAMIC_WORKSPACE_STATES
 };

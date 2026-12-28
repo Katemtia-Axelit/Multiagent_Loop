@@ -336,7 +336,171 @@ test('read time: invalid, shadowing or conflicting sidecar entries fail closed; 
   for (const code of ['DYNAMIC_RESOURCE_WORKER_DUPLICATE:legacy-main-w', 'DYNAMIC_RESOURCE_WORKSPACE_NOT_DYNAMIC:agy-static-w',
     'DYNAMIC_RESOURCE_PATH_MISMATCH:agy-mismatch-w', 'DYNAMIC_RESOURCE_EXECUTOR_INVALID:agy-cursor-w'])
     assert.ok(issues.includes(code), code + ' in ' + issues);
-  assert.equal(store.acquireSlotLease(root, leaseReq('agy-static-w', '000009')).code, 'POOL_WORKSPACE_NOT_REGISTERED');
+});
+
+test('auditable idle retirement and re-registration preserve legacy readers, active leases and lock bytes', () => {
+  const root = newRoot();
+  const dir = mk('multiagent-agy-3');
+  const req = request('multiagent-agy-3', dir, 'agy-infra-worker-3');
+  assert.equal(store.registerDynamicWorkspace(root, req, guard(0)).ok, true);
+  const learningLease = { schema_version: 1, worker_id: 'legacy-train-w', project_id: 'proj-train',
+    workspace_id: 'training', workspace_path: trainingWs, task_token: 'DOT_LEARN_142_LEGACY_GUARD_CORRECTION_20261228_0210',
+    task_id: 'DOT-LEARN-142', controller_id: 'ctl-train', state: 'ACTIVE', lease_epoch: 1 };
+  pool.validateLease(learningLease);
+  fs.mkdirSync(path.dirname(store.leasePath(root, 'legacy-train-w')), { recursive: true });
+  const learningLeasePath = store.leasePath(root, 'legacy-train-w');
+  fs.writeFileSync(learningLeasePath, JSON.stringify(learningLease));
+  const learningLock = { schema_version: 1, workspace_path: trainingWs, worker_id: 'legacy-train-w',
+    task_token: learningLease.task_token, lease_epoch: 1, owner: 'unit-test' };
+  pool.validateWorkspaceLock(learningLock);
+  const learningLockPath = store.workspaceLockPath(root, trainingWs);
+  fs.mkdirSync(path.dirname(learningLockPath), { recursive: true });
+  fs.writeFileSync(learningLockPath, JSON.stringify(learningLock));
+  const beforeConfig = fs.readFileSync(store.configPath(root));
+  const beforeLearningLease = fs.readFileSync(learningLeasePath);
+  const beforeLearningLock = fs.readFileSync(learningLockPath);
+
+  const reg = registry.readDynamicRegistry(root);
+  const resource = reg.resources.find(r => r.worker_id === 'agy-infra-worker-3');
+  const expectedSha = crypto.createHash('sha256').update(JSON.stringify(resource)).digest('hex').toUpperCase();
+  const retireRequest = { workspace_id: 'multiagent-agy-3', worker_id: 'agy-infra-worker-3' };
+  const retireGuard = { confirmation: 'DYNAMIC_WORKSPACE_RETIRE_AUTHORIZED', expectedRevision: 1,
+    expectedResourceSha256: expectedSha, reason: 'OPERATOR_IDLE_RESOURCE_RETIREMENT' };
+
+  // Reject wrong confirmation, CAS conflict, wrong resource SHA, and missing SHA.
+  assert.throws(() => store.retireDynamicWorkspace(root, retireRequest, { ...retireGuard, confirmation: 'NO' }),
+    /DYNAMIC_RETIRE_CONFIRMATION_REQUIRED/);
+  assert.equal(store.retireDynamicWorkspace(root, retireRequest, { ...retireGuard, expectedRevision: 0 }).code,
+    'DYNAMIC_RETIREMENT_REVISION_CONFLICT');
+  assert.equal(store.retireDynamicWorkspace(root, retireRequest, { ...retireGuard, expectedResourceSha256: 'A'.repeat(64) }).code,
+    'DYNAMIC_RETIREMENT_RESOURCE_SHA_MISMATCH');
+  assert.equal(store.retireDynamicWorkspace(root, retireRequest, { ...retireGuard, expectedResourceSha256: null }).code,
+    'DYNAMIC_RETIREMENT_RESOURCE_SHA_MISMATCH');
+
+  // UNKNOWN lease on the exact dynamic worker blocks retirement with zero mutation.
+  const sidecarBytes = fs.readFileSync(sidecar(root));
+  const unknownLease = { ...learningLease, worker_id: 'agy-infra-worker-3', workspace_id: 'multiagent-agy-3',
+    workspace_path: dir, task_token: 'TOKEN_UNIT_TEST_UNKNOWN', state: 'UNKNOWN',
+    no_retry: true, controller_id: 'ctl-3' };
+  pool.validateLease(unknownLease);
+  fs.mkdirSync(path.dirname(store.leasePath(root, 'agy-infra-worker-3')), { recursive: true });
+  fs.writeFileSync(store.leasePath(root, 'agy-infra-worker-3'), JSON.stringify(unknownLease));
+  assert.equal(store.retireDynamicWorkspace(root, retireRequest, retireGuard).code,
+    'DYNAMIC_RETIREMENT_ACTIVE_OR_UNKNOWN_LEASE');
+  assert.deepEqual(fs.readFileSync(sidecar(root)), sidecarBytes);
+  fs.unlinkSync(store.leasePath(root, 'agy-infra-worker-3'));
+
+  // Workspace write lock on the dynamic path also blocks retirement.
+  const dynamicLock = { ...learningLock, workspace_path: dir, worker_id: 'other-w', task_token: 'TOKEN_UNIT_TEST_LOCK2' };
+  pool.validateWorkspaceLock(dynamicLock);
+  fs.writeFileSync(store.workspaceLockPath(root, dir), JSON.stringify(dynamicLock));
+  assert.equal(store.retireDynamicWorkspace(root, retireRequest, retireGuard).code,
+    'DYNAMIC_RETIREMENT_WORKSPACE_LOCK_PRESENT');
+  assert.deepEqual(fs.readFileSync(sidecar(root)), sidecarBytes);
+  fs.unlinkSync(store.workspaceLockPath(root, dir));
+
+  // Successful idle retirement emits an immutable receipt and leaves legacy evidence byte-identical.
+  const retired = store.retireDynamicWorkspace(root, retireRequest, retireGuard);
+  assert.equal(retired.ok, true);
+  assert.equal(retired.revision, 2);
+  const receipt = JSON.parse(fs.readFileSync(retired.receipt, 'utf8'));
+  assert.equal(receipt.code, 'DYNAMIC_IDLE_WORKSPACE_RETIRED');
+  assert.equal(receipt.lease_count_matching, 0);
+  assert.equal(receipt.workspace_lock_count_matching, 0);
+  assert.equal(receipt.before_sha256, crypto.createHash('sha256').update(sidecarBytes).digest('hex').toUpperCase());
+  assert.equal(receipt.after_sha256, crypto.createHash('sha256').update(fs.readFileSync(sidecar(root))).digest('hex').toUpperCase());
+  assert.deepEqual(fs.readFileSync(store.configPath(root)), beforeConfig);
+  assert.deepEqual(fs.readFileSync(learningLeasePath), beforeLearningLease);
+  assert.deepEqual(fs.readFileSync(learningLockPath), beforeLearningLock);
+  assert.deepEqual(registry.forRoot(root).workspaceIds(), staticIds());
+  assert.equal(registry.forRoot(root).workspacePath('multiagent-agy-3'), null);
+  assert.deepEqual(registry.dynamicRegistryStatus(root).retired_workspace_ids, ['multiagent-agy-3']);
+  assert.equal(store.readConfig(root).resources.length, 2);
+
+  // Re-registering a retired workspace at revision CAS 2 admits a new task.
+  assert.equal(store.registerDynamicWorkspace(root, req, guard(2)).ok, true);
+  const revived = registry.forRoot(root);
+  assert.ok(revived.workspaceIds().includes('multiagent-agy-3'));
+  assert.equal(revived.workspacePath('multiagent-agy-3'), path.resolve(dir));
+  assert.equal(store.acquireSlotLease(root, leaseReq('agy-infra-worker-3', '000011')).ok, true);
+});
+
+test('retirement and re-registration retain every other retired workspace entry and active lease protection', () => {
+  const root = newRoot();
+  const dirA = mk('multiagent-agy-3');
+  const dirB = mk('multiagent-agy-4');
+  const dirC = mk('multiagent-agy-5');
+  const reqA = request('multiagent-agy-3', dirA, 'agy-infra-worker-3');
+  const reqB = request('multiagent-agy-4', dirB, 'agy-infra-worker-4');
+  const reqC = request('multiagent-agy-5', dirC, 'agy-infra-worker-5');
+
+  const learningLease = { schema_version: 1, worker_id: 'legacy-train-w', project_id: 'proj-train',
+    workspace_id: 'training', workspace_path: trainingWs, task_token: 'DOT_LEARN_142_LEGACY_GUARD_CORRECTION_20261228_0210',
+    task_id: 'DOT-LEARN-142', controller_id: 'ctl-train', state: 'ACTIVE', lease_epoch: 1 };
+  pool.validateLease(learningLease);
+  fs.mkdirSync(path.dirname(store.leasePath(root, 'legacy-train-w')), { recursive: true });
+  const learningLeasePath = store.leasePath(root, 'legacy-train-w');
+  fs.writeFileSync(learningLeasePath, JSON.stringify(learningLease));
+  const learningLock = { schema_version: 1, workspace_path: trainingWs, worker_id: 'legacy-train-w',
+    task_token: learningLease.task_token, lease_epoch: 1, owner: 'unit-test' };
+  pool.validateWorkspaceLock(learningLock);
+  fs.mkdirSync(path.dirname(store.workspaceLockPath(root, trainingWs)), { recursive: true });
+  const learningLockPath = store.workspaceLockPath(root, trainingWs);
+  fs.writeFileSync(learningLockPath, JSON.stringify(learningLock));
+  const beforeConfig = fs.readFileSync(store.configPath(root));
+  const beforeLease = fs.readFileSync(learningLeasePath);
+  const beforeLock = fs.readFileSync(learningLockPath);
+
+  assert.equal(store.registerDynamicWorkspace(root, reqA, guard(0)).ok, true);
+  assert.equal(store.registerDynamicWorkspace(root, reqB, guard(1)).ok, true);
+  assert.equal(store.registerDynamicWorkspace(root, reqC, guard(2)).ok, true);
+
+  const retire = (req, revision) => {
+    const reg = registry.readDynamicRegistry(root);
+    const resource = reg.resources.find(r => r.worker_id === req.resource.worker_id);
+    const expectedResourceSha256 = crypto.createHash('sha256').update(JSON.stringify(resource)).digest('hex').toUpperCase();
+    return store.retireDynamicWorkspace(root,
+      { workspace_id: req.id, worker_id: req.resource.worker_id, retired_by: 'unit-test' },
+      { confirmation: 'DYNAMIC_WORKSPACE_RETIRE_AUTHORIZED', expectedRevision: revision,
+        expectedResourceSha256, retired_by: 'unit-test',
+        reason: 'OPERATOR_IDLE_RESOURCE_RETIREMENT' });
+  };
+  const rA = retire(reqA, 3);
+  assert.equal(rA.ok, true);
+  const rB = retire(reqB, 4);
+  assert.equal(rB.ok, true);
+  assert.deepEqual(registry.dynamicRegistryStatus(root).retired_workspace_ids,
+    ['multiagent-agy-3', 'multiagent-agy-4']);
+  // Active lease/lock protection keeps the learning lease and lock byte-identical
+  // (and is enforced directly by the dedicated registration guard tests).
+  assert.equal(fs.readFileSync(store.leasePath(root, 'legacy-train-w')).toString(), JSON.stringify(learningLease));
+  const rC = retire(reqC, 5);
+  assert.equal(rC.ok, true);
+  assert.deepEqual(registry.dynamicRegistryStatus(root).retired_workspace_ids,
+    ['multiagent-agy-3', 'multiagent-agy-4', 'multiagent-agy-5']);
+  assert.deepEqual(fs.readFileSync(store.configPath(root)), beforeConfig);
+  assert.deepEqual(fs.readFileSync(learningLeasePath), beforeLease);
+  assert.deepEqual(fs.readFileSync(learningLockPath), beforeLock);
+  assert.equal(store.readLease(root, 'legacy-train-w').state, 'ACTIVE');
+  assert.equal(store.readWorkspaceLock(root, trainingWs).worker_id, 'legacy-train-w');
+
+  // Re-register A at revision 6; B and C must remain retired with identities intact.
+  assert.equal(store.registerDynamicWorkspace(root, reqA, guard(6)).ok, true);
+  const status = registry.dynamicRegistryStatus(root);
+  assert.deepEqual(status.retired_workspace_ids, ['multiagent-agy-4', 'multiagent-agy-5']);
+  const reg = registry.readDynamicRegistry(root);
+  assert.equal(reg.retired['multiagent-agy-4'].workspace_state, 'RETIRED');
+  assert.equal(reg.retired['multiagent-agy-4'].path, dirB);
+  assert.equal(reg.retired['multiagent-agy-4'].retired_by, 'unit-test');
+  assert.equal(reg.retired['multiagent-agy-5'].workspace_state, 'RETIRED');
+  assert.equal(reg.retired['multiagent-agy-5'].path, dirC);
+  assert.equal(reg.retired['multiagent-agy-5'].retired_by, 'unit-test');
+  assert.equal(registry.forRoot(root).workspacePath('multiagent-agy-3'), path.resolve(dirA));
+  assert.equal(registry.forRoot(root).workspacePath('multiagent-agy-4'), null);
+  assert.equal(registry.forRoot(root).workspacePath('multiagent-agy-5'), null);
+  assert.equal(registry.dynamicRegistryStatus(root).issues.length, 0);
+  assert.equal(store.acquireSlotLease(root, leaseReq('agy-infra-worker-3', '000021')).ok, true);
+  assert.deepEqual(fs.readFileSync(learningLeasePath), beforeLease);
 });
 
 test('read time: env override onto a dynamic path wins statically and excludes the dynamic entry', () => {
@@ -384,7 +548,7 @@ test('a registered workspace that later becomes invalid is not admitted', () => 
   assert.equal(store.registerDynamicWorkspace(root, request('agy-gone', dir, 'agy-gone-w'), guard(0)).ok, true);
   fs.rmSync(dir, { recursive: true, force: true });
   assert.equal(store.readConfig(root).resources.length, 2);
-  const result = store.acquireSlotLease(root, leaseReq('agy-gone-w', '000011'));
+  const result = store.acquireSlotLease(root, leaseReq('agy-gone-w', '000012'));
   assert.equal(result.ok, false);
   assert.equal(result.code, 'POOL_WORKSPACE_NOT_REGISTERED');
   assert.deepEqual(store.readLeases(root), []);

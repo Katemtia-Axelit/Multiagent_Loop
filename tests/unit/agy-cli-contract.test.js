@@ -21,6 +21,25 @@ const CONV_ID = '11111111-2222-4333-8444-555555555555';
 const TASK_TOKEN = 'DOT_AGY_TEST_TOKEN_20261227_01';
 const PLAN_TOKEN = 'PLAN_AGY_TEST_TOKEN_20261227_01';
 
+test('unscoped v1 countdown expires only the shared restriction at its original time', () => {
+  const legacy = { schema_version: 1, executor: 'agy-cli', status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED', overage_policy: 'DENY_PAID_OVERAGE',
+    error_code: 'AGY_QUOTA_EXHAUSTED', source_task_token: TASK_TOKEN,
+    model: 'claude-opus-5-5-medium', observed_at: '2026-12-27T18:11:32.373Z',
+    sanitized_message: '5-hour third-party usage limit reached. Resets in 4h26m43s.' };
+  const decision = (record, model, time) => c.quotaScopeAllows(model, record, { now: () => new Date(time) });
+  for (const model of ['claude-sonnet-5-5-medium', 'gemini-4-neon-high']) {
+    assert.equal(decision(legacy, model, '2026-12-27T22:38:15.372Z').allow, false);
+    assert.equal(decision(legacy, model, '2026-12-27T22:38:15.373Z').allow, true);
+    for (const change of [{ scope: 'invalid' }, { model_group: 'claude-third-party' },
+      { executor: 'other' }, { sanitized_message: '5-hour limit reached.' },
+      { sanitized_message: 'Resets in 4h26m43s. Resets in 2h00m00s.' },
+      { observed_at: 'invalid' }, { reset_at: 'invalid' }]) {
+      assert.equal(decision({ ...legacy, ...change }, model, '2026-12-27T23:00:00Z').allow, false);
+    }
+  }
+});
+
 test('user AGY profiles map to the locally listed CLI IDs without broadening effort or context', () => {
   for (const [model, reasoning, id, effort] of [
     ['Gemini Helium', 'High', 'gemini-helium-high', 'high'],
@@ -395,4 +414,363 @@ test('reduceStreamEvents enforces strict unformatted final TASK_TOKEN line', () 
     phase: 'build'
   });
   assert.equal(goodReduced.terminal_last_line_token, true);
+});
+
+test('provider-group quota isolation separates evidenced Claude exhaustion from Gemini while failing closed on shared/unknown', () => {
+  const claudeQuota = {
+    schema_version: 1,
+    executor: 'agy-cli',
+    status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE',
+    source_task_token: 'DOT_INFRA_AGY_CLAUDE_FAILURE_GUIDE_20261228_0210',
+    source_submission_state: 'UNKNOWN',
+    model: 'claude-opus-5-5-medium',
+    model_group: c.providerGroupOf('claude-opus-5-5-medium'),
+    scope: c.QUOTA_SCOPE_PROVIDER_GROUP,
+    error_code: 'AGY_QUOTA_EXHAUSTED'
+  };
+  assert.equal(c.providerGroupOf('claude-opus-5-5-medium'), 'claude-third-party');
+  assert.equal(c.providerGroupOf('claude-sonnet-5-5-medium'), 'claude-third-party');
+  assert.equal(c.providerGroupOf('gemini-helium-high'), 'gemini');
+  assert.equal(c.providerGroupOf('other-model'), c.QUOTA_SCOPE_SHARED);
+
+  const same = c.quotaScopeAllows('claude-sonnet-5-5-medium', claudeQuota);
+  assert.equal(same.allow, false);
+  assert.equal(same.code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  assert.equal(same.quota_scope, c.QUOTA_SCOPE_PROVIDER_GROUP);
+
+  const cross = c.quotaScopeAllows('gemini-helium-high', claudeQuota);
+  assert.equal(cross.allow, true);
+  assert.equal(cross.code, 'QUOTA_GROUP_INDEPENDENT_NOT_PROVEN_EXHAUSTED');
+
+  for (const bad of [
+    { ...claudeQuota, model: null },
+    { ...claudeQuota, model: 'unknown-model' },
+    { ...claudeQuota, scope: c.QUOTA_SCOPE_SHARED },
+    { ...claudeQuota, source_submission_state: 'UNKNOWN', overage_policy: 'ALLOW_PAID' }
+  ]) {
+    const verdict = c.quotaScopeAllows('gemini-helium-high', bad);
+    assert.equal(verdict.allow, false, JSON.stringify(bad));
+  }
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', null).allow, true);
+
+  // Cross-group allowance never relaxes the original next-task Cursor fallback contract.
+  const quotaStatus = {
+    schema_version: 1,
+    executor: 'agy-cli',
+    status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE',
+    source_task_token: 'DOT_AGY_PRIOR_TOKEN_20261227_00',
+    source_submission_state: 'NOT_SUBMITTED',
+    model: 'claude-opus-5-5-medium'
+  };
+  assert.equal(c.canFallbackNextTaskToCursor({
+    manifest: { task_token: TASK_TOKEN, executor: 'agy-cli', executor_fallback: 'NONE' },
+    quotaStatus, taskUnused: true, activeOrUnknownLeaseOnWorkspace: false
+  }).allow, false);
+  assert.equal(c.canFallbackNextTaskToCursor({
+    manifest: { task_token: TASK_TOKEN, executor: 'agy-cli', executor_fallback: 'CURSOR_NEXT_TASK_ONLY' },
+    quotaStatus, taskUnused: true, activeOrUnknownLeaseOnWorkspace: true
+  }).allow, false);
+});
+
+test('multi-group quota evidence respects actual expiry and fails closed on missing/invalid/contradictory scope or group', () => {
+  const now = new Date('2026-12-28T05:00:00.000Z');
+  const future = '2026-12-28T09:00:00.000Z';
+  const past = '2026-12-28T04:00:00.000Z';
+  const entry = (model, expires_at = future) => ({
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'PROVIDER_GROUP',
+    model_group: c.providerGroupOf(model), model, expires_at
+  });
+  const status = (groups, extra = {}) => ({
+    schema_version: c.QUOTA_EVIDENCE_SCHEMA, executor: 'agy-cli',
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'PROVIDER_GROUP',
+    model: groups[0]?.model || null,
+    model_group: c.providerGroupOf(groups[0]?.model || null),
+    groups, ...extra
+  });
+
+  const both = status([entry('claude-opus-5-5-medium'), entry('gemini-helium-high')]);
+  for (const model of ['claude-sonnet-5-5-medium', 'gemini-4-neon-low']) {
+    const d = c.quotaScopeAllows(model, both, { now });
+    assert.equal(d.allow, false);
+    assert.equal(d.code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  }
+
+  // Expired Claude evidence does not block Claude; unexpired Gemini still blocks Gemini.
+  const claudeExpired = status([entry('claude-opus-5-5-medium', past), entry('gemini-helium-high')]);
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', claudeExpired, { now }).allow, true);
+  assert.equal(c.quotaScopeAllows('gemini-4-neon-low', claudeExpired, { now }).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  // Reverse order: expired Gemini, unexpired Claude.
+  const geminiExpired = status([entry('gemini-helium-high', past), entry('claude-opus-5-5-medium')]);
+  assert.equal(c.quotaScopeAllows('gemini-4-neon-low', geminiExpired, { now }).allow, true);
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', geminiExpired, { now }).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  // All expired means no active exhaustion; no reset time is invented.
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', status([entry('claude-opus-5-5-medium', past)]), { now }).allow, true);
+
+  // Legacy single-record read compatibility (no schema_version/groups) requires valid scope and matching group.
+  const legacy = { status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: c.QUOTA_SCOPE_PROVIDER_GROUP,
+    model_group: c.providerGroupOf('claude-opus-5-5-medium'),
+    model: 'claude-opus-5-5-medium' };
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', legacy, { now }).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', legacy, { now }).allow, true);
+  const legacyExpired = { ...legacy, reset_at: past };
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', legacyExpired, { now }).code,
+    'QUOTA_EVIDENCE_EXPIRED_NO_ACTIVE_EXHAUSTION');
+
+  const malformed = [
+    status([{ ...entry('claude-opus-5-5-medium'), scope: undefined }]),
+    status([{ ...entry('claude-opus-5-5-medium'), scope: 'SHARED_OR_UNKNOWN' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), model: null }]),
+    status([{ ...entry('claude-opus-5-5-medium'), model: 'unknown-model' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), model_group: 'gemini' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), overage_policy: 'ALLOW_PAID' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), status: 'ACTIVE' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), expires_at: 'not-a-date' }]),
+    status([{ ...entry('claude-opus-5-5-medium'), expires_at: future, reset_at: past }]),
+    status([entry('gemini-helium-high', past), { ...entry('claude-opus-5-5-medium'), expires_at: 'garbage' }]),
+    status([entry('claude-opus-5-5-medium')], { scope: 'SHARED_OR_UNKNOWN' }),
+    status([])
+  ];
+  for (const bad of malformed) {
+    for (const model of ['claude-opus-5-5-medium', 'gemini-helium-high', 'unlisted-model']) {
+      const verdict = c.quotaScopeAllows(model, bad, { now });
+      assert.equal(verdict.allow, false, JSON.stringify({ bad, model }));
+      assert.equal(verdict.code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+    }
+  }
+  assert.equal(c.quotaExpiryMs({ expires_at: future, reset_at: future }).ok, true);
+  assert.equal(c.quotaExpiryMs({ expires_at: future, reset_at: past }).code, 'QUOTA_EXPIRY_CONTRADICTORY');
+  assert.equal(c.quotaExpiryMs({ expires_at: 'nope' }).code, 'QUOTA_EXPIRY_INVALID');
+});
+
+test('v2 groups are the sole authority: expired shared evidence never blocks Gemini, and advisory top-level fields never override groups', () => {
+  const now = new Date('2026-12-28T07:00:00.000Z');
+  const entry = (model, expires_at, scope = 'PROVIDER_GROUP') => ({
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope,
+    model_group: scope === 'SHARED_OR_UNKNOWN' ? 'SHARED_OR_UNKNOWN' : c.providerGroupOf(model),
+    model, ...(expires_at ? { expires_at } : {})
+  });
+  const status = (groups, extra = {}) => ({
+    schema_version: c.QUOTA_EVIDENCE_SCHEMA, executor: 'agy-cli',
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'PROVIDER_GROUP',
+    model: 'gemini-helium-high', model_group: 'gemini', groups, ...extra
+  });
+
+  // Shared entry positively expired at 06:00Z; Gemini remains blocked until 09:00Z.
+  const sharedExpired = status([
+    entry(null, '2026-12-28T06:00:00.000Z', 'SHARED_OR_UNKNOWN'),
+    entry('gemini-helium-high', '2026-12-28T09:00:00.000Z')
+  ]);
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', sharedExpired, { now }).code,
+    'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', sharedExpired,
+    { now: new Date('2026-12-28T09:00:00.000Z') }).allow, true);
+
+  // Shared entry unexpired blocks every model, regardless of advisory top-level scope.
+  const sharedActive = status([
+    entry(null, '2026-12-28T08:00:00.000Z', 'SHARED_OR_UNKNOWN'),
+    entry('gemini-helium-high', '2026-12-28T09:00:00.000Z')
+  ], { scope: 'SHARED_OR_UNKNOWN' });
+  for (const model of ['claude-opus-5-5-medium', 'gemini-helium-high', 'unlisted-model']) {
+    assert.equal(c.quotaScopeAllows(model, sharedActive, { now }).code,
+      'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+  }
+  // Once shared expires, surviving Claude still blocks Claude while Gemini is allowed.
+  const sharedExpiredClaude = status([
+    entry(null, '2026-12-28T06:00:00.000Z', 'SHARED_OR_UNKNOWN'),
+    entry('claude-opus-5-5-medium', '2026-12-28T09:00:00.000Z')
+  ]);
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', sharedExpiredClaude, { now }).allow, true);
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', sharedExpiredClaude, { now }).code,
+    'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+});
+
+test('quotaEvidenceRank is monotone: unknown and invalid expiry outrank any finite expiry', () => {
+  const finite = c.quotaEvidenceRank({ expires_at: '2026-12-28T09:00:00.000Z' });
+  const laterFinite = c.quotaEvidenceRank({ expires_at: '2026-12-28T12:00:00.000Z' });
+  const unknown = c.quotaEvidenceRank({ observed_at: '2026-12-28T05:00:00.000Z' });
+  const invalid = c.quotaEvidenceRank({ expires_at: 'not-a-date' });
+  const contradictory = c.quotaEvidenceRank({
+    expires_at: '2026-12-28T09:00:00.000Z', reset_at: '2026-12-28T08:00:00.000Z'
+  });
+  const invalidMarker = c.quotaEvidenceRank({ expires_at_invalid: true });
+  assert.equal(finite.order, Date.parse('2026-12-28T09:00:00.000Z'));
+  assert.ok(laterFinite.order > finite.order);
+  assert.equal(unknown.order, Number.POSITIVE_INFINITY);
+  assert.equal(invalid.order, Number.POSITIVE_INFINITY);
+  assert.equal(contradictory.order, Number.POSITIVE_INFINITY);
+  assert.equal(invalidMarker.order, Number.POSITIVE_INFINITY);
+  assert.equal(unknown.invalid, false);
+  assert.equal(invalid.invalid, true);
+  assert.equal(contradictory.invalid, true);
+  assert.equal(invalidMarker.invalid, true);
+});
+
+test('bounded legacy explicit countdown parses Resets in 4h26m43s at the exact expiry boundary and rejects ambiguous evidence', () => {
+  const observedAt = '2026-12-27T18:11:32.373Z';
+  const exactExpiry = Date.parse('2026-12-27T22:38:15.373Z');
+  const legacy = (extra = {}) => ({
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'PROVIDER_GROUP',
+    model: 'claude-opus-5-5-medium', model_group: 'claude-third-party',
+    observed_at: observedAt,
+    sanitized_message: '5-hour third-party usage limit reached. Resets in 4h26m43s. Switch to Gemini models or wait for your limit to reset.',
+    ...extra
+  });
+
+  const parsed = c.quotaLegacyCountdownExpiryMs(legacy());
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.ms, exactExpiry);
+  assert.equal(c.quotaEvidenceExpiryMs(legacy()).ms, exactExpiry);
+
+  // 1ms before expiry Claude stays blocked; at the exact expiry it is positively expired.
+  const before = c.quotaScopeAllows('claude-sonnet-5-5-medium', legacy(),
+    { now: new Date('2026-12-27T22:38:15.372Z') });
+  assert.equal(before.code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  const at = c.quotaScopeAllows('claude-sonnet-5-5-medium', legacy(),
+    { now: new Date('2026-12-27T22:38:15.373Z') });
+  assert.equal(at.allow, true);
+  assert.equal(at.code, 'QUOTA_EVIDENCE_EXPIRED_NO_ACTIVE_EXHAUSTION');
+  // Gemini was never blocked by the Claude-only legacy record.
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', legacy(),
+    { now: new Date('2026-12-27T22:38:15.372Z') }).allow, true);
+
+  // Negative: generic text, elapsed-time-only, model identity, missing/invalid observed_at.
+  const negatives = [
+    legacy({ sanitized_message: '5-hour third-party usage limit reached. Switch to Gemini models.' }),
+    legacy({ observed_at: undefined }),
+    legacy({ observed_at: 'not-a-timestamp' }),
+    legacy({ sanitized_message: 'Resets in 4h60m43s' }),
+    legacy({ sanitized_message: 'Resets in 4h26m60s' }),
+    legacy({ sanitized_message: 'Resets in 6h00m00s' }),
+    legacy({ sanitized_message: 'Resets in 4h26m43s. Resets in 4h26m44s' }),
+    legacy({ sanitized_message: 'Resets in 4h26m43s. Reset time 22:00.' }),
+    legacy({ sanitized_message: 'Resets in 4h26m43s', expires_at: '2026-12-27T23:00:00.000Z' }),
+    legacy({ sanitized_message: 'Resets in 4h26m43s', reset_at: '2026-12-27T23:00:00.000Z' }),
+    legacy({ schema_version: 2 }),
+  ];
+  for (const bad of negatives) {
+    assert.equal(c.quotaLegacyCountdownExpiryMs(bad), null, JSON.stringify(bad));
+    const verdict = c.quotaScopeAllows('claude-sonnet-5-5-medium', bad,
+      { now: new Date('2026-12-27T23:59:59.000Z') });
+    assert.equal(verdict.allow, false, JSON.stringify(bad));
+  }
+});
+
+test('exhausted legacy evidence with missing or BOGUS scope denies Gemini even with a known Claude model', () => {
+  const now = new Date('2026-12-28T05:00:00.000Z');
+  const base = {
+    status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE',
+    model: 'claude-opus-5-5-medium'
+  };
+  const scoped = {
+    ...base, scope: c.QUOTA_SCOPE_PROVIDER_GROUP,
+    model_group: c.providerGroupOf(base.model)
+  };
+
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', scoped, { now }).allow, true);
+  for (const bad of [
+    { ...base },
+    { ...base, scope: null },
+    { ...base, scope: 'BOGUS' },
+    { ...base, scope: c.QUOTA_SCOPE_SHARED },
+    { ...base, scope: c.QUOTA_SCOPE_PROVIDER_GROUP, model_group: 'BOGUS' },
+    { ...base, scope: c.QUOTA_SCOPE_PROVIDER_GROUP, model_group: 'gemini' }
+  ]) {
+    for (const requested of ['gemini-helium-high', 'claude-sonnet-5-5-medium', 'unlisted-model']) {
+      const verdict = c.quotaScopeAllows(requested, bad, { now });
+      assert.equal(verdict.allow, false, JSON.stringify({ bad, requested }));
+      assert.equal(verdict.code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+      assert.equal(verdict.quota_scope, c.QUOTA_SCOPE_SHARED);
+    }
+  }
+  // A conflicting paid-overage policy must not authorize a submission.
+  assert.equal(c.quotaScopeAllows('gemini-helium-high',
+    { ...base, overage_policy: 'ALLOW_PAID' }, { now }).allow, false);
+});
+
+test('planTerminalProtocolVerdict classifies real Helium terminal shapes without repairing or retrying', () => {
+  const init = c.parseStreamJsonLine(JSON.stringify({
+    event: 'init', conversation_id: CONV_ID, init: { model: 'gemini-helium-high' }
+  }));
+  const success = (response, truncated = false) => c.reduceStreamEvents([init, c.parseStreamJsonLine(JSON.stringify({
+    event: 'result',
+    result: { conversation_id: CONV_ID, status: 'SUCCESS', is_error: false, response, response_chars: response.length }
+  }))], { requestedModel: 'gemini-helium-high', taskToken: TASK_TOKEN, planToken: PLAN_TOKEN, phase: 'plan' });
+
+  const valid = c.planTerminalProtocolVerdict(success('Plan text\nPLAN_TOKEN: ' + PLAN_TOKEN),
+    { model: 'gemini-helium-high', phase: 'plan', planToken: PLAN_TOKEN, taskToken: TASK_TOKEN });
+  assert.equal(valid.code, 'VALID');
+  assert.equal(valid.no_retry, false);
+
+  // Helium 2325: 573-char intro-only SUCCESS with no terminal footer.
+  const intro = 'I will inspect the repository structure and existing terminal-wake, dispatch, dispatcher, and watcher contracts strictly read-only.';
+  const short = c.planTerminalProtocolVerdict(success(intro),
+    { model: 'gemini-helium-high', phase: 'plan', planToken: PLAN_TOKEN, taskToken: TASK_TOKEN });
+  assert.equal(short.code, 'TERMINAL_FOOTER_MISSING');
+  assert.equal(short.recoverable_from_local_evidence, false);
+  assert.equal(short.no_retry, true);
+
+  // Helium 2335: 20256-char SUCCESS projected at MAX_VISIBLE_RESPONSE_EVENT_CHARS = 8000.
+  const long = 'x'.repeat(c.MAX_VISIBLE_RESPONSE_EVENT_CHARS);
+  const longReduced = success(long);
+  longReduced.visible_response_truncated = true;
+  longReduced.response_chars = 20256;
+  const truncated = c.planTerminalProtocolVerdict(longReduced,
+    { model: 'gemini-helium-high', phase: 'plan', planToken: PLAN_TOKEN, taskToken: TASK_TOKEN });
+  assert.equal(truncated.code, 'TRUNCATED_PROJECTION');
+  assert.equal(truncated.recoverable_from_local_evidence, false);
+  assert.equal(truncated.no_retry, true);
+
+  const empty = c.planTerminalProtocolVerdict(success(''),
+    { model: 'gemini-helium-high', phase: 'plan', planToken: PLAN_TOKEN, taskToken: TASK_TOKEN });
+  assert.equal(empty.code, 'INCOMPLETE_PREFIX');
+  assert.equal(c.planTerminalProtocolVerdict({ ...longReduced, model_verified: false },
+    { model: 'gemini-helium-high', phase: 'plan', planToken: PLAN_TOKEN }).code, 'UNKNOWN_PROTOCOL_OUTCOME');
+});
+
+test('pure dynamic retirement evidence and transition plan fail closed on unknown or active resources', () => {
+  const pool = require('../../src/core/worker-resource-pool.js');
+  const resource = { executor: 'agy-cli', status: 'REGISTERED', workspace_id: 'multiagent-agy-3',
+    workspace_path: 'C:\\ws\\agy-third', worker_id: 'agy-infra-worker-3', project_id: 'Multiagent_Loop',
+    controller_id: 'ctl-3' };
+  const registryRecord = { revision: 1, workspaces: { 'multiagent-agy-3': { path: resource.workspace_path } },
+    resources: [resource] };
+  const config = { schema_version: 1, capacity: 2, resources: [
+    { worker_id: 'learning-worker', workspace_path: 'D:\\ws\\learning' }
+  ] };
+  const expectedResourceSha256 = c.sha256(JSON.stringify(resource));
+  const request = { workspace_id: 'multiagent-agy-3', worker_id: 'agy-infra-worker-3',
+    expectedRevision: 1, expectedResourceSha256 };
+  const ok = pool.validateRetirementEvidence({ registryRecord, config, request });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.code, 'DYNAMIC_RETIREMENT_EVIDENCE_PROVEN');
+  const plan = pool.planDynamicResourceTransition({ registryRecord, config, request,
+    action: 'RETIRE_IDLE', nowIso: '2026-12-28T00:00:00Z' });
+  assert.equal(plan.ok, true);
+  assert.equal(plan.next_revision, 2);
+  assert.notEqual(plan.before_resources_sha256, plan.after_resources_sha256);
+
+  assert.equal(pool.validateRetirementEvidence({ registryRecord, config,
+    request: { ...request, expectedRevision: 0 } }).code, 'DYNAMIC_RETIREMENT_REVISION_CONFLICT');
+  assert.equal(pool.validateRetirementEvidence({ registryRecord, config,
+    request: { ...request, expectedResourceSha256: 'A'.repeat(64) } }).code, 'DYNAMIC_RETIREMENT_RESOURCE_SHA_MISMATCH');
+  assert.equal(pool.validateRetirementEvidence({ registryRecord, config, leases: [
+    { worker_id: 'agy-infra-worker-3', state: 'UNKNOWN', workspace_path: resource.workspace_path }
+  ], request }).code, 'DYNAMIC_RETIREMENT_ACTIVE_OR_UNKNOWN_LEASE');
+  assert.equal(pool.validateRetirementEvidence({ registryRecord, config, workspaceLocks: [
+    { worker_id: 'other', workspace_path: resource.workspace_path }
+  ], request }).code, 'DYNAMIC_RETIREMENT_WORKSPACE_LOCK_PRESENT');
+  assert.equal(pool.planDynamicResourceTransition({ registryRecord, config, request,
+    action: 'UNSUPPORTED' }).code, 'DYNAMIC_TRANSITION_ACTION_INVALID');
 });
