@@ -11,11 +11,35 @@ const { DATA_ROOT } = require('../core/paths.js');
 
 const PIPE = /^\\\\\.\\pipe\\verge-mihomo-production-[a-f0-9]{32,80}$/i;
 const DEV_NAME = /(?:^|[-_ ])(?:dev|develop|development|开发|工程)(?:$|[-_ ])/i;
+const DEV_GROUP_NAME = 'MAL-DEV-PROXY';
+const DEV_LISTENER_NAME = 'mal-dev-loopback';
 const DEV_LISTENER_PORT = 17897;
 const BLOCKED = new Set(['DIRECT', 'REJECT', 'GLOBAL', 'COMPATIBLE', 'PASS', 'BLOCK', 'DROP']);
 const PROBE_RELATIVE_PATH = path.join('health', 'dev-proxy-egress.json');
+const RECOVERY_RELATIVE_PATH = path.join('health', 'dev-proxy-recovery.json');
 const PROBE_MAX_AGE_MS = 5 * 60 * 1000;
 const PROBE_COOLDOWN_MS = 60 * 1000;
+const RECOVERY_DEBOUNCE_MS = 30 * 1000;
+const RECOVERY_WINDOW_MS = 10 * 60 * 1000;
+const MAX_RECOVERY_ATTEMPTS = 2;
+const CANDIDATE_HEALTH_URL = 'https://www.gstatic.com/generate_204';
+const CANDIDATE_DELAY_TIMEOUT_MS = 5000;
+const MAX_CANDIDATE_REFRESH_COUNT = 20;
+const MAX_CANDIDATE_REFRESH_CONCURRENCY = 4;
+
+const DEV_SERVICE_TARGETS = Object.freeze({
+  npm: Object.freeze({ id: 'npm', url: 'https://registry.npmjs.org/-/ping' }),
+  github: Object.freeze({ id: 'github', url: 'https://api.github.com/zen' })
+});
+
+function sanitizeErrorCode(value, fallback = 'UNKNOWN') {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return /^[A-Za-z0-9_.:-]{1,64}$/.test(text) ? text : fallback;
+}
+
+function shortHash(value) {
+  return crypto.createHash('sha256').update(String(value || ''), 'utf8').digest('hex').slice(0, 12);
+}
 
 function getJson(pipePath, endpoint, timeoutMs = 4000) {
   return new Promise((resolve, reject) => {
@@ -34,6 +58,41 @@ function getJson(pipePath, endpoint, timeoutMs = 4000) {
     });
     req.on('timeout', () => req.destroy(Object.assign(new Error('TIMEOUT'), { code: 'PIPE_TIMEOUT' })));
     req.on('error', reject);
+  });
+}
+
+function putJson(pipePath, endpoint, body, timeoutMs = 4000) {
+  if (typeof pipePath !== 'string' || !PIPE.test(pipePath))
+    return Promise.reject(Object.assign(new Error('MIHOMO_PRODUCTION_PIPE_ID_INVALID'), { code: 'MIHOMO_PRODUCTION_PIPE_ID_INVALID' }));
+  if (endpoint !== `/proxies/${DEV_GROUP_NAME}`)
+    return Promise.reject(Object.assign(new Error('SCOPED_PUT_ENDPOINT_FORBIDDEN'), { code: 'SCOPED_PUT_ENDPOINT_FORBIDDEN' }));
+  const payload = Buffer.from(JSON.stringify(body), 'utf8');
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      socketPath: pipePath,
+      path: endpoint,
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': payload.length
+      },
+      timeout: timeoutMs
+    }, res => {
+      let responseBody = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => {
+        responseBody += chunk;
+        if (responseBody.length > 65536) req.destroy(Object.assign(new Error('RESPONSE_TOO_LARGE'), { code: 'RESPONSE_TOO_LARGE' }));
+      });
+      res.on('end', () => {
+        if (res.statusCode !== 200 && res.statusCode !== 204)
+          return reject(Object.assign(new Error('HTTP_STATUS'), { code: `HTTP_${res.statusCode}` }));
+        resolve({ status: res.statusCode, ok: true });
+      });
+    });
+    req.on('timeout', () => req.destroy(Object.assign(new Error('TIMEOUT'), { code: 'PIPE_TIMEOUT' })));
+    req.on('error', reject);
+    req.end(payload);
   });
 }
 
@@ -75,11 +134,13 @@ function providerMembers(result) {
     : []))];
 }
 
-function planningData(proxies, providerResult, config) {
+function planningData(proxies, providerResult, config, rules) {
   const members = providerMembers(providerResult);
   if (!members || !proxies || typeof proxies !== 'object' || Array.isArray(proxies)) return null;
-  const groups = Object.values(proxies).filter(value => value && Array.isArray(value.all))
-    .map(group => ({ name: String(group.name || ''), type: String(group.type || 'UNKNOWN'),
+  const proxyEntries = Object.entries(proxies);
+  const groups = proxyEntries.filter(([, value]) => value && Array.isArray(value.all))
+    .map(([key, group]) => ({ key, name: String(group.name || ''), type: String(group.type || 'UNKNOWN'),
+      now: typeof group.now === 'string' ? group.now : '',
       members: group.all.filter(name => typeof name === 'string') }));
   const names = new Set(members);
   const leaves = Object.values(proxies).filter(value => value && typeof value.name === 'string' &&
@@ -92,7 +153,12 @@ function planningData(proxies, providerResult, config) {
     name: String(listener?.name || ''), port: Number(listener?.port), listen: String(listener?.listen || ''),
     proxy: String(listener?.proxy || '')
   })) : [];
-  return { provider_members: members, groups, provider_leaves: leaves, listeners };
+  const devGroupKeyMismatch = proxyEntries.some(([key, value]) =>
+    value && ((key === DEV_GROUP_NAME && value.name !== DEV_GROUP_NAME) ||
+      (key !== DEV_GROUP_NAME && value.name === DEV_GROUP_NAME)));
+  const devGroupRuleRefs = Array.isArray(rules) ? rules.filter(rule => rule && rule.proxy === DEV_GROUP_NAME).length : 0;
+  return { provider_members: members, groups, provider_leaves: leaves, listeners,
+    dev_group_key_mismatch: devGroupKeyMismatch, dev_group_rule_refs: devGroupRuleRefs };
 }
 
 async function inspectMihomo(pipePath, options = {}) {
@@ -120,7 +186,7 @@ async function inspectMihomo(pipePath, options = {}) {
       development_target_rule_count: items.filter(rule => DEV_NAME.test(String(rule.proxy || ''))).length,
       proxy_providers: summarizeProviders(providerResults[0]),
       rule_providers: summarizeProviders(providerResults[1]),
-      ...(options.includePlanningData === true ? { planning_data: planningData(proxies.proxies, providerResults[0], config) } : {}) };
+      ...(options.includePlanningData === true ? { planning_data: planningData(proxies.proxies, providerResults[0], config, items) } : {}) };
   } catch (error) {
     return { ok: false, code: 'MIHOMO_READ_ONLY_QUERY_FAILED', error_code: error?.code || 'PIPE_READ_FAILED' };
   }
@@ -180,35 +246,93 @@ async function readMihomoPanelStatus(options = {}) {
     development_listener: { port: DEV_LISTENER_PORT, ...listener, config_state: listenerConfig.state,
       process_identity: 'UNKNOWN' },
     external_connectivity: latestProbeStatus(dataRoot, snapshot.observed_at),
+    development_recovery: latestRecoveryStatus(dataRoot, snapshot.observed_at),
     observed_at: snapshot.observed_at, source: 'Mihomo named-pipe read-only API + bounded loopback TCP connect' };
 }
 
-function developmentGroupInfo(snapshot) {
+function inspectDevScopeDetails(snapshot) {
   const groups = snapshot?.planning_data?.groups;
-  if (!Array.isArray(groups)) return { state: 'UNKNOWN', reason: 'GROUP_DATA_UNAVAILABLE' };
-  const matches = groups.filter(group => group?.name === 'MAL-DEV-PROXY');
-  if (matches.length !== 1) return { state: matches.length ? 'AMBIGUOUS' : 'NOT_CONFIGURED', member_count: 0 };
+  if (!Array.isArray(groups)) return { ok: false, state: 'UNKNOWN', reason: 'GROUP_DATA_UNAVAILABLE' };
+  const matches = groups.filter(group => group?.name === DEV_GROUP_NAME || group?.key === DEV_GROUP_NAME);
+  if (matches.length !== 1) return { ok: false, state: matches.length ? 'AMBIGUOUS' : 'NOT_CONFIGURED', member_count: 0 };
   const group = matches[0];
+  if (snapshot?.planning_data?.dev_group_key_mismatch === true ||
+      (group.key && group.key !== DEV_GROUP_NAME) || group.name !== DEV_GROUP_NAME)
+    return { ok: false, state: 'AMBIGUOUS', member_count: 0 };
+  const groupType = String(group.type || 'UNKNOWN').toLowerCase();
+  const referencedByGroup = groups.some(other => other && other.name !== DEV_GROUP_NAME &&
+    Array.isArray(other.members) && other.members.includes(DEV_GROUP_NAME));
+  const referencedByRule = Number(snapshot?.planning_data?.dev_group_rule_refs || 0) > 0;
+  if (referencedByGroup || referencedByRule)
+    return { ok: false, state: 'SHARED_REFERENCE', group_type: groupType, member_count: 0 };
   const members = Array.isArray(group.members) ? group.members.filter(name => typeof name === 'string') : [];
+  const uniqueMembers = new Set(members);
   const providerMembers = new Set(snapshot.planning_data.provider_members || []);
   const providerLeaves = new Set((snapshot.planning_data.provider_leaves || []).map(item => item.name));
-  const safe = members.length > 0 && members.every(name => !BLOCKED.has(name.toUpperCase()) &&
-    !groups.some(candidate => candidate.name === name) && providerMembers.has(name) && providerLeaves.has(name)) &&
-    String(group.type).toLowerCase() === 'fallback';
-  return { state: safe ? 'CONFIGURED' : 'UNSAFE_OR_EMPTY', member_count: members.length,
-    candidate_digest: crypto.createHash('sha256').update([...members].sort().join('\n')).digest('hex') };
+  const membersValid = members.length > 0 && uniqueMembers.size === members.length &&
+    members.every(name => !BLOCKED.has(name.toUpperCase()) &&
+      !groups.some(candidate => candidate.name === name) && providerMembers.has(name) && providerLeaves.has(name));
+  if (!membersValid) return { ok: false, state: 'UNSAFE_OR_EMPTY', group_type: groupType, member_count: members.length };
+  if (!['fallback', 'selector'].includes(groupType))
+    return { ok: false, state: 'UNSUPPORTED_GROUP_TYPE', group_type: groupType, member_count: members.length };
+  const candidateDigest = crypto.createHash('sha256').update([...members].sort().join('\n')).digest('hex');
+  return {
+    ok: true,
+    state: 'CONFIGURED',
+    group_type: groupType,
+    supports_scoped_switch: groupType === 'selector',
+    member_count: members.length,
+    candidate_digest: candidateDigest,
+    current_member_hash: group.now ? shortHash(group.now) : null,
+    members,
+    current_member: typeof group.now === 'string' ? group.now : ''
+  };
+}
+
+function developmentGroupInfo(snapshot) {
+  const details = inspectDevScopeDetails(snapshot);
+  return {
+    state: details.state,
+    ...(details.reason ? { reason: details.reason } : {}),
+    ...(details.group_type ? { group_type: details.group_type } : {}),
+    ...(details.supports_scoped_switch !== undefined ? { supports_scoped_switch: details.supports_scoped_switch } : {}),
+    ...(details.member_count !== undefined ? { member_count: details.member_count } : {}),
+    ...(details.candidate_digest ? { candidate_digest: details.candidate_digest } : {}),
+    ...(details.current_member_hash !== undefined ? { current_member_hash: details.current_member_hash } : {})
+  };
 }
 
 function developmentListenerInfo(snapshot) {
   const listeners = snapshot?.planning_data?.listeners;
   if (!Array.isArray(listeners)) return { state: 'UNKNOWN', reason: 'LISTENER_CONFIG_UNAVAILABLE' };
-  const matches = listeners.filter(item => item?.name === 'mal-dev-loopback');
+  const matches = listeners.filter(item => item?.name === DEV_LISTENER_NAME);
   if (!matches.length) return { state: 'NOT_CONFIGURED' };
   if (matches.length !== 1) return { state: 'AMBIGUOUS' };
+  const shared = listeners.some(item => item?.name !== DEV_LISTENER_NAME &&
+    (Number(item?.port) === DEV_LISTENER_PORT || item?.proxy === DEV_GROUP_NAME));
+  if (shared) return { state: 'SHARED_REFERENCE' };
   const item = matches[0];
-  if (item.port !== DEV_LISTENER_PORT || item.listen !== '127.0.0.1' || item.proxy !== 'MAL-DEV-PROXY')
+  if (item.port !== DEV_LISTENER_PORT || item.listen !== '127.0.0.1' || item.proxy !== DEV_GROUP_NAME)
     return { state: 'UNSAFE_CONFIGURATION' };
   return { state: 'CONFIGURED' };
+}
+
+function connectLoopbackListener(options = {}) {
+  const connect = options.connect || ((host, port, done) => {
+    const net = require('node:net');
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = value => { if (!settled) { settled = true; socket.destroy(); done(value); } };
+    socket.setTimeout(500);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+    socket.connect(port, host);
+  });
+  return new Promise(resolve => {
+    try { connect('127.0.0.1', DEV_LISTENER_PORT, resolve); }
+    catch { resolve(false); }
+  });
 }
 
 async function runDevelopmentCommand(command, args = [], options = {}) {
@@ -223,15 +347,7 @@ async function runDevelopmentCommand(command, args = [], options = {}) {
   if (!snapshot.ok || group.state !== 'CONFIGURED' || listenerConfig.state !== 'CONFIGURED')
     return { ok: false, code: !snapshot.ok ? snapshot.code : group.state !== 'CONFIGURED'
       ? `DEV_GROUP_${group.state}` : `DEV_LISTENER_CONFIG_${listenerConfig.state}` };
-  const connect = options.connect || ((host, port, done) => {
-    const net = require('node:net');
-    const socket = new net.Socket();
-    let settled = false;
-    const finish = value => { if (!settled) { settled = true; socket.destroy(); done(value); } };
-    socket.setTimeout(500); socket.once('connect', () => finish(true));
-    socket.once('timeout', () => finish(false)); socket.once('error', () => finish(false)); socket.connect(port, host);
-  });
-  const listening = await new Promise(resolve => { try { connect('127.0.0.1', DEV_LISTENER_PORT, resolve); } catch { resolve(false); } });
+  const listening = await connectLoopbackListener(options);
   if (listening !== true) return { ok: false, code: 'DEV_LISTENER_NOT_LISTENING' };
   const env = { ...process.env, HTTP_PROXY: `http://127.0.0.1:${DEV_LISTENER_PORT}`,
     HTTPS_PROXY: `http://127.0.0.1:${DEV_LISTENER_PORT}`, ALL_PROXY: `http://127.0.0.1:${DEV_LISTENER_PORT}`,
@@ -243,6 +359,53 @@ async function runDevelopmentCommand(command, args = [], options = {}) {
   if (child.error) return { ok: false, code: 'DEV_CHILD_LAUNCH_FAILED', error_code: child.error.code || 'SPAWN_FAILED' };
   return { ok: true, code: 'DEV_CHILD_EXITED', exit_code: Number.isInteger(child.status) ? child.status : null,
     signal: child.signal || null };
+}
+
+function normalizeServiceList(services) {
+  if (services === undefined) return { ok: true, services: ['npm'], explicit: false };
+  if (!Array.isArray(services) || !services.length) return { ok: false, code: 'DEV_SERVICE_TARGET_INVALID' };
+  const unique = [];
+  const seen = new Set();
+  for (const serviceId of services) {
+    if (typeof serviceId !== 'string' || !Object.hasOwn(DEV_SERVICE_TARGETS, serviceId))
+      return { ok: false, code: 'DEV_SERVICE_TARGET_INVALID' };
+    if (!seen.has(serviceId)) { seen.add(serviceId); unique.push(serviceId); }
+  }
+  return { ok: true, services: unique, explicit: true };
+}
+
+function acquireFileLock(lockPath, busyCode, failedCode) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  try {
+    return { ok: true, fd: fs.openSync(lockPath, 'wx', 0o600) };
+  } catch (error) {
+    return { ok: false, code: error.code === 'EEXIST' ? busyCode : failedCode };
+  }
+}
+
+function releaseFileLock(lockPath, fd) {
+  try { fs.closeSync(fd); } catch {}
+  try { fs.unlinkSync(lockPath); } catch {}
+}
+
+function readJsonEvents(filePath, unreadableCode) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return { ok: true, events: Array.isArray(parsed?.events) ? parsed.events : [] };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { ok: true, events: [] };
+    return { ok: false, code: unreadableCode };
+  }
+}
+
+function writeJsonEventsAtomic(filePath, nextObject) {
+  const temp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(nextObject) + '\n', { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temp, filePath);
+  } finally {
+    try { fs.unlinkSync(temp); } catch {}
+  }
 }
 
 function latestProbeStatus(dataRoot = DATA_ROOT, nowIso = new Date().toISOString()) {
@@ -258,7 +421,9 @@ function latestProbeStatus(dataRoot = DATA_ROOT, nowIso = new Date().toISOString
     if (!['REACHABLE', 'UNREACHABLE', 'NOT_PROBED'].includes(record.state))
       return { state: 'UNKNOWN', reason: 'PROBE_RECORD_STATE_INVALID', observed_at: record.observed_at };
     return { state: record.state, reason: record.reason, observed_at: record.observed_at,
-      probe_target: record.probe_target || 'https://registry.npmjs.org/-/ping', source: record.source || 'local development egress probe' };
+      probe_target: record.probe_target || DEV_SERVICE_TARGETS.npm.url, source: record.source || 'local development egress probe',
+      ...(Array.isArray(record.requested_services) ? { requested_services: record.requested_services } : {}),
+      ...(record.services && typeof record.services === 'object' ? { services: record.services } : {}) };
   } catch (error) {
     return { state: 'UNKNOWN', reason: error.code === 'ENOENT' ? 'NO_DEVELOPMENT_EGRESS_PROBE_RECORDED' : 'PROBE_RECORD_UNREADABLE' };
   }
@@ -267,31 +432,38 @@ function latestProbeStatus(dataRoot = DATA_ROOT, nowIso = new Date().toISOString
 function recordProbeObservation(dataRoot, observation, options = {}) {
   const now = options.now || (() => new Date().toISOString());
   const file = path.join(dataRoot, PROBE_RELATIVE_PATH);
-  const lock = `${file}.lock`;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  let fd;
-  try { fd = fs.openSync(lock, 'wx', 0o600); }
-  catch (error) { return { ok: false, code: error.code === 'EEXIST' ? 'PROBE_RECORD_LOCKED' : 'PROBE_RECORD_LOCK_FAILED' }; }
+  const lockPath = `${file}.lock`;
+  const lock = acquireFileLock(lockPath, 'PROBE_RECORD_LOCKED', 'PROBE_RECORD_LOCK_FAILED');
+  if (!lock.ok) return lock;
   try {
-    let previous = { events: [] };
-    try { previous = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') return { ok: false, code: 'PROBE_RECORD_UNREADABLE' }; }
-    const events = Array.isArray(previous.events) ? previous.events : [];
+    const existing = readJsonEvents(file, 'PROBE_RECORD_UNREADABLE');
+    if (!existing.ok) return existing;
+    const events = existing.events;
     const last = events.at(-1);
-    const event = { state: observation.state, reason: observation.reason, observed_at: now(),
-      probe_target: 'https://registry.npmjs.org/-/ping', source: 'on-demand child using explicit dev-listener proxy',
-      candidate_digest: observation.candidate_digest || null };
-    if (last && last.state === event.state && last.reason === event.reason &&
-        last.candidate_digest === event.candidate_digest && Date.parse(event.observed_at) - Date.parse(last.observed_at) < PROBE_COOLDOWN_MS)
+    const observedAt = now();
+    const event = {
+      state: observation.state,
+      reason: sanitizeErrorCode(observation.reason, 'PROBE_FAILED'),
+      observed_at: observedAt,
+      probe_target: observation.probe_target || DEV_SERVICE_TARGETS.npm.url,
+      source: 'on-demand child using explicit dev-listener proxy',
+      candidate_digest: observation.candidate_digest || null,
+      ...(Array.isArray(observation.requested_services) ? { requested_services: observation.requested_services } : {}),
+      ...(observation.services && typeof observation.services === 'object' ? { services: observation.services } : {})
+    };
+    const sameServices = JSON.stringify(last?.services || null) === JSON.stringify(event.services || null);
+    if (options.forceFresh !== true && last && last.state === event.state && last.reason === event.reason &&
+        last.candidate_digest === event.candidate_digest && sameServices &&
+        Date.parse(event.observed_at) - Date.parse(last.observed_at) < PROBE_COOLDOWN_MS)
       return { ok: true, code: 'PROBE_EVENT_DEDUPLICATED', event: last };
     const next = { schema_version: 1, events: [...events, event].slice(-100) };
-    const temp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    try {
-      fs.writeFileSync(temp, JSON.stringify(next) + '\n', { flag: 'wx', mode: 0o600 });
-      fs.renameSync(temp, file);
-    } finally { try { fs.unlinkSync(temp); } catch {} }
+    writeJsonEventsAtomic(file, next);
     return { ok: true, code: 'PROBE_EVENT_RECORDED', event };
-  } catch { return { ok: false, code: 'PROBE_RECORD_WRITE_FAILED' }; }
-  finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+  } catch {
+    return { ok: false, code: 'PROBE_RECORD_WRITE_FAILED' };
+  } finally {
+    releaseFileLock(lockPath, lock.fd);
+  }
 }
 
 function lastProbeRecord(dataRoot = DATA_ROOT) {
@@ -311,7 +483,8 @@ function stageVergeScript(snapshot, input, dataRoot = DATA_ROOT) {
   const hash = crypto.createHash('sha256').update(planned.script, 'utf8').digest('hex');
   const manifest = { schema_version: 1, state: 'STAGED_NOT_INSTALLED', script_sha256: hash,
     observed_at: snapshot.observed_at, mihomo_version: snapshot.version, port: input.port,
-    candidate_count: planned.scope.candidate_count, persistence: 'Clash Verge Rev profile Script editor',
+    group_type: planned.scope.group_type, candidate_count: planned.scope.candidate_count,
+    persistence: 'Clash Verge Rev profile Script editor',
     rollback: 'remove only this staged profile Script through Verge UI; restore the pre-edit Script snapshot if replacing existing content',
     installed: false, script: planned.script };
   const publicManifest = value => Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'script'));
@@ -369,7 +542,8 @@ function refreshVergeScriptStage(snapshot, input, dataRoot = DATA_ROOT) {
     const originalRecordHash = crypto.createHash('sha256').update(originalBytes).digest('hex');
     const manifest = { schema_version: 1, state: 'STAGED_NOT_INSTALLED', script_sha256: scriptHash,
       observed_at: snapshot.observed_at, mihomo_version: snapshot.version, port: input.port,
-      candidate_count: planned.scope.candidate_count, persistence: 'Clash Verge Rev profile Script editor',
+      group_type: planned.scope.group_type, candidate_count: planned.scope.candidate_count,
+      persistence: 'Clash Verge Rev profile Script editor',
       rollback: 'remove only this staged profile Script through Verge UI; restore the archived prior staged manifest if needed',
       installed: false, script: planned.script };
     const nonce = crypto.randomBytes(6).toString('hex');
@@ -402,6 +576,7 @@ function refreshVergeScriptStage(snapshot, input, dataRoot = DATA_ROOT) {
     return { ok: true, code: 'DEV_SCRIPT_STAGE_REFRESHED_NOT_INSTALLED', manifest: {
       state: readback.manifest.state, script_sha256: scriptHash, observed_at: readback.manifest.observed_at,
       mihomo_version: readback.manifest.mihomo_version, port: readback.manifest.port,
+      group_type: readback.manifest.group_type || planned.scope.group_type,
       candidate_count: readback.manifest.candidate_count, installed: false }, archive: archiveName };
   } catch (error) {
     return { ok: false, code: 'DEV_SCRIPT_STAGE_REFRESH_FAILED', error_code: error.code || 'REFRESH_FAILED' };
@@ -412,61 +587,320 @@ function refreshVergeScriptStage(snapshot, input, dataRoot = DATA_ROOT) {
   }
 }
 
-async function probeDevelopmentEgress(options = {}) {
-  const dataRoot = options.dataRoot || DATA_ROOT;
-  const now = options.now || (() => new Date().toISOString());
-  const found = (options.discoverPipe || discoverMihomoPipe)();
-  if (!found?.ok) return recordProbeObservation(dataRoot, { state: 'NOT_PROBED', reason: found?.code || 'MIHOMO_PIPE_NOT_FOUND' }, { now });
-  const snapshot = await inspectMihomo(found.pipePath, { getJson: options.getJson, now, includePlanningData: true });
-  const group = developmentGroupInfo(snapshot);
-  const listenerConfig = developmentListenerInfo(snapshot);
-  const listener = await new Promise(resolve => {
-    const connect = options.connect || ((host, port, done) => {
-      const net = require('node:net');
-      const socket = new net.Socket();
-      let settled = false;
-      const finish = value => { if (!settled) { settled = true; socket.destroy(); done(value); } };
-      socket.setTimeout(500); socket.once('connect', () => finish(true));
-      socket.once('timeout', () => finish(false)); socket.once('error', () => finish(false)); socket.connect(port, host);
-    });
-    try { connect('127.0.0.1', DEV_LISTENER_PORT, resolve); } catch { resolve(false); }
-  });
-  if (!snapshot.ok || group.state !== 'CONFIGURED' || listenerConfig.state !== 'CONFIGURED' || listener !== true)
-    return recordProbeObservation(dataRoot, { state: 'NOT_PROBED', reason: !snapshot.ok ? snapshot.code :
-      group.state !== 'CONFIGURED' ? `DEV_GROUP_${group.state}` : listenerConfig.state !== 'CONFIGURED'
-        ? `DEV_LISTENER_CONFIG_${listenerConfig.state}` : 'DEV_LISTENER_NOT_LISTENING', candidate_digest: group.candidate_digest }, { now });
-  const previous = lastProbeRecord(dataRoot);
-  const ageMs = Date.parse(now()) - Date.parse(previous?.observed_at || '');
-  if (previous?.candidate_digest === group.candidate_digest && Number.isFinite(ageMs) &&
-      ageMs >= 0 && ageMs < PROBE_COOLDOWN_MS)
-    return { ok: true, code: 'PROBE_COOLDOWN_ACTIVE', event: previous };
+function runSingleServiceProbe(serviceId, options = {}) {
+  const target = DEV_SERVICE_TARGETS[serviceId];
   const spawnSync = options.spawnSync || cp.spawnSync;
   const node = options.node || process.execPath;
-  const script = "fetch('https://registry.npmjs.org/-/ping',{signal:AbortSignal.timeout(4500)}).then(r=>process.stdout.write(JSON.stringify({status:r.status,ok:r.ok}))).catch(e=>process.stdout.write(JSON.stringify({error_code:e.cause?.code||e.code||'FETCH_FAILED'})));";
+  const now = options.now || (() => new Date().toISOString());
+  const script = `fetch(${JSON.stringify(target.url)},{signal:AbortSignal.timeout(4500)}).then(r=>process.stdout.write(JSON.stringify({status:r.status,ok:r.ok}))).catch(e=>process.stdout.write(JSON.stringify({error_code:e.cause?.code||e.code||'FETCH_FAILED'})));`;
   const childEnv = {};
   for (const key of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP'])
     if (typeof process.env[key] === 'string') childEnv[key] = process.env[key];
   Object.assign(childEnv, {
-      HTTP_PROXY: `http://127.0.0.1:${DEV_LISTENER_PORT}`, HTTPS_PROXY: `http://127.0.0.1:${DEV_LISTENER_PORT}`,
-      http_proxy: `http://127.0.0.1:${DEV_LISTENER_PORT}`, https_proxy: `http://127.0.0.1:${DEV_LISTENER_PORT}`,
-      NO_PROXY: '', no_proxy: '' });
+    HTTP_PROXY: `http://127.0.0.1:${DEV_LISTENER_PORT}`, HTTPS_PROXY: `http://127.0.0.1:${DEV_LISTENER_PORT}`,
+    http_proxy: `http://127.0.0.1:${DEV_LISTENER_PORT}`, https_proxy: `http://127.0.0.1:${DEV_LISTENER_PORT}`,
+    NO_PROXY: '', no_proxy: ''
+  });
+  const startedMs = Date.now();
   const child = spawnSync(node, ['--use-env-proxy', '-e', script], { encoding: 'utf8', timeout: 5000,
     windowsHide: true, maxBuffer: 4096, env: childEnv });
+  const latencyMs = Math.max(0, Date.now() - startedMs);
   let response = null;
   try { response = JSON.parse(String(child.stdout || '')); } catch {}
   const reachable = child.status === 0 && response?.ok === true && response?.status >= 200 && response?.status < 300;
-  const reason = reachable ? 'HTTPS_PROBE_OK' : response?.error_code || (child.error?.code ||
-    (child.status === null ? 'PROBE_TIMEOUT_OR_SIGNAL' : `HTTP_STATUS_${response?.status || 'UNKNOWN'}`));
-  return recordProbeObservation(dataRoot, { state: reachable ? 'REACHABLE' : 'UNREACHABLE', reason,
-    candidate_digest: group.candidate_digest }, { now });
+  const reason = reachable ? 'HTTPS_PROBE_OK' : sanitizeErrorCode(response?.error_code || (child.error?.code ||
+    (child.status === null ? 'PROBE_TIMEOUT_OR_SIGNAL' : `HTTP_STATUS_${response?.status || 'UNKNOWN'}`)), 'PROBE_FAILED');
+  return {
+    state: reachable ? 'REACHABLE' : 'UNREACHABLE',
+    reason,
+    status_code: Number.isInteger(response?.status) ? response.status : null,
+    latency_ms: latencyMs,
+    observed_at: now(),
+    probe_target: target.url
+  };
+}
+
+async function probeDevelopmentEgress(options = {}) {
+  const normalized = normalizeServiceList(options.services);
+  if (!normalized.ok) return { ok: false, code: normalized.code };
+  const requestedServices = normalized.services;
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const now = options.now || (() => new Date().toISOString());
+  const found = (options.discoverPipe || discoverMihomoPipe)();
+  if (!found?.ok) {
+    const reason = found?.code || 'MIHOMO_PIPE_NOT_FOUND';
+    const services = normalized.explicit ? Object.fromEntries(requestedServices.map(id => [id,
+      { state: 'NOT_PROBED', reason, status_code: null, latency_ms: null, observed_at: now(), probe_target: DEV_SERVICE_TARGETS[id].url }])) : undefined;
+    return recordProbeObservation(dataRoot, { state: 'NOT_PROBED', reason,
+      ...(normalized.explicit ? { requested_services: requestedServices, services } : {}) }, { now, forceFresh: options.forceFresh });
+  }
+  const snapshot = await inspectMihomo(found.pipePath, { getJson: options.getJson, now, includePlanningData: true });
+  const group = developmentGroupInfo(snapshot);
+  const listenerConfig = developmentListenerInfo(snapshot);
+  const listener = await connectLoopbackListener(options);
+  if (!snapshot.ok || group.state !== 'CONFIGURED' || listenerConfig.state !== 'CONFIGURED' || listener !== true) {
+    const reason = !snapshot.ok ? snapshot.code :
+      group.state !== 'CONFIGURED' ? `DEV_GROUP_${group.state}` :
+      listenerConfig.state !== 'CONFIGURED' ? `DEV_LISTENER_CONFIG_${listenerConfig.state}` : 'DEV_LISTENER_NOT_LISTENING';
+    const services = normalized.explicit ? Object.fromEntries(requestedServices.map(id => [id,
+      { state: 'NOT_PROBED', reason, status_code: null, latency_ms: null, observed_at: now(), probe_target: DEV_SERVICE_TARGETS[id].url }])) : undefined;
+    return recordProbeObservation(dataRoot, { state: 'NOT_PROBED', reason, candidate_digest: group.candidate_digest,
+      ...(normalized.explicit ? { requested_services: requestedServices, services } : {}) }, { now, forceFresh: options.forceFresh });
+  }
+  const previous = lastProbeRecord(dataRoot);
+  const ageMs = Date.parse(now()) - Date.parse(previous?.observed_at || '');
+  const coversRequested = requestedServices.every(id =>
+    (previous?.services && Object.hasOwn(previous.services, id)) ||
+    (!normalized.explicit && previous?.probe_target === DEV_SERVICE_TARGETS.npm.url));
+  if (options.forceFresh !== true && previous?.candidate_digest === group.candidate_digest &&
+      coversRequested && Number.isFinite(ageMs) && ageMs >= 0 && ageMs < PROBE_COOLDOWN_MS)
+    return { ok: true, code: 'PROBE_COOLDOWN_ACTIVE', event: previous };
+  const serviceResults = {};
+  for (const serviceId of requestedServices)
+    serviceResults[serviceId] = runSingleServiceProbe(serviceId, options);
+  const allReachable = requestedServices.every(id => serviceResults[id].state === 'REACHABLE');
+  const firstFailure = requestedServices.map(id => serviceResults[id]).find(item => item.state !== 'REACHABLE');
+  const aggregateReason = allReachable ? 'HTTPS_PROBE_OK' : (firstFailure?.reason || 'SERVICE_PROBE_FAILED');
+  return recordProbeObservation(dataRoot, {
+    state: allReachable ? 'REACHABLE' : 'UNREACHABLE',
+    reason: aggregateReason,
+    probe_target: DEV_SERVICE_TARGETS[requestedServices[0]].url,
+    candidate_digest: group.candidate_digest,
+    requested_services: requestedServices,
+    services: serviceResults
+  }, { now, forceFresh: options.forceFresh });
+}
+
+function rankHealthyCandidates(snapshot, options = {}) {
+  const data = snapshot?.planning_data;
+  if (!data || !Array.isArray(data.provider_members) || !Array.isArray(data.groups) || !Array.isArray(data.provider_leaves))
+    return { ok: false, code: 'DEV_LISTENER_PROVIDER_DATA_UNAVAILABLE', candidates: [] };
+  const observedAt = Date.parse(snapshot?.observed_at);
+  if (!Number.isFinite(observedAt))
+    return { ok: false, code: 'DEV_HEALTH_OBSERVATION_TIME_UNKNOWN', candidates: [] };
+  const maxAgeMs = Number.isFinite(options.maxAgeMs) ? options.maxAgeMs : PROBE_MAX_AGE_MS;
+  const maxDelayMs = Number.isFinite(options.maxDelayMs) ? options.maxDelayMs : 5000;
+  const source = options.source || 'urltest_or_fallback';
+  const existingGroups = new Map(data.groups.map(group => [group.name, group]));
+  const providerMembers = new Set(data.provider_members);
+  let allowedPool;
+  if (source === 'dev_group') {
+    const devGroup = existingGroups.get(DEV_GROUP_NAME);
+    allowedPool = new Set(Array.isArray(devGroup?.members) ? devGroup.members : []);
+  } else {
+    allowedPool = new Set(data.groups.filter(group => ['URLTest', 'Fallback'].includes(group.type))
+      .flatMap(group => group.members));
+  }
+  const excludeNames = new Set(Array.isArray(options.excludeNames) ? options.excludeNames : []);
+  const excludeHashes = new Set(Array.isArray(options.excludeHashes) ? options.excludeHashes : []);
+  const leaves = new Map(data.provider_leaves.map(proxy => [proxy.name, proxy]));
+  const candidates = [...providerMembers]
+    .map(name => leaves.get(name))
+    .filter(proxy => proxy &&
+      !BLOCKED.has(proxy.name.toUpperCase()) &&
+      !existingGroups.has(proxy.name) &&
+      allowedPool.has(proxy.name) &&
+      !excludeNames.has(proxy.name) &&
+      !excludeHashes.has(shortHash(proxy.name)) &&
+      Number.isFinite(proxy.last_delay_ms) && proxy.last_delay_ms > 0 && proxy.last_delay_ms < maxDelayMs &&
+      Number.isFinite(Date.parse(proxy.last_delay_observed_at)) &&
+      observedAt - Date.parse(proxy.last_delay_observed_at) >= 0 &&
+      observedAt - Date.parse(proxy.last_delay_observed_at) <= maxAgeMs)
+    .sort((a, b) => a.last_delay_ms - b.last_delay_ms || a.name.localeCompare(b.name));
+  return { ok: true, candidates };
+}
+
+function isAccessDenialOrRateLimit(error) {
+  const code = sanitizeErrorCode(error?.code, '');
+  return code === 'HTTP_401' || code === 'HTTP_403' || code === 'HTTP_429';
+}
+
+function resolveEligibleRefreshLeaves(snapshot) {
+  if (!snapshot || snapshot.ok !== true || snapshot.mode !== 'rule')
+    return { ok: false, code: 'DEV_LISTENER_REQUIRES_VERIFIED_RULE_MODE' };
+  const data = snapshot.planning_data;
+  if (!data || !Array.isArray(data.provider_members) || !Array.isArray(data.groups) || !Array.isArray(data.provider_leaves))
+    return { ok: false, code: 'DEV_LISTENER_PROVIDER_DATA_UNAVAILABLE' };
+
+  const devMatches = data.groups.filter(group => group?.name === DEV_GROUP_NAME || group?.key === DEV_GROUP_NAME);
+  if (devMatches.length > 0) {
+    const details = inspectDevScopeDetails(snapshot);
+    if (!details.ok) return { ok: false, code: `DEV_GROUP_${details.state}` };
+    const listenerInfo = developmentListenerInfo(snapshot);
+    if (listenerInfo.state === 'SHARED_REFERENCE')
+      return { ok: false, code: 'DEV_LISTENER_CONFIG_SHARED_REFERENCE' };
+    const leafCounts = new Map();
+    for (const leaf of data.provider_leaves) {
+      if (leaf && typeof leaf.name === 'string')
+        leafCounts.set(leaf.name, (leafCounts.get(leaf.name) || 0) + 1);
+    }
+    const eligible = [...new Set(details.members)]
+      .filter(name => leafCounts.get(name) === 1)
+      .sort((a, b) => a.localeCompare(b));
+    if (!eligible.length) return { ok: false, code: 'DEV_HEALTHY_PROVIDER_CANDIDATES_UNAVAILABLE' };
+    return { ok: true, source: 'dev_group', eligible_leaves: eligible };
+  }
+
+  if (data.dev_group_key_mismatch === true)
+    return { ok: false, code: 'DEV_GROUP_AMBIGUOUS' };
+  const referencedByGroup = data.groups.some(other => other &&
+    Array.isArray(other.members) && other.members.includes(DEV_GROUP_NAME));
+  const referencedByRule = Number(data.dev_group_rule_refs || 0) > 0;
+  if (referencedByGroup || referencedByRule)
+    return { ok: false, code: 'DEV_GROUP_SHARED_REFERENCE' };
+  const listenerInfo = developmentListenerInfo(snapshot);
+  if (listenerInfo.state === 'SHARED_REFERENCE')
+    return { ok: false, code: 'DEV_LISTENER_CONFIG_SHARED_REFERENCE' };
+
+  const existingGroups = new Set(data.groups.map(group => group?.name).filter(name => typeof name === 'string'));
+  const providerMembers = new Set(data.provider_members.filter(name => typeof name === 'string'));
+  const leafCounts = new Map();
+  for (const leaf of data.provider_leaves) {
+    if (leaf && typeof leaf.name === 'string')
+      leafCounts.set(leaf.name, (leafCounts.get(leaf.name) || 0) + 1);
+  }
+  const allowedPool = new Set(data.groups
+    .filter(group => ['URLTest', 'Fallback'].includes(group?.type) && Array.isArray(group?.members))
+    .flatMap(group => group.members)
+    .filter(name => typeof name === 'string'));
+  const eligible = [...allowedPool]
+    .filter(name =>
+      !BLOCKED.has(name.toUpperCase()) &&
+      !existingGroups.has(name) &&
+      providerMembers.has(name) &&
+      leafCounts.get(name) === 1)
+    .sort((a, b) => a.localeCompare(b));
+  if (!eligible.length) return { ok: false, code: 'DEV_HEALTHY_PROVIDER_CANDIDATES_UNAVAILABLE' };
+  return { ok: true, source: 'urltest_or_fallback', eligible_leaves: eligible };
+}
+
+async function refreshCandidateDelays(pipePath, snapshot, options = {}) {
+  const now = options.now || (() => new Date().toISOString());
+  if (typeof pipePath !== 'string' || !PIPE.test(pipePath))
+    return { ok: false, code: 'MIHOMO_PRODUCTION_PIPE_ID_INVALID', snapshot: null,
+      summary: { state: 'BLOCKED', code: 'MIHOMO_PRODUCTION_PIPE_ID_INVALID', applies: false, mutated: false, installed: false } };
+  if (options.url !== undefined && options.url !== CANDIDATE_HEALTH_URL)
+    return { ok: false, code: 'CANDIDATE_REFRESH_URL_OVERRIDE_FORBIDDEN', snapshot: null,
+      summary: { state: 'BLOCKED', code: 'CANDIDATE_REFRESH_URL_OVERRIDE_FORBIDDEN', applies: false, mutated: false, installed: false } };
+
+  const eligibility = resolveEligibleRefreshLeaves(snapshot);
+  if (!eligibility.ok)
+    return { ok: false, code: eligibility.code, snapshot: null,
+      summary: { state: 'BLOCKED', code: eligibility.code, applies: false, mutated: false, installed: false } };
+
+  const maxCandidates = Number.isFinite(options.maxCandidates)
+    ? Math.min(MAX_CANDIDATE_REFRESH_COUNT, Math.max(1, Math.floor(options.maxCandidates)))
+    : MAX_CANDIDATE_REFRESH_COUNT;
+  const maxConcurrency = Number.isFinite(options.concurrency)
+    ? Math.min(MAX_CANDIDATE_REFRESH_CONCURRENCY, Math.max(1, Math.floor(options.concurrency)))
+    : MAX_CANDIDATE_REFRESH_CONCURRENCY;
+  const maxDelayMs = Number.isFinite(options.maxDelayMs) && options.maxDelayMs > 0
+    ? Math.min(CANDIDATE_DELAY_TIMEOUT_MS, options.maxDelayMs)
+    : CANDIDATE_DELAY_TIMEOUT_MS;
+  const requestTimeoutMs = CANDIDATE_DELAY_TIMEOUT_MS + 1000;
+  const request = options.getJson || getJson;
+
+  const selected = eligibility.eligible_leaves.slice(0, maxCandidates);
+  const truncatedCount = Math.max(0, eligibility.eligible_leaves.length - selected.length);
+  const workerCount = Math.min(maxConcurrency, selected.length);
+
+  const freshByName = new Map();
+  let nextIndex = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+  let stoppedReason = null;
+  let accessDeniedErrorCode = null;
+  let latestMeasuredMs = Date.parse(snapshot.observed_at);
+  if (!Number.isFinite(latestMeasuredMs)) latestMeasuredMs = -Infinity;
+
+  const runWorker = async () => {
+    while (true) {
+      if (stoppedReason !== null) return;
+      const index = nextIndex++;
+      if (index >= selected.length) return;
+      const leafName = selected[index];
+      const endpoint = `/proxies/${encodeURIComponent(leafName)}/delay?url=${encodeURIComponent(CANDIDATE_HEALTH_URL)}&timeout=${CANDIDATE_DELAY_TIMEOUT_MS}`;
+      try {
+        const response = await request(pipePath, endpoint, requestTimeoutMs);
+        const delay = response && typeof response === 'object' && !Array.isArray(response) ? response.delay : NaN;
+        const measuredAt = now();
+        const measuredMs = Date.parse(measuredAt);
+        if (typeof delay === 'number' && Number.isFinite(delay) && delay > 0 && delay < maxDelayMs && Number.isFinite(measuredMs)) {
+          freshByName.set(leafName, { last_delay_ms: delay, last_delay_observed_at: measuredAt });
+          if (measuredMs > latestMeasuredMs) latestMeasuredMs = measuredMs;
+        } else {
+          failedCount++;
+        }
+      } catch (error) {
+        failedCount++;
+        if (isAccessDenialOrRateLimit(error)) {
+          stoppedReason = 'HTTP_ACCESS_DENIED_OR_RATE_LIMITED';
+          accessDeniedErrorCode = sanitizeErrorCode(error?.code, 'HTTP_ACCESS_DENIED');
+          return;
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  skippedCount = Math.max(0, selected.length - freshByName.size - failedCount);
+
+  const completedAt = now();
+  const completedMs = Date.parse(completedAt);
+  const snapshotObservedAt = Number.isFinite(completedMs) && completedMs >= latestMeasuredMs
+    ? completedAt
+    : (Number.isFinite(latestMeasuredMs) ? new Date(latestMeasuredMs).toISOString() : snapshot.observed_at);
+
+  const refreshedLeaves = snapshot.planning_data.provider_leaves.map(leaf => {
+    const fresh = freshByName.get(leaf.name);
+    if (fresh) return { ...leaf, last_delay_ms: fresh.last_delay_ms, last_delay_observed_at: fresh.last_delay_observed_at };
+    return { ...leaf, last_delay_ms: null, last_delay_observed_at: '' };
+  });
+  const refreshedSnapshot = {
+    ...snapshot,
+    observed_at: snapshotObservedAt,
+    planning_data: {
+      ...snapshot.planning_data,
+      provider_leaves: refreshedLeaves
+    }
+  };
+
+  const summary = {
+    state: stoppedReason ? 'BLOCKED' : (freshByName.size > 0 ? 'REFRESHED' : 'NO_FRESH_CANDIDATES'),
+    source: eligibility.source,
+    health_url: CANDIDATE_HEALTH_URL,
+    timeout_ms: CANDIDATE_DELAY_TIMEOUT_MS,
+    max_candidates: maxCandidates,
+    concurrency: workerCount,
+    eligible_count: eligibility.eligible_leaves.length,
+    probed_count: freshByName.size + failedCount,
+    fresh_count: freshByName.size,
+    failed_count: failedCount,
+    skipped_count: skippedCount,
+    truncated_count: truncatedCount,
+    observed_at: snapshotObservedAt,
+    applies: false,
+    mutated: false,
+    installed: false,
+    ...(stoppedReason ? { stopped_reason: stoppedReason, error_code: accessDeniedErrorCode } : {})
+  };
+
+  if (stoppedReason)
+    return { ok: false, code: 'CANDIDATE_REFRESH_ACCESS_DENIED_OR_RATE_LIMITED', snapshot: refreshedSnapshot, summary };
+  if (!freshByName.size)
+    return { ok: false, code: 'DEV_HEALTHY_PROVIDER_CANDIDATES_UNAVAILABLE', snapshot: refreshedSnapshot, summary };
+  return { ok: true, code: 'CANDIDATE_REFRESH_VERIFIED', snapshot: refreshedSnapshot, summary };
 }
 
 function planDevListener(snapshot, input) {
   if (!snapshot || snapshot.ok !== true || snapshot.mode !== 'rule')
     return { ok: false, code: 'DEV_LISTENER_REQUIRES_VERIFIED_RULE_MODE' };
   if (snapshot.version !== 'v1.19.33') return { ok: false, code: 'MIHOMO_VERSION_NOT_VERIFIED' };
-  const groupName = 'MAL-DEV-PROXY';
-  const listenerName = 'mal-dev-loopback';
+  const requestedGroupType = input?.group_type === undefined ? 'fallback' : String(input.group_type).toLowerCase();
+  if (requestedGroupType !== 'fallback' && requestedGroupType !== 'selector')
+    return { ok: false, code: 'DEV_GROUP_TYPE_UNSUPPORTED' };
+  const groupName = DEV_GROUP_NAME;
+  const listenerName = DEV_LISTENER_NAME;
   const data = snapshot.planning_data;
   if (!data || !Array.isArray(data.provider_members) || !Array.isArray(data.groups) || !Array.isArray(data.provider_leaves))
     return { ok: false, code: 'DEV_LISTENER_PROVIDER_DATA_UNAVAILABLE' };
@@ -481,23 +915,15 @@ function planDevListener(snapshot, input) {
   if (occupied.has(port)) return { ok: false, code: 'DEV_LISTENER_PORT_IN_USE' };
   if ((input?.existing_listeners || []).some(listener => Number(listener?.port) === port))
     return { ok: false, code: 'DEV_LISTENER_CONFIG_PORT_IN_USE' };
-  const providerMembers = new Set(data.provider_members);
-  const groupMembers = new Set(data.groups.filter(group => ['URLTest', 'Fallback'].includes(group.type))
-    .flatMap(group => group.members));
-  const leaves = new Map(data.provider_leaves.map(proxy => [proxy.name, proxy]));
-  const observedAt = Date.parse(snapshot.observed_at);
-  if (!Number.isFinite(observedAt)) return { ok: false, code: 'DEV_HEALTH_OBSERVATION_TIME_UNKNOWN' };
-  const candidates = [...providerMembers].map(name => leaves.get(name)).filter(proxy => proxy &&
-    !BLOCKED.has(proxy.name.toUpperCase()) && !existingGroups.has(proxy.name) && groupMembers.has(proxy.name) &&
-    Number.isFinite(proxy.last_delay_ms) && proxy.last_delay_ms > 0 && proxy.last_delay_ms < 5000 &&
-    Number.isFinite(Date.parse(proxy.last_delay_observed_at)) &&
-    observedAt - Date.parse(proxy.last_delay_observed_at) >= 0 &&
-    observedAt - Date.parse(proxy.last_delay_observed_at) <= 5 * 60 * 1000)
-    .sort((a, b) => a.last_delay_ms - b.last_delay_ms || a.name.localeCompare(b.name));
+  const ranked = rankHealthyCandidates(snapshot, { source: 'urltest_or_fallback' });
+  if (!ranked.ok) return { ok: false, code: ranked.code };
+  const candidates = ranked.candidates;
   if (!candidates.length) return { ok: false, code: 'DEV_HEALTHY_PROVIDER_CANDIDATES_UNAVAILABLE' };
   const names = candidates.map(proxy => proxy.name);
-  const group = { name: groupName, type: 'fallback', proxies: names,
-    url: 'https://www.gstatic.com/generate_204', interval: 60, 'max-failed-times': 2 };
+  const group = requestedGroupType === 'selector'
+    ? { name: groupName, type: 'select', proxies: names }
+    : { name: groupName, type: 'fallback', proxies: names,
+      url: CANDIDATE_HEALTH_URL, interval: 60, 'max-failed-times': 2 };
   const listener = { name: listenerName, type: 'mixed', listen: '127.0.0.1', port, udp: false, proxy: groupName };
   const script = [
     'function main(config) {',
@@ -523,12 +949,443 @@ function planDevListener(snapshot, input) {
   ].join('\n');
   return { ok: true, code: 'DEV_LOOPBACK_LISTENER_DRY_RUN_ONLY', applies: false,
     scope: { bind: '127.0.0.1', port, process_scoped_environment_only: true,
-      group_name: groupName, candidate_count: candidates.length,
+      group_name: groupName, group_type: requestedGroupType, candidate_count: candidates.length,
       measured_delay_min_ms: candidates[0].last_delay_ms, measured_delay_max_ms: candidates.at(-1).last_delay_ms,
       excludes_direct_reject_global_and_unhealthy: true, profile_collision_guard: true },
     script };
 }
 
-module.exports = { DEV_LISTENER_PORT, discoverMihomoPipe, inspectMihomo, latestProbeStatus,
-  planDevListener, probeDevelopmentEgress, readMihomoPanelStatus, readVergeScriptStage,
-  recordProbeObservation, refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript };
+function classifyDevProxyFault(context = {}) {
+  if (context.pipeOk === false) return 'PIPE_UNAVAILABLE';
+  if (context.snapshotOk === false) return 'API_QUERY_FAILED';
+  if (context.groupState === 'NOT_CONFIGURED') return 'DEV_GROUP_MISSING';
+  if (['AMBIGUOUS', 'SHARED_REFERENCE', 'UNSAFE_OR_EMPTY', 'UNSUPPORTED_GROUP_TYPE'].includes(context.groupState))
+    return 'DEV_GROUP_UNSAFE';
+  if (context.listenerState === 'NOT_CONFIGURED') return 'DEV_LISTENER_MISSING';
+  if (['AMBIGUOUS', 'SHARED_REFERENCE', 'UNSAFE_CONFIGURATION'].includes(context.listenerState))
+    return 'DEV_LISTENER_UNSAFE';
+  if (context.listening === false) return 'DEV_LISTENER_NOT_LISTENING';
+  if (context.postVerifyOk === false) return 'POST_SWITCH_VERIFICATION_FAILED';
+  if (context.candidatesExhausted === true) return 'CANDIDATES_EXHAUSTED';
+  if (context.scopedMutationUnavailable === true) return 'SCOPED_MUTATION_UNAVAILABLE';
+  if (context.egressState === 'REACHABLE') return 'HEALTHY';
+  if (context.egressState === 'UNREACHABLE') {
+    const reasons = Object.values(context.serviceResults || {}).map(item => String(item?.reason || ''));
+    if (reasons.some(r => r.includes('TIMEOUT') || r === 'AbortError')) return 'SERVICE_UNREACHABLE:TIMEOUT';
+    if (reasons.some(r => /^HTTP_STATUS_/.test(r))) return 'SERVICE_UNREACHABLE:HTTP_ERROR';
+    if (reasons.some(r => /ENOTFOUND|EAI_AGAIN|ECONN|ETIMEDOUT|FETCH_FAILED/.test(r))) return 'SERVICE_UNREACHABLE:DNS_OR_CONNECT';
+    return 'SERVICE_UNREACHABLE:UNKNOWN';
+  }
+  return 'UNKNOWN';
+}
+
+function sanitizeRecoveryEvent(event) {
+  return {
+    schema_version: 1,
+    event_type: 'dev_proxy_recovery',
+    state: event.state,
+    code: event.code,
+    mode: event.mode || 'UNKNOWN',
+    fault_attribution: event.fault_attribution || 'UNKNOWN',
+    observed_at: event.observed_at,
+    mutated: event.mutated === null ? null : event.mutated === true,
+    ...(event.mutation_state ? { mutation_state: event.mutation_state } : {}),
+    ...(event.no_retry === true ? { no_retry: true } : {}),
+    verified: event.verified === true,
+    attempt: Number.isInteger(event.attempt) ? event.attempt : 0,
+    max_attempts: MAX_RECOVERY_ATTEMPTS,
+    ...(event.next_retry_at ? { next_retry_at: event.next_retry_at } : {}),
+    ...(event.rollback_state ? { rollback_state: event.rollback_state } : {}),
+    ...(event.candidate_digest ? { candidate_digest: event.candidate_digest } : {}),
+    ...(event.candidate_hash ? { candidate_hash: event.candidate_hash } : {}),
+    ...(event.previous_member_hash ? { previous_member_hash: event.previous_member_hash } : {}),
+    ...(Number.isInteger(event.candidate_count) ? { candidate_count: event.candidate_count } : {}),
+    ...(event.stage_state ? { stage_state: event.stage_state } : {}),
+    ...(event.stage_sha256 ? { stage_sha256: event.stage_sha256 } : {}),
+    ...(event.services && typeof event.services === 'object' ? { services: event.services } : {})
+  };
+}
+
+function summarizeRecoveryWindow(events, nowMs) {
+  let resetIndex = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i]?.state === 'HEALTHY') { resetIndex = i; break; }
+  }
+  const activeEvents = events.slice(resetIndex + 1).filter(event => {
+    const ts = Date.parse(event?.observed_at || '');
+    return Number.isFinite(ts) && nowMs >= ts && nowMs - ts <= RECOVERY_WINDOW_MS;
+  });
+  const attempts = activeEvents.filter(event => event?.mutated === true || event?.code === 'SCOPED_SWITCH_FAILED');
+  const lastAttempt = attempts.at(-1) || null;
+  const failedCandidateHashes = [...new Set(attempts
+    .filter(event => event?.verified !== true && typeof event?.candidate_hash === 'string')
+    .map(event => event.candidate_hash))];
+  return { attempts_in_window: attempts.length, last_attempt: lastAttempt, failed_candidate_hashes: failedCandidateHashes };
+}
+
+function latestRecoveryStatus(dataRoot = DATA_ROOT, nowIso = new Date().toISOString()) {
+  const file = path.join(dataRoot, RECOVERY_RELATIVE_PATH);
+  const existing = readJsonEvents(file, 'RECOVERY_RECORD_UNREADABLE');
+  if (!existing.ok) return { state: 'UNKNOWN', reason: existing.code };
+  if (!existing.events.length) return { state: 'UNKNOWN', reason: 'NO_RECOVERY_EVENT_RECORDED', attempts_in_window: 0, max_attempts: MAX_RECOVERY_ATTEMPTS };
+  const last = existing.events.at(-1);
+  const nowMs = Date.parse(nowIso);
+  const observedMs = Date.parse(last?.observed_at || '');
+  if (!Number.isFinite(nowMs) || !Number.isFinite(observedMs) || nowMs < observedMs)
+    return { state: 'UNKNOWN', reason: 'RECOVERY_OBSERVATION_TIME_INVALID', observed_at: last?.observed_at || null };
+  const windowSummary = summarizeRecoveryWindow(existing.events, nowMs);
+  return {
+    state: last.state,
+    code: last.code,
+    mode: last.mode || 'UNKNOWN',
+    fault_attribution: last.fault_attribution || 'UNKNOWN',
+    observed_at: last.observed_at,
+    mutated: last.mutated === true,
+    verified: last.verified === true,
+    attempts_in_window: windowSummary.attempts_in_window,
+    max_attempts: MAX_RECOVERY_ATTEMPTS,
+    ...(last.rollback_state ? { rollback_state: last.rollback_state } : {}),
+    ...(last.stage_state ? { stage_state: last.stage_state } : {})
+  };
+}
+
+async function switchDevGroupSelector(pipePath, targetCandidate, options = {}) {
+  if (typeof pipePath !== 'string' || !PIPE.test(pipePath))
+    return { ok: false, code: 'MIHOMO_PRODUCTION_PIPE_ID_INVALID' };
+  const endpoint = `/proxies/${DEV_GROUP_NAME}`;
+  const put = options.putJson || putJson;
+  const get = options.getJson || getJson;
+  try {
+    await put(pipePath, endpoint, { name: targetCandidate });
+  } catch (error) {
+    return { ok: false, code: 'SCOPED_PUT_FAILED', error_code: sanitizeErrorCode(error?.code, 'PUT_FAILED') };
+  }
+  let readback;
+  try {
+    readback = await get(pipePath, endpoint);
+  } catch (error) {
+    return { ok: false, code: 'SCOPED_READBACK_FAILED', error_code: sanitizeErrorCode(error?.code, 'READBACK_FAILED') };
+  }
+  const valid = readback && typeof readback === 'object' &&
+    readback.name === DEV_GROUP_NAME &&
+    String(readback.type || '').toLowerCase() === 'selector' &&
+    Array.isArray(readback.all) && readback.all.includes(targetCandidate) &&
+    readback.now === targetCandidate;
+  if (!valid) return { ok: false, code: 'SCOPED_READBACK_MISMATCH' };
+  return { ok: true, code: 'SCOPED_SWITCH_VERIFIED' };
+}
+
+function readStagedMetadata(dataRoot) {
+  const stage = readVergeScriptStage(dataRoot);
+  if (!stage.ok) return {};
+  return {
+    stage_state: stage.manifest.state,
+    stage_sha256: stage.manifest.script_sha256,
+    stage_installed: stage.manifest.installed === true,
+    stage_group_type: stage.manifest.group_type || 'fallback'
+  };
+}
+
+async function recoverDevelopmentProxy(options = {}) {
+  const normalized = normalizeServiceList(options.services === undefined ? ['npm', 'github'] : options.services);
+  if (!normalized.ok) return { ok: false, code: normalized.code, state: 'BLOCKED', mutated: false };
+  const requestedServices = normalized.services;
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const now = options.now || (() => new Date().toISOString());
+  const apply = options.apply === true;
+  const stageMeta = readStagedMetadata(dataRoot);
+
+  const recordRecovery = (eventPayload) => {
+    const file = path.join(dataRoot, RECOVERY_RELATIVE_PATH);
+    const lockPath = `${file}.lock`;
+    const lock = acquireFileLock(lockPath, 'RECOVERY_RECORD_LOCKED', 'RECOVERY_RECORD_LOCK_FAILED');
+    if (!lock.ok) return lock;
+    try {
+      const existing = readJsonEvents(file, 'RECOVERY_RECORD_UNREADABLE');
+      if (!existing.ok) return existing;
+      const sanitized = sanitizeRecoveryEvent(eventPayload);
+      writeJsonEventsAtomic(file, { schema_version: 1, events: [...existing.events, sanitized].slice(-100) });
+      return { ok: true, event: sanitized };
+    } catch {
+      return { ok: false, code: 'RECOVERY_RECORD_WRITE_FAILED' };
+    } finally {
+      releaseFileLock(lockPath, lock.fd);
+    }
+  };
+
+  const found = (options.discoverPipe || discoverMihomoPipe)();
+  if (!found?.ok) {
+    const fault = classifyDevProxyFault({ pipeOk: false });
+    const result = {
+      ok: false, code: found?.code || 'MIHOMO_PIPE_NOT_FOUND', state: 'BLOCKED', mode: 'UNAVAILABLE',
+      fault_attribution: fault, observed_at: now(), mutated: false, verified: false, ...stageMeta
+    };
+    if (apply) recordRecovery(result);
+    return result;
+  }
+
+  const snapshot = await inspectMihomo(found.pipePath, { getJson: options.getJson, now, includePlanningData: true });
+  if (!snapshot.ok) {
+    const fault = classifyDevProxyFault({ pipeOk: true, snapshotOk: false });
+    const result = {
+      ok: false, code: snapshot.code, state: 'BLOCKED', mode: 'UNAVAILABLE',
+      fault_attribution: fault, observed_at: now(), mutated: false, verified: false, ...stageMeta
+    };
+    if (apply) recordRecovery(result);
+    return result;
+  }
+
+  const scopeDetails = inspectDevScopeDetails(snapshot);
+  const listenerConfig = developmentListenerInfo(snapshot);
+  const listening = await connectLoopbackListener(options);
+
+  if (!scopeDetails.ok || listenerConfig.state !== 'CONFIGURED' || listening !== true) {
+    const code = !scopeDetails.ok ? `DEV_GROUP_${scopeDetails.state}` :
+      listenerConfig.state !== 'CONFIGURED' ? `DEV_LISTENER_CONFIG_${listenerConfig.state}` : 'DEV_LISTENER_NOT_LISTENING';
+    const fault = classifyDevProxyFault({
+      pipeOk: true, snapshotOk: true,
+      groupState: scopeDetails.state,
+      listenerState: listenerConfig.state,
+      listening
+    });
+    const result = {
+      ok: false, code, state: 'BLOCKED',
+      mode: scopeDetails.group_type === 'selector' ? 'SELECTOR_RECOVERY' :
+        scopeDetails.group_type === 'fallback' ? 'NATIVE_FALLBACK_ONLY' : 'UNCONFIGURED',
+      fault_attribution: fault, observed_at: now(), mutated: false, verified: false, ...stageMeta
+    };
+    if (apply) recordRecovery(result);
+    return result;
+  }
+
+  const mode = scopeDetails.group_type === 'selector' ? 'SELECTOR_RECOVERY' : 'NATIVE_FALLBACK_ONLY';
+  const probeResult = await probeDevelopmentEgress({
+    ...options, dataRoot, services: requestedServices, forceFresh: true
+  });
+  if (!probeResult.ok) {
+    return {
+      ok: false, code: probeResult.code, state: 'BLOCKED', mode,
+      fault_attribution: 'UNKNOWN', observed_at: now(), mutated: false, verified: false
+    };
+  }
+  if (apply) {
+    const prior = readJsonEvents(path.join(dataRoot, RECOVERY_RELATIVE_PATH), 'RECOVERY_RECORD_UNREADABLE');
+    if (!prior.ok) return { ok: false, code: prior.code, state: 'BLOCKED', mode, mutated: false, verified: false };
+    const lastHealthy = prior.events.findLastIndex(event => event?.state === 'HEALTHY');
+    if (prior.events.slice(lastHealthy + 1).some(event => ['UNKNOWN', 'PENDING'].includes(event?.mutation_state)))
+      return { ok: false, code: 'SCOPED_SWITCH_OUTCOME_UNKNOWN', state: 'BLOCKED', mode,
+        mutated: null, mutation_state: 'UNKNOWN', no_retry: true, verified: false };
+  }
+  const serviceResults = probeResult.event?.services || null;
+  if (probeResult.event?.state === 'REACHABLE') {
+    const healthyEvent = {
+      ok: true, code: 'DEV_PROXY_HEALTHY', state: 'HEALTHY', mode,
+      fault_attribution: 'HEALTHY', observed_at: now(), mutated: false, verified: true,
+      attempt: 0, candidate_digest: scopeDetails.candidate_digest,
+      candidate_count: scopeDetails.member_count, services: serviceResults
+    };
+    if (apply) recordRecovery(healthyEvent);
+    return healthyEvent;
+  }
+
+  // Access denials and rate limits must never trigger proxy rotation.
+  if (serviceResults && Object.values(serviceResults).some(result =>
+    Number.isInteger(result?.status_code) && result.status_code >= 400 && result.status_code < 500)) {
+    const denied = { ok: false, code: 'DEV_SERVICE_ACCESS_DENIED_NO_SWITCH', state: 'BLOCKED',
+      mode, fault_attribution: 'SERVICE_ACCESS_DENIED', observed_at: now(),
+      mutated: false, verified: false, services: serviceResults };
+    if (apply) recordRecovery(denied);
+    return denied;
+  }
+
+  const egressFault = classifyDevProxyFault({
+    pipeOk: true, snapshotOk: true, groupState: scopeDetails.state,
+    listenerState: listenerConfig.state, listening: true,
+    egressState: probeResult.event?.state || 'UNKNOWN', serviceResults
+  });
+
+  if (scopeDetails.group_type === 'fallback') {
+    const rankedFallback = rankHealthyCandidates(snapshot, { source: 'dev_group' });
+    const result = {
+      ok: false, code: 'DEV_FALLBACK_PINNING_REFUSED', state: 'NATIVE_FALLBACK_ONLY',
+      mode: 'NATIVE_FALLBACK_ONLY', fault_attribution: egressFault,
+      observed_at: now(), mutated: false, verified: false,
+      candidate_digest: scopeDetails.candidate_digest,
+      candidate_count: rankedFallback.candidates.length,
+      services: serviceResults
+    };
+    if (apply) recordRecovery(result);
+    return result;
+  }
+
+  if (scopeDetails.group_type !== 'selector') {
+    return {
+      ok: false, code: 'DEV_GROUP_TYPE_UNSUPPORTED', state: 'BLOCKED', mode: 'UNSUPPORTED',
+      fault_attribution: 'DEV_GROUP_UNSAFE', observed_at: now(), mutated: false, verified: false,
+      services: serviceResults
+    };
+  }
+
+  if (!apply) {
+    const rankedDryRun = rankHealthyCandidates(snapshot, {
+      source: 'dev_group',
+      excludeNames: scopeDetails.current_member ? [scopeDetails.current_member] : []
+    });
+    return {
+      ok: false, code: 'SCOPED_MUTATION_OPT_IN_REQUIRED', state: 'BLOCKED', mode: 'SELECTOR_DRY_RUN',
+      fault_attribution: egressFault, observed_at: now(), mutated: false, verified: false,
+      candidate_digest: scopeDetails.candidate_digest,
+      candidate_count: rankedDryRun.candidates.length,
+      previous_member_hash: scopeDetails.current_member_hash,
+      ...(rankedDryRun.candidates[0] ? { candidate_hash: shortHash(rankedDryRun.candidates[0].name) } : {}),
+      services: serviceResults
+    };
+  }
+
+  const recoveryFile = path.join(dataRoot, RECOVERY_RELATIVE_PATH);
+  const recoveryLockPath = `${recoveryFile}.lock`;
+  const lock = acquireFileLock(recoveryLockPath, 'RECOVERY_RECORD_LOCKED', 'RECOVERY_RECORD_LOCK_FAILED');
+  if (!lock.ok) return { ok: false, code: lock.code, state: 'BLOCKED', mode, mutated: false, verified: false };
+
+  let switchStarted = false;
+  try {
+    const existing = readJsonEvents(recoveryFile, 'RECOVERY_RECORD_UNREADABLE');
+    if (!existing.ok) return { ok: false, code: existing.code, state: 'BLOCKED', mode, mutated: false, verified: false };
+    const nowIso = now();
+    const nowMs = Date.parse(nowIso);
+    if (!Number.isFinite(nowMs))
+      return { ok: false, code: 'RECOVERY_OBSERVATION_TIME_INVALID', state: 'BLOCKED', mode, mutated: false, verified: false };
+
+    const lastHealthyIndex = existing.events.findLastIndex(event => event?.state === 'HEALTHY');
+    if (existing.events.slice(lastHealthyIndex + 1).some(event => ['UNKNOWN', 'PENDING'].includes(event?.mutation_state)))
+      return { ok: false, code: 'SCOPED_SWITCH_OUTCOME_UNKNOWN', state: 'BLOCKED', mode,
+        mutated: null, mutation_state: 'UNKNOWN', no_retry: true, verified: false };
+    const windowSummary = summarizeRecoveryWindow(existing.events, nowMs);
+    if (windowSummary.last_attempt) {
+      const lastAttemptMs = Date.parse(windowSummary.last_attempt.observed_at || '');
+      if (Number.isFinite(lastAttemptMs) && nowMs >= lastAttemptMs && nowMs - lastAttemptMs < RECOVERY_DEBOUNCE_MS) {
+        return {
+          ok: false, code: 'RECOVERY_DEBOUNCED', state: 'DEBOUNCED', mode,
+          fault_attribution: egressFault, observed_at: nowIso, mutated: false, verified: false,
+          attempt: windowSummary.attempts_in_window, max_attempts: MAX_RECOVERY_ATTEMPTS,
+          next_retry_at: new Date(lastAttemptMs + RECOVERY_DEBOUNCE_MS).toISOString(),
+          services: serviceResults
+        };
+      }
+    }
+
+    if (windowSummary.attempts_in_window >= MAX_RECOVERY_ATTEMPTS) {
+      const exhausted = sanitizeRecoveryEvent({
+        state: 'BLOCKED', code: 'RECOVERY_BUDGET_EXHAUSTED', mode,
+        fault_attribution: egressFault, observed_at: nowIso, mutated: false, verified: false,
+        attempt: windowSummary.attempts_in_window, candidate_digest: scopeDetails.candidate_digest,
+        services: serviceResults
+      });
+      writeJsonEventsAtomic(recoveryFile, { schema_version: 1, events: [...existing.events, exhausted].slice(-100) });
+      return { ok: false, ...exhausted };
+    }
+
+    const ranked = rankHealthyCandidates(snapshot, {
+      source: 'dev_group',
+      excludeNames: scopeDetails.current_member ? [scopeDetails.current_member] : [],
+      excludeHashes: windowSummary.failed_candidate_hashes
+    });
+    if (!ranked.ok || !ranked.candidates.length) {
+      const exhaustedCandidates = sanitizeRecoveryEvent({
+        state: 'BLOCKED', code: 'DEV_HEALTHY_CANDIDATES_EXHAUSTED', mode,
+        fault_attribution: classifyDevProxyFault({ pipeOk: true, snapshotOk: true, groupState: scopeDetails.state,
+          listenerState: listenerConfig.state, listening: true, candidatesExhausted: true }),
+        observed_at: nowIso, mutated: false, verified: false,
+        attempt: windowSummary.attempts_in_window, candidate_digest: scopeDetails.candidate_digest,
+        candidate_count: 0, services: serviceResults
+      });
+      writeJsonEventsAtomic(recoveryFile, { schema_version: 1, events: [...existing.events, exhaustedCandidates].slice(-100) });
+      return { ok: false, ...exhaustedCandidates };
+    }
+
+    const targetCandidate = ranked.candidates[0].name;
+    const targetHash = shortHash(targetCandidate);
+    const previousMember = scopeDetails.current_member;
+    const validMemberSet = new Set(scopeDetails.members);
+    const attemptNumber = windowSummary.attempts_in_window + 1;
+
+    const freshSnapshot = await inspectMihomo(found.pipePath, { getJson: options.getJson, now, includePlanningData: true });
+    const freshScope = inspectDevScopeDetails(freshSnapshot);
+    const freshListener = developmentListenerInfo(freshSnapshot);
+    if (!freshSnapshot.ok || !freshScope.ok || freshScope.group_type !== 'selector' ||
+        freshScope.candidate_digest !== scopeDetails.candidate_digest ||
+        freshScope.current_member !== previousMember || !freshScope.members.includes(targetCandidate) ||
+        freshListener.state !== 'CONFIGURED')
+      return { ok: false, code: 'DEV_PROXY_SCOPE_CHANGED_NO_SWITCH', state: 'BLOCKED', mode,
+        mutated: false, verified: false };
+
+    // Persist intent before a write. A crash or failed readback must not trigger another switch.
+    const pending = sanitizeRecoveryEvent({
+      state: 'BLOCKED', code: 'SCOPED_SWITCH_OUTCOME_UNKNOWN', mode,
+      fault_attribution: egressFault, observed_at: now(), mutated: null,
+      mutation_state: 'PENDING', no_retry: true, verified: false,
+      attempt: attemptNumber, candidate_digest: scopeDetails.candidate_digest,
+      candidate_hash: targetHash, previous_member_hash: scopeDetails.current_member_hash
+    });
+    writeJsonEventsAtomic(recoveryFile, { schema_version: 1, events: [...existing.events, pending].slice(-100) });
+    switchStarted = true;
+    const switched = await switchDevGroupSelector(found.pipePath, targetCandidate, options);
+    if (!switched.ok) {
+      const failedSwitch = sanitizeRecoveryEvent({
+        state: 'BLOCKED', code: 'SCOPED_SWITCH_OUTCOME_UNKNOWN', mode,
+        fault_attribution: egressFault, observed_at: now(), mutated: null,
+        mutation_state: 'UNKNOWN', no_retry: true, verified: false,
+        attempt: attemptNumber, candidate_digest: scopeDetails.candidate_digest,
+        candidate_hash: targetHash, previous_member_hash: scopeDetails.current_member_hash,
+        candidate_count: ranked.candidates.length, services: serviceResults
+      });
+      writeJsonEventsAtomic(recoveryFile, { schema_version: 1, events: [...existing.events, failedSwitch].slice(-100) });
+      return { ok: false, ...failedSwitch };
+    }
+
+    const postProbe = await probeDevelopmentEgress({
+      ...options, dataRoot, services: requestedServices, forceFresh: true
+    });
+    const postServices = postProbe.event?.services || null;
+    if (postProbe.ok && postProbe.event?.state === 'REACHABLE') {
+      const recovered = sanitizeRecoveryEvent({
+        state: 'RECOVERED', code: 'DEV_PROXY_RECOVERED_VERIFIED', mode,
+        fault_attribution: 'HEALTHY', observed_at: now(), mutated: true, verified: true,
+        attempt: attemptNumber, rollback_state: 'NOT_NEEDED',
+        candidate_digest: scopeDetails.candidate_digest, candidate_hash: targetHash,
+        previous_member_hash: scopeDetails.current_member_hash,
+        candidate_count: ranked.candidates.length, services: postServices
+      });
+      writeJsonEventsAtomic(recoveryFile, { schema_version: 1, events: [...existing.events, recovered].slice(-100) });
+      return { ok: true, ...recovered };
+    }
+
+    let rollbackState = 'NOT_AVAILABLE';
+    if (previousMember && previousMember !== targetCandidate && validMemberSet.has(previousMember)) {
+      const rolledBack = await switchDevGroupSelector(found.pipePath, previousMember, options);
+      rollbackState = rolledBack.ok ? 'ATTEMPTED_OK' : 'ATTEMPTED_FAILED';
+    }
+    const failedVerify = sanitizeRecoveryEvent({
+      state: 'BLOCKED', code: 'POST_SWITCH_VERIFICATION_FAILED', mode,
+      fault_attribution: 'POST_SWITCH_VERIFICATION_FAILED', observed_at: now(),
+      mutated: true, verified: false, attempt: attemptNumber, rollback_state: rollbackState,
+      candidate_digest: scopeDetails.candidate_digest, candidate_hash: targetHash,
+      previous_member_hash: scopeDetails.current_member_hash,
+      candidate_count: ranked.candidates.length, services: postServices
+    });
+    writeJsonEventsAtomic(recoveryFile, { schema_version: 1, events: [...existing.events, failedVerify].slice(-100) });
+    return { ok: false, ...failedVerify };
+  } catch {
+    if (switchStarted) return { ok: false, code: 'SCOPED_SWITCH_OUTCOME_UNKNOWN', state: 'BLOCKED', mode,
+      mutated: null, mutation_state: 'UNKNOWN', no_retry: true, verified: false };
+    return { ok: false, code: 'RECOVERY_EXECUTION_FAILED', state: 'BLOCKED', mode, mutated: false, verified: false };
+  } finally {
+    releaseFileLock(recoveryLockPath, lock.fd);
+  }
+}
+
+module.exports = { CANDIDATE_DELAY_TIMEOUT_MS, CANDIDATE_HEALTH_URL, DEV_LISTENER_PORT, DEV_SERVICE_TARGETS,
+  MAX_CANDIDATE_REFRESH_CONCURRENCY, MAX_CANDIDATE_REFRESH_COUNT, classifyDevProxyFault, discoverMihomoPipe,
+  inspectMihomo, latestProbeStatus, latestRecoveryStatus, planDevListener, probeDevelopmentEgress,
+  putJson, rankHealthyCandidates, readMihomoPanelStatus, readVergeScriptStage, recordProbeObservation,
+  recoverDevelopmentProxy, refreshCandidateDelays, refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript };

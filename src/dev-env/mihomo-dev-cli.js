@@ -1,48 +1,147 @@
 #!/usr/bin/env node
 'use strict';
 
+const path = require('node:path');
+const net = require('node:net');
 const { DATA_ROOT } = require('../core/paths.js');
-const { DEV_LISTENER_PORT, discoverMihomoPipe, inspectMihomo, latestProbeStatus,
-  planDevListener, probeDevelopmentEgress, readMihomoPanelStatus, readVergeScriptStage,
-  refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript } = require('./mihomo-dev-scope.js');
+const defaultScope = require('./mihomo-dev-scope.js');
 
-async function main(argv) {
-  if (argv[0] === 'run') {
+const USAGE = 'node src/dev-env/mihomo-dev-cli.js status|probe [--services npm,github]|heal [--services npm,github] [--apply]|refresh-candidates [--group-type fallback|selector]|stage [--group-type fallback|selector]|refresh-stage [--group-type fallback|selector] [--refresh-candidates]|read-stage; run -- PROGRAM [ARG ...]';
+
+function parseOptionArgs(rest, allowedFlags) {
+  let services;
+  let groupType;
+  let apply = false;
+  let refreshCandidates = false;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === '--apply' && allowedFlags.includes('apply')) {
+      apply = true;
+    } else if (arg === '--refresh-candidates' && allowedFlags.includes('refresh-candidates')) {
+      refreshCandidates = true;
+    } else if (arg === '--services' && allowedFlags.includes('services')) {
+      if (i + 1 >= rest.length || !rest[i + 1] || rest[i + 1].startsWith('--')) return { ok: false, code: 'USAGE' };
+      services = rest[++i].split(',').map(item => item.trim()).filter(Boolean);
+      if (!services.length) return { ok: false, code: 'DEV_SERVICE_TARGET_INVALID' };
+    } else if (arg === '--group-type' && allowedFlags.includes('group-type')) {
+      if (i + 1 >= rest.length || !rest[i + 1] || rest[i + 1].startsWith('--')) return { ok: false, code: 'USAGE' };
+      groupType = rest[++i].trim().toLowerCase();
+    } else {
+      return { ok: false, code: 'USAGE' };
+    }
+  }
+  return { ok: true, services, groupType, apply, refreshCandidates };
+}
+
+async function main(argv, deps = {}) {
+  if (!Array.isArray(argv) || !argv.length) return { ok: false, code: 'USAGE', usage: USAGE };
+  const scope = { ...defaultScope, ...(deps.scope || {}) };
+  const dataRoot = deps.dataRoot || DATA_ROOT;
+  const command = argv[0];
+  const rest = argv.slice(1);
+
+  if (command === 'run') {
     const separator = argv.indexOf('--');
-    if (separator !== 1 || !argv[2])
-      return { ok: false, code: 'USAGE', usage: 'node src/dev-env/mihomo-dev-cli.js run -- PROGRAM [ARG ...]' };
-    const result = await runDevelopmentCommand(argv[2], argv.slice(3));
+    if (separator !== 1 || !argv[2]) return { ok: false, code: 'USAGE', usage: USAGE };
+    const result = await scope.runDevelopmentCommand(argv[2], argv.slice(3), deps.runOptions);
     return { ...result, command_output: 'inherited; not captured in diagnostics' };
   }
-  if (argv.length !== 1 || !['status', 'probe', 'stage', 'refresh-stage', 'read-stage'].includes(argv[0]))
-    return { ok: false, code: 'USAGE', usage: 'node src/dev-env/mihomo-dev-cli.js status|probe|stage|refresh-stage|read-stage; run -- PROGRAM [ARG ...]' };
-  if (argv[0] === 'status') return { ok: true, status: await readMihomoPanelStatus({ dataRoot: DATA_ROOT }) };
-  if (argv[0] === 'read-stage') {
-    const result = readVergeScriptStage(DATA_ROOT);
+
+  if (command === 'status') {
+    if (rest.length) return { ok: false, code: 'USAGE', usage: USAGE };
+    return { ok: true, status: await scope.readMihomoPanelStatus({ dataRoot, ...(deps.statusOptions || {}) }) };
+  }
+
+  if (command === 'read-stage') {
+    if (rest.length) return { ok: false, code: 'USAGE', usage: USAGE };
+    const result = scope.readVergeScriptStage(dataRoot);
     const manifest = result.ok ? Object.fromEntries(Object.entries(result.manifest).filter(([key]) => key !== 'script')) : null;
     return result.ok ? { ok: true, code: result.code, manifest,
-      staged_script_path: require('node:path').join(DATA_ROOT, 'dev-proxy', 'verge-dev-listener.stage.json') } : result;
+      staged_script_path: path.join(dataRoot, 'dev-proxy', 'verge-dev-listener.stage.json') } : result;
   }
-  if (argv[0] === 'stage' || argv[0] === 'refresh-stage') {
-    const found = discoverMihomoPipe();
+
+  if (command === 'refresh-candidates') {
+    const parsed = parseOptionArgs(rest, ['group-type']);
+    if (!parsed.ok) return { ok: false, code: parsed.code, ...(parsed.code === 'USAGE' ? { usage: USAGE } : {}) };
+    if (parsed.groupType !== undefined && parsed.groupType !== 'fallback' && parsed.groupType !== 'selector')
+      return { ok: false, code: 'DEV_GROUP_TYPE_UNSUPPORTED' };
+    const found = (deps.discoverPipe || scope.discoverMihomoPipe)();
     if (!found.ok) return found;
-    const snapshot = await inspectMihomo(found.pipePath, { includePlanningData: true });
+    const snapshot = await scope.inspectMihomo(found.pipePath, { includePlanningData: true, ...(deps.inspectOptions || {}) });
     if (!snapshot.ok) return snapshot;
-    const portFree = await new Promise(resolve => {
-      const net = require('node:net');
+    const refreshed = await scope.refreshCandidateDelays(found.pipePath, snapshot, deps.refreshOptions || {});
+    if (!refreshed.ok)
+      return { ok: false, code: refreshed.code, read_only: true, applies: false, installed: false,
+        refresh: refreshed.summary };
+    const portFree = typeof deps.portFree === 'boolean' ? deps.portFree : await new Promise(resolve => {
       const server = net.createServer();
       server.once('error', () => resolve(false));
-      server.listen(DEV_LISTENER_PORT, '127.0.0.1', () => server.close(() => resolve(true)));
+      server.listen(scope.DEV_LISTENER_PORT, '127.0.0.1', () => server.close(() => resolve(true)));
     });
-    const stageInput = { port: DEV_LISTENER_PORT, occupied_tcp_ports: portFree ? [] : [DEV_LISTENER_PORT],
-      existing_listeners: snapshot.planning_data?.listeners || [] };
-    const result = argv[0] === 'refresh-stage'
-      ? refreshVergeScriptStage(snapshot, stageInput, DATA_ROOT)
-      : stageVergeScript(snapshot, stageInput, DATA_ROOT);
-    return result.ok ? { ok: true, code: result.code, manifest: result.manifest } : result;
+    const stageInput = { port: scope.DEV_LISTENER_PORT, occupied_tcp_ports: portFree ? [] : [scope.DEV_LISTENER_PORT],
+      existing_listeners: refreshed.snapshot.planning_data?.listeners || [],
+      ...(parsed.groupType ? { group_type: parsed.groupType } : {}) };
+    const dryRun = scope.planDevListener(refreshed.snapshot, stageInput);
+    return { ok: dryRun.ok === true, code: dryRun.code, read_only: true, applies: false, installed: false,
+      refresh: refreshed.summary,
+      dry_run: dryRun.ok ? { ok: true, code: dryRun.code, applies: false, scope: dryRun.scope }
+        : { ok: false, code: dryRun.code, applies: false } };
   }
-  const result = await probeDevelopmentEgress({ dataRoot: DATA_ROOT });
-  return { ok: result.ok === true, result, latest: latestProbeStatus(DATA_ROOT) };
+
+  if (command === 'stage' || command === 'refresh-stage') {
+    const parsed = parseOptionArgs(rest, command === 'refresh-stage' ? ['group-type', 'refresh-candidates'] : ['group-type']);
+    if (!parsed.ok) return { ok: false, code: parsed.code, ...(parsed.code === 'USAGE' ? { usage: USAGE } : {}) };
+    if (parsed.groupType !== undefined && parsed.groupType !== 'fallback' && parsed.groupType !== 'selector')
+      return { ok: false, code: 'DEV_GROUP_TYPE_UNSUPPORTED' };
+    const found = (deps.discoverPipe || scope.discoverMihomoPipe)();
+    if (!found.ok) return found;
+    let snapshot = await scope.inspectMihomo(found.pipePath, { includePlanningData: true, ...(deps.inspectOptions || {}) });
+    if (!snapshot.ok) return snapshot;
+    let refresh;
+    if (parsed.refreshCandidates) {
+      refresh = await scope.refreshCandidateDelays(found.pipePath, snapshot, deps.refreshOptions || {});
+      if (!refresh.ok) return { ok: false, code: refresh.code, staged: false, installed: false, refresh: refresh.summary };
+      snapshot = refresh.snapshot;
+    }
+    const portFree = typeof deps.portFree === 'boolean' ? deps.portFree : await new Promise(resolve => {
+      const server = net.createServer();
+      server.once('error', () => resolve(false));
+      server.listen(scope.DEV_LISTENER_PORT, '127.0.0.1', () => server.close(() => resolve(true)));
+    });
+    const stageInput = { port: scope.DEV_LISTENER_PORT, occupied_tcp_ports: portFree ? [] : [scope.DEV_LISTENER_PORT],
+      existing_listeners: snapshot.planning_data?.listeners || [],
+      ...(parsed.groupType ? { group_type: parsed.groupType } : {}) };
+    const result = command === 'refresh-stage'
+      ? scope.refreshVergeScriptStage(snapshot, stageInput, dataRoot)
+      : scope.stageVergeScript(snapshot, stageInput, dataRoot);
+    return result.ok ? { ok: true, code: result.code, manifest: result.manifest,
+      ...(refresh ? { refresh: refresh.summary, installed: false } : {}) } : result;
+  }
+
+  if (command === 'probe') {
+    const parsed = parseOptionArgs(rest, ['services']);
+    if (!parsed.ok) return { ok: false, code: parsed.code, ...(parsed.code === 'USAGE' ? { usage: USAGE } : {}) };
+    const result = await scope.probeDevelopmentEgress({
+      dataRoot,
+      ...(parsed.services ? { services: parsed.services } : {}),
+      ...(deps.probeOptions || {})
+    });
+    return { ok: result.ok === true, result, latest: scope.latestProbeStatus(dataRoot) };
+  }
+
+  if (command === 'heal') {
+    const parsed = parseOptionArgs(rest, ['services', 'apply']);
+    if (!parsed.ok) return { ok: false, code: parsed.code, ...(parsed.code === 'USAGE' ? { usage: USAGE } : {}) };
+    const result = await scope.recoverDevelopmentProxy({
+      dataRoot,
+      apply: parsed.apply === true,
+      ...(parsed.services ? { services: parsed.services } : {}),
+      ...(deps.healOptions || {})
+    });
+    return { ok: result.ok === true, result, latest: scope.latestRecoveryStatus(dataRoot) };
+  }
+
+  return { ok: false, code: 'USAGE', usage: USAGE };
 }
 
 if (require.main === module) {
