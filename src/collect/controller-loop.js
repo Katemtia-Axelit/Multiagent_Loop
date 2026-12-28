@@ -1113,7 +1113,7 @@ function collectPlan(token) {
 function collectPlanArtifact(token, proposedProof, revision=null) {
   sanitizeToken(token);
   if (derivedBuildPhase(token)) return fail('DERIVED_BUILD_PHASE_ALREADY_STARTED', 'Plan Collection remains preserved');
-  const located = findTaskTranscript(token);
+  const located = revision ? null : findTaskTranscript(token);
   const proofs = revision
     ? [require('../core/reviewed-plan-revision.js').probeReviewedRevision(token,revision)]
     : located.matches.map(m => probePlanArtifact(token, m.path)).filter(Boolean);
@@ -1157,9 +1157,11 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
         if (!existing || existing.task_token !== token) return { kind: 'FAIL', code: 'READY_STATE_COLLECTION_INVALID_NO_OVERWRITE' };
         const sameRevision = !revision || (existing.identity?.generation_id === proof.generation_id &&
           existing.plan_artifact?.sha256 === proof.plan_sha256 &&
-          existing.revision_evidence?.marker === proof.revision_review?.marker);
+          existing.revision_evidence?.marker === proof.revision_review?.marker &&
+          (!revision.unboundTypo || existing.revision_evidence?.revision_kind === 'UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO'));
         if (sameRevision) return { kind: 'READY', collection: existing, collection_path: output,
           collection_sha256: sha256File(output), state: prior, idempotent: true };
+        if (revision?.unboundTypo) return { kind: 'FAIL', code: 'UNBOUND_REVISION_DUPLICATE_REFUSED' };
         try { revisionBase = reviewedRevisionBase(token, membership, prior, existing, proof); }
         catch (error) { return { kind: 'FAIL', code: error.message }; }
       }
@@ -1176,7 +1178,18 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
       if (!revisionBase && (prior?.state === 'CONTROLLER_READY' || fs.existsSync(output))) {
         return { kind: 'FAIL', code: 'COLLECTION_EXISTS_WITHOUT_VERIFIED_COMMIT' };
       }
-      if (!revisionBase && !['READY', 'DISPATCHED', 'RUNNING'].includes(prior?.state)) {
+      const isUnboundTypoRevision = Boolean(revision?.unboundTypo &&
+        proof.revision_review?.revision_kind === 'UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO' &&
+        proof.revision_review?.original_collection_absent === true &&
+        proof.revision_review?.original_collection_sha256 === null &&
+        proof.revision_review?.original_accepted === false);
+      if (revision?.unboundTypo && !isUnboundTypoRevision) {
+        return { kind: 'FAIL', code: 'UNBOUND_TYPO_REVISION_PROVENANCE_INVALID' };
+      }
+      const eligibleStates = isUnboundTypoRevision
+        ? ['READY', 'DISPATCHED', 'RUNNING', 'NO_HANDOFF']
+        : ['READY', 'DISPATCHED', 'RUNNING'];
+      if (!revisionBase && !eligibleStates.includes(prior?.state)) {
         return { kind: 'FAIL', code: 'PLAN_STATE_NOT_ELIGIBLE', state: prior?.state || null };
       }
       const evidence = resolveResponseAndTranscript(match, token);
@@ -1194,13 +1207,28 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
         const state = writeStateUnlocked(token, 'POLICY_VIOLATION_INTERNAL_SUBAGENT', { count: evidence.subagents.length });
         return { kind: 'FAIL', code: 'POLICY_VIOLATION_INTERNAL_SUBAGENT', state };
       }
-      if (!revisionBase && prior.state !== 'RUNNING') writeStateUnlocked(token, 'RUNNING', { operation: 'collect-plan' });
+      const transitionContext = isUnboundTypoRevision && prior?.state === 'NO_HANDOFF'
+        ? { kind: 'LATE_HANDOFF_RECOVERY', evidence_verified: true }
+        : {};
+      if (!revisionBase && prior.state !== 'RUNNING') {
+        writeStateUnlocked(token, 'RUNNING', {
+          operation: isUnboundTypoRevision ? 'collect-unbound-typo-revision' : 'collect-plan'
+        }, transitionContext);
+      }
       let derivedProposal = null;
       if (task.derived_build_scope) {
         try {
           const scope = require('../transport/derived-build-scope-store.js');
           derivedProposal = scope.parseProposal(fs.readFileSync(proof.plan_path, 'utf8'), task.derived_build_scope);
         } catch (error) { return { kind: 'FAIL', code: error.message }; }
+      }
+      let inheritanceEvidence = null;
+      if (task.run_artifact_inheritance) {
+        try {
+          inheritanceEvidence = collectInheritanceEvidence(token, task);
+        } catch (error) {
+          return { kind: 'FAIL', code: error.code || error.message || 'INHERITANCE_EVIDENCE_INVALID' };
+        }
       }
       const collection = {
         schema_version: 1, task_token: token, collected_at: nowIso(),
@@ -3102,6 +3130,10 @@ if (require.main === module) {
       const [,token,conversation,generation,marker,planSha,reviewId]=args;
       collectPlanArtifact(token,null,{conversation,generation,marker,planSha,reviewId,confirmed:true});
     }
+    else if (command === 'collect-reviewed-revision' && args.length === 9 && args[7] === 'UNBOUND_SINGLE_CHAR_TYPO' && args[8] === 'CONTROLLER_CONFIRMED') {
+      const [,token,conversation,generation,marker,planSha,reviewId]=args;
+      collectPlanArtifact(token,null,{conversation,generation,marker,planSha,reviewId,confirmed:true,unboundTypo:true});
+    }
     else if (command === 'collect-plan' && args[1]) collectPlan(args[1]);
     else if (command === 'watch' && args[1]) watch(args[1], args[2], args[3]);
     else if (command === 'mark' && args[1] && args[2]) markState(args[1], args[2], args[3]);
@@ -3126,7 +3158,7 @@ if (require.main === module) {
 }
 module.exports = {
   TERMINAL_STATES, transitionAllowed, writeState, writeStateUnlocked,
-  findCompletedPlanArtifact, collect, collectLocked, commitCollectionLocked, recoverPreparedCollectionLocked,
+  findCompletedPlanArtifact, collectPlanArtifact, collect, collectLocked, commitCollectionLocked, recoverPreparedCollectionLocked,
   reviewedRevisionBase, commitReviewedRevisionLocked, findTaskTranscript,
   markState, watch, findHandoffMatches, resolveResponseAndTranscript, detectPendingAskQuestion,
   dispatchFailureRecoveryEvidence, recoverDispatchReceiptLocked,

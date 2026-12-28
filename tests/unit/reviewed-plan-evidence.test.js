@@ -148,3 +148,114 @@ test('archive recognizes only the exact native model-unavailable error',()=>{
  assert.equal(isModelUnavailableTerminal({text:'Model unavailable'}),false);
  assert.equal(isModelUnavailableTerminal({text:'[当前模型暂不可用，请发送 继续 或新开对话 (1798359061315-aafe1ed6)] done'}),false);
 });
+
+test('unboundTypoPlanForRevision validates uncollected single-char typo CreatePlan and fails closed on conflicts',()=>{
+ const {unboundTypoPlanForRevision}=require('../../src/core/reviewed-plan-evidence.js');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'unbound-rev-ev-'));
+ try{
+  const token='DOT_INFRA_UNBOUND_EV_20261229_0250';
+  const typo='DOT_INFRA_UNBOUND_EW_20261229_0250';
+  const id='DOT-INFRA-UNBOUND-EV-20261229-0250';
+  const planToken='DOT_INFRA_UNBOUND_EV_PLAN_20261229_0250';
+  const cid='11111111-1111-4111-8111-111111111111';
+  const gen='22222222-2222-4222-8222-222222222222';
+  const thread='33333333-3333-4333-8333-333333333333';
+  const workspace=path.join(root,'ws','proj'),traceRoot=path.join(root,'traces'),plansDir=path.join(root,'plans');
+  const prompt=`TASK_ID: ${id}\nTASK_TOKEN: ${token}\nPLAN_TOKEN: ${planToken}\n`;
+  const sent=new Date(Date.now()-10000).toISOString(),respAt=new Date(Date.now()-2000).toISOString();
+  const put=(f,v)=>{fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,typeof v==='string'?v:JSON.stringify(v))};
+  const taskFile=path.join(root,'tasks',token+'.json');
+  put(taskFile,{task_token:token,task_id:id,mode:'Plan',mutation:'READ_ONLY',workspace,prompt,
+   phase_model_profiles:{plan:{model:'GPT-6.2 Astra',reasoning:'Max',fast:false,context:'272K'}}});
+  const envSha=sha(fs.readFileSync(taskFile));
+  put(path.join(root,'dispatches',token+'.json'),{status:'SUBMITTED',task_token:token,task_id:id,
+   requested_mode:'Plan',verified_mode:'Plan',no_retry:true,conversation_id:cid,envelope_sha256:envSha,updated_at:sent});
+  put(path.join(root,'state',token+'.json'),{task_token:token,state:'NO_HANDOFF'});
+  const planBody=`# Plan\nTASK_ID: ${id}\nTASK_TOKEN: ${typo}\nPLAN_TOKEN: ${planToken}`;
+  const planFile=path.join(plansDir,'typo.plan.md');
+  put(planFile,'---\nname: Typo Plan\nisProject: false\n---\n\n'+planBody+'\n');
+  const originalSha=sha(fs.readFileSync(planFile));
+  const tx=path.join(root,'projects','proj','agent-transcripts',cid,cid+'.jsonl');
+  put(tx,[
+   JSON.stringify({role:'user',message:{content:[{type:'text',text:prompt}]}}),
+   JSON.stringify({role:'assistant',message:{content:[{type:'tool_use',name:'CreatePlan',input:{name:'Typo Plan',plan:planBody}}]}}),
+   JSON.stringify({type:'turn_ended',status:'success'})
+  ].join('\n')+'\n');
+  const traceDir=path.join(traceRoot,'proj',cid);
+  put(path.join(traceDir,'responses.jsonl'),JSON.stringify({hook_event_name:'afterAgentResponse',conversation_id:cid,
+   generation_id:gen,model:'gpt-6.2-astra-max',workspace_root:workspace,transcript_path:tx,timestamp:respAt,text:''})+'\n');
+  put(path.join(traceDir,'handoffs','h.md'),`| Conversation ID | ${cid} |\n| Generation ID | ${gen} |\n`);
+  const args={root,m:{task_id:id,task_token:token,plan_token:planToken},e:{workspace},
+   binding:{state:'ARMED',phase:'PlanReady',no_retry:true,task_id:id,task_token:token,plan_token:planToken,
+    codex_thread_id:thread,expected_workspace:workspace,plans_directory:plansDir,conversation_id:cid},
+   expectedModel:'gpt-6.2-astra-max',originalSha,findTranscripts:()=>({matches:[{path:tx}]}),traceRoot,plansDir};
+  const proof=unboundTypoPlanForRevision(args);
+  assert.equal(proof.accepted,false);
+  assert.equal(proof.original_collection_absent,true);
+  assert.equal(proof.typo_token,typo);
+  assert.equal(proof.plan_sha256,originalSha);
+  // Negative cases: TOKEN_MISMATCH state, existing collection/review/build/intent, wrong sha/model/conversation.
+  put(path.join(root,'state',token+'.json'),{task_token:token,state:'TOKEN_MISMATCH'});
+  assert.throws(()=>unboundTypoPlanForRevision(args),/UNBOUND_TYPO_DISPATCH_OR_STATE_INVALID/);
+  put(path.join(root,'state',token+'.json'),{task_token:token,state:'DISPATCHED'});
+  assert.equal(unboundTypoPlanForRevision(args).generation_id,gen);
+  assert.throws(()=>unboundTypoPlanForRevision({...args,originalSha:'A'.repeat(64)}),/UNBOUND_TYPO_CANDIDATE_MISMATCH/);
+  assert.throws(()=>unboundTypoPlanForRevision({...args,expectedModel:'other'}),/UNBOUND_TYPO_CANDIDATE_MISMATCH/);
+  assert.throws(()=>unboundTypoPlanForRevision({...args,binding:{...args.binding,conversation_id:'44444444-4444-4444-8444-444444444444'}}),/UNBOUND_TYPO_CANDIDATE_MISMATCH/);
+  put(path.join(root,'collections',token+'.json'),{});
+  assert.throws(()=>unboundTypoPlanForRevision(args),/UNBOUND_TYPO_REVISION_NOT_ELIGIBLE/);
+  fs.unlinkSync(path.join(root,'collections',token+'.json'));
+  put(path.join(root,'reviews',token+'.json'),{});
+  assert.throws(()=>unboundTypoPlanForRevision(args),/UNBOUND_TYPO_REVISION_NOT_ELIGIBLE/);
+  fs.unlinkSync(path.join(root,'reviews',token+'.json'));
+  put(path.join(root,'state','cursor-build-invocations',token+'.json'),{});
+  assert.throws(()=>unboundTypoPlanForRevision(args),/UNBOUND_TYPO_REVISION_NOT_ELIGIBLE/);
+  fs.unlinkSync(path.join(root,'state','cursor-build-invocations',token+'.json'));
+  put(path.join(root,'recovery-evidence',token+'.plan-revision-intent.json'),{});
+  assert.throws(()=>unboundTypoPlanForRevision(args),/UNBOUND_TYPO_REVISION_NOT_ELIGIBLE/);
+ }finally{fs.rmSync(root,{recursive:true,force:true})}
+});
+
+test('reviewedPlan enforces strict unbound-typo provenance invariants when original_collection_sha256 is null',()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'reviewed-unbound-'));
+ try{
+  const token='DOT_INFRA_UNBOUND_RP_20261229_0250',id='DOT-INFRA-UNBOUND-RP-20261229-0250',
+   planToken='DOT_INFRA_UNBOUND_RP_PLAN_20261229_0250',
+   cid='11111111-1111-4111-8111-111111111111',origGen='22222222-2222-4222-8222-222222222222',
+   revGen='33333333-3333-4333-8333-333333333333',thread='44444444-4444-4444-8444-444444444444',
+   workspace=path.join(root,'ws'),plans=path.join(root,'plans'),plan=path.join(plans,'rev.plan.md'),tx=path.join(root,'tx.jsonl');
+  const put=(f,v)=>{fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,typeof v==='string'?v:JSON.stringify(v))};
+  put(plan,id+'\n'+token+'\nPLAN_TOKEN: '+planToken+'\n');put(tx,'tx');
+  const envelope=path.join(root,'envelopes',token+'.json');put(envelope,{task_id:id});
+  const envHash=sha(fs.readFileSync(envelope)),model='gpt-6.2-astra-max',planSha=sha(fs.readFileSync(plan));
+  const rev={source:'CONTROLLER_CONFIRMED_SAME_CONVERSATION_REVISION',
+   revision_kind:'UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO',
+   original_collection_absent:true,original_collection_sha256:null,
+   original_accepted:false,original_token_verified:false,
+   original_generation_id:origGen,original_plan_sha256:'B'.repeat(64),
+   original_handoff_sha256:'C'.repeat(64),original_response_sha256:'D'.repeat(64),
+   original_transcript_sha256:'E'.repeat(64),
+   marker:'PLAN_REVISION_REQUEST_'+thread,review_message_id:thread,response_sha256:'A'.repeat(64)};
+  const cf=path.join(root,'collections',token+'.json');
+  const writeRev=(override)=>{
+   put(cf,{task_token:token,envelope:{task_id:id,mode:'Plan'},identity:{workspace,conversation_id:cid,generation_id:revGen},
+    response_evidence:{conversation_id:cid,generation_id:revGen,model},plan_artifact:{path:plan,sha256:planSha,token_verified:true,mode:'Plan'},
+    transcript:{path:tx,sha256:sha(fs.readFileSync(tx))},dispatch:{envelope_sha256:envHash,status:'SUBMITTED',conversation_id:cid},
+    collection_commit_transaction_id:'tx',revision_evidence:{...rev,...override}});
+   const digest=sha(fs.readFileSync(cf));
+   put(path.join(root,'state',token+'.json'),{state:'CONTROLLER_READY',task_token:token,collection_sha256:digest,
+    collection_commit:{status:'COMMITTED',task_id:id,task_token:token,collection_sha256:digest,transaction_id:'tx',conversation_id:cid,generation_id:revGen}});
+   put(path.join(root,'reviews',token+'.json'),{task_id:id,task_token:token,decision:'ACCEPTED',collection_sha256:digest,collection_path:cf});
+  };
+  put(path.join(root,'dispatches',token+'.json'),{status:'SUBMITTED',task_id:id,task_token:token,conversation_id:cid,verified_mode:'Plan',envelope_sha256:envHash});
+  const args={root,m:{task_id:id,task_token:token,plan_token:planToken},e:{workspace},
+   binding:{task_id:id,task_token:token,plan_token:planToken,codex_thread_id:thread,expected_workspace:workspace,plans_directory:plans},expectedModel:model};
+  writeRev({});
+  assert.equal(reviewedPlan(args).generation_id,revGen);
+  for(const bad of [{revision_kind:'OTHER'},{original_accepted:true},{original_generation_id:revGen},
+   {original_plan_sha256:planSha},{original_transcript_sha256:'bad'}]){
+   writeRev(bad);
+   assert.throws(()=>reviewedPlan(args),/REVIEWED_PLAN_REVISION_IDENTITY_INVALID/);
+  }
+ }finally{fs.rmSync(root,{recursive:true,force:true})}
+});
