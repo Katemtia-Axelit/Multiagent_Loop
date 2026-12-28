@@ -536,7 +536,10 @@ function archivedAgyRegistrationLeaseEvidence(root, lease, binding, record) {
         fs.existsSync(path.join(root, 'state', token + '.json')) ||
         fs.existsSync(path.join(root, 'dispatches', token + '.json')) ||
         fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.plan.json')) ||
+        fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.plan.events.jsonl')) ||
+        fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.agent.json')) ||
         fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.build.json')) ||
+        fs.existsSync(path.join(root, 'state', 'agy-plans', token + '.plan.md')) ||
         fs.existsSync(path.join(root, 'state', 'agy-build-invocations', token + '.json')) ||
         fs.existsSync(path.join(root, 'state', 'cursor-build-invocations', token + '.json'))) return false;
     const dir = path.join(root, 'state', 'cursor-wake-event-claims');
