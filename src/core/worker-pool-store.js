@@ -211,14 +211,50 @@ function readWorkspaceLock(root, workspacePath) {
   return record ? pool.validateWorkspaceLock(record) : null;
 }
 
+function targetBindingDigest(lease, resourceExecutor = null) {
+  return sha(JSON.stringify({
+    worker_id: lease.worker_id,
+    workspace_id: lease.workspace_id,
+    workspace_path: pool.normalizeWorkspace(lease.workspace_path),
+    task_id: lease.task_id,
+    task_token: lease.task_token,
+    lease_epoch: lease.lease_epoch,
+    executor: lease.executor || 'cursor',
+    resource_executor: resourceExecutor !== null ? resourceExecutor : (lease.resource_executor || null),
+    browser_key: lease.browser_key || null,
+    target_key: lease.target_key || null,
+    slot_id: lease.slot_id || null,
+    cdp_host: lease.cdp_host || null,
+    cdp_port: lease.cdp_port ?? null,
+    profile_path: lease.profile_path || null,
+    window_id: lease.window_id || null,
+    cdp_page_id: lease.cdp_page_id || null
+  }));
+}
+
+function findObservationForWorker(observationsByWorker, workerId) {
+  if (!observationsByWorker) return null;
+  const list = Array.isArray(observationsByWorker) ? observationsByWorker : [observationsByWorker];
+  return list.find(o => o && o.worker_id === workerId) || null;
+}
+
+function stripDefaultTargetFields(resource, selectedExecutor) {
+  const clone = { ...resource, executor: selectedExecutor };
+  delete clone.target_key;
+  delete clone.window_id;
+  delete clone.cdp_page_id;
+  return clone;
+}
+
 function makeIdentity(request, resource, target = null) {
+  const effectiveExecutor = request?.executor !== undefined ? request.executor : resource.executor;
   const identity = {
     worker_id: resource.worker_id,
     project_id: resource.project_id,
     workspace_id: resource.workspace_id,
     workspace_path: resource.workspace_path,
     controller_id: resource.controller_id,
-    ...(resource.executor ? { executor: resource.executor } : {}),
+    ...(effectiveExecutor ? { executor: effectiveExecutor } : {}),
     ...(request.local_invocation_id ? { local_invocation_id: request.local_invocation_id } : {}),
     ...(target ? {
       browser_key: target.browser_key,
@@ -249,20 +285,80 @@ function acquireSlotLease(root, request, { now = () => new Date(), observationsB
     const config = readConfig(root);
     const view = registry.forRoot(root);
     const leases = readLeases(root), locks = readWorkspaceLocks(root);
-    const targets = targetContract.validateTargets(config, view, observationsByWorker).resources;
-    const admission = pool.canAdmit(config, leases, locks, request,
+    const requestedWorkspace = pool.normalizeWorkspace(request?.workspace_path) ||
+      pool.normalizeWorkspace(request?.workspace);
+    const candidate = config.resources.find(r =>
+      (request?.worker_id === undefined || r.worker_id === request.worker_id) &&
+      (requestedWorkspace === null || pool.normalizeWorkspace(r.workspace_path) === requestedWorkspace)) || null;
+    if (!candidate) {
+      const targets = targetContract.validateTargets(config, view, observationsByWorker).resources;
+      return pool.canAdmit(config, leases, locks, request, { registeredWorkspaces: view.workspaceIds(), targets });
+    }
+    const resolvedExec = pool.resolveRunExecutor(candidate, request?.executor);
+    if (!resolvedExec.ok) return resolvedExec;
+    const defaultExecutor = candidate.executor || 'cursor';
+    const effectiveExecutor = request?.executor !== undefined ? request.executor : defaultExecutor;
+    const isCrossExecutor = request?.executor !== undefined && effectiveExecutor !== defaultExecutor;
+
+    let effectiveConfig = config;
+    let targets;
+    let target;
+    if (isCrossExecutor) {
+      const defaultTarget = targetContract.resolveResourceTarget(candidate, view, null);
+      const selectedResource = stripDefaultTargetFields(candidate, effectiveExecutor);
+      const observed = findObservationForWorker(observationsByWorker, candidate.worker_id);
+      if (effectiveExecutor === 'cursor') {
+        if (!observed || observed.evidence !== true || !observed.window_id || !observed.cdp_page_id) {
+          return { ok: false, code: 'POOL_TARGET_OBSERVATION_UNPROVEN', no_retry: true };
+        }
+        if (observed.workspace_path !== undefined &&
+            pool.normalizeWorkspace(observed.workspace_path) !== pool.normalizeWorkspace(candidate.workspace_path)) {
+          return { ok: false, code: 'POOL_TARGET_WORKSPACE_MISMATCH', no_retry: true };
+        }
+      } else if (request?.window_id !== undefined && request.window_id !== null ||
+          request?.cdp_page_id !== undefined && request.cdp_page_id !== null) {
+        return { ok: false, code: 'POOL_TARGET_IDENTITY_MISMATCH', no_retry: true };
+      }
+      effectiveConfig = {
+        ...config,
+        resources: config.resources.map(r => r.worker_id === candidate.worker_id ? selectedResource : r)
+      };
+      targets = targetContract.validateTargets(effectiveConfig, view, observed ? [observed] : null).resources;
+      target = targetContract.resolveResourceTarget(selectedResource, view, observed || null);
+      if (!target || target.browser_key === defaultTarget.browser_key || target.target_key === defaultTarget.target_key) {
+        return { ok: false, code: 'POOL_TARGET_IDENTITY_MISMATCH', no_retry: true };
+      }
+      if (effectiveExecutor === 'cursor' &&
+          (!target.identity_observed || !target.window_id || !target.cdp_page_id || !target.browser_key || !target.target_key)) {
+        return { ok: false, code: 'POOL_TARGET_OBSERVATION_UNPROVEN', no_retry: true };
+      }
+      if (effectiveExecutor === 'agy-cli' &&
+          (target.executor !== 'agy-cli' || !target.browser_key || !target.target_key ||
+           target.window_id !== null || target.cdp_page_id !== null)) {
+        return { ok: false, code: 'POOL_TARGET_IDENTITY_MISMATCH', no_retry: true };
+      }
+    } else {
+      targets = targetContract.validateTargets(config, view, observationsByWorker).resources;
+      target = targets.find(t => t.worker_id === candidate.worker_id) || null;
+    }
+
+    const admission = pool.canAdmit(effectiveConfig, leases, locks, request,
       { registeredWorkspaces: view.workspaceIds(), targets });
     if (!admission.ok) return admission;
     const resource = admission.resource;
-    const target = targets.find(t => t.worker_id === resource.worker_id) || null;
     const identity = makeIdentity(request, resource, target);
     const epoch = Math.max(0, ...leases.filter(l => l.worker_id === resource.worker_id).map(l => l.lease_epoch)) + 1;
     const at = now().toISOString();
     const lease = {
       schema_version: 1, state: 'ACTIVE', lease_epoch: epoch,
       ...identity, workspace_write_owner: resource.worker_id,
+      ...(isCrossExecutor ? { cross_executor: true, resource_executor: defaultExecutor } : {}),
       no_retry: true, acquired_at: at, updated_at: at
     };
+    if (isCrossExecutor) {
+      lease.target_binding_sha256 = targetBindingDigest(lease, defaultExecutor);
+    }
+    pool.validateLease(lease);
     const lock = {
       schema_version: 1, workspace_path: resource.workspace_path,
       workspace_key: admission.workspace_key, worker_id: resource.worker_id,
@@ -287,6 +383,25 @@ function verifyIdentity(root, request) {
   if (lease.task_token !== request.task_token || lease.task_id !== request.task_id ||
       pool.normalizeWorkspace(lease.workspace_path) !== pool.normalizeWorkspace(request.workspace_path))
     return { ok: false, code: 'POOL_LEASE_IDENTITY_MISMATCH', no_retry: true };
+  if (lease.cross_executor === true || lease.target_binding_sha256 !== undefined) {
+    if (lease.cross_executor !== true || typeof lease.target_binding_sha256 !== 'string' ||
+        !pool.EXECUTORS.has(lease.executor) || !pool.EXECUTORS.has(lease.resource_executor) ||
+        lease.executor === lease.resource_executor || !lease.browser_key || !lease.target_key) {
+      return { ok: false, code: 'POOL_LEASE_TARGET_BINDING_MISMATCH', no_retry: true };
+    }
+    if (lease.executor === 'cursor' &&
+        (!lease.window_id || !lease.cdp_page_id || !lease.cdp_host || !lease.cdp_port || !lease.profile_path)) {
+      return { ok: false, code: 'POOL_LEASE_TARGET_BINDING_MISMATCH', no_retry: true };
+    }
+    if (lease.executor === 'agy-cli' &&
+        (lease.window_id !== null || lease.cdp_page_id !== null ||
+         lease.cdp_host !== null || lease.cdp_port !== null || lease.profile_path !== null)) {
+      return { ok: false, code: 'POOL_LEASE_TARGET_BINDING_MISMATCH', no_retry: true };
+    }
+    if (targetBindingDigest(lease) !== lease.target_binding_sha256) {
+      return { ok: false, code: 'POOL_LEASE_TARGET_BINDING_MISMATCH', no_retry: true };
+    }
+  }
   const observedFields = ['browser_key', 'target_key', 'window_id', 'cdp_page_id'];
   for (const field of observedFields) {
     if (request[field] !== undefined && lease[field] !== undefined && request[field] !== lease[field])

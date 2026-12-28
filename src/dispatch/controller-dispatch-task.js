@@ -497,17 +497,34 @@ function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new 
   }
  }
  const isAgy=e.executor==='agy-cli';
- const poolResource=selectPoolResource(root,e);
+ const query=poolQuery(e,m);
+ const poolResource=selectPoolResource(root,query);
  assert(!poolEnabled(root)||poolResource,'POOL_EXECUTOR_RESOURCE_NOT_REGISTERED_NO_SEND');
  let observedTarget=null;
  try{
   if(poolResource&&!isAgy){
-   const ensured=ensureWindowFn(root,e,poolResource);
+   const isCrossExecutor=(poolResource.executor||'cursor')!=='cursor';
+   const targetResource=cursorCandidateResource(poolResource,isCrossExecutor);
+   const ensured=ensureWindowFn(root,query,targetResource);
    if(ensured&&ensured.code==='WORKSPACE_WINDOW_OPEN_REQUESTED'&&!ensured.window_id){
     // A newly requested window must be independently observed in a second pass.
-    ensureWindowFn(root,e,poolResource);
+    ensureWindowFn(root,query,targetResource);
    }
-   observedTarget=observeTargetFn(root,e,poolResource);
+   observedTarget=observeTargetFn(root,query,targetResource);
+   if(!observedTarget||!observedTarget.window_id||!observedTarget.cdp_page_id||
+      !observedTarget.browser_key||!observedTarget.target_key||
+      (observedTarget.executor||'cursor')!=='cursor'||
+      canonicalWorkspacePath(observedTarget.workspace_path)!==canonicalWorkspacePath(e.workspace))
+    throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
+   if(isCrossExecutor){
+    if(observedTarget.identity_observed!==true)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
+    const defaultTarget=targetContract.resolveResourceTarget(poolResource,registry.forRoot(root),null);
+    if(observedTarget.browser_key===defaultTarget.browser_key||
+       observedTarget.target_key===defaultTarget.target_key)
+     throw Error('POOL_TARGET_IDENTITY_MISMATCH');
+   }
+  }else if(poolResource&&isAgy){
+   validateAgyPoolTarget(root,e,poolResource);
   }
  }catch(error){
   const code=/^[A-Z0-9_]{1,80}$/.test(error?.code||error?.message||'')?String(error.code||error.message):'POOL_TARGET_NOT_BOUND_NO_SEND';
@@ -577,9 +594,11 @@ function writeBindingForTask(root,binding,{expectedSha}={}){
 }
 function atomicallySettleTaskSlot(root,m,e,{disposition='TASK_SETTLED_SLOT_RELEASED',state='SETTLED'}={}){
  if(!poolEnabled(root))return {ok:true,code:'SINGLE_SLOT_NO_POOL_RELEASE'};
- const resource=selectPoolResource(root,e);
+ const query=poolQuery(e,m);
+ const resource=selectPoolResource(root,query);
  if(!resource)return {ok:true,code:'POOL_RESOURCE_NOT_REGISTERED'};
- return poolStore.settleTaskSlot(root,poolIdentityFromManifest(root,e,resource),{archive:{disposition,state}});
+ const executor=m?.executor||e?.executor;
+ return poolStore.settleTaskSlot(root,poolIdentityFromManifest(root,query,resource,{...(executor?{executor}:{})}),{archive:{disposition,state}});
 }
 function directAgentReviewDisposition(decision,resolution){
  return (decision==='ACCEPTED'&&resolution==='ACCEPTED')||
@@ -782,6 +801,42 @@ function previousBindingSettledSha(root,binding){
  const target=poolEnabled(root)?(readCompatibilityPointer(root)?.task_token===binding.task_token?readCompatibilityPointer(root):null):null;
  return bindingDigest(target||binding);
 }
+function poolQuery(e,m=null){
+ const executor=m?.executor!==undefined?m.executor:e?.executor;
+ const workerId=m?.worker_id!==undefined?m.worker_id:e?.worker_id;
+ return {...e,...(executor!==undefined?{executor}:{}),...(workerId!==undefined?{worker_id:workerId}:{})};
+}
+function cursorCandidateResource(resource,stripDefault=false){
+ if(!stripDefault&&(resource.executor||'cursor')==='cursor')return resource;
+ const candidate={...resource,executor:'cursor'};
+ delete candidate.target_key;
+ delete candidate.window_id;
+ delete candidate.cdp_page_id;
+ return candidate;
+}
+function agyCandidateResource(resource,stripDefault=false){
+ if(!stripDefault&&resource.executor==='agy-cli')return resource;
+ const candidate={...resource,executor:'agy-cli'};
+ delete candidate.target_key;
+ delete candidate.window_id;
+ delete candidate.cdp_page_id;
+ return candidate;
+}
+function validateAgyPoolTarget(root,e,resource){
+ const view=registry.forRoot(root);
+ const isCrossExecutor=(resource.executor||'cursor')!=='agy-cli';
+ const target=targetContract.resolveResourceTarget(agyCandidateResource(resource,isCrossExecutor),view,null);
+ if(!target||target.executor!=='agy-cli'||!target.browser_key||!target.target_key||
+    target.window_id!==null||target.cdp_page_id!==null||
+    canonicalWorkspacePath(target.workspace_path)!==canonicalWorkspacePath(e.workspace))
+  throw Error('POOL_TARGET_IDENTITY_MISMATCH');
+ if(isCrossExecutor){
+  const defaultTarget=targetContract.resolveResourceTarget(resource,view,null);
+  if(target.browser_key===defaultTarget.browser_key||target.target_key===defaultTarget.target_key)
+   throw Error('POOL_TARGET_IDENTITY_MISMATCH');
+ }
+ return target;
+}
 function poolEnabled(root){return fs.existsSync(poolStore.configPath(root))}
 function selectPoolResource(root,e){
  if(!poolEnabled(root))return null;
@@ -790,7 +845,7 @@ function selectPoolResource(root,e){
  const wantedExecutor=e.executor||'cursor';
  return config.resources.find(r=>
   poolContract.normalizeWorkspace(r.workspace_path)===poolContract.normalizeWorkspace(workspace)&&
-  (r.executor||'cursor')===wantedExecutor&&
+  poolContract.supportsExecutor(r,wantedExecutor)&&
   (!e.worker_id||r.worker_id===e.worker_id))||null;
 }
 function ensurePoolWorkspaceWindow(root,e,resource){
@@ -835,20 +890,25 @@ function observePoolTargetIdentity(root,e,resource,extra={}){
  const observed={worker_id:resource.worker_id,window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
   workspace_path:resource.workspace_path,evidence:true};
  if(!observed.window_id||!observed.cdp_page_id)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
- return targetContract.resolveResourceTarget({...resource,
-  window_id:observed.window_id,cdp_page_id:observed.cdp_page_id},registry, observed);
+ const candidate=cursorCandidateResource(resource,(resource.executor||'cursor')!=='cursor');
+ return targetContract.resolveResourceTarget({...candidate,
+  window_id:observed.window_id,cdp_page_id:observed.cdp_page_id},registry.forRoot(root), observed);
 }
 function poolIdentityFromManifest(root,e,resource,extra={}){
  const observed=extra.observedTarget||null;
- return {worker_id:resource.worker_id,project_id:resource.project_id,workspace_id:resource.workspace_id,
+ const requestedExecutor=extra.executor!==undefined?extra.executor:e?.executor;
+ const out={worker_id:resource.worker_id,project_id:resource.project_id,workspace_id:resource.workspace_id,
   workspace_path:resource.workspace_path,controller_id:resource.controller_id,
+  ...(requestedExecutor!==undefined?{executor:requestedExecutor}:{}),
   ...(observed?{browser_key:observed.browser_key,target_key:observed.target_key,
    slot_id:observed.slot_id,cdp_host:observed.cdp_host,cdp_port:observed.cdp_port,
    profile_path:observed.profile_path,window_id:observed.window_id,cdp_page_id:observed.cdp_page_id}:{}),
   task_id:e.task_id,task_token:e.task_token,run_id:extra.run_id||null,
   ...extra};
+ delete out.observedTarget;
+ return out;
 }
-function assertPoolLease(root,e,{requireActive=false}={}){
+function assertPoolLease(root,e,{requireActive=false,executor}={}){
  if(!poolEnabled(root))return null;
  const resource=selectPoolResource(root,e);
  if(!resource)throw Error('POOL_WORKSPACE_NOT_REGISTERED');
@@ -857,6 +917,8 @@ function assertPoolLease(root,e,{requireActive=false}={}){
  if(lease.task_token!==e.task_token||lease.task_id!==e.task_id||
     poolContract.normalizeWorkspace(lease.workspace_path)!==poolContract.normalizeWorkspace(e.workspace))
   throw Error('POOL_LEASE_IDENTITY_MISMATCH');
+ const expectedExecutor=executor!==undefined?executor:(e.executor||'cursor');
+ if((lease.executor||'cursor')!==expectedExecutor)throw Error('POOL_LEASE_EXECUTOR_MISMATCH');
  if(requireActive&&!['RESERVED','ACTIVE'].includes(lease.state))throw Error('POOL_LEASE_NOT_ACTIVE');
  return {resource,lease};
 }
@@ -880,8 +942,9 @@ function startSendWorker(m,ready,{root=ROOT,spawnFn=cp.spawn,
  const logFd=fs.openSync(logFile,'a');fs.closeSync(logFd);
  try{
   const isAgy=m.executor==='agy-cli';
-  const resource=selectPoolResource(root,{workspace:m.workspace,executor:m.executor,worker_id:m.worker_id});
-  const observedTarget=resource&&!isAgy?observeTargetFn(root,{workspace:m.workspace,task_token:m.task_token},resource):null;
+  const sendWorkspace=m.workspace===undefined?WORKSPACE:m.workspace;
+  const resource=selectPoolResource(root,{workspace:sendWorkspace,executor:m.executor,worker_id:m.worker_id});
+  const observedTarget=resource&&!isAgy?observeTargetFn(root,{workspace:sendWorkspace,task_token:m.task_token},cursorCandidateResource(resource,(resource.executor||'cursor')!=='cursor')):null;
   if(expectedObservedTarget)assert(observedTarget&&observedTarget.window_id===expectedObservedTarget.window_id&&
    observedTarget.cdp_page_id===expectedObservedTarget.cdp_page_id&&
    observedTarget.identity_sha256===expectedObservedTarget.identity_sha256,'UNSTARTED_PLAN_TARGET_CHANGED_NO_RETRY');
@@ -1130,14 +1193,49 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
  // the lease around preflight deadlocks by contract: the child sees EEXIST.
  const isAgy=e.executor==='agy-cli';
  const ready=preflightFn(m,e,{root});
- const resource=selectPoolResource(root,e);
-  const observedTarget=!isAgy&&resource&&(process.env.CONTROLLER_LOOP_TARGET_OBSERVED==='1'||
-   fs.existsSync(path.join(root,'state','observed-target',resource.worker_id+'.json')))
-   ?observeTargetFn(root,e,resource):null;
- const identityExtra={...(isAgy?{executor:'agy-cli'}:{}),...(observedTarget?{observedTarget}:{})};
+ const query=poolQuery(e,m);
+ const resource=selectPoolResource(root,query);
+ assert(!poolEnabled(root)||resource,'POOL_EXECUTOR_RESOURCE_NOT_REGISTERED_NO_SEND');
+ const selectedExecutor=isAgy?'agy-cli':(m.executor==='cursor'||(resource&&(resource.executor||'cursor')!=='cursor')?'cursor':undefined);
+ const isCrossExecutor=Boolean(resource&&selectedExecutor&&selectedExecutor!==(resource.executor||'cursor'));
+ let observedTarget=null;
+ let observationsByWorker=null;
+ if(!isAgy&&resource){
+  const mustObserve=isCrossExecutor||process.env.CONTROLLER_LOOP_TARGET_OBSERVED==='1'||
+   fs.existsSync(path.join(root,'state','observed-target',resource.worker_id+'.json'));
+  if(mustObserve){
+   observedTarget=observeTargetFn(root,query,cursorCandidateResource(resource,isCrossExecutor));
+   if(!observedTarget||!observedTarget.window_id||!observedTarget.cdp_page_id||
+      !observedTarget.browser_key||!observedTarget.target_key||
+      (observedTarget.executor||'cursor')!=='cursor'||
+      canonicalWorkspacePath(observedTarget.workspace_path)!==canonicalWorkspacePath(e.workspace))
+    throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
+   if(ready?.observed_target){
+    for(const field of ['browser_key','target_key','window_id','cdp_page_id']){
+     if(ready.observed_target[field]!==observedTarget[field])throw Error('POOL_TARGET_IDENTITY_MISMATCH');
+    }
+   }
+   if(isCrossExecutor){
+    if(observedTarget.identity_observed!==true)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
+    const defaultTarget=targetContract.resolveResourceTarget(resource,registry.forRoot(root),null);
+    if(observedTarget.browser_key===defaultTarget.browser_key||
+       observedTarget.target_key===defaultTarget.target_key)
+     throw Error('POOL_TARGET_IDENTITY_MISMATCH');
+    observationsByWorker=[{worker_id:resource.worker_id,window_id:observedTarget.window_id,
+     cdp_page_id:observedTarget.cdp_page_id,workspace_path:resource.workspace_path,evidence:true}];
+   }
+  }
+ }else if(isAgy&&resource){
+  validateAgyPoolTarget(root,e,resource);
+ }
+ const identityExtra={...(selectedExecutor!==undefined?{executor:selectedExecutor}:{}),...(observedTarget?{observedTarget}:{})};
   function guardPoolTarget(lease){
    if(isAgy||!resource||!lease||!observedTarget)return;
-   const observed=observeTargetFn(root,e,resource);
+   const observed=observeTargetFn(root,query,cursorCandidateResource(resource,isCrossExecutor));
+   if(isCrossExecutor&&(!observed||!observed.window_id||!observed.cdp_page_id||
+      !observed.browser_key||!observed.target_key||
+      canonicalWorkspacePath(observed.workspace_path)!==canonicalWorkspacePath(e.workspace)))
+    throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
    for(const field of ['browser_key','target_key','window_id','cdp_page_id']){
     if(lease[field]&&observed[field]&&lease[field]!==observed[field])
      throw Error('POOL_TARGET_IDENTITY_MISMATCH');
@@ -1145,7 +1243,8 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
   }
   const executeIntent=()=>{
    if(resource){
-    const acquired=poolStore.acquireSlotLease(root,poolIdentityFromManifest(root,e,resource,{owner:'dispatch-task-run',...identityExtra}));
+    const leaseOpts=observationsByWorker?{observationsByWorker}:{};
+    const acquired=poolStore.acquireSlotLease(root,poolIdentityFromManifest(root,query,resource,{owner:'dispatch-task-run',...identityExtra}),leaseOpts);
     if(!acquired.ok)throw Error(acquired.code);
     guardPoolTarget(acquired.lease);
    }
@@ -1165,7 +1264,7 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
    fs.mkdirSync(path.dirname(intent),{recursive:true});
    fs.writeFileSync(intent,JSON.stringify({
     schema_version:1,task_token:m.task_token,task_id:m.task_id,
-    ...(isAgy?{executor:'agy-cli'}:{}),
+    ...(isAgy?{executor:'agy-cli'}:selectedExecutor==='cursor'&&isCrossExecutor?{executor:'cursor'}:{}),
     ...(isAgy&&e.mode==='Agent'?{execution_kind:'DIRECT_AGENT',allowed_write_scope_sha256:sha(JSON.stringify(e.write_scope))}:{}),
     ...(inheritanceCheck?{inheritance_contract_sha256:inheritanceCheck.contract_sha256,
      inheritance_snapshot_sha256:inheritanceCheck.snapshot_sha256,
@@ -1183,7 +1282,7 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
     status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
     },null,2)+'\n',{encoding:'utf8',flag:'wx'});
   }catch(error){
-   if(resource)poolStore.releaseSlotLease(root,poolIdentityFromManifest(root,e,resource,identityExtra));
+   if(resource)poolStore.releaseSlotLease(root,poolIdentityFromManifest(root,query,resource,identityExtra));
    throw error;
   }
  };
@@ -4295,7 +4394,7 @@ async function main(argv){
   assert(TOKEN.test(token||'')&&(releasing
    ?argv.length===3&&argv[2]==='USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY':argv.length===2),
    'USAGE: inspect-stopped-direct-agent TOKEN | release-stopped-direct-agent TOKEN USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY');
-  const {m,e}=load(token),resource=selectPoolResource(ROOT,e);
+  const {m,e}=load(token),query=poolQuery(e,m),resource=selectPoolResource(ROOT,query);
   assert(resource&&!readTaskBinding(ROOT,token),'STOPPED_DIRECT_AGENT_RESOURCE_OR_BINDING_INVALID');
   const verify=lease=>{
    const occupancy=probeOperatorArchiveOccupancy(ROOT,token);
@@ -4312,7 +4411,7 @@ async function main(argv){
    assert(lease,'STOPPED_DIRECT_AGENT_LEASE_MISSING');
    return {ok:true,stage:'STOPPED_DIRECT_AGENT_REVIEW_REQUIRED_NO_SEND',proof:verify(lease),no_retry:true};
   }
-  const result=poolStore.releaseSlotLease(ROOT,poolIdentityFromManifest(ROOT,e,resource),{
+  const result=poolStore.releaseSlotLease(ROOT,poolIdentityFromManifest(ROOT,query,resource),{
    stoppedDirectAgent:true,verifyDirectAgent:verify});
   assert(result.ok,result.code);
   return {ok:true,token,...result,no_retry:true};
@@ -4326,9 +4425,9 @@ async function main(argv){
    'OPERATOR_ARCHIVE_TASK_IDENTITY_MISMATCH');
   const b=bindingForTask(ROOT,token);
   assert(b&&verifyOperatorArchive(ROOT,b,token),'OPERATOR_ARCHIVE_NOT_PROVEN');
-  const resource=selectPoolResource(ROOT,e);
+  const query=poolQuery(e,m),resource=selectPoolResource(ROOT,query);
   assert(resource,'POOL_WORKSPACE_NOT_REGISTERED');
-  const result=poolStore.releaseArchivedTaskSlot(ROOT,poolIdentityFromManifest(ROOT,e,resource),
+  const result=poolStore.releaseArchivedTaskSlot(ROOT,poolIdentityFromManifest(ROOT,query,resource),
    {confirmation:argv[4],probe:probeOperatorArchiveOccupancy,workspaceBaseline:derivedScope.baseline});
   assert(result.ok,result.code);
   return result;
@@ -4383,12 +4482,13 @@ async function main(argv){
   const {ledger,row}=memberships[0];
   assert(ledger.status==='CLOSED'&&!!row.resolution,'SETTLE_SLOT_BATCH_NOT_CLOSED');
   if(e.mode==='Agent'&&!readTaskBinding(ROOT,token)){
-   const resource=selectPoolResource(ROOT,e);
+   const query=poolQuery(e,m);
+   const resource=selectPoolResource(ROOT,query);
    assert(resource,'POOL_RESOURCE_NOT_REGISTERED');
    const verifyDirectAgent=e.executor==='agy-cli'
     ?lease=>reviewedAgyDirectAgentEvidence(ROOT,m,e,lease)
     :lease=>reviewedDirectAgentEvidence(ROOT,m,e,lease);
-   const result=poolStore.releaseSlotLease(ROOT,poolIdentityFromManifest(ROOT,e,resource),{verifyDirectAgent});
+   const result=poolStore.releaseSlotLease(ROOT,poolIdentityFromManifest(ROOT,query,resource),{verifyDirectAgent});
    assert(result.ok,result.code);
    return {ok:true,token,...result};
   }
@@ -4425,7 +4525,7 @@ if(require.main===module){
 }
 module.exports={stoppedAgyTruncatedBuildEvidence,closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
- run,prepareAgyPlanBinding,selectExecutorForNewTask,atomicallySettleTaskSlot,
+ run,prepareAgyPlanBinding,selectExecutorForNewTask,selectPoolResource,assertPoolLease,poolIdentityFromManifest,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
  invokeBuildOnce,reviewFirstHook,continueFirstHook,observedBuildDeviationEvidence,settleObservedBuild,hookModelId,matchesBuildHookBinding,modelProfileDigest,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,

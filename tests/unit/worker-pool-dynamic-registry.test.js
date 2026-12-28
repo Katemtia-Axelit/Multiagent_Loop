@@ -553,3 +553,51 @@ test('a registered workspace that later becomes invalid is not admitted', () => 
   assert.equal(result.code, 'POOL_WORKSPACE_NOT_REGISTERED');
   assert.deepEqual(store.readLeases(root), []);
 });
+
+test('dynamic sidecar opt-in capabilities fail closed when invalid while keeping live registration and retired entries intact', () => {
+  const root = newRoot();
+  const dirOk = mk('agy-cap-ok');
+  const dirBad = mk('agy-cap-bad');
+  const retiredDir = mk('agy-cap-retired');
+  const beforeConfig = fs.readFileSync(store.configPath(root));
+  const legacyLease = store.acquireSlotLease(root, leaseReq('legacy-train-w', '000090'));
+  assert.equal(legacyLease.ok, true);
+  const leaseBytes = fs.readFileSync(store.leasePath(root, 'legacy-train-w'));
+
+  writeSidecar(root, doc({
+    'agy-cap-retired': { ...entry(retiredDir), workspace_state: 'RETIRED',
+      retired_at: '2026-12-28T00:00:00.000Z', retirement_reason: 'OPERATOR_IDLE_RESOURCE_RETIREMENT' },
+    'agy-cap-bad': { ...entry(dirBad), capabilities: { executors: ['cursor', 'invalid'] } },
+    'agy-cap-ok': { ...entry(dirOk), capabilities: { executors: ['cursor', 'agy-cli'] } }
+  }, [
+    rawResource('agy-cap-bad-w', 'agy-cap-bad', dirBad, { capabilities: { executors: ['cursor', 'invalid'] } }),
+    rawResource('agy-cap-ok-w', 'agy-cap-ok', dirOk, { capabilities: { executors: ['cursor', 'agy-cli'] } })
+  ], 3));
+
+  const status = registry.dynamicRegistryStatus(root);
+  assert.deepEqual(status.workspace_ids, ['agy-cap-ok']);
+  assert.deepEqual(status.retired_workspace_ids, ['agy-cap-retired']);
+  assert.ok(status.issues.includes('DYNAMIC_WORKSPACE_CAPABILITIES_INVALID:agy-cap-bad'));
+  assert.deepEqual(registry.forRoot(root).describe('agy-cap-ok'), {
+    id: 'agy-cap-ok', kind: 'workspace', path: path.resolve(dirOk),
+    branch: null, purpose: 'x', dynamic: true
+  });
+
+  // Cross-executor Cursor Run on the opted-in dynamic workspace fails closed without independent observation.
+  const noObs = store.acquireSlotLease(root, { ...leaseReq('agy-cap-ok-w', '000091'), executor: 'cursor' });
+  assert.equal(noObs.ok, false);
+  assert.equal(noObs.code, 'POOL_TARGET_OBSERVATION_UNPROVEN');
+
+  // With valid Cursor observation, it acquires a Cursor lease without touching legacy config, retired entries or live leases.
+  const withObs = store.acquireSlotLease(root, { ...leaseReq('agy-cap-ok-w', '000092'), executor: 'cursor' }, {
+    observationsByWorker: [{ worker_id: 'agy-cap-ok-w', window_id: '456789', cdp_page_id: 'CURSORPAGE1234',
+      workspace_path: dirOk, evidence: true }]
+  });
+  assert.equal(withObs.ok, true);
+  assert.equal(withObs.lease.executor, 'cursor');
+  assert.equal(withObs.lease.cross_executor, true);
+  assert.equal(withObs.lease.resource_executor, 'agy-cli');
+  assert.deepEqual(fs.readFileSync(store.configPath(root)), beforeConfig);
+  assert.deepEqual(fs.readFileSync(store.leasePath(root, 'legacy-train-w')), leaseBytes);
+  assert.deepEqual(registry.dynamicRegistryStatus(root).retired_workspace_ids, ['agy-cap-retired']);
+});
