@@ -28,7 +28,7 @@ const ENV_KEYS = ['CONTROLLER_LOOP_WS_MAIN', 'CONTROLLER_LOOP_WS_TRAINING', 'CON
   'CONTROLLER_LOOP_ROOT', 'CONTROLLER_LOOP_TOOL_AGY', 'CONTROLLER_LOOP_TOOL_CURSOR', 'APPDATA'];
 
 function envFor(count = 2) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-routing-'));
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pool-routing-')));
   const root = path.join(base, 'data-root');
   fs.mkdirSync(root, { recursive: true });
   const saved = Object.fromEntries(ENV_KEYS.map(k => [k, process.env[k]]));
