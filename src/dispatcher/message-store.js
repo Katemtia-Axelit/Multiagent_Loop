@@ -981,6 +981,28 @@ function readControllerControlState(logicalControllerId, options = {}) {
   }
 }
 
+function receiverProofMatches(a, b) {
+  if (!a || typeof a !== 'object' || Array.isArray(a) ||
+      !b || typeof b !== 'object' || Array.isArray(b)) return false;
+  const parseMs = (v) => {
+    if (typeof v !== 'string' || !v.trim()) return null;
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const aMs = parseMs(a.observed_at);
+  const bMs = parseMs(b.observed_at);
+  if (aMs === null || bMs === null || aMs !== bMs) return false;
+  const trimStr = (v) => (typeof v === 'string' ? v.trim() : null);
+  return a.verified === b.verified &&
+    trimStr(a.source) === trimStr(b.source) &&
+    a.logical_controller_id === b.logical_controller_id &&
+    a.client_kind === b.client_kind &&
+    a.session_id === b.session_id &&
+    (a.evidence_sha256 ?? null) === (b.evidence_sha256 ?? null) &&
+    (a.idle === false) === (b.idle === false) &&
+    (a.quiescent === false) === (b.quiescent === false);
+}
+
 function commitControlTransition(kind, record, options = {}) {
   const dataRoot = options.dataRoot || DATA_ROOT;
   const now = options.now || isoNow;
@@ -988,19 +1010,9 @@ function commitControlTransition(kind, record, options = {}) {
       typeof record.logical_controller_id !== 'string' || !LOGICAL_ID_RE.test(record.logical_controller_id)) {
     return { ok: false, code: 'HANDOVER_RECORD_SCHEMA_INVALID', no_retry: true };
   }
-  const quotaEval = options.quotaEvaluation || (options.quotaInput
-    ? evaluateControllerAction({
-        action: kind === 'RETURN' ? 'EVALUATE_RETURN_TO_ORIGIN' : 'EVALUATE_HANDOVER',
-        ...options.quotaInput,
-        now
-      })
-    : null);
-  if (!quotaEval || quotaEval.allow !== true) {
-    return {
-      ok: false,
-      code: quotaEval?.code || 'CONTROLLER_QUOTA_AUTHORIZATION_REQUIRED_NO_SWITCH',
-      no_retry: true
-    };
+  const quotaInput = options.quotaInput;
+  if (!quotaInput || typeof quotaInput !== 'object' || Array.isArray(quotaInput)) {
+    return { ok: false, code: 'CONTROLLER_QUOTA_AUTHORIZATION_REQUIRED_NO_SWITCH', no_retry: true };
   }
   if (kind === 'RETURN') {
     if (record.boundary_kind !== 'RESET_VERIFIED_RETURN' ||
@@ -1010,9 +1022,30 @@ function commitControlTransition(kind, record, options = {}) {
     }
   } else {
     if (record.control_plane?.state !== 'HANDOVER_COMMITTED' ||
-        record.boundary_kind === 'RESET_VERIFIED_RETURN') {
+        record.boundary_kind === 'RESET_VERIFIED_RETURN' ||
+        record.reset_verified === true) {
       return { ok: false, code: 'HANDOVER_COMMIT_STATE_REQUIRED', no_retry: true };
     }
+  }
+  const expectedAction = kind === 'RETURN' ? 'EVALUATE_RETURN_TO_ORIGIN' : 'EVALUATE_HANDOVER';
+  if (quotaInput.action !== undefined && quotaInput.action !== expectedAction) {
+    return { ok: false, code: 'QUOTA_INPUT_ACTION_MISMATCH_NO_SWITCH', no_retry: true };
+  }
+  if (quotaInput.currentController !== undefined &&
+      !controllerIdentityEqual(quotaInput.currentController, record.from_controller)) {
+    return { ok: false, code: 'QUOTA_INPUT_SOURCE_MISMATCH_NO_SWITCH', no_retry: true };
+  }
+  if (quotaInput.originController !== undefined &&
+      !controllerIdentityEqual(quotaInput.originController, record.origin_controller)) {
+    return { ok: false, code: 'QUOTA_INPUT_ORIGIN_MISMATCH_NO_SWITCH', no_retry: true };
+  }
+  if (quotaInput.targetController !== undefined &&
+      !controllerIdentityEqual(quotaInput.targetController, record.to_controller)) {
+    return { ok: false, code: 'QUOTA_INPUT_TARGET_MISMATCH_NO_SWITCH', no_retry: true };
+  }
+  if (quotaInput.receiverProof !== undefined &&
+      !receiverProofMatches(quotaInput.receiverProof, record.receiver_proof)) {
+    return { ok: false, code: 'QUOTA_INPUT_RECEIVER_MISMATCH_NO_SWITCH', no_retry: true };
   }
 
   const filePath = controllerControlPath(dataRoot, record.logical_controller_id);
@@ -1034,6 +1067,38 @@ function commitControlTransition(kind, record, options = {}) {
     const transition = canTransitionControlState({ current, next: record, now });
     if (!transition.ok) {
       return { ok: false, code: transition.code, no_retry: true };
+    }
+    let handoverAt = quotaInput.handoverAt;
+    if (kind === 'RETURN') {
+      if (!current || typeof current.recorded_at !== 'string') {
+        return { ok: false, code: 'RETURN_PRIOR_HANDOVER_REQUIRED_NO_SWITCH', no_retry: true };
+      }
+      const priorHandoverMs = Date.parse(current.recorded_at);
+      if (handoverAt !== undefined && handoverAt !== null) {
+        const inputHandoverMs = typeof handoverAt === 'string' ? Date.parse(handoverAt) : NaN;
+        if (!Number.isFinite(inputHandoverMs) || inputHandoverMs !== priorHandoverMs) {
+          return { ok: false, code: 'QUOTA_INPUT_HANDOVER_TIMESTAMP_MISMATCH_NO_SWITCH', no_retry: true };
+        }
+      }
+      handoverAt = current.recorded_at;
+    }
+    const quotaEval = evaluateControllerAction({
+      ...quotaInput,
+      policy: undefined,
+      action: expectedAction,
+      currentController: record.from_controller,
+      originController: record.origin_controller,
+      targetController: record.to_controller,
+      receiverProof: record.receiver_proof,
+      ...(kind === 'RETURN' ? { handoverAt } : {}),
+      now
+    });
+    if (!quotaEval || quotaEval.allow !== true || (kind === 'RETURN' && quotaEval.reset_verified !== true)) {
+      return {
+        ok: false,
+        code: quotaEval?.code || 'CONTROLLER_QUOTA_AUTHORIZATION_REQUIRED_NO_SWITCH',
+        no_retry: true
+      };
     }
     const stored = { ...record, record_sha256: undefined };
     delete stored.record_sha256;
@@ -1121,12 +1186,22 @@ function sendAgyControllerContinuation(messageId, options = {}) {
   if (!controlRes.ok) {
     return { ok: false, code: controlRes.code, message_id: messageId, no_retry: true };
   }
-  if (controlRes.record) {
-    const cp = controlRes.record.control_plane;
-    if (cp?.state !== 'HANDOVER_COMMITTED' || cp?.active_controllers_count !== 1 ||
-        !controllerIdentityEqual(cp?.acting_controller, route.controller_identity)) {
-      return { ok: false, code: 'AGY_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND', message_id: messageId, no_retry: true };
-    }
+  if (!controlRes.record) {
+    return { ok: false, code: 'AGY_CONTROLLER_CONTROL_RECORD_REQUIRED_NO_SEND', message_id: messageId, no_retry: true };
+  }
+  const controlRecord = controlRes.record;
+  const cp = controlRecord.control_plane;
+  const originMatches = !current.origin_controller ||
+    controllerIdentityEqual(controlRecord.origin_controller, current.origin_controller);
+  if (controlRecord.logical_controller_id !== route.logical_controller_id ||
+      controlRecord.boundary_kind === 'RESET_VERIFIED_RETURN' ||
+      controlRecord.reset_verified === true ||
+      cp?.state !== 'HANDOVER_COMMITTED' ||
+      cp?.active_controllers_count !== 1 ||
+      !controllerIdentityEqual(cp?.acting_controller, route.controller_identity) ||
+      controlRecord.origin_controller?.client_kind !== 'codex' ||
+      !originMatches) {
+    return { ok: false, code: 'AGY_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND', message_id: messageId, no_retry: true };
   }
 
   if (current.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT') {

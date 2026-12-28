@@ -1522,6 +1522,7 @@ test('AGY Gemini controller continuation binds identity, enforces SEND_INTENT be
     readMessage: readMsg,
     queueAgyContinuation: queueCodex,
     commitControllerHandover,
+    commitControllerReturn,
     sendAgyControllerContinuation,
     recordAgyControllerContinuationReadback,
     recordAgyControllerContinuationProcessed
@@ -1562,8 +1563,37 @@ test('AGY Gemini controller continuation binds identity, enforces SEND_INTENT be
     }), { dataRoot: root });
     assert.equal(claudeRejected.code, 'ENVELOPE_REJECTED');
 
-    // Commit durable handover so AGY Gemini is the sole active acting controller
     const nowIso = '2026-12-28T12:00:00.000Z';
+    const agyEnv = {
+      schema_version: 1,
+      message_id: '31100001-0000-4000-8000-000000000003',
+      kind: 'system_event',
+      source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+      target: { role: 'sub_controller', id: agySession },
+      project_id: 'Multiagent_Loop',
+      task_id: 'DOT-INFRA-86-311-AGY-CTRL-20261228',
+      controller_identity: agyCtrl,
+      origin_controller: origin,
+      body: JSON.stringify({
+        project_id: 'Multiagent_Loop',
+        task_id: 'DOT-INFRA-86-311-AGY-CTRL-20261228',
+        task_token: 'DOT_INFRA_86_311_AGY_CTRL_20261228',
+        evidence_sha256: 'E'.repeat(64)
+      })
+    };
+    const accepted = ingest(agyEnv, { dataRoot: root });
+    assert.equal(accepted.code, 'ACCEPTED_LOCAL_NOT_SENT');
+
+    // Missing committed control record rejects AGY continuation before SEND_INTENT
+    assert.equal(sendAgyControllerContinuation(agyEnv.message_id, {
+      dataRoot: root,
+      offlineBlock: false,
+      now: () => nowIso,
+      runAgyCli: () => { throw new Error('must not spawn without control record'); }
+    }).code, 'AGY_CONTROLLER_CONTROL_RECORD_REQUIRED_NO_SEND');
+    assert.equal(readMsg(agyEnv.message_id, { dataRoot: root }).record.delivery_state, 'ACCEPTED_LOCAL_NOT_SENT');
+
+    // Commit durable handover: reject forged allow flag and mismatched quota identity/evidence
     const handoverRec = buildHandoverRecord({
       projectId: 'Multiagent_Loop',
       logicalControllerId: 'ctrl:Multiagent_Loop:main',
@@ -1586,31 +1616,90 @@ test('AGY Gemini controller continuation binds identity, enforces SEND_INTENT be
       reasonCode: 'CODEX_WEEKLY_THRESHOLD_REACHED',
       recordedAt: nowIso
     });
+    const validHandoverObservations = [
+      { source: 'CODEX_USAGE_REPORT', client_kind: 'codex', window: 'weekly', observed_at: nowIso, remaining_pct: 8, exhausted: false },
+      { source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'gemini', window: 'weekly', observed_at: nowIso, remaining_pct: 60, exhausted: false },
+      { source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'gemini', window: '5h', observed_at: nowIso, remaining_pct: 90, exhausted: false }
+    ];
     assert.equal(commitControllerHandover(handoverRec, {
       dataRoot: root,
       quotaEvaluation: { allow: true },
       now: () => nowIso
+    }).code, 'CONTROLLER_QUOTA_AUTHORIZATION_REQUIRED_NO_SWITCH');
+    assert.equal(commitControllerHandover(handoverRec, {
+      dataRoot: root,
+      quotaInput: { action: 'EVALUATE_RETURN_TO_ORIGIN', observations: validHandoverObservations },
+      now: () => nowIso
+    }).code, 'QUOTA_INPUT_ACTION_MISMATCH_NO_SWITCH');
+    assert.equal(commitControllerHandover(handoverRec, {
+      dataRoot: root,
+      quotaInput: {
+        targetController: { ...agyCtrl, session_id: '99999999-9999-4999-8999-999999999999' },
+        observations: validHandoverObservations
+      },
+      now: () => nowIso
+    }).code, 'QUOTA_INPUT_TARGET_MISMATCH_NO_SWITCH');
+    assert.equal(commitControllerHandover(handoverRec, {
+      dataRoot: root,
+      quotaInput: {
+        receiverProof: { ...handoverRec.receiver_proof, source: 'OTHER_PROBE' },
+        observations: validHandoverObservations
+      },
+      now: () => nowIso
+    }).code, 'QUOTA_INPUT_RECEIVER_MISMATCH_NO_SWITCH');
+    assert.equal(commitControllerHandover(handoverRec, {
+      dataRoot: root,
+      quotaInput: {
+        observations: [
+          { source: 'CODEX_USAGE_REPORT', client_kind: 'codex', window: 'weekly', observed_at: '2026-12-28T10:00:00.000Z', remaining_pct: 8, exhausted: false },
+          validHandoverObservations[1],
+          validHandoverObservations[2]
+        ]
+      },
+      now: () => nowIso
+    }).code, 'CODEX_WEEKLY_QUOTA_UNKNOWN_OR_STALE_NO_SWITCH');
+
+    // Caller policy cannot lower the fixed weekly reserve to authorize a switch.
+    assert.equal(commitControllerHandover(handoverRec, {
+      dataRoot: root,
+      quotaInput: {
+        policy: { codex_weekly_reserve_pct: 99 },
+        observations: [
+          { ...validHandoverObservations[0], remaining_pct: 50 },
+          ...validHandoverObservations.slice(1)
+        ]
+      },
+      now: () => nowIso
+    }).code, 'CODEX_WEEKLY_QUOTA_SUFFICIENT_NO_SWITCH');
+
+    // Valid handover commits cleanly with genuine quotaInput
+    assert.equal(commitControllerHandover(handoverRec, {
+      dataRoot: root,
+      quotaInput: {
+        currentController: origin,
+        originController: origin,
+        targetController: agyCtrl,
+        receiverProof: handoverRec.receiver_proof,
+        observations: validHandoverObservations
+      },
+      now: () => nowIso
     }).ok, true);
 
-    const agyEnv = {
-      schema_version: 1,
-      message_id: '31100001-0000-4000-8000-000000000003',
-      kind: 'system_event',
-      source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
-      target: { role: 'sub_controller', id: agySession },
-      project_id: 'Multiagent_Loop',
-      task_id: 'DOT-INFRA-86-311-AGY-CTRL-20261228',
-      controller_identity: agyCtrl,
-      origin_controller: origin,
-      body: JSON.stringify({
-        project_id: 'Multiagent_Loop',
-        task_id: 'DOT-INFRA-86-311-AGY-CTRL-20261228',
-        task_token: 'DOT_INFRA_86_311_AGY_CTRL_20261228',
-        evidence_sha256: 'E'.repeat(64)
-      })
+    // Wrong owner session rejected before SEND_INTENT
+    const wrongOwnerEnv = {
+      ...agyEnv,
+      message_id: '31100001-0000-4000-8000-000000000005',
+      target: { role: 'sub_controller', id: '99999999-9999-4999-8999-999999999999' },
+      controller_identity: { ...agyCtrl, session_id: '99999999-9999-4999-8999-999999999999' }
     };
-    const accepted = ingest(agyEnv, { dataRoot: root });
-    assert.equal(accepted.code, 'ACCEPTED_LOCAL_NOT_SENT');
+    ingest(wrongOwnerEnv, { dataRoot: root });
+    assert.equal(sendAgyControllerContinuation(wrongOwnerEnv.message_id, {
+      dataRoot: root,
+      offlineBlock: false,
+      now: () => nowIso,
+      runAgyCli: () => { throw new Error('must not spawn for wrong owner'); }
+    }).code, 'AGY_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND');
+    assert.equal(readMsg(wrongOwnerEnv.message_id, { dataRoot: root }).record.delivery_state, 'ACCEPTED_LOCAL_NOT_SENT');
 
     // Replay with swapped session_id fails identity conflict
     assert.equal(ingest({
@@ -1703,5 +1792,70 @@ test('AGY Gemini controller continuation binds identity, enforces SEND_INTENT be
       offlineBlock: false,
       runAgyCli: () => { throw new Error('must not retry unknown'); }
     }).code, 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY');
+
+    // Verified reset return: reject forged allow and mismatched handoverAt, then commit valid return
+    const returnIso = '2026-12-28T12:10:00.000Z';
+    const resetObsIso = '2026-12-28T12:08:00.000Z';
+    const returnRec = buildHandoverRecord({
+      projectId: 'Multiagent_Loop',
+      logicalControllerId: 'ctrl:Multiagent_Loop:main',
+      handoverEpoch: 2,
+      boundaryKind: 'RESET_VERIFIED_RETURN',
+      originController: origin,
+      fromController: agyCtrl,
+      toController: origin,
+      inFlightChecks: { active_send_intent: false, active_build_intent: false, active_turn: false },
+      receiverProof: {
+        verified: true,
+        source: 'CODEX_PROBE',
+        logical_controller_id: 'ctrl:Multiagent_Loop:main',
+        client_kind: 'codex',
+        session_id: codexThread,
+        observed_at: returnIso,
+        idle: true
+      },
+      quotaEvidenceRef: 'CODEX_RESET_95PCT',
+      reasonCode: 'CODEX_WEEKLY_RESET_VERIFIED',
+      resetVerified: true,
+      recordedAt: returnIso
+    });
+    assert.equal(commitControllerReturn(returnRec, {
+      dataRoot: root,
+      quotaEvaluation: { allow: true },
+      now: () => returnIso
+    }).code, 'CONTROLLER_QUOTA_AUTHORIZATION_REQUIRED_NO_SWITCH');
+    assert.equal(commitControllerReturn(returnRec, {
+      dataRoot: root,
+      quotaInput: {
+        handoverAt: '2026-12-28T11:00:00.000Z',
+        observations: [
+          { source: 'CODEX_USAGE_REPORT', client_kind: 'codex', window: 'weekly', observed_at: resetObsIso, remaining_pct: 95, exhausted: false }
+        ]
+      },
+      now: () => returnIso
+    }).code, 'QUOTA_INPUT_HANDOVER_TIMESTAMP_MISMATCH_NO_SWITCH');
+    assert.equal(commitControllerReturn(returnRec, {
+      dataRoot: root,
+      quotaInput: {
+        observations: [
+          { source: 'CODEX_USAGE_REPORT', client_kind: 'codex', window: 'weekly', observed_at: resetObsIso, remaining_pct: 95, exhausted: false }
+        ]
+      },
+      now: () => returnIso
+    }).ok, true);
+
+    // After RETURN_COMMITTED, AGY continuation is rejected before SEND_INTENT
+    const afterReturnEnv = {
+      ...agyEnv,
+      message_id: '31100001-0000-4000-8000-000000000006'
+    };
+    ingest(afterReturnEnv, { dataRoot: root });
+    assert.equal(sendAgyControllerContinuation(afterReturnEnv.message_id, {
+      dataRoot: root,
+      offlineBlock: false,
+      now: () => returnIso,
+      runAgyCli: () => { throw new Error('must not spawn after return'); }
+    }).code, 'AGY_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND');
+    assert.equal(readMsg(afterReturnEnv.message_id, { dataRoot: root }).record.delivery_state, 'ACCEPTED_LOCAL_NOT_SENT');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

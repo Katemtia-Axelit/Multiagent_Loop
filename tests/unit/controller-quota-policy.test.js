@@ -471,12 +471,12 @@ test('durable handover and return persist atomically with CAS, UNKNOWN preservat
       recordedAt: NOW_ISO
     });
 
-    const committed1 = commitControllerHandover(rec1, { dataRoot: root, quotaEvaluation: handoverQuota, now: NOW });
+    const committed1 = commitControllerHandover(rec1, { dataRoot: root, quotaInput: { observations: [handoverQuota.codex_weekly_observation, handoverQuota.agy_weekly_observation, handoverQuota.agy_five_hour_observation] }, now: NOW });
     assert.equal(committed1.ok, true);
     assert.equal(committed1.handover_epoch, 1);
 
     // Replaying epoch 1 fails CAS conflict
-    const dup = commitControllerHandover(rec1, { dataRoot: root, quotaEvaluation: handoverQuota, now: NOW });
+    const dup = commitControllerHandover(rec1, { dataRoot: root, quotaInput: { observations: [handoverQuota.codex_weekly_observation, handoverQuota.agy_weekly_observation, handoverQuota.agy_five_hour_observation] }, now: NOW });
     assert.equal(dup.ok, false);
     assert.equal(dup.code, 'HANDOVER_EPOCH_CAS_CONFLICT');
 
@@ -517,7 +517,7 @@ test('durable handover and return persist atomically with CAS, UNKNOWN preservat
     });
     assert.equal(commitControllerReturn(badReturn, {
       dataRoot: root,
-      quotaEvaluation: returnQuota,
+      quotaInput: { observations: [returnQuota.codex_weekly_observation] },
       now: () => new Date('2026-12-28T13:10:00.000Z')
     }).code, 'UNKNOWN_STATE_CANNOT_BE_DROPPED');
 
@@ -539,7 +539,7 @@ test('durable handover and return persist atomically with CAS, UNKNOWN preservat
     });
     const committed2 = commitControllerReturn(goodReturn, {
       dataRoot: root,
-      quotaEvaluation: returnQuota,
+      quotaInput: { observations: [returnQuota.codex_weekly_observation] },
       now: () => new Date('2026-12-28T13:10:00.000Z')
     });
     assert.equal(committed2.ok, true);

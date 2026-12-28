@@ -519,8 +519,12 @@ function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date()}={}){
  const controlRecord=controlRes.record;
  if(identity.client_kind==='codex'){
   if(controlRecord){
-   assert(controlRecord.control_plane?.active_controllers_count===1&&
-    controllerIdentityEqual(controlRecord.control_plane?.acting_controller,identity),
+   assert(controlRecord.logical_controller_id===identity.logical_controller_id&&
+    controlRecord.control_plane?.active_controllers_count===1&&
+    controllerIdentityEqual(controlRecord.control_plane?.acting_controller,identity)&&
+    controlRecord.origin_controller?.client_kind==='codex'&&
+    controlRecord.origin_controller?.session_id===identity.session_id&&
+    (m.codex_thread_id===undefined||controlRecord.origin_controller?.session_id===m.codex_thread_id),
     'CODEX_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND');
   }
   return {authorized:true,mode:'LOGICAL_CODEX',controller_identity:identity,control_state:controlRecord};
@@ -533,13 +537,17 @@ function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date()}={}){
   controller_class:identity.controller_class,
   role_mode:'EXECUTION_CONTROL'
  };
- if(controlRecord){
-  assert(controlRecord.control_plane?.state==='HANDOVER_COMMITTED'&&
-   controlRecord.control_plane?.active_controllers_count===1&&
-   controllerIdentityEqual(controlRecord.control_plane?.acting_controller,identity)&&
-   controlRecord.origin_controller?.session_id===m.codex_thread_id,
-   'AGY_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND');
- }
+ assert(controlRecord,'AGY_CONTROLLER_CONTROL_RECORD_REQUIRED_NO_SEND');
+ assert(controlRecord.logical_controller_id===identity.logical_controller_id&&
+  controlRecord.boundary_kind!=='RESET_VERIFIED_RETURN'&&
+  controlRecord.reset_verified!==true&&
+  controlRecord.control_plane?.state==='HANDOVER_COMMITTED'&&
+  controlRecord.control_plane?.active_controllers_count===1&&
+  controllerIdentityEqual(controlRecord.control_plane?.acting_controller,identity)&&
+  controlRecord.origin_controller?.client_kind==='codex'&&
+  controlRecord.origin_controller?.session_id===m.codex_thread_id&&
+  controllerIdentityEqual(controlRecord.origin_controller,origin),
+  'AGY_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND');
  const evidence=m.controller_switch_evidence;
  assert(evidence&&typeof evidence==='object'&&!Array.isArray(evidence),'AGY_CONTROLLER_SWITCH_EVIDENCE_REQUIRED_NO_SEND');
  const boundary=validateSafeBoundary(evidence.in_flight_checks);
@@ -553,7 +561,7 @@ function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date()}={}){
   observations:evidence.observations||[],
   agyQuotaStatus:evidence.agy_quota_status??null,
   receiverProof:evidence.receiver_proof||null,
-  policy:evidence.policy||{},
+  policy:undefined,
   now
  });
  assert(evalRes.allow===true,evalRes.code||'AGY_CONTROLLER_QUOTA_OR_RECEIVER_UNVERIFIED_NO_SEND');

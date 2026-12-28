@@ -160,22 +160,18 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   assert.strictEqual(agyE.origin_controller.session_id,codexThread);
   assert.deepStrictEqual(validateTask(agyE),[]);
 
-  // Uncommitted handover or stale quota or active turn fails closed at preflight/run without writing intent
-  const staleManifest={
-   ...parsedAgy,
-   controller_switch_evidence:{
-    ...parsedAgy.controller_switch_evidence,
-    in_flight_checks:{active_send_intent:true,active_build_intent:false,active_turn:false}
-   }
-  };
-  assert.throws(()=>assertControllerDispatchAuthorized(ctrlRoot,staleManifest,agyE,{now:nowFn}),
-   /SAFE_BOUNDARY_NOT_QUIESCENT_NO_HANDOVER/);
-  assert.throws(()=>preflight(staleManifest,agyE,{
+  // Uncommitted handover: manifest switch evidence alone cannot establish AGY ownership
+  assert.throws(()=>assertControllerDispatchAuthorized(ctrlRoot,parsedAgy,agyE,{now:nowFn}),
+   /AGY_CONTROLLER_CONTROL_RECORD_REQUIRED_NO_SEND/);
+  assert.throws(()=>preflight(parsedAgy,agyE,{
    root:ctrlRoot,now:nowFn,prepareFn:()=>({stage:'VALIDATED',sha256:'D'.repeat(64)}),
    invokeFn:()=>{throw Error('must not invoke runner')}
-  }),/SAFE_BOUNDARY_NOT_QUIESCENT_NO_HANDOVER/);
+  }),/AGY_CONTROLLER_CONTROL_RECORD_REQUIRED_NO_SEND/);
 
-  // Commit durable handover so AGY Gemini is sole active acting controller
+  // Legacy Codex manifest remains allowed without a control record
+  assert.strictEqual(assertControllerDispatchAuthorized(ctrlRoot,legacyM,legacyE,{now:nowFn}).mode,'LEGACY_CODEX');
+
+  // Forged quotaEvaluation allow flag without quotaInput is rejected
   const handoverRec=buildHandoverRecord({
    projectId:'Multiagent_Loop',
    logicalControllerId:'ctrl:Multiagent_Loop:main',
@@ -193,9 +189,47 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    reasonCode:'CODEX_WEEKLY_THRESHOLD_REACHED',
    recordedAt:nowIso
   });
-  assert.strictEqual(commitControllerHandover(handoverRec,{
+  const forgedCommit=commitControllerHandover(handoverRec,{
    dataRoot:ctrlRoot,quotaEvaluation:{allow:true},now:()=>nowIso
+  });
+  assert.strictEqual(forgedCommit.ok,false);
+  assert.strictEqual(forgedCommit.code,'CONTROLLER_QUOTA_AUTHORIZATION_REQUIRED_NO_SWITCH');
+
+  // Commit durable handover with genuine policy input so AGY Gemini is sole active acting controller
+  assert.strictEqual(commitControllerHandover(handoverRec,{
+   dataRoot:ctrlRoot,
+   quotaInput:{
+    observations:[
+     {source:'CODEX_USAGE_REPORT',client_kind:'codex',window:'weekly',observed_at:obsAt,remaining_pct:8,exhausted:false},
+     {source:'AGY_CLI_USAGE_JSON',client_kind:'agy-cli',group:'gemini',window:'weekly',observed_at:obsAt,remaining_pct:40,exhausted:false},
+     {source:'AGY_CLI_USAGE_JSON',client_kind:'agy-cli',group:'gemini',window:'5h',observed_at:obsAt,remaining_pct:85,exhausted:false}
+    ]
+   },
+   now:()=>nowIso
   }).ok,true);
+
+  // Wrong AGY owner session is blocked even with a committed handover record
+  const wrongAgyManifest=parseManifest(JSON.stringify({
+   ...agyManifestObj,
+   controller_identity:{...agyCtrl,session_id:'99999999-9999-4999-8999-999999999999'}
+  }),baseManifest.task_token);
+  assert.throws(()=>assertControllerDispatchAuthorized(ctrlRoot,wrongAgyManifest,contract(wrongAgyManifest,body,{root:ctrlRoot}),{now:nowFn}),
+   /AGY_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND/);
+
+  // Non-quiescent switch evidence fails closed at preflight/run without writing intent
+  const staleManifest={
+   ...parsedAgy,
+   controller_switch_evidence:{
+    ...parsedAgy.controller_switch_evidence,
+    in_flight_checks:{active_send_intent:true,active_build_intent:false,active_turn:false}
+   }
+  };
+  assert.throws(()=>assertControllerDispatchAuthorized(ctrlRoot,staleManifest,agyE,{now:nowFn}),
+   /SAFE_BOUNDARY_NOT_QUIESCENT_NO_HANDOVER/);
+  assert.throws(()=>preflight(staleManifest,agyE,{
+   root:ctrlRoot,now:nowFn,prepareFn:()=>({stage:'VALIDATED',sha256:'D'.repeat(64)}),
+   invokeFn:()=>{throw Error('must not invoke runner')}
+  }),/SAFE_BOUNDARY_NOT_QUIESCENT_NO_HANDOVER/);
 
   // Old Codex controller is blocked from simultaneous dispatch while AGY holds control
   const codexCompeting=parseManifest(JSON.stringify({
