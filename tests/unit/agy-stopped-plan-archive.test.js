@@ -74,6 +74,26 @@ test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
    response_sha256:'A'.repeat(64)})?.kind,'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN');
   assert.equal(withResponse('Bounded prefix',{visible_response_truncated:true,response_chars:20000,
    response_sha256:'BAD'}),null);
+  // Real CLI shape: exit zero and SUCCESS result despite a denied headless command.
+  const planToken='DOT_TEST_AGY_PLAN_20261227';
+  m.plan_token=planToken;
+  const permissionEvents=[{type:'init',conversation_id:conv,model:'gemini-helium-high'},
+   {type:'step_update',conversation_id:conv,step_index:10,step_type:'tool',tool_name:'run_command',state:'ERROR',is_error:true},
+   {type:'result',conversation_id:conv,status:'SUCCESS',is_error:false,response_chars:0}];
+  const permissionJournal={...original,plan_token:planToken,error_code:'AGY_EXIT_0',failure_category:'UNKNOWN_OUTCOME',
+   sanitized_error:'agy: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.'};
+  const permissionProof=(ev=permissionEvents,j=permissionJournal)=>{
+   put(events,ev.map(x=>JSON.stringify(x)).join('\n')+'\n',true);
+   put(journal,{...j,events_sha256:hash(events)});
+   return proof();
+  };
+  assert.equal(permissionProof()?.kind,'STOPPED_AGY_PLAN_PERMISSION_DENIED_UNKNOWN');
+  assert.equal(permissionProof(permissionEvents,{...permissionJournal,sanitized_error:'unclassified'}),null);
+  assert.equal(permissionProof(permissionEvents,{...permissionJournal,plan_token:'OTHER_TOKEN'}),null);
+  assert.equal(permissionProof(permissionEvents.map(x=>x.type==='step_update'?{...x,is_error:false}:x)),null);
+  assert.equal(permissionProof([...permissionEvents,{type:'visible_stream_projection'}]),null);
+  assert.equal(permissionProof(permissionEvents.map(x=>x.type==='result'?{...x,response_chars:12}:x)),null);
+  assert.equal(permissionProof(permissionEvents,{...permissionJournal,no_retry:false}),null);
   assert.ok(withResponse('No valid plan.'));
   put(path.join(root,'state','agy-plans',token+'.plan.md'),'existing plan',true);
   assert.equal(proof(),null);
