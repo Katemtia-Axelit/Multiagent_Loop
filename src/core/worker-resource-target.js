@@ -253,6 +253,36 @@ function resolveResourceTarget(resource, registry = {}, observed = null) {
     identity_sha256: targetKeyHash(target) });
 }
 
+/**
+ * Resolve a per-run executor override after validating the registered pool.
+ * A controller may own separate registered workspaces on different executors.
+ * Switching one run does not create a second registered controller. Physical
+ * target, workspace and slot collisions still fail closed.
+ */
+function resolveRunTargets(config, registry, workerId, executor, observed = null) {
+  const original = validateTargets(config, registry).resources;
+  const matches = config.resources.filter(r => r.worker_id === workerId);
+  check(matches.length === 1, 'POOL_TARGET_AMBIGUOUS');
+  const resource = matches[0];
+  check(executor === 'cursor' || executor === 'agy-cli', 'POOL_TARGET_EXECUTOR_INVALID');
+  const selected = { ...resource, executor };
+  delete selected.target_key;
+  delete selected.window_id;
+  delete selected.cdp_page_id;
+  const target = resolveResourceTarget(selected, registry, observed);
+  const others = original.filter(t => t.worker_id !== workerId);
+  for (const other of others) {
+    check(norm(target.workspace_path) !== norm(other.workspace_path), 'POOL_TARGET_DUPLICATE_WORKSPACE');
+    check(target.slot_id !== other.slot_id, 'POOL_TARGET_DUPLICATE_SLOT');
+    check(target.target_key !== other.target_key, 'POOL_TARGET_DUPLICATE_KEY');
+    if (target.identity_observed && other.identity_observed && target.browser_key === other.browser_key) {
+      check(target.window_id !== other.window_id, 'POOL_TARGET_DUPLICATE_WINDOW');
+      check(target.cdp_page_id !== other.cdp_page_id, 'POOL_TARGET_DUPLICATE_PAGE');
+    }
+  }
+  return original.map(t => t.worker_id === workerId ? target : t);
+}
+
 /** Resolve a pool config resource for an exact workspace path. */
 function resolveTargetForWorkspace(config, workspacePath, registry = {}, observationsByWorker = null) {
   const wanted = norm(workspacePath);
@@ -277,6 +307,6 @@ function targetKeyHash(target) {
 
 module.exports = {
   DEFAULT_CDP_PORT, CDP_HOST, browserIdentity, cliExecutorIdentity, validateTarget,
-  validateTargets, resolveResourceTarget, resolveTargetForWorkspace, targetKeyHash,
+  validateTargets, resolveResourceTarget, resolveRunTargets, resolveTargetForWorkspace, targetKeyHash,
   normalizeProfile, norm, validateWindowId, validateCdpPageId
 };

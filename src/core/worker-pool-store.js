@@ -323,8 +323,8 @@ function acquireSlotLease(root, request, { now = () => new Date(), observationsB
         ...config,
         resources: config.resources.map(r => r.worker_id === candidate.worker_id ? selectedResource : r)
       };
-      targets = targetContract.validateTargets(effectiveConfig, view, observed ? [observed] : null).resources;
-      target = targetContract.resolveResourceTarget(selectedResource, view, observed || null);
+      targets = targetContract.resolveRunTargets(config, view, candidate.worker_id, effectiveExecutor, observed || null);
+      target = targets.find(t => t.worker_id === candidate.worker_id);
       if (!target || target.browser_key === defaultTarget.browser_key || target.target_key === defaultTarget.target_key) {
         return { ok: false, code: 'POOL_TARGET_IDENTITY_MISMATCH', no_retry: true };
       }

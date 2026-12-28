@@ -725,6 +725,34 @@ test('guarded retire and re-register of idle dynamic workspace with opt-in capab
   assert.deepEqual(registry.dynamicRegistryStatus(root).retired_workspace_ids, ['agy-cap-other-retired']);
 });
 
+test('Cursor override keeps one logical controller across separate registered workspaces', () => {
+  const root = mk('root-cross-controller');
+  const legacy = legacyConfig();
+  legacy.resources[0].executor = 'cursor';
+  store.writeConfig(root, legacy);
+  const dir = mk('agy-cross-controller');
+  const req = request('agy-cross-controller', dir, 'agy-cross-controller-w');
+  req.resource.controller_id = 'ctl-main';
+  req.capabilities = { executors: ['cursor', 'agy-cli'] };
+  assert.equal(store.registerDynamicWorkspace(root, req, guard(0)).ok, true);
+  const before = fs.readFileSync(store.configPath(root));
+  const requestRun = { ...leaseReq('agy-cross-controller-w', '000104'), executor: 'cursor' };
+  const observed = { worker_id: 'agy-cross-controller-w', window_id: '789012',
+    cdp_page_id: 'CURSORPAGE5678', workspace_path: dir, evidence: true };
+  assert.equal(store.acquireSlotLease(root, requestRun).code, 'POOL_TARGET_OBSERVATION_UNPROVEN');
+  assert.equal(store.acquireSlotLease(root, requestRun, {
+    observationsByWorker: [{ ...observed, workspace_path: mainWs }]
+  }).code, 'POOL_TARGET_WORKSPACE_MISMATCH');
+  const acquired = store.acquireSlotLease(root, requestRun, { observationsByWorker: [observed] });
+  assert.equal(acquired.ok, true);
+  assert.equal(acquired.lease.controller_id, 'ctl-main');
+  assert.equal(acquired.lease.workspace_path, dir);
+  assert.equal(acquired.lease.cross_executor, true);
+  assert.equal(store.acquireSlotLease(root, requestRun, { observationsByWorker: [observed] }).code,
+    'POOL_SLOT_BUSY_OR_UNKNOWN');
+  assert.deepEqual(fs.readFileSync(store.configPath(root)), before);
+});
+
 test('registerDynamicWorkspace rejects malformed, contradictory capabilities and active leases without writing', () => {
   const root = newRoot();
   const dir = mk('agy-cap-neg');
