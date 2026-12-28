@@ -2,6 +2,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs');
 const os=require('node:os'),path=require('node:path'),cp=require('node:child_process'),crypto=require('node:crypto');
 const {archivedAgyRegistrationLeaseEvidence:verify}=require('../../src/core/worker-pool-store');
+const baseline=require('../../src/transport/derived-build-scope-store').baseline;
 
 test('archived AGY registration release requires unchanged stopped evidence',()=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agy-release-'));
@@ -25,9 +26,10 @@ test('archived AGY registration release requires unchanged stopped evidence',()=
    worker_log_sha256:sources.worker_log.sha256},source_snapshot:{phase:'PlanReady',sources,lifecycle:{
     task_state:null,receipt_status:null,claim_count:0,runtime_status:'CHILD_EXITED_WITHOUT_RECEIPT',
     runner_exit_code:1,dispatch_intent_status:'SEND_INTENT_NO_AUTO_RETRY'}}};
-  assert.equal(verify(root,lease,binding,record),true);
-  assert.equal(verify(root,{...lease,no_retry:false},binding,record),false);
-  fs.writeFileSync(path.join(root,'tasks',token+'.json'),'changed');
+  assert.equal(verify(root,lease,binding,record,baseline),true);
   assert.equal(verify(root,lease,binding,record),false);
+  assert.equal(verify(root,{...lease,no_retry:false},binding,record,baseline),false);
+  fs.writeFileSync(path.join(root,'tasks',token+'.json'),'changed');
+  assert.equal(verify(root,lease,binding,record,baseline),false);
  }finally{fs.rmSync(dir,{recursive:true,force:true})}
 });

@@ -509,7 +509,7 @@ function settleTaskSlot(root, request, { now = () => new Date(), archive = null 
 
 // An exact archived AGY registration refusal has no task state or wake claim.
 // Preserve the archived evidence and recheck all source files before release.
-function archivedAgyRegistrationLeaseEvidence(root, lease, binding, record) {
+function archivedAgyRegistrationLeaseEvidence(root, lease, binding, record, workspaceBaseline) {
   try {
     const proof = record?.stopped_agy_registration_evidence, snap = record?.source_snapshot;
     const token = lease.task_token;
@@ -548,7 +548,8 @@ function archivedAgyRegistrationLeaseEvidence(root, lease, binding, record) {
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024 ||
           readJsonMaybe(file)?.task_token === token) return false;
     }
-    const base = require('../transport/derived-build-scope-store.js').baseline(lease.workspace_path);
+    if (typeof workspaceBaseline !== 'function') return false;
+    const base = workspaceBaseline(lease.workspace_path);
     return base.head === proof.baseline_head && base.dirty.length === 0;
   } catch { return false; }
 }
@@ -607,7 +608,7 @@ function archivedPlanOnlyLeaseEvidence(root, lease, binding, record) {
 
 // Release only a user-authorized, independently archived task. Keep
 // the binding and its archive unchanged; never promote UNKNOWN to success.
-function releaseArchivedTaskSlot(root, request, { confirmation, probe, now = () => new Date() } = {}) {
+function releaseArchivedTaskSlot(root, request, { confirmation, probe, workspaceBaseline, now = () => new Date() } = {}) {
   if (confirmation !== 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' || typeof probe !== 'function')
     throw Error('OPERATOR_ARCHIVE_CONFIRMATION_REQUIRED');
   return withPoolTransaction(root, { operation: 'RELEASE_ARCHIVED_TASK_SLOT', task_token: request?.task_token,
@@ -632,7 +633,7 @@ function releaseArchivedTaskSlot(root, request, { confirmation, probe, now = () 
         lock.lease_epoch !== lease.lease_epoch)
       return { ok: false, code: 'ARCHIVED_TASK_SLOT_IDENTITY_MISMATCH', no_retry: true };
       if (lease.state === 'ACTIVE' && !archivedPlanOnlyLeaseEvidence(root, lease, binding, record) &&
-          !archivedAgyRegistrationLeaseEvidence(root, lease, binding, record))
+          !archivedAgyRegistrationLeaseEvidence(root, lease, binding, record, workspaceBaseline))
       return { ok: false, code: 'ARCHIVED_ACTIVE_PLAN_ONLY_NOT_PROVEN', no_retry: true };
     const occupancy = probe(root, lease.task_token);
     if (occupancy?.matching_task_process_count !== 0 || occupancy?.shared_ui_lease_available !== true)
