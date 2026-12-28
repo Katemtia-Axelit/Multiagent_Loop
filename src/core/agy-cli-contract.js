@@ -24,9 +24,22 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const LOCAL_INVOCATION_ID = /^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN = /^[A-Z0-9_]{12,110}$/;
 const MAX_PROMPT_CHARS = 9500;
-// Full reviewed Plans may exceed the planning prompt bound. Keep the build
-// bound below Windows' command-line limit even with worst-case quote escaping.
-const MAX_BUILD_PROMPT_CHARS = 15500;
+// Full reviewed Plans may exceed the planning prompt bound. The argument
+// budget below also accounts for Windows quoting before a send intent exists.
+const MAX_BUILD_PROMPT_CHARS = 24000;
+function windowsCommandLineUpperBound(args) {
+  let size = 1024; // executable path, separators and terminating NUL reserve
+  for (const arg of args) {
+    let slashes = 0, extra = 0;
+    for (const ch of arg) {
+      if (ch === '\\') { slashes++; continue; }
+      if (ch === '"') extra += slashes + 1;
+      slashes = 0;
+    }
+    size += arg.length + extra + slashes + 3; // quoted argument and separator
+  }
+  return size;
+}
 const MAX_EVENT_LINE_BYTES = 512 * 1024;
 const MAX_EVENTS_FILE_BYTES = 4 * 1024 * 1024;
 
@@ -564,6 +577,9 @@ function buildAgyArgs({
     args.push('--conversation', conversationId);
   }
   args.push('--output-format', 'stream-json', '--print', prompt);
+  if (phase === 'build' && windowsCommandLineUpperBound(args) > 32767) {
+    throw new Error('AGY_BUILD_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND');
+  }
   return {
     args,
     mode,
