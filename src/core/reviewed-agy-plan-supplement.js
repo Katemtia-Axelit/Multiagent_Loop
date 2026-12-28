@@ -2,6 +2,7 @@
 // A controller correction is separate from the original review and Plan.
 // It can constrain only files already authorized by the original contract.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const {readEffectiveAgyPlan}=require('./agy-public-plan-recovery.js');
 const {scanPromptSecrets,isValidUuid,isValidLocalInvocationId}=require('./agy-cli-contract.js');
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const check=(ok,code)=>{if(!ok)throw Error(code)};
@@ -24,7 +25,7 @@ function evidence({root,m,e,binding}){
   binding.task_token===t&&binding.plan_token===m.plan_token&&samePath(binding.expected_workspace,e.workspace),
   'AGY_SUPPLEMENT_BINDING_INVALID');
  const file=dir=>path.join(root,dir,t+'.json');
- const journal=json(path.join(root,'state','agy-cli',t+'.plan.json'));
+ const journal=readEffectiveAgyPlan(root,t,m);
  const cb=bytes(file('collections'),4*1024*1024),c=JSON.parse(cb),collectionSha=sha(cb);
  const rb=bytes(file('reviews'),4*1024*1024),review=JSON.parse(rb);
  const state=json(path.join(root,'state',t+'.json')),commit=state.collection_commit;

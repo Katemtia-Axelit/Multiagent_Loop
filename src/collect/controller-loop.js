@@ -13,6 +13,7 @@ const runInheritance = require('../transport/run-artifact-inheritance.js');
 
 const HOME = os.homedir();
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
+const { readEffectiveAgyPlan } = require('../core/agy-public-plan-recovery.js');
 const TASKS_DIR = path.join(ROOT, 'tasks');
 const COLLECTIONS_DIR = path.join(ROOT, 'collections');
 const STATE_DIR = path.join(ROOT, 'state');
@@ -919,7 +920,7 @@ function collectAgyPlan(token) {
   const journalFile = path.join(STATE_DIR, 'agy-cli', sanitizeToken(token) + '.plan.json');
   const task = readJsonMaybe(taskFile);
   const dispatch = readJsonMaybe(dispatchFile);
-  const journal = readJsonMaybe(journalFile);
+  const journal = readEffectiveAgyPlan(ROOT, token, task);
   if (!task || task.executor !== 'agy-cli' || task.mode !== 'Plan' ||
       !dispatch || dispatch.status !== 'SUBMITTED' || dispatch.executor !== 'agy-cli' ||
       dispatch.envelope_sha256 !== sha256File(taskFile) ||
