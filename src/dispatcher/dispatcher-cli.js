@@ -6,10 +6,14 @@ const { ingestEnvelope, readMessage, queueMarker, queueAgyContinuation,
   recordQueueContinuationReadback, recordQueueContinuationProcessed, beginNativeSend,
   recordNativeSendAccepted, recordNativeSendUnknown, recordNativeRecipientReadback,
   nativeTargetObservation, recordNativeIngressReceipt, recordNativeIngressProcessed,
-  recordNativeHandoffAck } = require('./message-store.js');
+  recordNativeHandoffAck, readControllerControlState, commitControllerHandover, commitControllerReturn,
+  sendAgyControllerContinuation, recordAgyControllerContinuationReadback,
+  recordAgyControllerContinuationProcessed } = require('./message-store.js');
 const { publishSystemEvent, reconcileSystemEvent } = require('./system-event-outbox.js');
 const { recordDotReadback, recordDotTaskReceiptReadback } = require('./recipient-receipt.js');
 const { preflightTaskHandoffRoute } = require('../core/dispatcher-notification-route.js');
+const { validateHandoverRecord } = require('../core/controller-client-identity.js');
+const { evaluateControllerAction } = require('../core/controller-quota-policy.js');
 const { verifyPullRequestTarget } = require('../transport/github-issue-comment.js');
 
 function main(argv, options = {}) {
@@ -99,6 +103,51 @@ function main(argv, options = {}) {
     const commentId = Number(argv[3]);
     return recordDotTaskReceiptReadback(value, extra, commentId, argv[4], argv[5]);
   }
+  if (action === 'controller-quota-check' && value && !extra) {
+    let input;
+    try { input = JSON.parse(fs.readFileSync(value, 'utf8')); }
+    catch { return { ok: false, code: 'CONTROLLER_QUOTA_INPUT_INVALID' }; }
+    const res = evaluateControllerAction({ ...input, ...(options.now ? { now: options.now } : {}) });
+    return { ok: true, ...res };
+  }
+  if (action === 'controller-handover-check' && value && !extra) {
+    let input;
+    try { input = JSON.parse(fs.readFileSync(value, 'utf8')); }
+    catch { return { ok: false, code: 'CONTROLLER_HANDOVER_INPUT_INVALID' }; }
+    return validateHandoverRecord(input, { ...(options.now ? { now: options.now } : {}) });
+  }
+  if (action === 'controller-control-read' && value && !extra) {
+    return readControllerControlState(value, options.dataRoot ? { dataRoot: options.dataRoot } : {});
+  }
+  if ((action === 'commit-controller-handover' || action === 'commit-controller-return') && value && !extra) {
+    let input;
+    try { input = JSON.parse(fs.readFileSync(value, 'utf8')); }
+    catch { return { ok: false, code: 'CONTROLLER_COMMIT_INPUT_INVALID', no_retry: true }; }
+    const fn = action === 'commit-controller-return' ? commitControllerReturn : commitControllerHandover;
+    return fn(input.record, {
+      ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}),
+      ...(options.now ? { now: options.now } : {}),
+      ...(input.quotaEvaluation ? { quotaEvaluation: input.quotaEvaluation } : {}),
+      ...(input.quotaInput ? { quotaInput: input.quotaInput } : {})
+    });
+  }
+  if (action === 'agy-controller-continuation' && value && !extra) {
+    return sendAgyControllerContinuation(value, {
+      ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}),
+      ...(options.runAgyCli ? { runAgyCli: options.runAgyCli } : {}),
+      ...(options.agyExe ? { agyExe: options.agyExe } : {}),
+      ...(options.offlineBlock !== undefined ? { offlineBlock: options.offlineBlock } : {}),
+      ...(options.now ? { now: options.now } : {})
+    });
+  }
+  if (action === 'agy-controller-continuation-readback' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6]) {
+    return recordAgyControllerContinuationReadback(value, extra, argv[3], argv[4], argv[5],
+      options.dataRoot ? { dataRoot: options.dataRoot } : {});
+  }
+  if (action === 'agy-controller-continuation-processed' && value && extra && argv[3] && !argv[4]) {
+    return recordAgyControllerContinuationProcessed(value, extra, argv[3],
+      options.dataRoot ? { dataRoot: options.dataRoot } : {});
+  }
   return { ok: false, code: 'USAGE', usage: [
     'node src/dispatcher/dispatcher-cli.js ingest ENVELOPE_JSON_PATH',
     '  task_handoff ingest first verifies the registered project/task PR receipt route; failure means no message is stored',
@@ -122,7 +171,15 @@ function main(argv, options = {}) {
     'node src/dispatcher/dispatcher-cli.js publish-system-event MESSAGE_UUID Katemtia-Axelit/Multiagent_Loop PR_NUMBER',
     'node src/dispatcher/dispatcher-cli.js reconcile-system-event MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js record-dot-readback EVENT_MESSAGE_UUID COMMENT_ID DOT_EVENT_UUID',
-    'node src/dispatcher/dispatcher-cli.js record-task-receipt-readback RECEIPT_UUID EVENT_MESSAGE_UUID COMMENT_ID DOT_EVENT_UUID FINAL_BODY_SHA256'
+    'node src/dispatcher/dispatcher-cli.js record-task-receipt-readback RECEIPT_UUID EVENT_MESSAGE_UUID COMMENT_ID DOT_EVENT_UUID FINAL_BODY_SHA256',
+    'node src/dispatcher/dispatcher-cli.js controller-quota-check INPUT_JSON_PATH',
+    'node src/dispatcher/dispatcher-cli.js controller-handover-check HANDOVER_RECORD_JSON_PATH',
+    'node src/dispatcher/dispatcher-cli.js controller-control-read LOGICAL_CONTROLLER_ID',
+    'node src/dispatcher/dispatcher-cli.js commit-controller-handover COMMIT_INPUT_JSON_PATH',
+    'node src/dispatcher/dispatcher-cli.js commit-controller-return COMMIT_INPUT_JSON_PATH',
+    'node src/dispatcher/dispatcher-cli.js agy-controller-continuation MESSAGE_UUID',
+    'node src/dispatcher/dispatcher-cli.js agy-controller-continuation-readback MESSAGE_UUID SESSION_UUID RESPONSE_ID SOURCE_EVENT_ID FINAL_BODY_SHA256',
+    'node src/dispatcher/dispatcher-cli.js agy-controller-continuation-processed MESSAGE_UUID RESPONSE_ID PROCESSOR_ID'
   ] };
 }
 

@@ -6,7 +6,18 @@ const crypto = require('node:crypto');
 const { DATA_ROOT } = require('../core/paths.js');
 const { formatAgentInstruction } = require('../core/cu-screen-policy.js');
 const { createStore } = require('../transport/cu-screen-policy-store.js');
-const { agyOriginalControllerRoute } = require('../core/dispatcher-notification-route.js');
+const { agyOriginalControllerRoute, agyGeminiControllerRoute } = require('../core/dispatcher-notification-route.js');
+const agyContract = require('../core/agy-cli-contract.js');
+const registry = require('../core/workspace-registry.js');
+const {
+  LOGICAL_ID_RE,
+  validateControllerIdentity,
+  canonicalControllerIdentity,
+  controllerIdentityEqual,
+  validateHandoverRecord,
+  canTransitionControlState
+} = require('../core/controller-client-identity.js');
+const { evaluateControllerAction } = require('../core/controller-quota-policy.js');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ROLES = new Set(['main_controller', 'dispatcher', 'sub_controller', 'runner', 'worker', 'dot']);
@@ -52,6 +63,30 @@ function validateEnvelope(value) {
   for (const key of ['task_id', 'run_id']) {
     if (value[key] !== undefined && (typeof value[key] !== 'string' || !value[key].trim()))
       errors.push(key.toUpperCase() + '_INVALID');
+  }
+  let ctrlNorm = null;
+  if (value.controller_identity !== undefined) {
+    const checked = validateControllerIdentity(value.controller_identity, {
+      requireExecutionControl: value.kind === 'task_handoff',
+      requireSessionId: true
+    });
+    if (!checked.ok) errors.push(checked.code);
+    else ctrlNorm = checked.normalized;
+  }
+  if (value.origin_controller !== undefined) {
+    const originChecked = validateControllerIdentity(value.origin_controller, {
+      requireExecutionControl: true,
+      requireSessionId: true
+    });
+    if (!originChecked.ok || originChecked.normalized.client_kind !== 'codex') {
+      errors.push('ORIGIN_CONTROLLER_INVALID');
+    } else if (ctrlNorm && ctrlNorm.logical_controller_id !== originChecked.normalized.logical_controller_id) {
+      errors.push('CONTROLLER_ORIGIN_LOGICAL_ID_MISMATCH');
+    }
+  }
+  if (ctrlNorm?.client_kind === 'agy-cli' && ctrlNorm.role_mode === 'EXECUTION_CONTROL' &&
+      value.kind === 'task_handoff' && value.origin_controller === undefined) {
+    errors.push('ORIGIN_CONTROLLER_REQUIRED_FOR_AGY_CONTROL');
   }
   return [...new Set(errors)];
 }
@@ -150,6 +185,8 @@ function recordPath(dataRoot, messageId) {
 }
 
 function identityDigest(envelope) {
+  const ctrl = envelope.controller_identity ? canonicalControllerIdentity(envelope.controller_identity) : null;
+  const origin = envelope.origin_controller ? canonicalControllerIdentity(envelope.origin_controller) : null;
   const identity = {
     message_id: envelope.message_id,
     kind: envelope.kind,
@@ -158,7 +195,9 @@ function identityDigest(envelope) {
     project_id: envelope.project_id || null,
     task_id: envelope.task_id || null,
     run_id: envelope.run_id || null,
-    ...(envelope.reply_to_message_id ? { reply_to_message_id: envelope.reply_to_message_id } : {})
+    ...(envelope.reply_to_message_id ? { reply_to_message_id: envelope.reply_to_message_id } : {}),
+    ...(ctrl ? { controller_identity: ctrl } : {}),
+    ...(origin ? { origin_controller: origin } : {})
   };
   return hash(JSON.stringify(identity));
 }
@@ -234,6 +273,8 @@ function ingestEnvelope(envelope, options = {}) {
     task_id: envelope.task_id || null,
     run_id: envelope.run_id || null,
     ...(envelope.reply_to_message_id ? { reply_to_message_id: envelope.reply_to_message_id } : {}),
+    ...(envelope.controller_identity ? { controller_identity: canonicalControllerIdentity(envelope.controller_identity) } : {}),
+    ...(envelope.origin_controller ? { origin_controller: canonicalControllerIdentity(envelope.origin_controller) } : {}),
     created_at: envelope.created_at || now(),
     received_at: now(),
     original_body: envelope.body,
@@ -755,6 +796,10 @@ function queueAgyContinuation(messageId, options = {}) {
   const current = loaded.record;
   if (!nativeThreadTarget(current) || current.target?.role !== 'sub_controller')
     return { ok: false, code: 'AGY_CONTINUATION_TARGET_INVALID_NO_SEND', message_id: messageId };
+  if (current.controller_identity &&
+      (current.controller_identity.client_kind !== 'codex' ||
+       current.controller_identity.session_id !== current.target.id))
+    return { ok: false, code: 'AGY_CONTINUATION_CLIENT_MISMATCH_NO_SEND', message_id: messageId, no_retry: true };
   let details;
   try { details = JSON.parse(current.original_body); } catch { details = null; }
   const route = agyOriginalControllerRoute(current, details);
@@ -905,7 +950,547 @@ function recordQueueContinuationProcessed(messageId, recipientTurnId, processorT
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
+function controllerControlPath(dataRoot, logicalControllerId) {
+  if (typeof logicalControllerId !== 'string' || !LOGICAL_ID_RE.test(logicalControllerId)) {
+    throw Error('CONTROLLER_LOGICAL_ID_INVALID');
+  }
+  const safeSlug = logicalControllerId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
+  const digest = hash(logicalControllerId).slice(0, 12).toLowerCase();
+  return path.join(dataRoot, 'dispatcher', 'controller-control', `${safeSlug}__${digest}.json`);
+}
+
+function readControllerControlState(logicalControllerId, options = {}) {
+  if (typeof logicalControllerId !== 'string' || !LOGICAL_ID_RE.test(logicalControllerId)) {
+    return { ok: false, code: 'CONTROLLER_LOGICAL_ID_INVALID' };
+  }
+  const filePath = controllerControlPath(options.dataRoot || DATA_ROOT, logicalControllerId);
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 512 * 1024) {
+      return { ok: false, code: 'CONTROLLER_CONTROL_RECORD_UNSAFE' };
+    }
+    const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const checked = validateHandoverRecord(record, { now: options.now || isoNow, maxReceiverAgeMs: Number.MAX_SAFE_INTEGER });
+    if (!checked.ok) return { ok: false, code: checked.code };
+    return { ok: true, code: 'CONTROLLER_CONTROL_READ', record, file_path: filePath };
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return { ok: true, code: 'CONTROLLER_CONTROL_NOT_INITIALIZED', record: null, file_path: filePath };
+    }
+    return { ok: false, code: 'CONTROLLER_CONTROL_UNREADABLE' };
+  }
+}
+
+function receiverProofMatches(a, b) {
+  if (!a || typeof a !== 'object' || Array.isArray(a) ||
+      !b || typeof b !== 'object' || Array.isArray(b)) return false;
+  const parseMs = (v) => {
+    if (typeof v !== 'string' || !v.trim()) return null;
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const aMs = parseMs(a.observed_at);
+  const bMs = parseMs(b.observed_at);
+  if (aMs === null || bMs === null || aMs !== bMs) return false;
+  const trimStr = (v) => (typeof v === 'string' ? v.trim() : null);
+  return a.verified === b.verified &&
+    trimStr(a.source) === trimStr(b.source) &&
+    a.logical_controller_id === b.logical_controller_id &&
+    a.client_kind === b.client_kind &&
+    a.session_id === b.session_id &&
+    (a.evidence_sha256 ?? null) === (b.evidence_sha256 ?? null) &&
+    (a.idle === false) === (b.idle === false) &&
+    (a.quiescent === false) === (b.quiescent === false);
+}
+
+function commitControlTransition(kind, record, options = {}) {
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const now = options.now || isoNow;
+  if (!record || typeof record !== 'object' || Array.isArray(record) ||
+      typeof record.logical_controller_id !== 'string' || !LOGICAL_ID_RE.test(record.logical_controller_id)) {
+    return { ok: false, code: 'HANDOVER_RECORD_SCHEMA_INVALID', no_retry: true };
+  }
+  const quotaInput = options.quotaInput;
+  if (!quotaInput || typeof quotaInput !== 'object' || Array.isArray(quotaInput)) {
+    return { ok: false, code: 'CONTROLLER_QUOTA_AUTHORIZATION_REQUIRED_NO_SWITCH', no_retry: true };
+  }
+  if (kind === 'RETURN') {
+    if (record.boundary_kind !== 'RESET_VERIFIED_RETURN' ||
+        record.control_plane?.state !== 'RETURN_COMMITTED' ||
+        record.reset_verified !== true) {
+      return { ok: false, code: 'RETURN_REQUIRES_VERIFIED_RESET', no_retry: true };
+    }
+  } else {
+    if (record.control_plane?.state !== 'HANDOVER_COMMITTED' ||
+        record.boundary_kind === 'RESET_VERIFIED_RETURN' ||
+        record.reset_verified === true) {
+      return { ok: false, code: 'HANDOVER_COMMIT_STATE_REQUIRED', no_retry: true };
+    }
+  }
+  const expectedAction = kind === 'RETURN' ? 'EVALUATE_RETURN_TO_ORIGIN' : 'EVALUATE_HANDOVER';
+  if (quotaInput.action !== undefined && quotaInput.action !== expectedAction) {
+    return { ok: false, code: 'QUOTA_INPUT_ACTION_MISMATCH_NO_SWITCH', no_retry: true };
+  }
+  if (quotaInput.currentController !== undefined &&
+      !controllerIdentityEqual(quotaInput.currentController, record.from_controller)) {
+    return { ok: false, code: 'QUOTA_INPUT_SOURCE_MISMATCH_NO_SWITCH', no_retry: true };
+  }
+  if (quotaInput.originController !== undefined &&
+      !controllerIdentityEqual(quotaInput.originController, record.origin_controller)) {
+    return { ok: false, code: 'QUOTA_INPUT_ORIGIN_MISMATCH_NO_SWITCH', no_retry: true };
+  }
+  if (quotaInput.targetController !== undefined &&
+      !controllerIdentityEqual(quotaInput.targetController, record.to_controller)) {
+    return { ok: false, code: 'QUOTA_INPUT_TARGET_MISMATCH_NO_SWITCH', no_retry: true };
+  }
+  if (quotaInput.receiverProof !== undefined &&
+      !receiverProofMatches(quotaInput.receiverProof, record.receiver_proof)) {
+    return { ok: false, code: 'QUOTA_INPUT_RECEIVER_MISMATCH_NO_SWITCH', no_retry: true };
+  }
+
+  const filePath = controllerControlPath(dataRoot, record.logical_controller_id);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const lock = filePath + '.control.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return {
+      ok: false,
+      code: error?.code === 'EEXIST' ? 'CONTROLLER_CONTROL_LOCKED_NO_SWITCH' : 'CONTROLLER_CONTROL_LOCK_FAILED_NO_SWITCH',
+      no_retry: true
+    };
+  }
+  try {
+    const currentRes = readControllerControlState(record.logical_controller_id, { dataRoot, now });
+    if (!currentRes.ok) return { ...currentRes, no_retry: true };
+    const current = currentRes.record;
+    const transition = canTransitionControlState({ current, next: record, now });
+    if (!transition.ok) {
+      return { ok: false, code: transition.code, no_retry: true };
+    }
+    let handoverAt = quotaInput.handoverAt;
+    if (kind === 'RETURN') {
+      if (!current || typeof current.recorded_at !== 'string') {
+        return { ok: false, code: 'RETURN_PRIOR_HANDOVER_REQUIRED_NO_SWITCH', no_retry: true };
+      }
+      const priorHandoverMs = Date.parse(current.recorded_at);
+      if (handoverAt !== undefined && handoverAt !== null) {
+        const inputHandoverMs = typeof handoverAt === 'string' ? Date.parse(handoverAt) : NaN;
+        if (!Number.isFinite(inputHandoverMs) || inputHandoverMs !== priorHandoverMs) {
+          return { ok: false, code: 'QUOTA_INPUT_HANDOVER_TIMESTAMP_MISMATCH_NO_SWITCH', no_retry: true };
+        }
+      }
+      handoverAt = current.recorded_at;
+    }
+    const quotaEval = evaluateControllerAction({
+      ...quotaInput,
+      policy: undefined,
+      action: expectedAction,
+      currentController: record.from_controller,
+      originController: record.origin_controller,
+      targetController: record.to_controller,
+      receiverProof: record.receiver_proof,
+      ...(kind === 'RETURN' ? { handoverAt } : {}),
+      now
+    });
+    if (!quotaEval || quotaEval.allow !== true || (kind === 'RETURN' && quotaEval.reset_verified !== true)) {
+      return {
+        ok: false,
+        code: quotaEval?.code || 'CONTROLLER_QUOTA_AUTHORIZATION_REQUIRED_NO_SWITCH',
+        no_retry: true
+      };
+    }
+    const stored = { ...record, record_sha256: undefined };
+    delete stored.record_sha256;
+    writeRecord(filePath, stored);
+    return {
+      ok: true,
+      code: kind === 'RETURN' ? 'CONTROLLER_RETURN_COMMITTED' : 'CONTROLLER_HANDOVER_COMMITTED',
+      logical_controller_id: stored.logical_controller_id,
+      project_id: stored.project_id,
+      handover_epoch: stored.handover_epoch,
+      boundary_kind: stored.boundary_kind,
+      acting_controller: stored.control_plane.acting_controller,
+      origin_controller: stored.origin_controller,
+      file_path: filePath,
+      record_sha256: hash(JSON.stringify(stored)),
+      no_retry: true
+    };
+  } catch (error) {
+    return { ok: false, code: 'CONTROLLER_CONTROL_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED', no_retry: true };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+function commitControllerHandover(record, options = {}) {
+  return commitControlTransition('HANDOVER', record, options);
+}
+
+function commitControllerReturn(record, options = {}) {
+  return commitControlTransition('RETURN', record, options);
+}
+
+function spawnAgyCliContinuation(sessionId, modelSpec, prompt, options = {}) {
+  const built = agyContract.buildAgyArgs({
+    phase: 'build',
+    model: modelSpec.model,
+    effort: modelSpec.effort,
+    conversationId: sessionId,
+    prompt
+  });
+  const runner = options.runAgyCli || ((exe, args, spawnOpts) => {
+    const cp = require('node:child_process');
+    const resolved = exe || registry.toolPath('agy');
+    if (!resolved) throw Error('AGY_TOOL_PATH_UNRESOLVED');
+    const lower = resolved.toLowerCase();
+    if (process.platform === 'win32' && (lower.endsWith('.cmd') || lower.endsWith('.bat'))) {
+      const comspec = process.env.ComSpec || 'cmd.exe';
+      return cp.spawnSync(comspec, ['/d', '/c', resolved, ...args], spawnOpts);
+    }
+    return cp.spawnSync(resolved, args, spawnOpts);
+  });
+  return runner(options.agyExe || null, built.args, {
+    encoding: 'utf8',
+    timeout: options.timeoutMs || 60000,
+    windowsHide: true,
+    maxBuffer: 2 * 1024 * 1024,
+    shell: false
+  });
+}
+
+function sendAgyControllerContinuation(messageId, options = {}) {
+  if (typeof messageId !== 'string' || !UUID.test(messageId)) {
+    return { ok: false, code: 'MESSAGE_ID_INVALID', no_retry: true };
+  }
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const now = options.now || isoNow;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const current = loaded.record;
+
+  if (!nativeThreadTarget(current) || current.target?.role !== 'sub_controller') {
+    return { ok: false, code: 'AGY_CONTROLLER_CONTINUATION_TARGET_INVALID_NO_SEND', message_id: messageId, no_retry: true };
+  }
+  let details = null;
+  try { details = JSON.parse(current.original_body); } catch { details = null; }
+  const route = agyGeminiControllerRoute(current, details);
+  if (!route) {
+    return { ok: false, code: 'AGY_CONTROLLER_CONTINUATION_IDENTITY_INVALID_NO_SEND', message_id: messageId, no_retry: true };
+  }
+  const modelSpec = agyContract.ALLOWED_MODELS[route.controller_identity.model];
+  if (!modelSpec) {
+    return { ok: false, code: 'AGY_CONTROLLER_MODEL_UNSUPPORTED', message_id: messageId, no_retry: true };
+  }
+
+  const controlRes = readControllerControlState(route.logical_controller_id, { dataRoot, now });
+  if (!controlRes.ok) {
+    return { ok: false, code: controlRes.code, message_id: messageId, no_retry: true };
+  }
+  if (!controlRes.record) {
+    return { ok: false, code: 'AGY_CONTROLLER_CONTROL_RECORD_REQUIRED_NO_SEND', message_id: messageId, no_retry: true };
+  }
+  const controlRecord = controlRes.record;
+  const cp = controlRecord.control_plane;
+  const originMatches = !current.origin_controller ||
+    controllerIdentityEqual(controlRecord.origin_controller, current.origin_controller);
+  if (controlRecord.logical_controller_id !== route.logical_controller_id ||
+      controlRecord.boundary_kind === 'RESET_VERIFIED_RETURN' ||
+      controlRecord.reset_verified === true ||
+      cp?.state !== 'HANDOVER_COMMITTED' ||
+      cp?.active_controllers_count !== 1 ||
+      !controllerIdentityEqual(cp?.acting_controller, route.controller_identity) ||
+      controlRecord.origin_controller?.client_kind !== 'codex' ||
+      !originMatches) {
+    return { ok: false, code: 'AGY_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND', message_id: messageId, no_retry: true };
+  }
+
+  if (current.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT') {
+    return {
+      ok: false,
+      code: 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY',
+      message_id: messageId,
+      delivery_state: current.delivery_state,
+      recipient_received: current.recipient_received === true,
+      recipient_processed: current.recipient_processed === true,
+      no_retry: true
+    };
+  }
+  if (options.offlineBlock === true ||
+      (options.offlineBlock !== false && process.env.CONTROLLER_LOOP_WAKE_OFFLINE === '1')) {
+    return {
+      ok: false,
+      code: 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND',
+      stage: 'AGY_CLI_CONTINUATION_NO_SEND',
+      message_id: messageId,
+      session_id: route.controller_identity.session_id,
+      delivery_state: current.delivery_state,
+      recipient_received: false,
+      recipient_processed: false,
+      no_retry: true
+    };
+  }
+  if (!isProductionDataRoot(dataRoot) && typeof options.runAgyCli !== 'function') {
+    return {
+      ok: false,
+      code: 'EXTERNAL_TRANSPORT_DISABLED_FOR_NONPRODUCTION_ROOT_NO_SEND',
+      message_id: messageId,
+      session_id: route.controller_identity.session_id,
+      delivery_state: current.delivery_state,
+      recipient_received: false,
+      recipient_processed: false,
+      no_retry: true
+    };
+  }
+
+  const lock = filePath + '.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return {
+      ok: false,
+      code: error?.code === 'EEXIST' ? 'MESSAGE_QUEUE_LOCKED_NO_SEND' : 'MESSAGE_QUEUE_LOCK_FAILED_NO_SEND',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+  try {
+    const latest = readMessage(messageId, { dataRoot });
+    if (!latest.ok || latest.record.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT' ||
+        latest.record.identity_sha256 !== current.identity_sha256 ||
+        latest.record.final_body_sha256 !== current.final_body_sha256) {
+      return { ok: false, code: 'MESSAGE_STATE_CHANGED_NO_SEND', message_id: messageId, no_retry: true };
+    }
+    writeRecord(filePath, {
+      ...latest.record,
+      delivery_state: 'SEND_INTENT',
+      no_retry: true,
+      send_intent_at: now(),
+      send_adapter: 'AGY_CLI_CONTROLLER_CONTINUATION',
+      recipient_received: false,
+      recipient_processed: false
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'SEND_INTENT_WRITE_FAILED_NO_SEND',
+      error_code: error?.code || 'WRITE_FAILED',
+      message_id: messageId,
+      no_retry: true
+    };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+
+  let result;
+  try {
+    result = spawnAgyCliContinuation(route.controller_identity.session_id, modelSpec, current.final_body, options);
+  } catch (error) {
+    result = { error, status: null, stdout: '', stderr: '' };
+  }
+
+  const parsedEvents = String(result?.stdout || '')
+    .split(/\r?\n/)
+    .map((line) => agyContract.parseStreamJsonLine(line))
+    .filter(Boolean);
+  const reduced = agyContract.reduceStreamEvents(parsedEvents, {
+    requestedModel: modelSpec.model,
+    taskToken: route.task_token || undefined,
+    phase: 'build'
+  });
+
+  const confirmed = result?.status === 0 && !result?.error &&
+    !reduced.result_is_error &&
+    /^success$/i.test(reduced.result_status || '') &&
+    reduced.conversation_id === route.controller_identity.session_id &&
+    reduced.model_verified === true;
+
+  const deliveryState = confirmed ? 'AGY_CONTINUATION_ACCEPTED_UNVERIFIED' : 'SEND_OUTCOME_UNKNOWN_NO_RETRY';
+  const diagnostic = safeDiagnostic(result?.error?.message || result?.stderr || reduced.errors?.[0]?.sanitized_message || '');
+
+  try {
+    const latest = readMessage(messageId, { dataRoot });
+    if (!latest.ok || latest.record.delivery_state !== 'SEND_INTENT') {
+      return { ok: false, code: 'SEND_OUTCOME_UNKNOWN_NO_RETRY', message_id: messageId, no_retry: true };
+    }
+    const updated = {
+      ...latest.record,
+      delivery_state: deliveryState,
+      send_finished_at: now(),
+      send_exit_code: Number.isInteger(result?.status) ? result.status : null,
+      send_error_code: confirmed ? null : (result?.error?.code || reduced.errors?.[0]?.error_code || 'AGY_CLI_CONTINUATION_UNKNOWN'),
+      send_error_summary: confirmed ? null : (diagnostic || 'NO_DIAGNOSTIC_OUTPUT'),
+      agy_transport: {
+        session_id: route.controller_identity.session_id,
+        logical_controller_id: route.logical_controller_id,
+        requested_model: modelSpec.model,
+        observed_model: reduced.observed_model,
+        provider_generation_id: reduced.provider_generation_id ?? null,
+        response_sha256: reduced.response_sha256 ?? null
+      },
+      receipt_levels: {
+        ...(latest.record.receipt_levels || receiptLevels()),
+        ...(confirmed ? { L0_TOOL_ACCEPTED: true } : {})
+      },
+      recipient_received: false,
+      recipient_processed: false,
+      no_retry: true
+    };
+    writeRecord(filePath, updated);
+    return {
+      ok: confirmed,
+      code: deliveryState,
+      message_id: messageId,
+      logical_controller_id: route.logical_controller_id,
+      session_id: route.controller_identity.session_id,
+      send_adapter: 'AGY_CLI_CONTROLLER_CONTINUATION',
+      receipt_levels: updated.receipt_levels,
+      recipient_received: false,
+      recipient_processed: false,
+      no_retry: true
+    };
+  } catch (error) {
+    return { ok: false, code: 'SEND_OUTCOME_UNKNOWN_NO_RETRY', error_code: error?.code || 'RECORD_UPDATE_FAILED', message_id: messageId, no_retry: true };
+  }
+}
+
+function recordAgyControllerContinuationReadback(messageId, sessionId, responseId, sourceEventId,
+  finalBodySha256, options = {}) {
+  const evidenceIdValid = typeof sourceEventId === 'string' && /^[A-Za-z0-9._:-]{1,160}$/.test(sourceEventId);
+  const responseIdValid = typeof responseId === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(responseId);
+  if (!UUID.test(messageId || '') || !UUID.test(sessionId || '') || !responseIdValid ||
+      !evidenceIdValid || !/^[A-F0-9]{64}$/.test(finalBodySha256 || '')) {
+    return { ok: false, code: 'AGY_CONTINUATION_READBACK_ARGUMENT_INVALID_NO_WRITE', no_retry: true };
+  }
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const current = loaded.record;
+  if (!nativeThreadTarget(current) || current.target?.role !== 'sub_controller' ||
+      current.target.id !== sessionId || current.send_adapter !== 'AGY_CLI_CONTROLLER_CONTINUATION' ||
+      current.controller_identity?.client_kind !== 'agy-cli' ||
+      current.controller_identity?.session_id !== sessionId) {
+    return { ok: false, code: 'AGY_CONTINUATION_READBACK_BINDING_MISMATCH_NO_WRITE', no_retry: true };
+  }
+  if (current.final_body_sha256 !== finalBodySha256) {
+    return { ok: false, code: 'AGY_CONTINUATION_READBACK_BODY_MISMATCH_NO_WRITE', no_retry: true };
+  }
+  const receipt = {
+    source: 'AGY_CLI_CONVERSATION_READBACK',
+    source_event_id: sourceEventId,
+    session_id: sessionId,
+    response_id: responseId,
+    final_body_sha256: finalBodySha256,
+    confirmation_basis: 'exact_message_text_readback',
+    received_at: (options.now || isoNow)()
+  };
+  if (['NATIVE_RECIPIENT_READBACK_CONFIRMED', 'NATIVE_INGRESS_PROCESSED'].includes(current.delivery_state) &&
+      current.recipient_receipts?.length === 1) {
+    const existing = current.recipient_receipts[0];
+    const same = existing.source === receipt.source && existing.source_event_id === sourceEventId &&
+      existing.session_id === sessionId && existing.response_id === responseId &&
+      existing.final_body_sha256 === finalBodySha256;
+    return same
+      ? { ok: true, code: 'AGY_CONTINUATION_READBACK_ALREADY_RECORDED', message_id: messageId,
+          recipient_received: true, recipient_processed: current.recipient_processed === true }
+      : { ok: false, code: 'AGY_CONTINUATION_READBACK_CONFLICT_NO_WRITE', no_retry: true };
+  }
+  if (current.delivery_state !== 'AGY_CONTINUATION_ACCEPTED_UNVERIFIED' || current.recipient_receipts?.length) {
+    return { ok: false, code: 'AGY_CONTINUATION_READBACK_STATE_MISMATCH_NO_WRITE', no_retry: true };
+  }
+  const lock = filePath + '.agy-receipt.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return { ok: false, code: error?.code === 'EEXIST' ? 'AGY_CONTINUATION_READBACK_LOCKED_NO_WRITE' :
+      'AGY_CONTINUATION_READBACK_LOCK_FAILED_NO_WRITE', no_retry: true };
+  }
+  try {
+    const latest = readMessage(messageId, { dataRoot });
+    if (!latest.ok || latest.record.delivery_state !== 'AGY_CONTINUATION_ACCEPTED_UNVERIFIED' ||
+        latest.record.identity_sha256 !== current.identity_sha256 ||
+        latest.record.final_body_sha256 !== finalBodySha256 || latest.record.recipient_receipts?.length) {
+      return { ok: false, code: 'AGY_CONTINUATION_READBACK_STATE_CHANGED_NO_WRITE', no_retry: true };
+    }
+    const levels = { ...(latest.record.receipt_levels || receiptLevels()), L3_EXACT_READBACK: true };
+    writeRecord(filePath, {
+      ...latest.record,
+      delivery_state: 'NATIVE_RECIPIENT_READBACK_CONFIRMED',
+      receipt_levels: levels,
+      recipient_received: true,
+      recipient_processed: false,
+      recipient_receipts: [receipt]
+    });
+    return {
+      ok: true,
+      code: 'NATIVE_RECIPIENT_READBACK_CONFIRMED',
+      message_id: messageId,
+      session_id: sessionId,
+      response_id: responseId,
+      receipt_levels: levels,
+      recipient_received: true,
+      recipient_processed: false
+    };
+  } catch (error) {
+    return { ok: false, code: 'AGY_CONTINUATION_READBACK_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+function recordAgyControllerContinuationProcessed(messageId, responseId, processorId, options = {}) {
+  const validId = v => typeof v === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(v);
+  if (!UUID.test(messageId || '') || !validId(responseId) || !validId(processorId) || processorId !== responseId) {
+    return { ok: false, code: 'AGY_CONTINUATION_PROCESS_ARGUMENT_INVALID_NO_WRITE', no_retry: true };
+  }
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const current = loaded.record;
+  if (current.send_adapter !== 'AGY_CLI_CONTROLLER_CONTINUATION') {
+    return { ok: false, code: 'AGY_CONTINUATION_PROCESS_BINDING_MISMATCH_NO_WRITE', no_retry: true };
+  }
+  if (current.delivery_state === 'NATIVE_INGRESS_PROCESSED' &&
+      current.native_ingress_processing?.processor_turn_id === processorId) {
+    return { ok: true, code: 'AGY_CONTINUATION_PROCESS_ALREADY_RECORDED', message_id: messageId,
+      recipient_received: true, recipient_processed: true };
+  }
+  if (current.delivery_state !== 'NATIVE_RECIPIENT_READBACK_CONFIRMED' || current.recipient_received !== true ||
+      current.recipient_processed !== false || current.recipient_receipts?.[0]?.response_id !== responseId) {
+    return { ok: false, code: 'AGY_CONTINUATION_PROCESS_BINDING_MISMATCH_NO_WRITE', no_retry: true };
+  }
+  const lock = filePath + '.agy-receipt.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return { ok: false, code: error?.code === 'EEXIST' ? 'AGY_CONTINUATION_PROCESS_LOCKED_NO_WRITE' :
+      'AGY_CONTINUATION_PROCESS_LOCK_FAILED_NO_WRITE', no_retry: true };
+  }
+  try {
+    const latest = readMessage(messageId, { dataRoot });
+    if (!latest.ok || latest.record.delivery_state !== 'NATIVE_RECIPIENT_READBACK_CONFIRMED' ||
+        latest.record.recipient_receipts?.[0]?.response_id !== responseId ||
+        latest.record.identity_sha256 !== current.identity_sha256) {
+      return { ok: false, code: 'AGY_CONTINUATION_PROCESS_STATE_CHANGED_NO_WRITE', no_retry: true };
+    }
+    writeRecord(filePath, {
+      ...latest.record,
+      delivery_state: 'NATIVE_INGRESS_PROCESSED',
+      recipient_received: true,
+      recipient_processed: true,
+      native_ingress_processing: {
+        processor_turn_id: processorId,
+        processed_at: (options.now || isoNow)(),
+        evidence: 'recipient_turn_started_work'
+      }
+    });
+    return { ok: true, code: 'NATIVE_INGRESS_PROCESSED', message_id: messageId,
+      recipient_received: true, recipient_processed: true };
+  } catch (error) {
+    return { ok: false, code: 'AGY_CONTINUATION_PROCESS_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
 module.exports = { validateEnvelope, ingestEnvelope, readMessage, nativeTargetObservation, beginNativeSend,
   recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeSendAccepted, recordNativeSendUnknown,
   recordNativeRecipientReadback, recordNativeHandoffAck, queueMarker, queueAgyContinuation,
-  recordQueueContinuationReadback, recordQueueContinuationProcessed, recordPath };
+  recordQueueContinuationReadback, recordQueueContinuationProcessed, recordPath,
+  controllerControlPath, readControllerControlState, commitControllerHandover, commitControllerReturn,
+  sendAgyControllerContinuation, recordAgyControllerContinuationReadback, recordAgyControllerContinuationProcessed };

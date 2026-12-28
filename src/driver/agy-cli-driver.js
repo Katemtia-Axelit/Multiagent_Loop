@@ -82,6 +82,215 @@ function probeVersion({ agyExe = null, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS } = 
   return { ok: true, code: 'AGY_CLI_READY', exe_path: exe, version };
 }
 
+function normalizeUsageNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
+    ? value
+    : null;
+}
+
+function normalizeUsageResetIso(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
+}
+
+function extractWindowEntry(raw, fallbackGroup, observedAt, evidenceSha) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  const rawGroup = raw.group || raw.provider_group || raw.providerGroup ||
+    (typeof raw.model === 'string' ? agyContract.providerGroupOf(raw.model) : null) || fallbackGroup;
+  const group = ['gemini', 'claude-third-party'].includes(rawGroup)
+    ? rawGroup
+    : (rawGroup && rawGroup.includes('gemini') ? 'gemini'
+      : rawGroup && rawGroup.includes('claude') ? 'claude-third-party' : null);
+  if (!group) return [];
+
+  const out = [];
+  const windows = [
+    ['weekly', raw.weekly || raw.windows?.weekly || null],
+    ['5h', raw['5h'] || raw.five_hour || raw.windows?.['5h'] || raw.windows?.five_hour || null]
+  ];
+  for (const [windowName, winObj] of windows) {
+    if (!winObj || typeof winObj !== 'object' || Array.isArray(winObj)) continue;
+    const remainingPct = normalizeUsageNumber(
+      winObj.remaining_pct ?? winObj.remaining_percent ?? winObj.percent_remaining ?? winObj.remaining
+    );
+    const exhausted = typeof winObj.exhausted === 'boolean'
+      ? winObj.exhausted
+      : (remainingPct === 0 ? true : (remainingPct !== null ? false : null));
+    if (remainingPct === null && exhausted === null) continue;
+    out.push({
+      source: 'AGY_CLI_USAGE_JSON',
+      client_kind: 'agy-cli',
+      group,
+      window: windowName,
+      observed_at: observedAt,
+      remaining_pct: remainingPct,
+      exhausted,
+      reset_at: normalizeUsageResetIso(winObj.reset_at ?? winObj.resets_at ?? winObj.resetAt ?? null),
+      evidence_sha256: evidenceSha
+    });
+  }
+  return out;
+}
+
+/**
+ * Read-only account usage probe via `agy usage --json`.
+ * Never infers remaining quota from invocation token usage, never logs
+ * credentials, and never enables paid overage. Fails closed (`UNKNOWN`) on any
+ * missing, non-zero, unparseable, or incomplete response.
+ */
+function probeUsage({
+  agyExe = null,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  now = () => new Date(),
+  spawnSyncFn = cp.spawnSync
+} = {}) {
+  const observedAt = (now instanceof Date ? now : now()).toISOString();
+  const exe = resolveAgyExecutable(agyExe);
+  if (spawnSyncFn === cp.spawnSync && !fs.existsSync(exe)) {
+    return {
+      ok: false,
+      status: 'UNKNOWN',
+      code: 'AGY_BINARY_NOT_FOUND',
+      source: 'AGY_CLI_USAGE_JSON',
+      observed_at: observedAt,
+      observations: [],
+      groups: {},
+      no_retry: true
+    };
+  }
+  const spec = spawnSpec(exe, ['usage', '--json']);
+  let result;
+  try {
+    result = spawnSyncFn(spec.command, spec.args, {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: timeoutMs,
+      maxBuffer: 256 * 1024,
+      shell: false
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      status: 'UNKNOWN',
+      code: String(error?.code || 'AGY_USAGE_PROBE_SPAWN_FAILED'),
+      source: 'AGY_CLI_USAGE_JSON',
+      observed_at: observedAt,
+      observations: [],
+      groups: {},
+      no_retry: true
+    };
+  }
+  if (result?.error) {
+    return {
+      ok: false,
+      status: 'UNKNOWN',
+      code: String(result.error.code || 'AGY_USAGE_PROBE_SPAWN_FAILED'),
+      source: 'AGY_CLI_USAGE_JSON',
+      observed_at: observedAt,
+      error_summary: agyContract.redactSecrets(result.error.message || '', 200),
+      observations: [],
+      groups: {},
+      no_retry: true
+    };
+  }
+  if (result?.status !== 0) {
+    return {
+      ok: false,
+      status: 'UNKNOWN',
+      code: 'AGY_USAGE_PROBE_NONZERO_' + String(result?.status ?? 'UNKNOWN'),
+      source: 'AGY_CLI_USAGE_JSON',
+      observed_at: observedAt,
+      error_summary: agyContract.redactSecrets(result?.stderr || result?.stdout || '', 200),
+      observations: [],
+      groups: {},
+      no_retry: true
+    };
+  }
+
+  let parsed;
+  const rawStdout = String(result.stdout || '');
+  try {
+    parsed = JSON.parse(rawStdout);
+  } catch {
+    return {
+      ok: false,
+      status: 'UNKNOWN',
+      code: 'AGY_USAGE_JSON_INVALID',
+      source: 'AGY_CLI_USAGE_JSON',
+      observed_at: observedAt,
+      observations: [],
+      groups: {},
+      no_retry: true
+    };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      status: 'UNKNOWN',
+      code: 'AGY_USAGE_JSON_INVALID',
+      source: 'AGY_CLI_USAGE_JSON',
+      observed_at: observedAt,
+      observations: [],
+      groups: {},
+      no_retry: true
+    };
+  }
+
+  const evidenceSha = crypto.createHash('sha256')
+    .update(agyContract.redactSecrets(rawStdout, 256 * 1024))
+    .digest('hex')
+    .toUpperCase();
+  const observations = [];
+  if (Array.isArray(parsed.groups)) {
+    for (const entry of parsed.groups) {
+      observations.push(...extractWindowEntry(entry, null, observedAt, evidenceSha));
+    }
+  } else if (parsed.groups && typeof parsed.groups === 'object') {
+    for (const [groupKey, entry] of Object.entries(parsed.groups)) {
+      observations.push(...extractWindowEntry(entry, groupKey, observedAt, evidenceSha));
+    }
+  } else {
+    observations.push(...extractWindowEntry(parsed, null, observedAt, evidenceSha));
+  }
+
+  if (!observations.length) {
+    return {
+      ok: false,
+      status: 'UNKNOWN',
+      code: 'AGY_USAGE_FIELDS_UNAVAILABLE',
+      source: 'AGY_CLI_USAGE_JSON',
+      observed_at: observedAt,
+      evidence_sha256: evidenceSha,
+      observations: [],
+      groups: {},
+      no_retry: true
+    };
+  }
+
+  const groups = {};
+  for (const obs of observations) {
+    groups[obs.group] = groups[obs.group] || {};
+    groups[obs.group][obs.window] = {
+      remaining_pct: obs.remaining_pct,
+      exhausted: obs.exhausted,
+      reset_at: obs.reset_at
+    };
+  }
+
+  return {
+    ok: true,
+    status: 'OBSERVED',
+    code: 'AGY_USAGE_OBSERVED',
+    source: 'AGY_CLI_USAGE_JSON',
+    observed_at: observedAt,
+    evidence_sha256: evidenceSha,
+    observations,
+    groups,
+    no_retry: true
+  };
+}
+
 /**
  * Execute one Antigravity CLI turn (`plan`, `build`, or `agent`) and capture
  * sanitized `stream-json` events into `DATA_ROOT/state/agy-cli/<TOKEN>.<phase>.events.jsonl`.
@@ -342,5 +551,6 @@ module.exports = {
   DEFAULT_TIMEOUT_MS,
   resolveAgyExecutable,
   probeVersion,
+  probeUsage,
   executeAgyRun
 };
