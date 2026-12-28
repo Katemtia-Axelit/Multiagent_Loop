@@ -35,6 +35,7 @@ const phasePaths=require('../core/phase-result-paths.js');
 const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
 const agyContract=require('../core/agy-cli-contract.js');
+const agySupplement=require('../core/reviewed-agy-plan-supplement.js');
 const agyRunner=require('../driver/agy-primary-task-runner.js');
 const {PrimaryCursorCDPDriver,strictPlanBuildPageProbe}=require('../driver/cursor-primary-cdp-driver.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
@@ -63,6 +64,7 @@ function canonicalWorkspacePath(value){
  return path.resolve(normalized).toLowerCase();
 }
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build','recover-pre-click-build',
+ 'review-agy-plan-supplement',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
  'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','inspect-stopped-direct-agent','release-stopped-direct-agent','settle-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
@@ -3060,13 +3062,15 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   const reviewFile=path.join(root,'reviews',m.task_token+'.json');
   const stateRecord=readMaybe(path.join(root,'state',m.task_token+'.json'));
   const review=readMaybe(reviewFile);
+  const supplement=review?.decision==='NEEDS_FOLLOWUP'?
+   agySupplement.readSupplement({root,m,e,binding}):null;
   assert(journal?.status==='COMPLETED'&&journal.submission_state==='SUBMITTED'&&
    agyContract.isValidUuid(journal.conversation_id)&&agyContract.isValidLocalInvocationId(journal.local_invocation_id)&&
    fs.existsSync(journal.plan_file)&&shaFile(journal.plan_file)===journal.plan_sha256&&
    fs.existsSync(collectionFile)&&stateRecord?.state==='CONTROLLER_READY'&&
    stateRecord.collection_commit?.status==='COMMITTED'&&
    stateRecord.collection_sha256===shaFile(collectionFile)&&
-   review?.task_token===m.task_token&&review.task_id===m.task_id&&review.decision==='ACCEPTED'&&
+   review?.task_token===m.task_token&&review.task_id===m.task_id&&(review.decision==='ACCEPTED'||!!supplement)&&
    review.collection_sha256===stateRecord.collection_sha256,'AGY_PLAN_REVIEW_REQUIRED_BEFORE_BUILD');
   assert(!fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')),
    'BUILD_WAKE_CLAIM_ALREADY_EXISTS_NO_RETRY');
@@ -3086,6 +3090,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
    expected_model:buildSpec.model,build_expected_model:buildSpec.model,
    build_plan_file:journal.plan_file,build_plan_sha256:journal.plan_sha256,
    plan_review_sha256:shaFile(reviewFile),
+   ...(supplement?{plan_supplement_sha256:supplement.sha256}:{}),
    ...(derived?{frozen_build_scope_sha256:derived.frozen_sha256}:{}),
    approved_write_scope:approvedScope,
    approved_write_scope_sha256:sha(JSON.stringify(approvedScope)),
@@ -3097,6 +3102,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
    conversation_id:journal.conversation_id,plan_local_invocation_id:journal.local_invocation_id,
    plan_provider_generation_id:journal.provider_generation_id??null,
    plan_sha256:journal.plan_sha256,plan_review_sha256:next.plan_review_sha256,
+   ...(supplement?{plan_supplement_sha256:supplement.sha256}:{}),
    approved_write_scope:approvedScope,binding_file:taskBindingPath(root,m.task_token)};
  }
  const normalizedWorkspace=path.resolve(workspace);
@@ -3251,7 +3257,10 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    'AGY_BUILD_BINDING_MISMATCH_NO_RETRY');
   const reviewFile=path.join(root,'reviews',m.task_token+'.json');
   const review=readMaybe(reviewFile);
-  assert(review?.decision==='ACCEPTED'&&shaFile(reviewFile)===binding.plan_review_sha256,
+  const supplement=review?.decision==='NEEDS_FOLLOWUP'?
+   agySupplement.readSupplement({root,m,e,binding}):null;
+  assert((review?.decision==='ACCEPTED'&&!binding.plan_supplement_sha256||
+   !!supplement&&supplement.sha256===binding.plan_supplement_sha256)&&shaFile(reviewFile)===binding.plan_review_sha256,
    'AGY_BUILD_PLAN_REVIEW_CHANGED_NO_RETRY');
   assert(fs.existsSync(binding.build_plan_file)&&shaFile(binding.build_plan_file)===binding.build_plan_sha256,
    'BUILD_PLAN_ARTIFACT_CHANGED_NO_RETRY');
@@ -3288,23 +3297,22 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    requested_model:buildSpec.model,requested_effort:buildSpec.effort,
    plan_file:binding.build_plan_file,plan_sha256:binding.build_plan_sha256,
    plan_review_sha256:binding.plan_review_sha256,
+   ...(supplement?{plan_supplement_sha256:supplement.sha256}:{}),
    approved_write_scope:approvedPaths,
    approved_write_scope_sha256:sha(JSON.stringify(approvedPaths)),
    ...(binding.frozen_build_scope_sha256?{frozen_build_scope_sha256:binding.frozen_build_scope_sha256}:{}),
    ...(poolLease?{worker_id:poolLease.resource.worker_id,project_id:poolLease.resource.project_id,
     controller_id:poolLease.resource.controller_id,identity_sha256:poolLease.lease.identity_sha256}:{}),
    base_head:base?.head||null,runner_pid:process.pid,created_at:intentCreatedAt};
-  let fd;
-  try{fd=fs.openSync(intentFile,'wx',0o600);fs.writeFileSync(fd,JSON.stringify(intent,null,2)+'\n','utf8');fs.fsyncSync(fd)}
-  catch(error){if(error.code==='EEXIST')throw Error('BUILD_EXEC_ALREADY_CLAIMED_NO_RETRY');throw error}
-  finally{if(fd!==undefined)fs.closeSync(fd)}
   const rawPlanText=fs.readFileSync(binding.build_plan_file,'utf8').trim();
-  const boundedPlanText=rawPlanText.length>6000?rawPlanText.slice(0,6000)+'\n[PLAN_TRUNCATED]':rawPlanText;
+  const boundedPlanText=supplement?rawPlanText:
+   rawPlanText.length>6000?rawPlanText.slice(0,6000)+'\n[PLAN_TRUNCATED]':rawPlanText;
   const buildPrompt=[
    'TASK_TOKEN: '+m.task_token,
    'TASK_ID: '+m.task_id,
    'PLAN_TOKEN: '+m.plan_token,
-   'Execute the reviewed and accepted Plan (SHA-256 '+binding.build_plan_sha256+') in this same conversation.',
+   'Execute the '+(supplement?'original Plan with the controller review supplement':'reviewed and accepted Plan')+
+    ' (SHA-256 '+binding.build_plan_sha256+') in this same conversation.',
    'Exact approved write scope: '+JSON.stringify(approvedPaths)+'.',
    'Follow the exact file contents and deliverables specified in the approved Plan below.',
    'Preserve all preexisting workspace edits outside the approved write scope. Do not use git reset/clean.',
@@ -3312,9 +3320,20 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    '--- APPROVED PLAN ---',
    boundedPlanText,
    '--- END APPROVED PLAN ---',
+   ...(supplement?[
+    'CONTROLLER REVIEW SUPPLEMENT (SHA-256 '+supplement.sha256+'). The following corrections take precedence over conflicting original Plan instructions. All other original requirements remain in force. No scope or permission changes are authorized.',
+    JSON.stringify(supplement.spec,null,2)
+   ]:[]),
    'CRITICAL OUTPUT REQUIREMENT: The final line of your response MUST be plain unformatted text (no markdown, no backticks, no quotes, no bullets, no trailing punctuation, and no lines after it) matching this exact line:',
    'TASK_TOKEN: '+m.task_token
   ].join('\n');
+  // Validate the complete prompt before persisting the irreversible send intent.
+  agyContract.buildAgyArgs({phase:'build',model:buildSpec.model,effort:buildSpec.effort,
+   conversationId:binding.conversation_id,prompt:buildPrompt,promptDelivery});
+  let fd;
+  try{fd=fs.openSync(intentFile,'wx',0o600);fs.writeFileSync(fd,JSON.stringify(intent,null,2)+'\n','utf8');fs.fsyncSync(fd)}
+  catch(error){if(error.code==='EEXIST')throw Error('BUILD_EXEC_ALREADY_CLAIMED_NO_RETRY');throw error}
+  finally{if(fd!==undefined)fs.closeSync(fd)}
   return {binding,intentFile,intent,approvedFiles,base,buildPrompt};
  });
  const completed=await agyRunner.executeBuild({
@@ -3718,6 +3737,15 @@ function routingAdvice(m,e){
 }
 async function main(argv){
  const [action,token]=argv;
+ if(action==='review-agy-plan-supplement'){
+  assert(TOKEN.test(token||'')&&argv.length===8&&argv[7]==='CONTROLLER_CONFIRMED'&&
+   [argv[2],argv[3],argv[4],argv[6]].every(x=>/^[A-F0-9]{64}$/.test(x||'')),
+   'USAGE: review-agy-plan-supplement TOKEN PLAN_SHA COLLECTION_SHA REVIEW_SHA SPEC_FILE SPEC_SHA CONTROLLER_CONFIRMED');
+  const {m,e}=load(token);
+  return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:review-agy-plan-supplement',()=>
+   ({ok:true,token,...agySupplement.createSupplement({root:ROOT,m,e,binding:readTaskBinding(ROOT,token)},
+    {planSha:argv[2],collectionSha:argv[3],reviewSha:argv[4],specFile:argv[5],specSha:argv[6],confirmed:true})}));
+ }
  if(action==='resume-unstarted-plan'){
   assert(argv.length===4&&TOKEN.test(token||'')&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
    argv[3]==='CONTROLLER_CONFIRMED','USAGE: resume-unstarted-plan TOKEN RUNTIME_SHA256 CONTROLLER_CONFIRMED');

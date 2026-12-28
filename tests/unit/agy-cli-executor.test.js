@@ -123,6 +123,7 @@ if (mode === 'plan') {
   const planText = [
     'TASK_ID: ' + taskId,
     'TASK_TOKEN: ' + token,
+    ...(process.env.FAKE_AGY_SUPPLEMENT ? ['x'.repeat(6500), 'PLAN_END_SENTINEL'] : []),
     '\`\`\`build-scope-proposal-v1',
     JSON.stringify(proposal, null, 2),
     '\`\`\`',
@@ -133,6 +134,12 @@ if (mode === 'plan') {
 }
 
 if (mode === 'accept-edits') {
+  if (process.env.FAKE_AGY_SUPPLEMENT &&
+      (!prompt.includes('PLAN_END_SENTINEL') || !prompt.includes('CONTROLLER REVIEW SUPPLEMENT') ||
+       !prompt.includes('Keep the service default false'))) {
+    process.stderr.write('AGY_STUB_SUPPLEMENT_MISSING\\n');
+    process.exit(4);
+  }
   if (!prompt.includes('Do NOT call run_command or any shell tool') ||
       !prompt.includes('defer all command/test execution to the Controller') ||
       !prompt.includes('If any tool call is denied or unavailable, stop immediately and emit a visible final response') ||
@@ -191,7 +198,9 @@ function runNode(scriptRel, args, env) {
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, json: parsed };
 }
 
-test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build -> Collect -> Review -> Release', () => {
+for (const supplemental of [false, true]) test(supplemental
+  ? 'AGY follow-up review -> immutable scoped supplement -> full Plan Build -> release'
+  : 'single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build -> Collect -> Review -> Release', () => {
   const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-exec-single-'));
   const root = path.join(base, 'data-root');
   fs.mkdirSync(root, { recursive: true });
@@ -208,6 +217,7 @@ test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build ->
      CONTROLLER_LOOP_WAKE_POST_COMMENT: '1',
      CONTROLLER_LOOP_WAKE_OFFLINE: '1',
      FAKE_AGY_SCENARIO: 'happy'
+     ,...(supplemental ? { FAKE_AGY_SUPPLEMENT: '1' } : {})
    };
 
   try {
@@ -253,7 +263,9 @@ test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build ->
       mutation: 'READ_ONLY',
       allowed_write_files: [],
       plan_token: planToken,
-      build_scope_policy: { kind: 'DERIVED_PLAN_V1', modules: ['src'], forbidden_paths: [] },
+      ...(supplemental
+        ? { build_mutation: 'ALLOW', build_allowed_write_files: ['src/app.js'] }
+        : { build_scope_policy: { kind: 'DERIVED_PLAN_V1', modules: ['src'], forbidden_paths: [] } }),
       model_profile: { model: 'Gemini 4 Neon', context: 'default', reasoning: 'Low', fast: false },
       deliverables: ['src/app.js'],
       max_tool_calls: 10,
@@ -368,16 +380,50 @@ test('single-slot AGY CLI Plan -> Review -> Freeze -> Same-Conversation Build ->
     assert.equal(planColJson.usage_evidence.usage_observed, false);
     assert.equal(planColJson.usage_evidence.usage, null);
 
-    const revPlan = runNode('src/collect/controller-loop.js', ['review', token, 'ACCEPTED', 'Plan approved'], env);
+    const revPlan = runNode('src/collect/controller-loop.js',
+      ['review', token, supplemental ? 'NEEDS_FOLLOWUP' : 'ACCEPTED', 'Plan reviewed'], env);
     assert.equal(revPlan.status, 0, revPlan.stdout + revPlan.stderr);
     const reviewSha = shaFile(path.join(root, 'reviews', token + '.json'));
 
     // Freeze scope, arm-build, invoke-build (same conversation)
-    const frozen = runNode('src/dispatch/controller-dispatch-task.js', ['freeze-build-scope', token, reviewSha], env);
-    assert.equal(frozen.status, 0, frozen.stdout + frozen.stderr);
+    if (supplemental) {
+      const dispatchScript = 'src/dispatch/controller-dispatch-task.js';
+      const planSha = planColJson.plan_artifact.sha256;
+      const collectionSha = shaFile(path.join(root, 'collections', token + '.json'));
+      const specFile = path.join(base, 'correction.json');
+      const spec = { corrections: [{ path: 'src/app.js', instruction: 'Keep the service default false; pass the HTTP value explicitly.' }] };
+      fs.writeFileSync(specFile, JSON.stringify(spec));
+      const args = ['review-agy-plan-supplement', token, planSha, collectionSha, reviewSha, specFile, shaFile(specFile), 'CONTROLLER_CONFIRMED'];
+      const refused = runNode(dispatchScript, ['arm-build', token], env);
+      assert.notEqual(refused.status, 0);
+      const badHash = runNode(dispatchScript, args.map((v, i) => i === 4 ? 'A'.repeat(64) : v), env);
+      assert.notEqual(badHash.status, 0);
+      fs.writeFileSync(specFile, JSON.stringify({ corrections: [{ path: 'outside.js', instruction: 'Change an unauthorized file.' }] }));
+      const badScope = runNode(dispatchScript, [...args.slice(0, 6), shaFile(specFile), args[7]], env);
+      assert.notEqual(badScope.status, 0);
+      fs.writeFileSync(specFile, JSON.stringify(spec));
+      const approved = runNode(dispatchScript, args, env);
+      assert.equal(approved.status, 0, approved.stdout + approved.stderr);
+      assert.notEqual(runNode(dispatchScript, args, env).status, 0);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'reviews', token + '.json'))).decision, 'NEEDS_FOLLOWUP');
+    } else {
+      const frozen = runNode('src/dispatch/controller-dispatch-task.js', ['freeze-build-scope', token, reviewSha], env);
+      assert.equal(frozen.status, 0, frozen.stdout + frozen.stderr);
+    }
 
     const armed = runNode('src/dispatch/controller-dispatch-task.js', ['arm-build', token], env);
     assert.equal(armed.status, 0, armed.stdout + armed.stderr);
+    if (supplemental) {
+      const record = path.join(root, 'state', 'agy-plan-supplements', token + '.json');
+      const original = fs.readFileSync(record);
+      const changed = JSON.parse(original);
+      changed.spec.corrections[0].instruction = 'A conflicting replacement instruction.';
+      fs.writeFileSync(record, JSON.stringify(changed));
+      const rejected = runNode('src/dispatch/controller-dispatch-task.js', ['invoke-build', token], env);
+      assert.notEqual(rejected.status, 0);
+      assert.equal(fs.existsSync(path.join(root, 'state', 'agy-build-invocations', token + '.json')), false);
+      fs.writeFileSync(record, original);
+    }
 
     const built = runNode('src/dispatch/controller-dispatch-task.js', ['invoke-build', token], env);
     assert.equal(built.status, 0, built.stdout + built.stderr);
