@@ -779,6 +779,86 @@ function archivedPlanOnlyLeaseEvidence(root, lease, binding, record) {
   } catch { return false; }
 }
 
+// A reviewed same-conversation revision can leave two proven pre-send refusals.
+// This permits archival release only. It never creates a successful wake claim.
+function archivedReviewedRevisionNoSendEvidence(root, lease, binding, record, workspaceBaseline) {
+  try {
+    const token = lease.task_token, snapshot = record?.source_snapshot, life = snapshot?.lifecycle;
+    if (lease.state !== 'ACTIVE' || lease.no_retry !== true || binding.phase !== 'PlanReady' ||
+        binding.build_armed_from_generation || record.observed_build || snapshot?.phase !== 'PlanReady' ||
+        life?.task_state !== 'CONTROLLER_READY' || life.dispatch_intent_status !== 'SEND_INTENT_NO_AUTO_RETRY' ||
+        life.runtime_status !== 'RECEIPT_CONFIRMED' || life.runner_exit_code !== 0 ||
+        life.receipt_status !== 'SUBMITTED' || life.claim_count !== 2 || life.claims?.length !== 2 ||
+        typeof workspaceBaseline !== 'function') return false;
+    const files = {
+      task: path.join(root, 'tasks', token + '.json'),
+      dispatch_intent: path.join(root, 'state', 'dispatch-auto', token + '.json'),
+      runtime: path.join(root, 'state', 'dispatch-auto-runtime', token + '.json'),
+      dispatch_receipt: path.join(root, 'dispatches', token + '.json'),
+      worker_log: path.join(root, 'logs', 'dispatch-workers', token + '.log')
+    };
+    for (const [name, file] of Object.entries(files)) {
+      const expected = snapshot.sources?.[name], stat = fs.lstatSync(file);
+      if (!expected?.present || !stat.isFile() || stat.isSymbolicLink() || stat.size > 8 * 1024 * 1024 ||
+          stat.size !== expected.size_bytes || sha(fs.readFileSync(file)) !== expected.sha256) return false;
+    }
+    for (const name of ['cursor-build-invocations', 'agy-build-invocations'])
+      if (fs.existsSync(path.join(root, 'state', name, token + '.json'))) return false;
+    const manifest = readJsonMaybe(path.join(root, 'dispatch-plans', token + '.json'));
+    if (manifest?.task_id !== lease.task_id || manifest.task_token !== token || manifest.mode !== 'Plan' ||
+        manifest.executor !== 'cursor' || manifest.mutation !== 'READ_ONLY') return false;
+    const proof = require('./reviewed-plan-evidence.js').reviewedPlan({ root, m: manifest,
+      e: { workspace: lease.workspace_path }, binding, expectedModel: binding.plan_expected_model });
+    const collection = readJsonMaybe(path.join(root, 'collections', token + '.json'));
+    const original = collection?.revision_evidence?.original_generation_id;
+    if (!proof.revision_marker || !original || original === proof.generation_id) return false;
+    const dir = path.join(root, 'state', 'cursor-wake-event-claims'), claims = [];
+    for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.json'))) {
+      const file = path.join(dir, name), stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024) return false;
+      const claim = readJsonMaybe(file);
+      if (claim?.task_token === token) claims.push(claim);
+    }
+    const norm = x => pool.normalizeWorkspace(typeof x === 'string' ? x.replace(/^\/(?=[A-Za-z]:[\\/])/, '') : x);
+    const matches = (c, generation) => c?.phase === 'PlanReady' && c.task_id === lease.task_id &&
+      c.generation_id === generation && c.conversation_id === proof.conversation_id && c.model === binding.plan_expected_model &&
+      c.no_retry === true && c.receiver_send_method == null && norm(c.workspace) === norm(lease.workspace_path) &&
+      c.binding?.task_id === lease.task_id && c.binding.task_token === token && c.binding.plan_token === manifest.plan_token &&
+      c.binding.codex_thread_id === binding.codex_thread_id && norm(c.binding.expected_workspace) === norm(lease.workspace_path) &&
+      c.event?.hook_event_name === 'afterAgentResponse' && c.event.conversation_id === proof.conversation_id &&
+      c.event.generation_id === generation && c.event.model === binding.plan_expected_model &&
+      Array.isArray(c.event.workspace_roots) && c.event.workspace_roots.length === 1 && norm(c.event.workspace_roots[0]) === norm(lease.workspace_path);
+    const first = claims.filter(c => matches(c, original) && c.status === 'EXPECTED_GENERATION_PLAN_BINDING_MISSING' &&
+      c.receiver_status === c.status && c.receiver_exit_code === 3 && c.receiver_ok === false && c.receiver_send_attempted === false &&
+      Array.isArray(c.receiver_stages) && c.receiver_stages.includes('transcript_success_verified') &&
+      !c.receiver_stages.some(s => /draft_written|send_button_invoke|enter_sent|message_marker_readback_verified/.test(s)));
+    const second = claims.filter(c => matches(c, proof.generation_id) && c.status === 'DRAFT_READBACK_MISMATCH_NO_SEND' &&
+      c.receiver_status === c.status && c.receiver_exit_code === 4 && c.receiver_ok === false && c.receiver_send_attempted !== true &&
+      Array.isArray(c.receiver_stages) && c.receiver_stages.at(-1) === 'draft_written' &&
+      c.receiver_stages.includes('bound_generation_validated') && c.receiver_stages.includes('plan_binding_verified') &&
+      !c.receiver_stages.some(s => /send_button_invoke|enter_sent|message_marker_readback_verified/.test(s)));
+    if (claims.length !== 2 || first.length !== 1 || second.length !== 1 ||
+        !Number.isFinite(Date.parse(first[0].completed_at)) || !Number.isFinite(Date.parse(second[0].claimed_at)) ||
+        Date.parse(first[0].completed_at) >= Date.parse(second[0].claimed_at) ||
+        !life.claims.every(c => c.phase === 'PlanReady' && c.no_retry === true && claims.some(x => x.status === c.status))) return false;
+    const base = workspaceBaseline(lease.workspace_path);
+    if (!/^[a-f0-9]{40}$/i.test(base.head || '') || !Array.isArray(base.dirty)) return false;
+    if (!base.dirty.length) return true;
+    // The registered project hook may have been installed after the read-only
+    // Plan. Preserve it and accept no other workspace changes for this proof.
+    const hookFile = path.join(lease.workspace_path, '.cursor', 'hooks.json');
+    if (base.dirty.length !== 1 || base.dirty[0]?.path !== '.cursor/hooks.json' ||
+        pool.normalizeWorkspace(binding.preflight?.hook_config) !== pool.normalizeWorkspace(hookFile) ||
+        sha(fs.readFileSync(hookFile)) !== base.dirty[0].sha256) return false;
+    const hook = readJsonMaybe(hookFile), adapter = path.join(registry.workspacePath('multiagent-loop'),
+      'src', 'watchers', 'cursor-lifecycle-hook.js');
+    const expected = 'node "' + adapter + '"';
+    return ['afterAgentResponse', 'stop', 'sessionEnd'].every(event =>
+      Array.isArray(hook?.hooks?.[event]) && hook.hooks[event].length === 1 &&
+      String(hook.hooks[event][0]?.command || '').toLowerCase() === expected.toLowerCase());
+  } catch { return false; }
+}
+
 // Reopen only the exact isolated lease whose public Plan was independently
 // recovered and reviewed. This never retries the uncertain Plan or a Build.
 function resumeReviewedAgyLease(root, request, { confirmation, verify, now = () => new Date() } = {}) {
@@ -838,6 +918,7 @@ function releaseArchivedTaskSlot(root, request, { confirmation, probe, workspace
         lock.lease_epoch !== lease.lease_epoch)
       return { ok: false, code: 'ARCHIVED_TASK_SLOT_IDENTITY_MISMATCH', no_retry: true };
       if (lease.state === 'ACTIVE' && !archivedPlanOnlyLeaseEvidence(root, lease, binding, record) &&
+          !archivedReviewedRevisionNoSendEvidence(root, lease, binding, record, workspaceBaseline) &&
           !archivedAgyRegistrationLeaseEvidence(root, lease, binding, record, workspaceBaseline) &&
           !archivedAgyUninvokedBuildEvidence(root, lease, binding, record, workspaceBaseline))
       return { ok: false, code: 'ARCHIVED_ACTIVE_PLAN_ONLY_NOT_PROVEN', no_retry: true };
@@ -1108,5 +1189,5 @@ module.exports = {
   withPoolLock, withPoolTransaction, acquireSlotLease, verifyIdentity, renewSlotLease,
   releaseSlotLease, settleTaskSlot, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,
   inspectPool, readBindingForTask, drainAndRecover, releaseArchivedTaskSlot, archivedAgyRegistrationLeaseEvidence,
-  archivedAgyUninvokedBuildEvidence, resumeReviewedAgyLease
+  archivedAgyUninvokedBuildEvidence, archivedReviewedRevisionNoSendEvidence, resumeReviewedAgyLease
 };
