@@ -862,3 +862,94 @@ test('direct Agent phase builds accept-edits new-session args and enforces ALLOW
   assert.equal(reduced.terminal_last_line_token, true);
   assert.equal(reduced.model_verified, true);
 });
+
+test('opt-in inherited initial prompts allow bounded 24000 limit while keeping ordinary 9500 bound, full secret scan, and Windows cmd limit across phases', () => {
+  const inheritanceBlock = [
+    '--- RUN ARTIFACT INHERITANCE (OPT-IN NEW SESSION) ---',
+    'Contract SHA-256: ' + 'A'.repeat(64),
+    'Source Run: task_token=DOT_SOURCE_AGY_1546_20261228 executor=agy-cli outcome=FAILED_UNKNOWN_NO_RETRY (read-only; do NOT resume or retry prior session/token)',
+    'Source Evidence (read-only, relative to controller data root):',
+    '- plan: state/agy-cli/source.public-plan.md (SHA-256 ' + 'B'.repeat(64) + ')',
+    'Public Plan evidence follows as quoted source material. The approved remaining scope controls execution.',
+    'Public Plan state/agy-cli/source.public-plan.md (SHA-256 ' + 'B'.repeat(64) + '):',
+    '> ' + 'x'.repeat(18059),
+    'Locked Completed Artifacts (DO NOT MODIFY):',
+    '- (none)',
+    'Verified Partial Artifacts (continue only inside remaining_write_scope):',
+    '- (none)',
+    'Remaining Write Scope ONLY: ["src/app.js"]',
+    'Remaining Items to Complete:',
+    '- [ITEM-1] Finish src/app.js -> ["src/app.js"]',
+    '--- END RUN ARTIFACT INHERITANCE ---'
+  ].join('\n');
+
+  const fullInheritedPrompt = `TASK_TOKEN: ${TASK_TOKEN}\n${inheritanceBlock}\nPLAN_TOKEN: ${PLAN_TOKEN}`;
+  assert.ok(fullInheritedPrompt.length > c.MAX_PROMPT_CHARS);
+  assert.ok(fullInheritedPrompt.length <= c.MAX_INHERITED_PROMPT_CHARS);
+
+  // Ordinary Plan/Agent prompts without opt-in inheritance stay strictly bounded at 9500 chars
+  assert.throws(() => c.buildAgyArgs({
+    phase: 'plan',
+    model: 'gemini-helium-high',
+    effort: 'high',
+    prompt: 'x'.repeat(c.MAX_PROMPT_CHARS + 1)
+  }), /AGY_PROMPT_EXCEEDS_BOUND/);
+  assert.throws(() => c.buildAgyArgs({
+    phase: 'agent',
+    model: 'gemini-helium-high',
+    effort: 'high',
+    prompt: 'x'.repeat(c.MAX_PROMPT_CHARS + 1)
+  }), /AGY_PROMPT_EXCEEDS_BOUND/);
+
+  // Opt-in inherited Plan and Direct Agent accept full 18059-char public source within 24000 & 32767
+  const planBuilt = c.buildAgyArgs({
+    phase: 'plan',
+    model: 'gemini-helium-high',
+    effort: 'high',
+    prompt: fullInheritedPrompt
+  });
+  assert.equal(planBuilt.args.at(-1), fullInheritedPrompt);
+
+  const agentPrompt = `TASK_TOKEN: ${TASK_TOKEN}\n${inheritanceBlock}\nTASK_TOKEN: ${TASK_TOKEN}`;
+  const agentBuilt = c.buildAgyArgs({
+    phase: 'agent',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    prompt: agentPrompt
+  });
+  assert.equal(agentBuilt.args.at(-1), agentPrompt);
+
+  // Full secret scanning is never relaxed for opt-in inherited prompts
+  const leakyInherited = fullInheritedPrompt.replace('> ' + 'x'.repeat(20), '> Bearer secretToken1234567890');
+  assert.throws(() => c.buildAgyArgs({
+    phase: 'plan',
+    model: 'gemini-helium-high',
+    effort: 'high',
+    prompt: leakyInherited
+  }), /AGY_PROMPT_SECRET_REJECTED_NO_SEND/);
+  assert.equal(c.scanSecretPatterns('ok\napi_key=supersecretvalue123\nok').code, 'AGY_PROMPT_SECRET_REJECTED_NO_SEND');
+
+  // Windows command-line bound (32767) is enforced on plan and agent as well as build
+  const quoteHeavyInherited = fullInheritedPrompt.replace('x'.repeat(18059), '"'.repeat(18059));
+  assert.throws(() => c.buildAgyArgs({
+    phase: 'plan',
+    model: 'gemini-helium-high',
+    effort: 'high',
+    prompt: quoteHeavyInherited
+  }), /AGY_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND/);
+  assert.throws(() => c.buildAgyArgs({
+    phase: 'agent',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    prompt: quoteHeavyInherited
+  }), /AGY_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND/);
+
+  // Over MAX_INHERITED_PROMPT_CHARS (24000) still fails closed
+  const tooLongInherited = fullInheritedPrompt.replace('x'.repeat(18059), 'x'.repeat(24000));
+  assert.throws(() => c.buildAgyArgs({
+    phase: 'plan',
+    model: 'gemini-helium-high',
+    effort: 'high',
+    prompt: tooLongInherited
+  }), /AGY_PROMPT_EXCEEDS_BOUND/);
+});

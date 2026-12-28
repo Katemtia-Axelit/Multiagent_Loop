@@ -92,6 +92,7 @@ function agyTerminalEvidenceMatches(details, dataRoot) {
     if (!binding || binding.executor !== agyContract.EXECUTOR_ID || binding.no_retry !== true ||
         binding.task_id !== details.task_id || binding.task_token !== details.task_token ||
         binding.phase !== details.phase ||
+        (binding.project_id !== undefined && binding.project_id !== details.project_id) ||
         binding.codex_thread_id !== details.target_thread_id ||
         (binding.codex_wake_target_source ?? null) !== (details.target_thread_source ?? null) ||
         (binding.codex_thread_title ?? null) !== (details.target_thread_title ?? null) ||
@@ -103,6 +104,10 @@ function agyTerminalEvidenceMatches(details, dataRoot) {
     const lease = require('../core/worker-pool-store.js').readLeases(dataRoot)
       .find(l => l.task_token === details.task_token);
     if (lease && (lease.controller_id !== details.target_thread_id ||
+        (lease.project_id && lease.project_id !== details.project_id) ||
+        (typeof lease.workspace_path === 'string' &&
+          sha256(lease.workspace_path.toLowerCase()) !== details.workspace_sha256 &&
+          sha256(path.resolve(lease.workspace_path).toLowerCase()) !== details.workspace_sha256) ||
         (lease.task_id && lease.task_id !== details.task_id)))
       return false;
   }
@@ -122,6 +127,7 @@ function agyTerminalEvidenceMatches(details, dataRoot) {
     ? String(record.plan_sha256).toUpperCase() : null);
   if (record.executor !== agyContract.EXECUTOR_ID || record.task_id !== details.task_id ||
       record.task_token !== details.task_token || record.no_retry !== true ||
+      (record.project_id !== undefined && record.project_id !== details.project_id) ||
       conversationId !== details.conversation_id ||
       record.local_invocation_id !== details.local_invocation_id ||
       (record.provider_generation_id ?? null) !== (details.provider_generation_id ?? null) ||
@@ -358,7 +364,10 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
   if (!loaded.ok) return loaded;
   const filePath = recordPath(dataRoot, messageId);
   const current = loaded.record;
-  const route = messageRoute(current, repo, issueNumber);
+  let initialDetails = null;
+  try { initialDetails = JSON.parse(current.original_body); } catch {}
+  const route = messageRoute(current, repo, issueNumber,
+    initialDetails && typeof initialDetails === 'object' ? { details: initialDetails } : {});
   if (!route) return { ok: false, code: 'SYSTEM_EVENT_PROJECT_ROUTE_NOT_AUTHORIZED' };
   if (!['system_event', 'task_receipt'].includes(current.kind))
     return { ok: false, code: 'SYSTEM_EVENT_SOURCE_NOT_ELIGIBLE' };
@@ -420,6 +429,7 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
     const agyTerminal = details?.executor === agyContract.EXECUTOR_ID && details?.claim_id === null &&
       AGY_LOCAL_INVOCATION.test(details?.local_invocation_id || '');
     const identityValid = details?.schema_version === 1 && details.task_id === current.task_id &&
+      (!agyTerminal || details.project_id === current.project_id) &&
       /^[A-Z0-9_]{12,110}$/.test(details.task_token || '') &&
       (agyTerminal ? ['PlanReady', 'BuildComplete', 'DirectAgent'] : ['PlanReady', 'BuildComplete']).includes(details.phase) &&
       (details.claim_id === null
@@ -450,12 +460,18 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
       return { ok: false, code: 'RUNNER_EVENT_CLAIM_NOT_VERIFIED_NO_SEND' };
     const route = messageRoute(current, repo, issueNumber, { details });
     if (!route || (details.claim_id === null &&
-        (route.target_thread_id !== undefined && route.target_thread_id !== details.target_thread_id ||
-         route.project_id !== undefined && route.project_id !== details.project_id ||
-         route.task_id !== undefined && route.task_id !== details.task_id ||
-         route.conversation_id !== undefined && route.conversation_id !== details.conversation_id ||
-         route.workspace_sha256 !== undefined && route.workspace_sha256 !== details.workspace_sha256 ||
-         (!agyTerminal && (!route.target_thread_source || details.target_thread_source !== route.target_thread_source)))))
+        (agyTerminal
+          ? (route.target_thread_id !== details.target_thread_id ||
+             route.project_id !== details.project_id ||
+             route.task_id !== details.task_id ||
+             route.conversation_id !== details.conversation_id ||
+             route.workspace_sha256 !== details.workspace_sha256)
+          : (route.target_thread_id !== undefined && route.target_thread_id !== details.target_thread_id ||
+             route.project_id !== undefined && route.project_id !== details.project_id ||
+             route.task_id !== undefined && route.task_id !== details.task_id ||
+             route.conversation_id !== undefined && route.conversation_id !== details.conversation_id ||
+             route.workspace_sha256 !== undefined && route.workspace_sha256 !== details.workspace_sha256 ||
+             !route.target_thread_source || details.target_thread_source !== route.target_thread_source))))
       return { ok: false, code: 'RUNNER_EVENT_ROUTE_NOT_VERIFIED_NO_SEND' };
     if (details.event_type === 'runner-wake-failure' &&
         ['NOT_SENT', 'SEND_ATTEMPTED', 'UNKNOWN'].includes(details.send_state)) eventType = 'runner-wake-failure';
@@ -612,7 +628,10 @@ function reconcileSystemEvent(messageId, options = {}) {
   if (!delivery || !['GITHUB_COMMENT_OUTCOME_UNKNOWN_NO_RETRY', 'SEND_INTENT'].includes(delivery.state))
     return { ok: false, code: 'SYSTEM_EVENT_RECONCILIATION_NOT_AMBIGUOUS_NO_WRITE' };
   const { target_repo: repo, target_issue: issue, event_message_id: eventId } = delivery;
-  const route = messageRoute(source, repo, issue);
+  let sourceDetails = null;
+  try { sourceDetails = JSON.parse(source.original_body); } catch {}
+  const route = messageRoute(source, repo, issue,
+    sourceDetails && typeof sourceDetails === 'object' ? { details: sourceDetails } : {});
   if (!route || ![INFRA, LEARNING].includes(repo) || !Number.isSafeInteger(issue) || issue < 1)
     return { ok: false, code: 'SYSTEM_EVENT_RECONCILIATION_ROUTE_INVALID_NO_WRITE' };
   const eventRead = readMessage(eventId, { dataRoot });

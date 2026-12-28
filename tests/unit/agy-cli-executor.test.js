@@ -274,7 +274,7 @@ for (const supplemental of [false, true]) test(supplemental
   fs.mkdirSync(root, { recursive: true });
   const repo = makeSyntheticRepo(base, 'ws-main');
   const stub = makeFakeAgyStub(base);
-  const token = 'DOT_AGY_SINGLE_TEST_20261227';
+  const token = 'DOT_INFRA_86_AGY_SINGLE_TEST_20261227';
   const planToken = 'PLAN_AGY_SINGLE_TEST_20261227';
    const batchId = 'BATCH_AGY_SINGLE_20261227';
    const env = {
@@ -303,10 +303,10 @@ for (const supplemental of [false, true]) test(supplemental
         capacity: 1,
         resources: [{
           worker_id: 'agy-slot-1',
-          project_id: 'proj-synth',
+          project_id: 'Multiagent_Loop',
           workspace_id: 'main',
           workspace_path: repo,
-          controller_id: 'e9f00000-0000-4000-8000-000000000001',
+          controller_id: '01a2785c-625d-79a1-b728-68899efd09e7',
           executor: 'agy-cli',
           status: 'REGISTERED'
         }]
@@ -323,7 +323,7 @@ for (const supplemental of [false, true]) test(supplemental
       schema_version: 1,
       executor: 'agy-cli',
       task_token: token,
-      task_id: 'DOT-AGY-SYNTH-001',
+      task_id: 'DOT-INFRA-86-AGY-SINGLE-TEST-20261227',
       batch_id: batchId,
       batch_title: 'Synthetic AGY CLI Single Slot Test',
       create_batch_if_missing: true,
@@ -353,14 +353,14 @@ for (const supplemental of [false, true]) test(supplemental
 
     // Open batch via batch-supervisor in CODE_ROOT
     assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Synthetic AGY CLI Single Slot Test'], env).status, 0);
-    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, token, 'DOT-AGY-SYNTH-001', 'Verify thin AGY CLI Plan and same-conversation Build lifecycle'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, token, 'DOT-INFRA-86-AGY-SINGLE-TEST-20261227', 'Verify thin AGY CLI Plan and same-conversation Build lifecycle'], env).status, 0);
 
     const prep = runNode('src/dispatch/controller-dispatch-task.js', ['prepare', token], env);
     assert.equal(prep.status, 0, prep.stderr);
     // Verify AGY Plan prompt contract: TASK_TOKEN in header, PLAN_TOKEN required as exact final response line,
     // and no contradictory generic "最后一行严格写原始 TASK_TOKEN" instruction.
     const agyEnvJson = JSON.parse(fs.readFileSync(path.join(root, 'envelopes', token + '.json'), 'utf8'));
-    assert.equal(agyEnvJson.prompt.startsWith('TASK_TOKEN: ' + token + '\nTASK_ID: DOT-AGY-SYNTH-001\nPLAN_TOKEN: ' + planToken + '\n'), true);
+    assert.equal(agyEnvJson.prompt.startsWith('TASK_TOKEN: ' + token + '\nTASK_ID: DOT-INFRA-86-AGY-SINGLE-TEST-20261227\nPLAN_TOKEN: ' + planToken + '\n'), true);
     assert.equal(agyEnvJson.prompt.includes('PLAN_TOKEN: ' + planToken), true);
     assert.equal(agyEnvJson.prompt.includes('最后一行严格写原始 TASK_TOKEN'), false);
     const pre = runNode('src/dispatch/controller-dispatch-task.js', ['preflight', token], env);
@@ -371,9 +371,9 @@ for (const supplemental of [false, true]) test(supplemental
     process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
     try {
       const leaseRes = poolStore.acquireSlotLease(root, {
-        worker_id: 'agy-slot-1', project_id: 'proj-synth', workspace_id: 'main',
-        workspace_path: repo, controller_id: 'e9f00000-0000-4000-8000-000000000001', executor: 'agy-cli',
-        task_id: 'DOT-AGY-SYNTH-001', task_token: token, owner: 'test-run'
+        worker_id: 'agy-slot-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+        workspace_path: repo, controller_id: '01a2785c-625d-79a1-b728-68899efd09e7', executor: 'agy-cli',
+        task_id: 'DOT-INFRA-86-AGY-SINGLE-TEST-20261227', task_token: token, owner: 'test-run'
       });
       assert.equal(leaseRes.ok, true);
     } finally {
@@ -418,7 +418,7 @@ for (const supplemental of [false, true]) test(supplemental
     assert.equal(sendOut.json.terminal_wake.receiver_status, 'AGY_CLI_PLAN_READY_CONFIRMED');
     assert.equal(sendOut.json.terminal_wake.conversation_id, sendOut.json.conversation_id);
     assert.equal(sendOut.json.terminal_wake.local_invocation_id, sendOut.json.local_invocation_id);
-    assert.equal(sendOut.json.terminal_wake.target_thread_id, 'e9f00000-0000-4000-8000-000000000001');
+    assert.equal(sendOut.json.terminal_wake.target_thread_id, '01a2785c-625d-79a1-b728-68899efd09e7');
     assert.equal(sendOut.json.terminal_wake.target_repo, 'Katemtia-Axelit/Multiagent_Loop');
     assert.equal(sendOut.json.terminal_wake.target_pr, 125);
     assert.equal(sendOut.json.terminal_wake.recipient_received, false);
@@ -507,7 +507,7 @@ for (const supplemental of [false, true]) test(supplemental
     assert.equal(built.json.terminal_wake.receiver_status, 'AGY_CLI_BUILD_COMPLETE_CONFIRMED');
     assert.equal(built.json.terminal_wake.conversation_id, built.json.conversation_id);
     assert.equal(built.json.terminal_wake.local_invocation_id, built.json.local_invocation_id);
-    assert.equal(built.json.terminal_wake.target_thread_id, 'e9f00000-0000-4000-8000-000000000001');
+    assert.equal(built.json.terminal_wake.target_thread_id, '01a2785c-625d-79a1-b728-68899efd09e7');
     assert.equal(built.json.terminal_wake.target_repo, 'Katemtia-Axelit/Multiagent_Loop');
     assert.equal(built.json.terminal_wake.target_pr, 125);
     assert.equal(built.json.terminal_wake.recipient_received, false);
@@ -807,8 +807,8 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
     for (const result of [planA, planB]) {
       const parsed = JSON.parse(result.stdout.trim());
       assert.equal(parsed.ok, true);
-      assert.equal(parsed.terminal_wake.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
-      assert.equal(parsed.terminal_wake.claim_id, null);
+      assert.equal(parsed.terminal_wake.code, 'AGY_WAKE_PROJECT_ROUTE_UNVERIFIED_NO_SEND');
+      assert.equal(parsed.terminal_wake.no_retry, true);
     }
     assert.equal(runtimeQuiescence.inspect(root).active_agy_executions, 0);
 
@@ -832,8 +832,8 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
     assert.equal(buildB.status, 0, buildB.stdout + buildB.stderr);
     for (const result of [buildA, buildB]) {
       const parsed = JSON.parse(result.stdout.trim());
-      assert.equal(parsed.terminal_wake.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
-      assert.equal(parsed.terminal_wake.claim_id, null);
+      assert.equal(parsed.terminal_wake.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+      assert.equal(parsed.terminal_wake.observed_count, 0);
     }
     assert.equal(runtimeQuiescence.inspect(root).active_agy_executions, 0);
 
@@ -2142,8 +2142,8 @@ test('AGY executeSend and executeBuild emit original-controller continuation wit
       ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-cont-1'
     });
     assert.equal(offlineSend.status, 0, offlineSend.stdout + offlineSend.stderr);
-    assert.equal(offlineSend.json.terminal_wake.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
-    assert.equal(offlineSend.json.terminal_wake.phase, 'DirectAgent');
+    assert.equal(offlineSend.json.terminal_wake.code, 'AGY_WAKE_PROJECT_ROUTE_UNVERIFIED_NO_SEND');
+    assert.equal(offlineSend.json.terminal_wake.no_retry, true);
     assert.equal(offlineSend.json.controller_continuation.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
     assert.equal(offlineSend.json.controller_continuation.phase, 'DirectAgent');
     assert.equal(offlineSend.json.controller_continuation.target_thread_id, threadId);

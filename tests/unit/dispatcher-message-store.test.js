@@ -1166,3 +1166,352 @@ test('queueAgyContinuation persists SEND_INTENT before codex queue, refuses non-
     }), null);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('1510 learning and 1435 infra AGY terminal/failure events enforce project, controller, and fail-closed isolation', () => {
+  const { agyOriginalControllerRoute, messageRoute, INFRA, LEARNING } =
+    require('../../src/core/dispatcher-notification-route.js');
+  const learningThread = '01a2a25e-3161-7a01-8e1e-49986b27bed8';
+  const infraThread = '01a2785c-625d-79a1-b728-68899efd09e7';
+  const invId = 'agy_inv_59c9f96c-de54-4e40-a5c7-e40f7954c306';
+  const wsHash = 'A'.repeat(64);
+
+  // Sanitized 1510 learning runner-wake-failure (AGY_EXIT_0 / UNKNOWN)
+  const learnDetails = {
+    schema_version: 1,
+    event_type: 'runner-wake-failure',
+    executor: 'agy-cli',
+    task_id: 'DOT-LEARN-1510-M02-AGY-WAKE-20261228-1510',
+    task_token: 'DOT_LEARN_1510_M02_AGY_WAKE_20261228_1510',
+    project_id: 'super-automation-learning-tool',
+    phase: 'PlanReady',
+    conversation_id: null,
+    local_invocation_id: invId,
+    target_thread_id: learningThread,
+    workspace_sha256: wsHash,
+    send_state: 'UNKNOWN',
+    receiver_status: 'AGY_CLI_UNKNOWN_NO_RETRY',
+    error_code: 'AGY_EXIT_0',
+    no_retry: true
+  };
+  const learnRecord = {
+    schema_version: 1,
+    message_id: '15101510-1510-4510-8510-151015101510',
+    kind: 'system_event',
+    source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+    target: { role: 'sub_controller', id: learningThread },
+    project_id: 'super-automation-learning-tool',
+    task_id: learnDetails.task_id,
+    original_body: JSON.stringify(learnDetails)
+  };
+
+  // Must NEVER fall through to INFRA PR125 (#86), regardless of target role, missing/mismatched project_id, or body vs original_body
+  assert.equal(messageRoute(learnRecord, INFRA, 125, { details: learnDetails }), null);
+  assert.equal(messageRoute({
+    ...learnRecord,
+    project_id: 'Multiagent_Loop',
+    target: { role: 'dot', id: 'main-controller' }
+  }, INFRA, 125, { details: learnDetails }), null);
+  assert.equal(messageRoute({
+    ...learnRecord,
+    project_id: undefined,
+    target: { role: 'dot', id: 'main-controller' }
+  }, INFRA, 125), null);
+  assert.equal(messageRoute({
+    schema_version: 1,
+    kind: 'system_event',
+    source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+    target: { role: 'dot', id: 'main-controller' },
+    project_id: 'Multiagent_Loop',
+    task_id: 'DOT-LEARN-M02-1510-20261228-1510',
+    body: JSON.stringify({
+      ...learnDetails,
+      task_id: 'DOT-LEARN-M02-1510-20261228-1510',
+      task_token: 'DOT_LEARN_M02_1510_20261228_1510'
+    })
+  }, INFRA, 125), null);
+
+  // Must route to original learning controller via CODEX_QUEUE_ORIGINAL_CONTROLLER
+  const learnQueueRoute = agyOriginalControllerRoute(learnRecord, learnDetails);
+  assert.equal(learnQueueRoute.route_kind, 'CODEX_QUEUE_ORIGINAL_CONTROLLER');
+  assert.equal(learnQueueRoute.target_thread_id, learningThread);
+  assert.equal(learnQueueRoute.project_id, 'super-automation-learning-tool');
+  assert.equal(learnQueueRoute.conversation_id, null);
+  assert.equal(learnQueueRoute.local_invocation_id, invId);
+  assert.equal(learnQueueRoute.workspace_sha256, wsHash);
+
+  // Module-prefixed M02 task_id is also accepted ONLY for learning project + learning controller
+  const modDetails = {
+    ...learnDetails,
+    task_id: 'DOT-LEARN-M02-1510-20261228-1510',
+    task_token: 'DOT_LEARN_M02_1510_20261228_1510'
+  };
+  assert.equal(agyOriginalControllerRoute({
+    ...learnRecord,
+    task_id: modDetails.task_id,
+    original_body: JSON.stringify(modDetails)
+  }, modDetails)?.target_thread_id, learningThread);
+
+  // Unknown project, mismatched token, wrong controller, and bad status/no_retry fail closed
+  assert.equal(agyOriginalControllerRoute({
+    ...learnRecord,
+    project_id: 'unregistered-project',
+    original_body: JSON.stringify({ ...learnDetails, project_id: 'unregistered-project' })
+  }), null);
+  assert.equal(agyOriginalControllerRoute({
+    ...learnRecord,
+    original_body: JSON.stringify({ ...learnDetails, task_token: 'DOT_LEARN_9999_OTHER_TOKEN' })
+  }), null);
+  assert.equal(agyOriginalControllerRoute({
+    ...learnRecord,
+    target: { role: 'sub_controller', id: infraThread },
+    original_body: JSON.stringify({ ...learnDetails, target_thread_id: infraThread })
+  }), null);
+  assert.equal(agyOriginalControllerRoute({
+    ...learnRecord,
+    original_body: JSON.stringify({ ...learnDetails, no_retry: false })
+  }), null);
+
+  // Sanitized 1435 infra runner-wake-failure
+  const infraDetails = {
+    schema_version: 1,
+    event_type: 'runner-wake-failure',
+    executor: 'agy-cli',
+    task_id: 'DOT-INFRA-86-1435-BUILD-UNKNOWN-20261228-1435',
+    task_token: 'DOT_INFRA_86_1435_BUILD_UNKNOWN_20261228_1435',
+    project_id: 'Multiagent_Loop',
+    phase: 'BuildComplete',
+    conversation_id: '78fd4745-df10-4597-9ec6-b49e5490259d',
+    local_invocation_id: invId,
+    target_thread_id: infraThread,
+    workspace_sha256: 'B'.repeat(64),
+    send_state: 'UNKNOWN',
+    receiver_status: 'AGY_CLI_UNKNOWN_NO_RETRY',
+    no_retry: true
+  };
+  const infraRecord = {
+    schema_version: 1,
+    message_id: '14351435-1435-4435-8435-143514351435',
+    kind: 'system_event',
+    source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+    target: { role: 'sub_controller', id: infraThread },
+    project_id: 'Multiagent_Loop',
+    task_id: infraDetails.task_id,
+    original_body: JSON.stringify(infraDetails)
+  };
+  assert.equal(messageRoute(infraRecord, INFRA, 125, { details: infraDetails }), null);
+  assert.equal(messageRoute(infraRecord, LEARNING, 136, { details: infraDetails }), null);
+  assert.equal(agyOriginalControllerRoute(infraRecord, infraDetails)?.target_thread_id, infraThread);
+  assert.equal(agyOriginalControllerRoute({
+    ...infraRecord,
+    target: { role: 'sub_controller', id: learningThread },
+    original_body: JSON.stringify({ ...infraDetails, target_thread_id: learningThread })
+  }), null);
+});
+
+test('queueAgyContinuation rejects contradictory wake_target without writing SEND_INTENT', () => {
+  const { queueAgyContinuation } = require('../../src/dispatcher/message-store.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-agy-waketarget-'));
+  try {
+    const learningThread = '01a2a25e-3161-7a01-8e1e-49986b27bed8';
+    const infraThread = '01a2785c-625d-79a1-b728-68899efd09e7';
+    const invId = 'agy_inv_59c9f96c-de54-4e40-a5c7-e40f7954c306';
+    const baseDetails = {
+      schema_version: 1,
+      event_type: 'runner-wake-failure',
+      executor: 'agy-cli',
+      task_id: 'DOT-LEARN-1510-M02-AGY-WAKE-20261228-1510',
+      task_token: 'DOT_LEARN_1510_M02_AGY_WAKE_20261228_1510',
+      project_id: 'super-automation-learning-tool',
+      phase: 'PlanReady',
+      conversation_id: null,
+      local_invocation_id: invId,
+      target_thread_id: learningThread,
+      workspace_sha256: 'C'.repeat(64),
+      send_state: 'UNKNOWN',
+      receiver_status: 'AGY_CLI_UNKNOWN_NO_RETRY',
+      no_retry: true
+    };
+    const badThreadEnv = {
+      schema_version: 1,
+      message_id: '22222222-3333-4444-8555-666666666661',
+      kind: 'system_event',
+      source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+      target: { role: 'sub_controller', id: learningThread },
+      project_id: 'super-automation-learning-tool',
+      task_id: baseDetails.task_id,
+      body: JSON.stringify({
+        ...baseDetails,
+        wake_target: {
+          mismatch: false,
+          select_or_click_wrong_thread: false,
+          expected_thread_id: infraThread,
+          conversation_id: null,
+          local_invocation_id: invId
+        }
+      })
+    };
+    assert.equal(ingestEnvelope(badThreadEnv, { dataRoot: root }).code, 'ACCEPTED_LOCAL_NOT_SENT');
+    assert.equal(queueAgyContinuation(badThreadEnv.message_id, {
+      dataRoot: root,
+      offlineBlock: false,
+      runQueue: () => { throw new Error('must not execute codex queue'); }
+    }).code, 'AGY_CONTINUATION_IDENTITY_INVALID_NO_SEND');
+    assert.equal(readMessage(badThreadEnv.message_id, { dataRoot: root }).record.delivery_state,
+      'ACCEPTED_LOCAL_NOT_SENT');
+
+    const mismatchFlagEnv = {
+      ...badThreadEnv,
+      message_id: '22222222-3333-4444-8555-666666666662',
+      body: JSON.stringify({
+        ...baseDetails,
+        wake_target: {
+          mismatch: true,
+          select_or_click_wrong_thread: false,
+          expected_thread_id: learningThread,
+          conversation_id: null,
+          local_invocation_id: invId
+        }
+      })
+    };
+    assert.equal(ingestEnvelope(mismatchFlagEnv, { dataRoot: root }).code, 'ACCEPTED_LOCAL_NOT_SENT');
+    assert.equal(queueAgyContinuation(mismatchFlagEnv.message_id, {
+      dataRoot: root,
+      offlineBlock: false,
+      runQueue: () => { throw new Error('must not execute codex queue'); }
+    }).code, 'AGY_CONTINUATION_IDENTITY_INVALID_NO_SEND');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('legitimate infra AGY terminal and failure events route to authorized INFRA target while unknown or conflicting identities fail closed', () => {
+  const { messageRoute, INFRA, LEARNING } = require('../../src/core/dispatcher-notification-route.js');
+  const infraThread = '01a2785c-625d-79a1-b728-68899efd09e7';
+  const dynamicBoundThread = '33333333-4444-4555-8666-777777778888';
+  const learningThread = '01a2a25e-3161-7a01-8e1e-49986b27bed8';
+  const convId = '78fd4745-df10-4597-9ec6-b49e5490259d';
+  const invId = 'agy_inv_59c9f96c-de54-4e40-a5c7-e40f7954c306';
+  const wsHash = 'D'.repeat(64);
+
+  const makeInfraDetails = (overrides = {}) => ({
+    schema_version: 1,
+    event_type: 'runner-phase-terminal',
+    executor: 'agy-cli',
+    task_id: 'DOT-INFRA-86-1546-HANDOFF-BOUND-20261228',
+    task_token: 'DOT_INFRA_86_1546_HANDOFF_BOUND_20261228',
+    project_id: 'Multiagent_Loop',
+    phase: 'PlanReady',
+    conversation_id: convId,
+    local_invocation_id: invId,
+    target_thread_id: infraThread,
+    target_thread_source: 'REGISTERED_TASK_BINDING',
+    workspace_sha256: wsHash,
+    send_state: 'CONFIRMED',
+    receiver_status: 'AGY_CLI_PLAN_READY_CONFIRMED',
+    claim_id: null,
+    no_retry: true,
+    wake_target: {
+      mismatch: false,
+      select_or_click_wrong_thread: false,
+      expected_thread_id: infraThread,
+      conversation_id: convId,
+      local_invocation_id: invId,
+      wake_send_state: 'CONFIRMED'
+    },
+    ...overrides
+  });
+
+  const makeInfraRecord = (details, overrides = {}) => ({
+    schema_version: 1,
+    message_id: '86868686-1546-4546-8546-154615461546',
+    kind: 'system_event',
+    source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+    target: { role: 'dot', id: 'main-controller' },
+    project_id: 'Multiagent_Loop',
+    task_id: details.task_id,
+    original_body: JSON.stringify(details),
+    ...overrides
+  });
+
+  // Positive: registered infra #86 PlanReady terminal event with registered infra controller
+  const details86 = makeInfraDetails();
+  const rec86 = makeInfraRecord(details86);
+  const route86 = messageRoute(rec86, INFRA, 125, { details: details86 });
+  assert.equal(route86.repo, INFRA);
+  assert.equal(route86.issue, 86);
+  assert.equal(route86.marker, 'DOT-INFRA-86-DISPATCHER-20261222');
+  assert.equal(route86.title_marker, 'DOT-INFRA-86-DISPATCHER-20261222');
+  assert.equal(route86.target_thread_id, infraThread);
+  assert.equal(route86.project_id, 'Multiagent_Loop');
+  assert.equal(route86.task_id, details86.task_id);
+  assert.equal(route86.conversation_id, convId);
+  assert.equal(route86.workspace_sha256, wsHash);
+  assert.equal(messageRoute(rec86, LEARNING, 136, { details: details86 }), null);
+
+  // A claimed source does not register an arbitrary controller.
+  const boundDetails = makeInfraDetails({
+    target_thread_id: dynamicBoundThread,
+    target_thread_source: 'POOL_LEASE_CONTROLLER',
+    phase: 'DirectAgent',
+    receiver_status: 'AGY_CLI_DIRECT_AGENT_CONFIRMED',
+    wake_target: {
+      mismatch: false,
+      select_or_click_wrong_thread: false,
+      expected_thread_id: dynamicBoundThread,
+      conversation_id: convId,
+      local_invocation_id: invId,
+      wake_send_state: 'CONFIRMED'
+    }
+  });
+  assert.equal(messageRoute(makeInfraRecord(boundDetails), INFRA, 125, { details: boundDetails }), null);
+
+  // Positive: registered infra #84 runner-wake-failure with null conversation_id
+  const details84 = makeInfraDetails({
+    event_type: 'runner-wake-failure',
+    task_id: 'DOT-INFRA-84-CU-AGY-FAIL-20261228',
+    task_token: 'DOT_INFRA_84_CU_AGY_FAIL_20261228',
+    phase: 'BuildComplete',
+    conversation_id: null,
+    send_state: 'UNKNOWN',
+    receiver_status: 'AGY_CLI_UNKNOWN_NO_RETRY',
+    wake_target: {
+      mismatch: false,
+      select_or_click_wrong_thread: false,
+      expected_thread_id: infraThread,
+      conversation_id: null,
+      local_invocation_id: invId,
+      wake_send_state: 'UNKNOWN'
+    }
+  });
+  const route84 = messageRoute(makeInfraRecord(details84), INFRA, 103, { details: details84 });
+  assert.equal(route84.issue, 84);
+  assert.equal(route84.marker, 'DOT-INFRA-84-CU-POLICY-20261222');
+  assert.equal(route84.conversation_id, null);
+
+  // Negative: prefix alone / unknown task, unknown controller without registered binding, learning controller,
+  // wrong project, missing/contradictory terminal evidence must fail closed
+  const negatives = [
+    [makeInfraRecord(makeInfraDetails({ task_id: 'DOT-INFRA-999-UNREGISTERED-20261228',
+      task_token: 'DOT_INFRA_999_UNREGISTERED_20261228' })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ task_id: 'DOT-INFRA-86', task_token: 'DOT_INFRA_86_SHORT' })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ target_thread_id: dynamicBoundThread, target_thread_source: null,
+      wake_target: undefined })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ target_thread_id: dynamicBoundThread, target_thread_source: 'MANIFEST_OVERRIDE',
+      wake_target: { mismatch: false, select_or_click_wrong_thread: false,
+        expected_thread_id: dynamicBoundThread, conversation_id: convId, local_invocation_id: invId } })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ target_thread_id: learningThread,
+      wake_target: { mismatch: false, select_or_click_wrong_thread: false,
+        expected_thread_id: learningThread, conversation_id: convId, local_invocation_id: invId } })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ task_id: 'DOT-LEARN-1510-M02-AGY-WAKE-20261228',
+      task_token: 'DOT_LEARN_1510_M02_AGY_WAKE_20261228' })), INFRA, 125],
+    [makeInfraRecord(details86, { project_id: 'unregistered-project' }), INFRA, 125],
+    [makeInfraRecord(details86, { body: JSON.stringify({ ...details86, project_id: 'super-automation-learning-tool' }) }), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ no_retry: false })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ conversation_id: null })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ receiver_status: 'AGY_CLI_BUILD_COMPLETE_CONFIRMED' })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ wake_target: { mismatch: true, select_or_click_wrong_thread: false,
+      expected_thread_id: infraThread, conversation_id: convId, local_invocation_id: invId } })), INFRA, 125],
+    [makeInfraRecord(details86, { source: { role: 'runner', id: 'unregistered-runner' } }), INFRA, 125]
+  ];
+  for (const [rec, repo, num] of negatives) {
+    assert.equal(messageRoute(rec, repo, num), null, JSON.stringify(rec.task_id));
+  }
+});

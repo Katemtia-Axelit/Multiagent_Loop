@@ -25,9 +25,12 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const LOCAL_INVOCATION_ID = /^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN = /^[A-Z0-9_]{12,110}$/;
 const MAX_PROMPT_CHARS = 9500;
-// Full reviewed Plans may exceed the planning prompt bound. The argument
-// budget below also accounts for Windows quoting before a send intent exists.
+// Full reviewed Plans and opt-in cross-run inheritance initial prompts may
+// exceed the ordinary planning prompt bound. Both remain bounded below and
+// enforce Windows command-line quoting limits before a send intent exists.
+const MAX_INHERITED_PROMPT_CHARS = 24000;
 const MAX_BUILD_PROMPT_CHARS = 24000;
+const WINDOWS_COMMAND_LINE_MAX = 32767;
 function windowsCommandLineUpperBound(args) {
   let size = 1024; // executable path, separators and terminating NUL reserve
   for (const arg of args) {
@@ -551,6 +554,18 @@ function resolveAgyProfile(profile) {
   throw new Error('AGY_MODEL_PROFILE_UNSUPPORTED');
 }
 
+function scanSecretPatterns(text) {
+  if (typeof text !== 'string') {
+    return { ok: false, code: 'AGY_PROMPT_EMPTY' };
+  }
+  for (const pattern of SECRET_PATTERNS) {
+    if (pattern.test(text)) {
+      return { ok: false, code: 'AGY_PROMPT_SECRET_REJECTED_NO_SEND' };
+    }
+  }
+  return { ok: true, code: 'OK' };
+}
+
 function scanPromptSecrets(prompt, maxChars = MAX_PROMPT_CHARS) {
   if (typeof prompt !== 'string' || !prompt.trim()) {
     return { ok: false, code: 'AGY_PROMPT_EMPTY' };
@@ -558,12 +573,34 @@ function scanPromptSecrets(prompt, maxChars = MAX_PROMPT_CHARS) {
   if (prompt.length > maxChars) {
     return { ok: false, code: 'AGY_PROMPT_EXCEEDS_BOUND' };
   }
-  for (const pattern of SECRET_PATTERNS) {
-    if (pattern.test(prompt)) {
-      return { ok: false, code: 'AGY_PROMPT_SECRET_REJECTED_NO_SEND' };
-    }
-  }
-  return { ok: true, code: 'OK' };
+  return scanSecretPatterns(prompt);
+}
+
+function hasOptInInheritancePromptBlock(prompt) {
+  if (typeof prompt !== 'string') return false;
+  const startMarker = '--- RUN ARTIFACT INHERITANCE (OPT-IN NEW SESSION) ---';
+  const endMarker = '\n--- END RUN ARTIFACT INHERITANCE ---';
+  const start = prompt.indexOf(startMarker);
+  if (start < 0) return false;
+  const end = prompt.indexOf(endMarker, start + startMarker.length);
+  if (end < 0) return false;
+  const block = prompt.slice(start, end + endMarker.length);
+  return /\nContract SHA-256: [A-F0-9]{64}\n/.test(block) &&
+    /\nSource Run: task_token=[A-Z0-9_]{12,110} /.test(block) &&
+    /\nRemaining Write Scope ONLY: \[/.test(block) &&
+    /\nRemaining Items to Complete:\n/.test(block);
+}
+
+function isOptInInheritedEnvelope(manifest, envelope) {
+  const inh = envelope?.run_artifact_inheritance;
+  if (!inh || typeof inh !== 'object' || Array.isArray(inh)) return false;
+  if (manifest?.run_artifact_inheritance !== undefined &&
+      manifest.run_artifact_inheritance?.opt_in !== true) return false;
+  if (inh.schema_version !== 1 || inh.opt_in !== true || inh.require_new_session !== true) return false;
+  if (!TOKEN.test(inh.source_task_token || '') || inh.source_task_token === envelope.task_token) return false;
+  if (!Array.isArray(inh.source_evidence) || inh.source_evidence.length === 0) return false;
+  if (!Array.isArray(inh.remaining_items) || inh.remaining_items.length === 0) return false;
+  return hasOptInInheritancePromptBlock(envelope.prompt);
 }
 
 function isAgyDirectAgent(task) {
@@ -589,7 +626,8 @@ function buildAgyArgs({
   effort,
   conversationId = null,
   prompt,
-  promptDelivery = DEFAULT_PROMPT_DELIVERY
+  promptDelivery = DEFAULT_PROMPT_DELIVERY,
+  inheritedPrompt = null
 } = {}) {
   const mode = (phase === 'build' || phase === 'agent') ? 'accept-edits' : phase === 'plan' ? 'plan' : null;
   if (!mode) throw new Error('AGY_PHASE_INVALID');
@@ -609,7 +647,12 @@ function buildAgyArgs({
   if (!PROMPT_DELIVERY_MODES.includes(promptDelivery)) {
     throw new Error('AGY_PROMPT_DELIVERY_INVALID');
   }
-  const secretCheck = scanPromptSecrets(prompt, phase === 'build' ? MAX_BUILD_PROMPT_CHARS : MAX_PROMPT_CHARS);
+  const useInheritedBound = phase !== 'build' && inheritedPrompt !== false &&
+    (inheritedPrompt === true || hasOptInInheritancePromptBlock(prompt));
+  const maxPromptChars = phase === 'build'
+    ? MAX_BUILD_PROMPT_CHARS
+    : useInheritedBound ? MAX_INHERITED_PROMPT_CHARS : MAX_PROMPT_CHARS;
+  const secretCheck = scanPromptSecrets(prompt, maxPromptChars);
   if (!secretCheck.ok) throw new Error(secretCheck.code);
 
   const args = [
@@ -621,8 +664,10 @@ function buildAgyArgs({
     args.push('--conversation', conversationId);
   }
   args.push('--output-format', 'stream-json', '--print', prompt);
-  if (phase === 'build' && windowsCommandLineUpperBound(args) > 32767) {
-    throw new Error('AGY_BUILD_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND');
+  if (windowsCommandLineUpperBound(args) > WINDOWS_COMMAND_LINE_MAX) {
+    throw new Error(phase === 'build'
+      ? 'AGY_BUILD_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND'
+      : 'AGY_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND');
   }
   return {
     args,
@@ -1324,10 +1369,22 @@ function validateAgyTaskContract(manifest, envelope) {
   }
   const planProfile = envelope?.phase_model_profiles?.plan || envelope?.model_profile;
   const buildProfile = envelope?.phase_model_profiles?.build || envelope?.model_profile;
-  try { resolveAgyProfile(planProfile); } catch (e) { issues.push(e.message); }
+  let resolvedPlan = null;
+  try { resolvedPlan = resolveAgyProfile(planProfile); } catch (e) { issues.push(e.message); }
   try { resolveAgyProfile(buildProfile); } catch (e) { issues.push(e.message); }
-  const secretCheck = scanPromptSecrets(envelope?.prompt);
+  const maxPromptChars = isOptInInheritedEnvelope(manifest, envelope)
+    ? MAX_INHERITED_PROMPT_CHARS
+    : MAX_PROMPT_CHARS;
+  const secretCheck = scanPromptSecrets(envelope?.prompt, maxPromptChars);
   if (!secretCheck.ok) issues.push(secretCheck.code);
+  if (secretCheck.ok && resolvedPlan) {
+    const mode = envelope?.mode === 'Agent' ? 'accept-edits' : 'plan';
+    const args = ['--mode', mode, '--model', resolvedPlan.model, '--effort', resolvedPlan.effort,
+      '--output-format', 'stream-json', '--print', envelope.prompt];
+    if (windowsCommandLineUpperBound(args) > WINDOWS_COMMAND_LINE_MAX) {
+      issues.push('AGY_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND');
+    }
+  }
   return [...new Set(issues)];
 }
 
@@ -1337,6 +1394,9 @@ module.exports = {
   LOCAL_INVOCATION_ID,
   TOKEN,
   MAX_PROMPT_CHARS,
+  MAX_INHERITED_PROMPT_CHARS,
+  MAX_BUILD_PROMPT_CHARS,
+  WINDOWS_COMMAND_LINE_MAX,
   MAX_EVENT_LINE_BYTES,
   MAX_EVENTS_FILE_BYTES,
   ALLOWED_MODELS,
@@ -1349,7 +1409,10 @@ module.exports = {
   redactSecrets,
   stripPrivateReasoning,
   resolveAgyProfile,
+  scanSecretPatterns,
   scanPromptSecrets,
+  hasOptInInheritancePromptBlock,
+  windowsCommandLineUpperBound,
   buildAgyArgs,
   sanitizeUsage,
   parseStreamJsonLine,

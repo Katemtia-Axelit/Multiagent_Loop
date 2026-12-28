@@ -1018,10 +1018,21 @@ function verifyInheritedPostRun({
 }
 
 /**
- * Render a bounded, deterministic prompt block so the successor Run actually
- * consumes the inheritance contract and works ONLY on remaining items.
+ * Render a deterministic prompt block so the successor Run consumes the verified
+ * inheritance contract and works ONLY on remaining items.
+ *
+ * - Initial inherited prompts (`plan` / `agent`) preserve the complete verified
+ *   public Plan(s) on disk without truncation.
+ * - Same-conversation Build avoids duplicating already-supplied public Plan(s)
+ *   only when bound to a verified same-conversation Plan delivery.
+ * - Fails closed before sending if required complete content exceeds `maxChars`.
  */
-function renderInheritancePromptSection(spec, verification = null, { root = null, taskToken = null } = {}) {
+function renderInheritancePromptSection(spec, verification = null, {
+  root = null,
+  taskToken = null,
+  maxChars = null,
+  sameConversationDelivery = null
+} = {}) {
   const checkRes = validateInheritanceContract(spec);
   if (!checkRes.ok) {
     throw Object.assign(new Error(checkRes.issues[0] || 'INHERITANCE_CONTRACT_INVALID'), {
@@ -1029,6 +1040,19 @@ function renderInheritancePromptSection(spec, verification = null, { root = null
     });
   }
   const norm = checkRes.normalized;
+  let boundDelivery = null;
+  if (sameConversationDelivery !== null && sameConversationDelivery !== undefined) {
+    if (!sameConversationDelivery || typeof sameConversationDelivery !== 'object' || Array.isArray(sameConversationDelivery) ||
+        !agyContract.isValidUuid(sameConversationDelivery.conversationId) ||
+        !agyContract.isValidLocalInvocationId(sameConversationDelivery.planLocalInvocationId) ||
+        !SHA256_RE.test(sameConversationDelivery.canonicalPromptSha256 || '') ||
+        sameConversationDelivery.contractSha256 !== checkRes.contract_sha256) {
+      throw Object.assign(new Error('INHERITANCE_SAME_CONVERSATION_DELIVERY_INVALID'), {
+        code: 'INHERITANCE_SAME_CONVERSATION_DELIVERY_INVALID'
+      });
+    }
+    boundDelivery = sameConversationDelivery;
+  }
   const completedLines = norm.completed_artifacts.length
     ? norm.completed_artifacts.map((a) => `- [LOCKED ${a.item_id}] ${a.path} (SHA-256 ${a.sha256.slice(0, 16)}...)`)
     : ['- (none)'];
@@ -1040,7 +1064,13 @@ function renderInheritancePromptSection(spec, verification = null, { root = null
   );
   const publicPlans = [];
   let publicPlanBytes = 0;
+  let omittedAlreadySupplied = false;
   if (root) {
+    const suppliedMap = new Set(
+      Array.isArray(boundDelivery?.suppliedPlanSha256s)
+        ? boundDelivery.suppliedPlanSha256s.map((s) => String(s).toUpperCase())
+        : []
+    );
     for (const evidence of norm.source_evidence.filter((e) => e.kind === 'plan')) {
       const file = safeResolveUnder(root, evidence.rel_path, 'INHERITANCE_PLAN_PATH_INVALID');
       const bytes = readRegularBounded(file, 64 * 1024);
@@ -1051,8 +1081,27 @@ function renderInheritancePromptSection(spec, verification = null, { root = null
       if (sha256Buffer(bytes) !== evidence.sha256 || bytes.includes(0)) {
         throw Object.assign(new Error('INHERITANCE_PLAN_CONTENT_MISMATCH'), { code: 'INHERITANCE_PLAN_CONTENT_MISMATCH' });
       }
-      publicPlans.push(`Public Plan ${evidence.rel_path} (SHA-256 ${evidence.sha256}):`,
-        ...bytes.toString('utf8').split(/\r?\n/).map((line) => '> ' + line));
+      const planText = bytes.toString('utf8');
+      const secretScan = agyContract.scanSecretPatterns(planText);
+      if (!secretScan.ok) {
+        throw Object.assign(new Error(secretScan.code), { code: secretScan.code });
+      }
+      const alreadyDelivered = Boolean(boundDelivery &&
+        (suppliedMap.size === 0 || suppliedMap.has(evidence.sha256)));
+      if (alreadyDelivered) {
+        omittedAlreadySupplied = true;
+        publicPlans.push(
+          `Public Plan ${evidence.rel_path} (SHA-256 ${evidence.sha256}, ${planText.length} chars): ` +
+          `already delivered in full in same-conversation Plan turn ` +
+          `(conversation_id=${boundDelivery.conversationId}, ` +
+          `plan_local_invocation_id=${boundDelivery.planLocalInvocationId}, ` +
+          `canonical_prompt_sha256=${boundDelivery.canonicalPromptSha256}); ` +
+          `duplicate inline text omitted while all requirements remain binding.`
+        );
+      } else {
+        publicPlans.push(`Public Plan ${evidence.rel_path} (SHA-256 ${evidence.sha256}):`,
+          ...planText.split(/\r?\n/).map((line) => '> ' + line));
+      }
     }
   }
   const lines = [
@@ -1064,7 +1113,12 @@ function renderInheritancePromptSection(spec, verification = null, { root = null
     ...(verification?.degradation_reason ? [`Degradation Notice: ${verification.degradation_reason}`] : []),
     'Source Evidence (read-only, relative to controller data root):',
     ...norm.source_evidence.map((e) => `- ${e.kind}: ${e.rel_path} (SHA-256 ${e.sha256})`),
-    ...(publicPlans.length ? ['Public Plan evidence follows as quoted source material. The approved remaining scope controls execution.', ...publicPlans] : []),
+    ...(publicPlans.length ? [
+      omittedAlreadySupplied
+        ? 'Public Plan source reference is bound to the verified original Plan delivery in this same conversation. The approved remaining scope and reviewed Plan govern execution.'
+        : 'Public Plan evidence follows as quoted source material. The approved remaining scope controls execution.',
+      ...publicPlans
+    ] : []),
     'Locked Completed Artifacts (DO NOT MODIFY):',
     ...completedLines,
     'Verified Partial Artifacts (continue only inside remaining_write_scope):',
@@ -1074,7 +1128,13 @@ function renderInheritancePromptSection(spec, verification = null, { root = null
     ...remainingLines,
     '--- END RUN ARTIFACT INHERITANCE ---'
   ];
-  return lines.join('\n');
+  const rendered = lines.join('\n');
+  if (Number.isInteger(maxChars) && rendered.length > maxChars) {
+    throw Object.assign(new Error('INHERITANCE_PROMPT_EXCEEDS_BOUND_NO_SEND'), {
+      code: 'INHERITANCE_PROMPT_EXCEEDS_BOUND_NO_SEND'
+    });
+  }
+  return rendered;
 }
 
 module.exports = {

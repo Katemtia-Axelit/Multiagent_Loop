@@ -435,7 +435,7 @@ const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox
 const agyContract = require('../../src/core/agy-cli-contract.js');
 const bindingStore = require('../../src/core/cursor-wake-binding-store.js');
 
-const AGY_THREAD = 'e9f00000-0000-4000-8000-000000000099';
+const AGY_THREAD = '01a2785c-625d-79a1-b728-68899efd09e7';
 const AGY_CONV = 'e9f00000-0000-4000-8000-0000000000aa';
 const AGY_INV = 'agy_inv_e9f00000-0000-4000-8000-0000000000bb';
 const AGY_TASK_ID = 'DOT-INFRA-86-AGY-TERMINAL-WAKE-SYNTH-20261227';
