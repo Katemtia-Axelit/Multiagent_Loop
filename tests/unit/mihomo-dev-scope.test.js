@@ -942,5 +942,20 @@ test('CLI refresh-candidates runs read-only, feeds dry-run staging without writi
     assert.match(requested[0], /^\/proxies\/private-leaf\/delay\?/);
     assert.equal(JSON.stringify(res).includes('private-leaf'), false);
     assert.equal(fs.existsSync(path.join(dataRoot, 'dev-proxy', 'verge-dev-listener.stage.json')), false);
+    let stagedSnapshot;
+    const staged = await cliMain(['refresh-stage', '--group-type', 'selector', '--refresh-candidates'], {
+      ...deps,
+      scope: { refreshVergeScriptStage(snapshot, input, root) {
+        stagedSnapshot = snapshot;
+        assert.equal(input.group_type, 'selector');
+        assert.equal(root, dataRoot);
+        return { ok: true, code: 'DEV_SCRIPT_STAGE_REFRESHED_NOT_INSTALLED', manifest: { installed: false } };
+      } }
+    });
+    assert.equal(staged.ok, true);
+    assert.equal(staged.installed, false);
+    assert.equal(staged.refresh.fresh_count, 1);
+    assert.equal(stagedSnapshot.planning_data.provider_leaves[0].last_delay_ms, 65);
+    assert.equal((await cliMain(['stage', '--refresh-candidates'], deps)).code, 'USAGE');
   } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
 });

@@ -6,16 +6,19 @@ const net = require('node:net');
 const { DATA_ROOT } = require('../core/paths.js');
 const defaultScope = require('./mihomo-dev-scope.js');
 
-const USAGE = 'node src/dev-env/mihomo-dev-cli.js status|probe [--services npm,github]|heal [--services npm,github] [--apply]|refresh-candidates [--group-type fallback|selector]|stage [--group-type fallback|selector]|refresh-stage [--group-type fallback|selector]|read-stage; run -- PROGRAM [ARG ...]';
+const USAGE = 'node src/dev-env/mihomo-dev-cli.js status|probe [--services npm,github]|heal [--services npm,github] [--apply]|refresh-candidates [--group-type fallback|selector]|stage [--group-type fallback|selector]|refresh-stage [--group-type fallback|selector] [--refresh-candidates]|read-stage; run -- PROGRAM [ARG ...]';
 
 function parseOptionArgs(rest, allowedFlags) {
   let services;
   let groupType;
   let apply = false;
+  let refreshCandidates = false;
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     if (arg === '--apply' && allowedFlags.includes('apply')) {
       apply = true;
+    } else if (arg === '--refresh-candidates' && allowedFlags.includes('refresh-candidates')) {
+      refreshCandidates = true;
     } else if (arg === '--services' && allowedFlags.includes('services')) {
       if (i + 1 >= rest.length || !rest[i + 1] || rest[i + 1].startsWith('--')) return { ok: false, code: 'USAGE' };
       services = rest[++i].split(',').map(item => item.trim()).filter(Boolean);
@@ -27,7 +30,7 @@ function parseOptionArgs(rest, allowedFlags) {
       return { ok: false, code: 'USAGE' };
     }
   }
-  return { ok: true, services, groupType, apply };
+  return { ok: true, services, groupType, apply, refreshCandidates };
 }
 
 async function main(argv, deps = {}) {
@@ -86,14 +89,20 @@ async function main(argv, deps = {}) {
   }
 
   if (command === 'stage' || command === 'refresh-stage') {
-    const parsed = parseOptionArgs(rest, ['group-type']);
+    const parsed = parseOptionArgs(rest, command === 'refresh-stage' ? ['group-type', 'refresh-candidates'] : ['group-type']);
     if (!parsed.ok) return { ok: false, code: parsed.code, ...(parsed.code === 'USAGE' ? { usage: USAGE } : {}) };
     if (parsed.groupType !== undefined && parsed.groupType !== 'fallback' && parsed.groupType !== 'selector')
       return { ok: false, code: 'DEV_GROUP_TYPE_UNSUPPORTED' };
     const found = (deps.discoverPipe || scope.discoverMihomoPipe)();
     if (!found.ok) return found;
-    const snapshot = await scope.inspectMihomo(found.pipePath, { includePlanningData: true, ...(deps.inspectOptions || {}) });
+    let snapshot = await scope.inspectMihomo(found.pipePath, { includePlanningData: true, ...(deps.inspectOptions || {}) });
     if (!snapshot.ok) return snapshot;
+    let refresh;
+    if (parsed.refreshCandidates) {
+      refresh = await scope.refreshCandidateDelays(found.pipePath, snapshot, deps.refreshOptions || {});
+      if (!refresh.ok) return { ok: false, code: refresh.code, staged: false, installed: false, refresh: refresh.summary };
+      snapshot = refresh.snapshot;
+    }
     const portFree = typeof deps.portFree === 'boolean' ? deps.portFree : await new Promise(resolve => {
       const server = net.createServer();
       server.once('error', () => resolve(false));
@@ -105,7 +114,8 @@ async function main(argv, deps = {}) {
     const result = command === 'refresh-stage'
       ? scope.refreshVergeScriptStage(snapshot, stageInput, dataRoot)
       : scope.stageVergeScript(snapshot, stageInput, dataRoot);
-    return result.ok ? { ok: true, code: result.code, manifest: result.manifest } : result;
+    return result.ok ? { ok: true, code: result.code, manifest: result.manifest,
+      ...(refresh ? { refresh: refresh.summary, installed: false } : {}) } : result;
   }
 
   if (command === 'probe') {
