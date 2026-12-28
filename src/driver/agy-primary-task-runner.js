@@ -497,8 +497,16 @@ function noReuseAgy(root, token, e, { allowMatchingDispatchIntent = false, envel
   }
 }
 
+function registrationLockBusy(result) {
+  if (result.error || result.status === 0) return false;
+  try {
+    const out = JSON.parse(result.stdout);
+    return out.ok === false && out.code === 'BATCH_LEDGER_LOCK_BUSY' && out.reason === 'BATCH_LEDGER_LOCK_BUSY';
+  } catch { return false; }
+}
+
 function invokeController(root, args) {
-  const result = cp.spawnSync(process.execPath, [path.join(CODE_ROOT, 'src', 'collect', 'controller-loop.js'), ...args], {
+  const invoke = () => cp.spawnSync(process.execPath, [path.join(CODE_ROOT, 'src', 'collect', 'controller-loop.js'), ...args], {
     cwd: CODE_ROOT,
     encoding: 'utf8',
     windowsHide: true,
@@ -506,6 +514,16 @@ function invokeController(root, args) {
     maxBuffer: 2 * 1024 * 1024,
     env: { ...process.env, CONTROLLER_LOOP_ROOT: root }
   });
+  let result = invoke();
+  // The lock refusal occurs before registration and before any AGY invocation.
+  // Retry only this local operation, never an unknown or submitted model request.
+  if (args[0] === 'register') {
+    for (const delay of [100, 250, 500, 1000]) {
+      if (!registrationLockBusy(result)) break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+      result = invoke();
+    }
+  }
   check(!result.error && result.status === 0, 'CONTROLLER_' + args[0] + '_FAILED:' + String(result.stdout || result.stderr || '').slice(0, 300));
   const parsed = JSON.parse(result.stdout);
   check(parsed.ok === true, 'CONTROLLER_' + args[0] + '_REFUSED');
@@ -1393,6 +1411,7 @@ if (require.main === module) {
 
 module.exports = {
   run,
+  registrationLockBusy,
   readQuotaStatus,
   recordQuotaExhausted,
   withQuotaStatusLock,

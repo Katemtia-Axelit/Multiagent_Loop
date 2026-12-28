@@ -3,6 +3,15 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const cp=require('node:child_process'),crypto=require('node:crypto');
 const {stoppedAgyRegistrationEvidence}=require('../../src/dispatch/controller-dispatch-task');
+const {registrationLockBusy}=require('../../src/driver/agy-primary-task-runner');
+
+test('only an explicit registration lock refusal permits a local retry',()=>{
+ const result=(code,reason=code)=>({status:1,stdout:JSON.stringify({ok:false,code,reason})});
+ assert.equal(registrationLockBusy(result('BATCH_LEDGER_LOCK_BUSY')),true);
+ assert.equal(registrationLockBusy(result('OTHER')),false);
+ assert.equal(registrationLockBusy({status:1,stdout:'not json'}),false);
+ assert.equal(registrationLockBusy({...result('BATCH_LEDGER_LOCK_BUSY'),status:0}),false);
+});
 
 test('only exact stopped AGY registration contention is archive evidence',()=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agy-register-stop-'));
