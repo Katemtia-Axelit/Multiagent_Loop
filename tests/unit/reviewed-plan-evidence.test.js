@@ -77,6 +77,35 @@ test('accepted collection is independent of wake telemetry and remains bound to 
   assert.equal(prove([refused,revisedWake]).generation_id,gen);
   assert.throws(()=>prove([{...refused,receiver_send_attempted:true},revisedWake]),/CLAIMS_NOT_PROVEN/);
   assert.throws(()=>prove([refused,{...revisedWake,model:'other'}]),/CLAIMS_NOT_PROVEN/);
+  // Exact reviewed revision 0045 shape: original EXPECTED_GENERATION_PLAN_BINDING_MISSING
+  // and revision DRAFT_READBACK_MISMATCH_NO_SEND, both proven NOT_SENT.
+  delete args.binding.phase;delete args.binding.reviewed_revision_claim_selection;
+  const origMissing={...claim(original,'EXPECTED_GENERATION_PLAN_BINDING_MISSING'),receiver_exit_code:3,
+   receiver_ok:false,receiver_send_attempted:false,receiver_send_method:null,
+   claimed_at:'2026-01-01T00:00:00Z',completed_at:'2026-01-01T00:00:01Z',
+   receiver_stages:['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+    'response_journal_read','expected_generation_found','transcript_success_verified']};
+  const revDraftMismatch={...claim(gen,'DRAFT_READBACK_MISMATCH_NO_SEND'),receiver_exit_code:4,
+   receiver_ok:false,receiver_send_attempted:false,receiver_send_method:null,
+   binding:{...claim(gen,'DRAFT_READBACK_MISMATCH_NO_SEND').binding,conversation_id:null},
+   claimed_at:'2026-01-01T00:00:02Z',completed_at:'2026-01-01T00:00:03Z',
+   receiver_stages:['expected_generation_found','transcript_success_verified','plan_binding_verified',
+    'bound_generation_validated','target_thread_and_composer_verified','post_idle_composer_pattern_verified',
+    'draft_written','draft_cleanup_cleared']};
+  const noWakeRes=prove([origMissing,revDraftMismatch]);
+  assert.equal(noWakeRes.generation_id,gen);
+  assert.equal(noWakeRes.wake_confirmed,false);
+  assert.equal(noWakeRes.revision_claim_selection.selected_claim_sha256,sha(JSON.stringify(revDraftMismatch)));
+  assert.deepEqual(noWakeRes.revision_claim_selection.excluded_claim_sha256,[sha(JSON.stringify(origMissing))]);
+  args.binding.phase='BuildComplete';args.binding.reviewed_revision_claim_selection=noWakeRes.revision_claim_selection;
+  assert.equal(prove([origMissing,revDraftMismatch]).generation_id,gen);
+  assert.throws(()=>prove([origMissing,{...revDraftMismatch,receiver_send_attempted:true}]),/CLAIMS_NOT_PROVEN/);
+  assert.throws(()=>prove([origMissing,{...revDraftMismatch,status:'SEND_UNCERTAIN_NO_RETRY',receiver_status:'SEND_UNCERTAIN_NO_RETRY'}]),/CLAIMS_NOT_PROVEN/);
+  assert.throws(()=>prove([origMissing,{...revDraftMismatch,receiver_stages:[...revDraftMismatch.receiver_stages,'draft_readback_verified']}]),/CLAIMS_NOT_PROVEN/);
+  assert.throws(()=>prove([origMissing,revDraftMismatch,{...revDraftMismatch}]),/CLAIMS_NOT_PROVEN/);
+  args.binding.reviewed_revision_claim_selection={...noWakeRes.revision_claim_selection,selected_claim_sha256:'0'.repeat(64)};
+  assert.throws(()=>prove([origMissing,revDraftMismatch]),/SELECTION_CHANGED/);
+  delete args.binding.phase;delete args.binding.reviewed_revision_claim_selection;
   delete args.binding.phase;delete args.binding.reviewed_revision_claim_selection;
   delete args.binding.conversation_id;delete args.binding.build_armed_from_generation;
   put(plan,'changed');assert.throws(()=>reviewedPlan(args),/ARTIFACT_CHANGED/);
