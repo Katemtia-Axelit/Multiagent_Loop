@@ -1721,3 +1721,58 @@ test('automatic recovery does not rotate for service errors without transport ev
     assert.equal(writes, 0);
   } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
 });
+
+test('apply recovery stops on persisted UNKNOWN mutation before issuing any egress probe and package scripts expose bounded CLI', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-unknown-precheck-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    const recoveryDir = path.join(dataRoot, 'health');
+    fs.mkdirSync(recoveryDir, { recursive: true });
+    fs.writeFileSync(path.join(recoveryDir, 'dev-proxy-recovery.json'), JSON.stringify({
+      schema_version: 1,
+      events: [{
+        schema_version: 1,
+        event_type: 'dev_proxy_recovery',
+        state: 'BLOCKED',
+        code: 'SCOPED_SWITCH_OUTCOME_UNKNOWN',
+        mode: 'SELECTOR_RECOVERY',
+        fault_attribution: 'SERVICE_UNREACHABLE:TIMEOUT',
+        observed_at: '2026-12-28T09:59:00.000Z',
+        mutated: null,
+        mutation_state: 'UNKNOWN',
+        no_retry: true,
+        verified: false,
+        attempt: 1,
+        max_attempts: 2
+      }]
+    }) + '\n', 'utf8');
+
+    let probes = 0;
+    let puts = 0;
+    const blocked = await recoverDevelopmentProxy({
+      dataRoot,
+      apply: true,
+      services: ['npm'],
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => responses[endpoint],
+      putJson: async () => { puts++; },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => { probes++; return { status: 0, stdout: '{"status":200,"ok":true}' }; }
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'SCOPED_SWITCH_OUTCOME_UNKNOWN');
+    assert.equal(blocked.mutation_state, 'UNKNOWN');
+    assert.equal(blocked.no_retry, true);
+    assert.equal(probes, 0);
+    assert.equal(puts, 0);
+
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8'));
+    assert.equal(pkg.scripts['dev-proxy:status'], 'node src/dev-env/mihomo-dev-cli.js status');
+    assert.equal(pkg.scripts['dev-proxy:probe'], 'node src/dev-env/mihomo-dev-cli.js probe');
+    assert.equal(pkg.scripts['dev-proxy:heal'], 'node src/dev-env/mihomo-dev-cli.js heal');
+    assert.equal(pkg.scripts['dev-proxy:run'], 'node src/dev-env/mihomo-dev-cli.js run --');
+    assert.equal(pkg.scripts['dev-proxy:heal'].includes('--apply'), false);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});

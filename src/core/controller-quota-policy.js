@@ -270,8 +270,8 @@ function selectAuthoritativeObservation(observations, {
   return { ok: true, code: 'QUOTA_OBSERVATION_SELECTED', observation: atLatest[0] };
 }
 
-function checkAgyGemini5hAvailability({ observations, agyQuotaStatus, now, policy }) {
-  const scopeDecision = agyContract.quotaScopeAllows('gemini-helium-high', agyQuotaStatus, { now });
+function checkAgyGemini5hAvailability({ observations, agyQuotaStatus, model = 'gemini-helium-high', now, policy }) {
+  const scopeDecision = agyContract.quotaScopeAllows(model, agyQuotaStatus, { now });
   if (!scopeDecision.allow) {
     return {
       ok: false,
@@ -325,6 +325,7 @@ function evaluateControllerAction({
   currentController = null,
   originController = null,
   targetController = null,
+  requestedModel = null,
   observations = [],
   agyQuotaStatus = null,
   receiverProof = null,
@@ -369,7 +370,22 @@ function evaluateControllerAction({
 
   // Ordinary Worker dispatch on AGY Gemini: strictly > 50% weekly required,
   // preserving <= 50% as control reserve; 5h must also be available.
+  // Claude remains consultation-only and is never eligible for execution dispatch.
   if (action === 'EVALUATE_ORDINARY_WORKER_DISPATCH') {
+    let resolvedModel = 'gemini-helium-high';
+    if (requestedModel !== null && requestedModel !== undefined) {
+      if (typeof requestedModel !== 'string' || !requestedModel.trim()) {
+        return deny('AGY_MODEL_GROUP_UNSUPPORTED');
+      }
+      resolvedModel = requestedModel.trim();
+      const group = agyContract.providerGroupOf(resolvedModel);
+      if (group === 'claude-third-party') {
+        return deny('AGY_CLAUDE_CONSULTATION_ONLY_NO_EXECUTION', { requested_model: resolvedModel });
+      }
+      if (group !== 'gemini') {
+        return deny('AGY_MODEL_GROUP_UNSUPPORTED', { requested_model: resolvedModel });
+      }
+    }
     const weekly = selectAuthoritativeObservation(observations, {
       clientKind: 'agy-cli',
       window: 'weekly',
@@ -388,7 +404,13 @@ function evaluateControllerAction({
         weekly_observation: weekly.observation
       });
     }
-    const fiveHour = checkAgyGemini5hAvailability({ observations, agyQuotaStatus, now, policy });
+    const fiveHour = checkAgyGemini5hAvailability({
+      observations,
+      agyQuotaStatus,
+      model: resolvedModel,
+      now,
+      policy
+    });
     if (!fiveHour.ok) {
       return deny(fiveHour.code, { five_hour: fiveHour });
     }
@@ -396,6 +418,7 @@ function evaluateControllerAction({
       allow: true,
       code: 'AGY_GEMINI_WORKER_DISPATCH_ALLOWED',
       no_retry: true,
+      requested_model: resolvedModel,
       reserve_pct: policy.agy_gemini_weekly_reserve_pct,
       weekly_remaining_pct: weekly.observation.remaining_pct,
       weekly_observation: weekly.observation,

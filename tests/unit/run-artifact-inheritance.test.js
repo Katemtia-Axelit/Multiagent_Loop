@@ -64,6 +64,39 @@ if (args.includes('--version')) {
   process.stdout.write('antigravity-cli 0.0.1-synthetic\\n');
   process.exit(0);
 }
+if (args[0] === 'usage' && args.includes('--json')) {
+  const nowMs = Date.now();
+  process.stdout.write(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              {
+                id: 'gemini-weekly',
+                window: 'weekly',
+                remaining_fraction: 0.8,
+                exhausted: false,
+                reset_time: new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString()
+              },
+              {
+                id: 'gemini-5h',
+                window: '5h',
+                remaining_fraction: 0.9,
+                exhausted: false,
+                reset_time: new Date(nowMs + 5 * 60 * 60 * 1000).toISOString()
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }) + '\\n');
+  process.exit(0);
+}
 const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
 const model = get('--model');
 const prompt = args[args.length - 1] || '';

@@ -41,7 +41,8 @@ function main(argv, options = {}) {
     }
     return ingestEnvelope(envelope, { ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}) });
   }
-  if (action === 'read' && value && !extra) return readMessage(value);
+  if (action === 'read' && value && !extra)
+    return readMessage(value, options.dataRoot ? { dataRoot: options.dataRoot } : {});
   if (action === 'observe-turn' && value && !extra) {
     let input;
     try { input = JSON.parse(fs.readFileSync(value, 'utf8')); }
@@ -58,7 +59,8 @@ function main(argv, options = {}) {
       return closeout.inspect(value, input, argv[3]);
     return { ok: false, code: 'CLOSEOUT_USAGE' };
   }
-  if (action === 'queue-marker' && value && !extra) return queueMarker(value);
+  if (action === 'queue-marker' && value && !extra)
+    return queueMarker(value, options.dataRoot ? { dataRoot: options.dataRoot } : {});
   if (action === 'queue-agy-continuation' && value && !extra)
     return queueAgyContinuation(value, {
       ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}),
@@ -72,23 +74,27 @@ function main(argv, options = {}) {
       argv[6] === '-' ? 'none' : argv[6], options.dataRoot ? { dataRoot: options.dataRoot } : {});
   if (action === 'queue-continuation-processed' && value && extra && argv[3] && !argv[4])
     return recordQueueContinuationProcessed(value, extra, argv[3], options.dataRoot ? { dataRoot: options.dataRoot } : {});
+  const storeOpts = {
+    ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}),
+    ...(options.now ? { now: options.now } : {})
+  };
   if (action === 'native-target-observed' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6])
-    return nativeTargetObservation(value, extra, argv[3], argv[4], argv[5] === '-' ? undefined : argv[5]);
+    return nativeTargetObservation(value, extra, argv[3], argv[4], argv[5] === '-' ? undefined : argv[5], storeOpts);
   if (action === 'native-ingress-receipt' && value && extra && argv[3] && argv[4] && argv[5] && argv[6] &&
       argv[7] && argv[8] && !argv[9])
     return recordNativeIngressReceipt(value, extra, argv[3], argv[4], argv[5], argv[6], argv[7],
-      argv[8] === '-' ? 'none' : argv[8]);
+      argv[8] === '-' ? 'none' : argv[8], storeOpts);
   if (action === 'native-ingress-processed' && value && extra && argv[3] && !argv[4])
-    return recordNativeIngressProcessed(value, extra, argv[3]);
+    return recordNativeIngressProcessed(value, extra, argv[3], storeOpts);
   if (action === 'native-handoff-ack' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6])
-    return recordNativeHandoffAck(value, extra, argv[3], argv[4], argv[5]);
-  if (action === 'native-send-ready' && value && !extra) return beginNativeSend(value);
+    return recordNativeHandoffAck(value, extra, argv[3], argv[4], argv[5], storeOpts);
+  if (action === 'native-send-ready' && value && !extra) return beginNativeSend(value, storeOpts);
   if (action === 'native-send-accepted' && value && extra && argv[3] && !argv[4])
-    return recordNativeSendAccepted(value, extra, argv[3]);
+    return recordNativeSendAccepted(value, extra, argv[3], storeOpts);
   if (action === 'native-send-unknown' && value && extra && !argv[3])
-    return recordNativeSendUnknown(value, extra);
+    return recordNativeSendUnknown(value, extra, storeOpts);
   if (action === 'native-readback' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6])
-    return recordNativeRecipientReadback(value, extra, argv[3], argv[4], argv[5]);
+    return recordNativeRecipientReadback(value, extra, argv[3], argv[4], argv[5], storeOpts);
   if (action === 'publish-system-event' && value && extra && argv[3] && !argv[4]) {
     const issue = Number(argv[3]);
     if (!Number.isSafeInteger(issue)) return { ok: false, code: 'GITHUB_ISSUE_INVALID' };
@@ -123,6 +129,9 @@ function main(argv, options = {}) {
     let input;
     try { input = JSON.parse(fs.readFileSync(value, 'utf8')); }
     catch { return { ok: false, code: 'CONTROLLER_COMMIT_INPUT_INVALID', no_retry: true }; }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return { ok: false, code: 'CONTROLLER_COMMIT_INPUT_INVALID', no_retry: true };
+    }
     const fn = action === 'commit-controller-return' ? commitControllerReturn : commitControllerHandover;
     return fn(input.record, {
       ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}),

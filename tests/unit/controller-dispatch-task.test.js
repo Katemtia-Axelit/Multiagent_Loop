@@ -1,12 +1,13 @@
 'use strict';
-const assert=require('assert'),fs=require('fs'),path=require('path'),os=require('os');
+const assert=require('assert'),fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto');
 const EventEmitter=require('events');
 const {CODE_ROOT}=require('../../src/core/paths.js');
 const {
   startSendWorker,siblingScript,parseManifest,contract,preflight,run,assertControllerDispatchAuthorized
 }=require('../../src/dispatch/controller-dispatch-task.js');
 const {validateTask}=require('../../src/driver/cursor-primary-task-runner.js');
-const {commitControllerHandover}=require('../../src/dispatcher/message-store.js');
+const {commitControllerHandover,readMessage}=require('../../src/dispatcher/message-store.js');
+const {main:dispatcherCliMain}=require('../../src/dispatcher/dispatcher-cli.js');
 const {buildHandoverRecord,legacyCodexIdentity,validateControllerIdentity}=require('../../src/core/controller-client-identity.js');
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 (async()=>{
@@ -257,6 +258,227 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   assert.strictEqual(savedIntent.controller_identity.session_id,agySession);
   assert.strictEqual(savedIntent.origin_controller.session_id,codexThread);
   assert.strictEqual(savedIntent.status,'SEND_INTENT_NO_AUTO_RETRY');
+
+  // Forged target_receiver inside AGY controller evidence cannot spoof receiver proof
+  const spoofedReceiverManifest={
+   ...parsedAgy,
+   controller_switch_evidence:{
+    ...parsedAgy.controller_switch_evidence,
+    target_receiver:agyCtrl,
+    receiver_proof:{
+     verified:true,source:'SELF_PROOF',
+     logical_controller_id:'ctrl:Multiagent_Loop:main',
+     client_kind:'agy-cli',session_id:agySession,observed_at:obsAt,idle:true
+    }
+   }
+  };
+  assert.throws(()=>assertControllerDispatchAuthorized(ctrlRoot,spoofedReceiverManifest,agyE,{now:nowFn}),
+   /AGY_CONTROLLER_TARGET_RECEIVER_MISMATCH_NO_SEND/);
+
+  // Dispatcher CLI isolated dataRoot + AGY controller continuation/readback/processed without synthetic identity_bound leakage
+  const badCommitPath=path.join(ctrlRoot,'bad-commit.json');
+  fs.writeFileSync(badCommitPath,'null\n','utf8');
+  const badCommitRes=dispatcherCliMain(['commit-controller-handover',badCommitPath],{dataRoot:ctrlRoot,now:nowFn});
+  assert.strictEqual(badCommitRes.ok,false);
+  assert.strictEqual(badCommitRes.code,'CONTROLLER_COMMIT_INPUT_INVALID');
+  assert.strictEqual(badCommitRes.no_retry,true);
+
+  const msgId='22222222-3333-4444-8555-666666666666';
+  const msgPayload={
+   schema_version:1,
+   message_id:msgId,
+   kind:'system_event',
+   source:{role:'runner',id:'cursor-hook-wake-consumer'},
+   target:{role:'sub_controller',id:agySession},
+   project_id:'Multiagent_Loop',
+   task_id:baseManifest.task_id,
+   controller_identity:agyCtrl,
+   origin_controller:originCtrl,
+   body:JSON.stringify({
+    project_id:'Multiagent_Loop',
+    task_id:baseManifest.task_id,
+    task_token:baseManifest.task_token,
+    controller_identity:agyCtrl,
+    origin_controller:originCtrl
+   })
+  };
+  const envFile=path.join(ctrlRoot,'agy-msg-envelope.json');
+  fs.writeFileSync(envFile,JSON.stringify(msgPayload,null,2)+'\n','utf8');
+  const ingestRes=dispatcherCliMain(['ingest',envFile],{dataRoot:ctrlRoot,now:()=>nowIso});
+  assert.strictEqual(ingestRes.ok,true);
+  const offlineRes=dispatcherCliMain(['agy-controller-continuation',msgId],{
+   dataRoot:ctrlRoot,offlineBlock:true,now:()=>nowIso
+  });
+  assert.strictEqual(offlineRes.ok,false);
+  assert.strictEqual(offlineRes.code,'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+  assert.strictEqual(offlineRes.recipient_received,false);
+
+  const sendRes=dispatcherCliMain(['agy-controller-continuation',msgId],{
+   dataRoot:ctrlRoot,
+   offlineBlock:false,
+   now:()=>nowIso,
+   runAgyCli:()=>({
+    status:0,
+    stdout:[
+     JSON.stringify({type:'init',conversation_id:agySession,model:'gemini-helium-high'}),
+     JSON.stringify({type:'result',status:'SUCCESS',is_error:false,conversation_id:agySession,model:'gemini-helium-high'})
+    ].join('\n'),
+    stderr:''
+   })
+  });
+  assert.strictEqual(sendRes.ok,true);
+  assert.strictEqual(sendRes.code,'AGY_CONTINUATION_ACCEPTED_UNVERIFIED');
+  assert.strictEqual(sendRes.receipt_levels.L0_TOOL_ACCEPTED,true);
+  assert.strictEqual(sendRes.recipient_received,false);
+  assert.strictEqual(sendRes.recipient_processed,false);
+
+  const cliReadRes=dispatcherCliMain(['read',msgId],{dataRoot:ctrlRoot});
+  assert.strictEqual(cliReadRes.ok,true);
+  assert.strictEqual(cliReadRes.record.delivery_state,'AGY_CONTINUATION_ACCEPTED_UNVERIFIED');
+  const diskAfterSend=JSON.parse(fs.readFileSync(path.join(ctrlRoot,'dispatcher','messages',msgId+'.json'),'utf8'));
+  assert.strictEqual(Object.hasOwn(diskAfterSend,'identity_bound'),false);
+
+  const readbackRes=dispatcherCliMain([
+   'agy-controller-continuation-readback',msgId,agySession,'resp-001','evt-001',ingestRes.final_body_sha256
+  ],{dataRoot:ctrlRoot,now:()=>nowIso});
+  assert.strictEqual(readbackRes.ok,true);
+  assert.strictEqual(readbackRes.code,'NATIVE_RECIPIENT_READBACK_CONFIRMED');
+  assert.strictEqual(readbackRes.receipt_levels.L3_EXACT_READBACK,true);
+  assert.strictEqual(readbackRes.recipient_received,true);
+  assert.strictEqual(readbackRes.recipient_processed,false);
+  const diskAfterReadback=JSON.parse(fs.readFileSync(path.join(ctrlRoot,'dispatcher','messages',msgId+'.json'),'utf8'));
+  assert.strictEqual(Object.hasOwn(diskAfterReadback,'identity_bound'),false);
+
+  const processedRes=dispatcherCliMain([
+   'agy-controller-continuation-processed',msgId,'resp-001','resp-001'
+  ],{dataRoot:ctrlRoot,now:()=>nowIso});
+  assert.strictEqual(processedRes.ok,true);
+  assert.strictEqual(processedRes.code,'NATIVE_INGRESS_PROCESSED');
+  assert.strictEqual(processedRes.recipient_received,true);
+  assert.strictEqual(processedRes.recipient_processed,true);
+  const diskAfterProc=JSON.parse(fs.readFileSync(path.join(ctrlRoot,'dispatcher','messages',msgId+'.json'),'utf8'));
+  assert.strictEqual(Object.hasOwn(diskAfterProc,'identity_bound'),false);
+  assert.strictEqual(readMessage(msgId,{dataRoot:ctrlRoot}).ok,true);
+
   console.log(JSON.stringify({ok:true,controller_identity_tests:'PASSED'},null,2));
  }finally{if(priorMainWorkspace===undefined)delete process.env.CONTROLLER_LOOP_WS_MAIN;else process.env.CONTROLLER_LOOP_WS_MAIN=priorMainWorkspace;fs.rmSync(ctrlRoot,{recursive:true,force:true})}
+
+ // Ordinary new AGY Worker dispatch wiring: native probeUsage gate (>50% weekly, >0 5h, Claude consultation-only, UNKNOWN fail-closed)
+ const ordRoot=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-ord-agy-')));
+ const priorOrdWorkspace=process.env.CONTROLLER_LOOP_WS_MAIN;
+ process.env.CONTROLLER_LOOP_WS_MAIN=ordRoot;
+ try{
+  const nowIso='2026-12-28T12:00:00.000Z';
+  const nowFn=()=>new Date(nowIso);
+  const obsAt='2026-12-28T11:58:00.000Z';
+  const body='TASK_ID: DOT-INFRA-311-ORD-20261228\n'+'Test prompt body with sufficient length for ordinary AGY dispatch validation. '.repeat(4);
+  const mkOrdManifest=(overrides={})=>({
+   schema_version:1,
+   workspace:ordRoot,
+   task_token:overrides.task_token||'DOT_INFRA_311_ORD_DISPATCH_20261228',
+   task_id:overrides.task_id||'DOT-INFRA-311-ORD-20261228',
+   batch_id:'BATCH_INFRA_311_ORD_20261228',
+   purpose:'Verify native AGY usage probe wiring on ordinary dispatch.',
+   mode:'Plan',
+   plan_token:overrides.plan_token||'DOT_INFRA_311_ORD_PLAN_20261228',
+   plan_model_profile:{model:'Gemini Helium',context:'default',reasoning:'High',fast:false},
+   build_model_profile:{model:'Gemini Hydrogen',context:'default',reasoning:'High',fast:false},
+   mutation:'READ_ONLY',
+   allowed_write_files:[],
+   deliverables:['Verify ordinary AGY quota gate'],
+   max_tool_calls:10,
+   max_debug_cycles:1,
+   ...overrides
+  });
+  const mkProbe=(weeklyPct,fiveHourPct,probeObsAt=obsAt)=>({
+   ok:true,
+   status:'OBSERVED',
+   code:'AGY_USAGE_OBSERVED',
+   source:'AGY_CLI_USAGE_JSON',
+   observed_at:probeObsAt,
+   evidence_sha256:crypto.createHash('sha256').update(`${weeklyPct}:${fiveHourPct}:${probeObsAt}`).digest('hex').toUpperCase(),
+   observations:[
+    {source:'AGY_CLI_USAGE_JSON',client_kind:'agy-cli',group:'gemini',window:'weekly',observed_at:probeObsAt,remaining_pct:weeklyPct,exhausted:weeklyPct===0},
+    {source:'AGY_CLI_USAGE_JSON',client_kind:'agy-cli',group:'gemini',window:'5h',observed_at:probeObsAt,remaining_pct:fiveHourPct,exhausted:fiveHourPct===0}
+   ],
+   groups:{gemini:{weekly:{remaining_pct:weeklyPct,exhausted:weeklyPct===0,reset_at:null},'5h':{remaining_pct:fiveHourPct,exhausted:fiveHourPct===0,reset_at:null}}}
+  });
+
+  // 1) Legacy Cursor task never triggers probeUsageFn
+  const curM=parseManifest(JSON.stringify({
+   schema_version:1,workspace:ordRoot,task_token:'DOT_INFRA_311_CUR_ONLY_20261228',
+   task_id:'DOT-INFRA-311-CUR-20261228',batch_id:'BATCH_INFRA_311_ORD_20261228',
+   purpose:'Verify legacy Cursor manifest does not trigger AGY probe.',
+   model_profile:{model:'GPT-6.2 Astra',context:'272K',reasoning:'High',fast:false},
+   mutation:'READ_ONLY',allowed_write_files:[],deliverables:['No AGY probe'],max_tool_calls:5,max_debug_cycles:0
+  }),'DOT_INFRA_311_CUR_ONLY_20261228');
+  const curE=contract(curM,body,{root:ordRoot});
+  let probeCalls=0;
+  assertControllerDispatchAuthorized(ordRoot,curM,curE,{
+   now:nowFn,probeUsageFn:()=>{probeCalls++;throw Error('must not probe Cursor');}
+  });
+  assert.strictEqual(probeCalls,0);
+
+  // 2) Denied ordinary AGY dispatches: <=50% weekly, 5h exhausted, UNKNOWN probe, stale probe, Claude execution
+  const ordM=parseManifest(JSON.stringify(mkOrdManifest()),'DOT_INFRA_311_ORD_DISPATCH_20261228');
+  const ordE=contract(ordM,body,{root:ordRoot});
+  assert.throws(()=>assertControllerDispatchAuthorized(ordRoot,ordM,ordE,{
+   now:nowFn,probeUsageFn:()=>mkProbe(50,80)
+  }),/AGY_GEMINI_WEEKLY_RESERVE_PROTECTED/);
+  assert.throws(()=>assertControllerDispatchAuthorized(ordRoot,ordM,ordE,{
+   now:nowFn,probeUsageFn:()=>mkProbe(75,0)
+  }),/AGY_GEMINI_5H_QUOTA_EXHAUSTED/);
+  assert.throws(()=>assertControllerDispatchAuthorized(ordRoot,ordM,ordE,{
+   now:nowFn,probeUsageFn:()=>({ok:false,status:'UNKNOWN',code:'AGY_BINARY_NOT_FOUND',observations:[]})
+  }),/AGY_GEMINI_USAGE_PROBE_UNKNOWN_NO_SEND/);
+  assert.throws(()=>assertControllerDispatchAuthorized(ordRoot,ordM,ordE,{
+   now:nowFn,probeUsageFn:()=>{throw Error('spawn failed');}
+  }),/AGY_GEMINI_USAGE_PROBE_UNKNOWN_NO_SEND/);
+  assert.throws(()=>assertControllerDispatchAuthorized(ordRoot,ordM,ordE,{
+   now:nowFn,probeUsageFn:()=>mkProbe(80,80,'2026-12-28T10:00:00.000Z')
+  }),/AGY_GEMINI_WEEKLY_QUOTA_UNKNOWN_OR_STALE/);
+
+  const claudeM=parseManifest(JSON.stringify(mkOrdManifest({
+   task_token:'DOT_INFRA_311_ORD_CLAUDE_20261228',
+   task_id:'DOT-INFRA-311-ORD-CLAUDE-20261228',
+   plan_token:'DOT_INFRA_311_ORD_CLAUDE_PLAN_20261228',
+   plan_model_profile:{model:'Claude Opus 5.5',context:'default',reasoning:'Medium',fast:false},
+   build_model_profile:{model:'Claude Sonnet 5.5',context:'default',reasoning:'Medium',fast:false}
+  })),'DOT_INFRA_311_ORD_CLAUDE_20261228');
+  const claudeE=contract(claudeM,body,{root:ordRoot});
+  let claudeProbeCalls=0;
+  assert.throws(()=>run(claudeM,claudeE,{
+   root:ordRoot,now:nowFn,
+   probeUsageFn:()=>{claudeProbeCalls++;return mkProbe(90,90);},
+   preflightFn:()=>{throw Error('must not preflight Claude execution');},
+   startWorkerFn:()=>{throw Error('must not start Claude worker');}
+  }),/AGY_CLAUDE_CONSULTATION_ONLY_NO_EXECUTION/);
+  assert.strictEqual(claudeProbeCalls,0);
+  assert.strictEqual(fs.existsSync(path.join(ordRoot,'state','dispatch-auto',claudeM.task_token+'.json')),false);
+
+  // 3) Allowed ordinary AGY dispatch (>50% weekly & positive 5h): single probe in run(), quota_gate persisted in dispatch-auto
+  let ordProbeCalls=0;
+  let ordWorkerStarted=false;
+  const ordRun=run(ordM,ordE,{
+   root:ordRoot,
+   now:nowFn,
+   probeUsageFn:()=>{ordProbeCalls++;return mkProbe(64.19,75.5);},
+   preflightFn:(mm,ee,opts)=>preflight(mm,ee,{
+    ...opts,
+    prepareFn:()=>({stage:'VALIDATED',sha256:'E'.repeat(64)}),
+    invokeFn:()=>({stage:'PREFLIGHT',code:'READY_FOR_AGY_CLI_DISPATCH',sha256:'E'.repeat(64),report:{}})
+   }),
+   startWorkerFn:(mm,ready)=>{ordWorkerStarted=true;return {stage:'SUBMISSION_STARTED',task_token:mm.task_token,sha256:ready.sha256};}
+  });
+  assert.strictEqual(ordRun.stage,'SUBMISSION_STARTED');
+  assert.strictEqual(ordWorkerStarted,true);
+  assert.strictEqual(ordProbeCalls,1);
+  const ordIntent=JSON.parse(fs.readFileSync(path.join(ordRoot,'state','dispatch-auto',ordM.task_token+'.json'),'utf8'));
+  assert.strictEqual(ordIntent.quota_gate.decision_code,'AGY_GEMINI_WORKER_DISPATCH_ALLOWED');
+  assert.strictEqual(ordIntent.quota_gate.weekly_remaining_pct,64.19);
+  assert.strictEqual(ordIntent.quota_gate.five_hour_remaining_pct,75.5);
+  assert.strictEqual(ordIntent.quota_gate.reserve_pct,50);
+  assert.strictEqual(ordIntent.quota_gate.source,'AGY_CLI_USAGE_JSON');
+  console.log(JSON.stringify({ok:true,ordinary_agy_quota_wiring_tests:'PASSED'},null,2));
+ }finally{if(priorOrdWorkspace===undefined)delete process.env.CONTROLLER_LOOP_WS_MAIN;else process.env.CONTROLLER_LOOP_WS_MAIN=priorOrdWorkspace;fs.rmSync(ordRoot,{recursive:true,force:true})}
 })().catch(e=>{console.error(e.stack||e);process.exitCode=1});

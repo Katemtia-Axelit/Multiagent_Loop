@@ -38,6 +38,7 @@ const {selectBoundPlan}=require('../core/plan-artifact-proof.js');
 const {validateTask,WORKSPACE}=require('../driver/cursor-primary-task-runner.js');
 const agyContract=require('../core/agy-cli-contract.js');
 const agySupplement=require('../core/reviewed-agy-plan-supplement.js');
+const agyDriver=require('../driver/agy-cli-driver.js');
 const agyRunner=require('../driver/agy-primary-task-runner.js');
 const {PrimaryCursorCDPDriver,strictPlanBuildPageProbe}=require('../driver/cursor-primary-cdp-driver.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
@@ -495,6 +496,7 @@ function recordPreflightAttempt(m,{result,code,diagnostic},{root=ROOT,now=()=>ne
   if(diagnostic&&Number.isInteger(diagnostic.exit_code))record.child_exit_code=diagnostic.exit_code;
   if(diagnostic&&Number.isInteger(diagnostic.window_count))record.window_count=diagnostic.window_count;
   if(diagnostic&&Number.isInteger(diagnostic.listener_count))record.listener_count=diagnostic.listener_count;
+  if(diagnostic?.quota_gate?.decision_code)record.quota_decision_code=diagnostic.quota_gate.decision_code;
   const line=JSON.stringify(record)+'\n';
   if(Buffer.byteLength(line,'utf8')>2048)return false;
   fs.mkdirSync(path.dirname(file),{recursive:true});
@@ -509,8 +511,68 @@ function recordPreflightAttempt(m,{result,code,diagnostic},{root=ROOT,now=()=>ne
   return true;
  }catch{return false}
 }
-function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date()}={}){
- if(!m?.controller_identity)return {authorized:true,mode:'LEGACY_CODEX',control_state:null};
+function evaluateOrdinaryAgyDispatchGate(root,m,e,{now=()=>new Date(),probeUsageFn=agyDriver.probeUsage,agyExe=null,preverifiedQuotaAuth=null}={}){
+ const profiles=phaseProfiles(m);
+ const planSpec=agyContract.resolveAgyProfile(profiles.plan);
+ const buildSpec=agyContract.resolveAgyProfile(profiles.build);
+ for(const spec of [planSpec,buildSpec]){
+  const group=agyContract.providerGroupOf(spec.model);
+  if(group==='claude-third-party')fail('AGY_CLAUDE_CONSULTATION_ONLY_NO_EXECUTION');
+  assert(group==='gemini','AGY_MODEL_GROUP_UNSUPPORTED');
+ }
+ if(preverifiedQuotaAuth?.quota_gate&&preverifiedQuotaAuth?.quota_evaluation?.allow===true&&
+    preverifiedQuotaAuth.quota_gate.task_token===m.task_token&&
+    preverifiedQuotaAuth.quota_gate.requested_model===planSpec.model&&
+    preverifiedQuotaAuth.quota_gate.build_model===buildSpec.model){
+  return {quota_evaluation:preverifiedQuotaAuth.quota_evaluation,quota_gate:preverifiedQuotaAuth.quota_gate};
+ }
+ let probe=null;
+ try{probe=probeUsageFn({agyExe,now});}
+ catch{fail('AGY_GEMINI_USAGE_PROBE_UNKNOWN_NO_SEND');}
+ assert(probe&&typeof probe==='object'&&probe.ok===true&&probe.status==='OBSERVED'&&
+  Array.isArray(probe.observations)&&probe.observations.length>0,
+  'AGY_GEMINI_USAGE_PROBE_UNKNOWN_NO_SEND');
+ const agyQuotaStatus=agyRunner.readQuotaStatus(root);
+ const evalPlan=evaluateControllerAction({
+  action:'EVALUATE_ORDINARY_WORKER_DISPATCH',
+  requestedModel:planSpec.model,
+  observations:probe.observations,
+  agyQuotaStatus,
+  now
+ });
+ assert(evalPlan?.allow===true,evalPlan?.code||'AGY_GEMINI_QUOTA_DENIED_NO_SEND');
+ if(buildSpec.model!==planSpec.model){
+  const evalBuild=evaluateControllerAction({
+   action:'EVALUATE_ORDINARY_WORKER_DISPATCH',
+   requestedModel:buildSpec.model,
+   observations:probe.observations,
+   agyQuotaStatus,
+   now
+  });
+  assert(evalBuild?.allow===true,evalBuild?.code||'AGY_GEMINI_QUOTA_DENIED_NO_SEND');
+ }
+ const quotaGate={
+  action:'EVALUATE_ORDINARY_WORKER_DISPATCH',
+  task_token:m.task_token,
+  requested_model:planSpec.model,
+  build_model:buildSpec.model,
+  decision_code:evalPlan.code,
+  source:evalPlan.weekly_observation?.source||probe.source||'AGY_CLI_USAGE_JSON',
+  observed_at:evalPlan.weekly_observation?.observed_at||probe.observed_at||null,
+  evidence_sha256:evalPlan.weekly_observation?.evidence_sha256||probe.evidence_sha256||null,
+  weekly_remaining_pct:evalPlan.weekly_remaining_pct,
+  five_hour_remaining_pct:evalPlan.five_hour_observation?.remaining_pct??null,
+  reserve_pct:evalPlan.reserve_pct
+ };
+ return {quota_evaluation:evalPlan,quota_gate:quotaGate};
+}
+function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date(),probeUsageFn=agyDriver.probeUsage,agyExe=null,preverifiedQuotaAuth=null}={}){
+ const isOrdinaryAgy=(e?.executor||m?.executor)==='agy-cli';
+ if(!m?.controller_identity){
+  if(!isOrdinaryAgy)return {authorized:true,mode:'LEGACY_CODEX',control_state:null};
+  const ordinary=evaluateOrdinaryAgyDispatchGate(root,m,e,{now,probeUsageFn,agyExe,preverifiedQuotaAuth});
+  return {authorized:true,mode:'ORDINARY_AGY_WORKER',control_state:null,...ordinary};
+ }
  const ctrlCheck=validateControllerIdentity(m.controller_identity,{requireExecutionControl:true,requireSessionId:true});
  assert(ctrlCheck.ok,ctrlCheck.code);
  const identity=ctrlCheck.normalized;
@@ -526,6 +588,10 @@ function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date()}={}){
     controlRecord.origin_controller?.session_id===identity.session_id&&
     (m.codex_thread_id===undefined||controlRecord.origin_controller?.session_id===m.codex_thread_id),
     'CODEX_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND');
+  }
+  if(isOrdinaryAgy){
+   const ordinary=evaluateOrdinaryAgyDispatchGate(root,m,e,{now,probeUsageFn,agyExe,preverifiedQuotaAuth});
+   return {authorized:true,mode:'LOGICAL_CODEX_ORDINARY_AGY_DISPATCH',controller_identity:identity,control_state:controlRecord,...ordinary};
   }
   return {authorized:true,mode:'LOGICAL_CODEX',controller_identity:identity,control_state:controlRecord};
  }
@@ -552,7 +618,10 @@ function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date()}={}){
  assert(evidence&&typeof evidence==='object'&&!Array.isArray(evidence),'AGY_CONTROLLER_SWITCH_EVIDENCE_REQUIRED_NO_SEND');
  const boundary=validateSafeBoundary(evidence.in_flight_checks);
  assert(boundary.ok,boundary.code);
- const targetReceiver=evidence.target_receiver||origin;
+ if(evidence.target_receiver!==undefined&&evidence.target_receiver!==null){
+  assert(controllerIdentityEqual(evidence.target_receiver,origin),'AGY_CONTROLLER_TARGET_RECEIVER_MISMATCH_NO_SEND');
+ }
+ const targetReceiver=origin;
  const evalRes=evaluateControllerAction({
   action:'EVALUATE_AGY_CONTROLLER_WORKER_REQUEST',
   currentController:identity,
@@ -573,8 +642,10 @@ function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date()}={}){
   controller_identity:identity,origin_controller:origin,quota_evaluation:evalRes,control_state:controlRecord};
 }
 function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new Date(),
-  ensureWindowFn=ensurePoolWorkspaceWindow,observeTargetFn=observePoolTargetIdentity}={}){
- try{assertControllerDispatchAuthorized(root,m,e,{now});}
+  ensureWindowFn=ensurePoolWorkspaceWindow,observeTargetFn=observePoolTargetIdentity,
+  probeUsageFn=agyDriver.probeUsage,agyExe=null,preverifiedQuotaAuth=null}={}){
+ let auth=null;
+ try{auth=assertControllerDispatchAuthorized(root,m,e,{now,probeUsageFn,agyExe,preverifiedQuotaAuth});}
  catch(error){
   const code=/^[A-Z0-9_]{1,80}$/.test(error?.code||error?.message||'')?String(error.code||error.message):'CONTROLLER_IDENTITY_PREFLIGHT_REJECTED';
   recordPreflightAttempt(m,{result:'BLOCKED',code,diagnostic:{code}},{root,now});
@@ -649,8 +720,9 @@ function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new 
   recordPreflightAttempt(m,{result:'BLOCKED',code:'PREFLIGHT_CONTRACT_CHANGED'},{root,now});
   throw error;
  }
- recordPreflightAttempt(m,{result:'READY',code:r.code,diagnostic:r},{root,now});
+ recordPreflightAttempt(m,{result:'READY',code:r.code,diagnostic:{...r,...(auth?.quota_gate?{quota_gate:auth.quota_gate}:{})}},{root,now});
  return {...stage,stage:'PREFLIGHT',report:r.report,
+  ...(auth?.quota_gate?{quota_gate:auth.quota_gate}:{}),
   ...(observedTarget?{observed_target:{browser_key:observedTarget.browser_key,
    target_key:observedTarget.target_key,slot_id:observedTarget.slot_id,
    window_id:observedTarget.window_id,cdp_page_id:observedTarget.cdp_page_id,
@@ -1288,13 +1360,15 @@ function selectExecutorForNewTask(root,m,e){
 }
 function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWakeBinding,
  startWorkerFn=startSendWorker,observeTargetFn=observePoolTargetIdentity,
- ensureWindowFn=ensurePoolWorkspaceWindow,now=()=>new Date()}={}){
+ ensureWindowFn=ensurePoolWorkspaceWindow,now=()=>new Date(),
+ probeUsageFn=agyDriver.probeUsage,agyExe=null}={}){
  // The official primary runner takes the same admission lease for preflight.
  // Do that first, then reacquire admission only for the durable intent. Holding
  // the lease around preflight deadlocks by contract: the child sees EEXIST.
  const isAgy=e.executor==='agy-cli';
- assertControllerDispatchAuthorized(root,m,e,{now});
- const ready=preflightFn(m,e,{root,now});
+ const auth=assertControllerDispatchAuthorized(root,m,e,{now,probeUsageFn,agyExe});
+ const ready=preflightFn(m,e,{root,now,
+  ...(auth?.quota_gate?{preverifiedQuotaAuth:auth,probeUsageFn,agyExe}:{})});
  const query=poolQuery(e,m);
  const resource=selectPoolResource(root,query);
  assert(!poolEnabled(root)||resource,'POOL_EXECUTOR_RESOURCE_NOT_REGISTERED_NO_SEND');
@@ -1383,6 +1457,7 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
       cdp_page_id:observedTarget.cdp_page_id,identity_sha256:observedTarget.identity_sha256}:{})}:{}),
     ...(e.controller_identity?{controller_identity:e.controller_identity}:{}),
     ...(e.origin_controller?{origin_controller:e.origin_controller}:{}),
+    ...(auth?.quota_gate?{quota_gate:auth.quota_gate}:{}),
     status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
     },null,2)+'\n',{encoding:'utf8',flag:'wx'});
   }catch(error){

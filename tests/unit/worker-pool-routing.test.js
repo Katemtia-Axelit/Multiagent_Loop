@@ -347,6 +347,42 @@ test('offline dispatcher preflight and run validate per-run executor targets and
     store.writeConfig(env.root, cfg);
 
     const shaFake = 'A'.repeat(64);
+    const probeUsageFn = ({ now = () => new Date() } = {}) => {
+      const baseMs = (now instanceof Date ? now : now()).getTime();
+      const observedAt = new Date(baseMs).toISOString();
+      return {
+        ok: true,
+        status: 'OBSERVED',
+        code: 'AGY_USAGE_OBSERVED',
+        source: 'AGY_CLI_USAGE_JSON',
+        observed_at: observedAt,
+        evidence_sha256: shaFake,
+        observations: [
+          {
+            source: 'AGY_CLI_USAGE_JSON',
+            client_kind: 'agy-cli',
+            group: 'gemini',
+            window: 'weekly',
+            observed_at: observedAt,
+            remaining_pct: 80,
+            exhausted: false,
+            reset_at: new Date(baseMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+            evidence_sha256: shaFake
+          },
+          {
+            source: 'AGY_CLI_USAGE_JSON',
+            client_kind: 'agy-cli',
+            group: 'gemini',
+            window: '5h',
+            observed_at: observedAt,
+            remaining_pct: 90,
+            exhausted: false,
+            reset_at: new Date(baseMs + 5 * 60 * 60 * 1000).toISOString(),
+            evidence_sha256: shaFake
+          }
+        ]
+      };
+    };
     const makePair = (n, workspace, { executor, model, context, reasoning, fast }) => {
       const token = 'DOT_ROUTING_OFFLINE_' + String(n).padStart(6, '0');
       const planToken = 'DOT_ROUTING_PLAN_' + String(n).padStart(6, '0');
@@ -370,6 +406,7 @@ test('offline dispatcher preflight and run validate per-run executor targets and
     });
     assert.throws(() => dispatchTask.preflight(unoptedAgy.m, unoptedAgy.e, {
       root: env.root,
+      probeUsageFn,
       prepareFn: () => ({ stage: 'VALIDATED', sha256: shaFake }),
       invokeFn: () => ({ stage: 'PREFLIGHT', code: 'READY_FOR_AGY_CLI_DISPATCH', sha256: shaFake, report: {} })
     }), /POOL_EXECUTOR_RESOURCE_NOT_REGISTERED_NO_SEND/);
@@ -434,6 +471,7 @@ test('offline dispatcher preflight and run validate per-run executor targets and
     let agyStarted = 0;
     assert.throws(() => dispatchTask.run(agyOnSlot1.m, agyOnSlot1.e, {
       root: env.root,
+      probeUsageFn,
       preflightFn: () => ({ stage: 'PREFLIGHT', sha256: shaFake }),
       startWorkerFn: () => { agyStarted += 1; return { stage: 'SUBMISSION_STARTED' }; }
     }), /POOL_SLOT_BUSY_OR_UNKNOWN/);
@@ -449,6 +487,7 @@ test('offline dispatcher preflight and run validate per-run executor targets and
     let cdpCalledForAgy = 0;
     const agyPreflight = dispatchTask.preflight(agyOnSlot1.m, agyOnSlot1.e, {
       root: env.root,
+      probeUsageFn,
       prepareFn: () => ({ stage: 'VALIDATED', sha256: shaFake }),
       ensureWindowFn: () => { cdpCalledForAgy += 1; return {}; },
       observeTargetFn: () => { cdpCalledForAgy += 1; return {}; },
@@ -459,6 +498,7 @@ test('offline dispatcher preflight and run validate per-run executor targets and
 
     const runAgy = dispatchTask.run(agyOnSlot1.m, agyOnSlot1.e, {
       root: env.root,
+      probeUsageFn,
       preflightFn: () => agyPreflight,
       startWorkerFn: () => { agyStarted += 1; return { stage: 'SUBMISSION_STARTED', code: 'PRIMARY_DISPATCH_STARTED' }; }
     });
