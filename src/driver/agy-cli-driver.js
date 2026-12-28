@@ -82,10 +82,139 @@ function probeVersion({ agyExe = null, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS } = 
   return { ok: true, code: 'AGY_CLI_READY', exe_path: exe, version };
 }
 
+const NATIVE_USAGE_BUCKETS = Object.freeze({
+  'gemini-weekly': Object.freeze({ group: 'gemini', window: 'weekly' }),
+  'gemini-5h': Object.freeze({ group: 'gemini', window: '5h' }),
+  '3p-weekly': Object.freeze({ group: 'claude-third-party', window: 'weekly' }),
+  '3p-5h': Object.freeze({ group: 'claude-third-party', window: '5h' })
+});
+
 function normalizeUsageNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
     ? value
     : null;
+}
+
+function fractionToPercent(fraction) {
+  if (typeof fraction !== 'number' || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
+    return null;
+  }
+  if (fraction === 0) return 0;
+  if (fraction === 1) return 100;
+  const text = String(fraction);
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(text);
+  if (match) {
+    const digits = (match[1] + (match[2] || '')).replace(/^0+(?=\d)/, '');
+    const scale = (match[2] || '').length - 2;
+    if (scale <= 0) {
+      return Number(digits + '0'.repeat(-scale));
+    }
+    const split = digits.length - scale;
+    const scaled = split > 0
+      ? digits.slice(0, split) + '.' + digits.slice(split)
+      : '0.' + '0'.repeat(-split) + digits;
+    const pct = Number(scaled);
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) return pct;
+  }
+  return fraction * 100;
+}
+
+function resolveNativeUsageGroupName(name) {
+  if (typeof name !== 'string') return null;
+  const trimmed = name.trim().toLowerCase();
+  if (trimmed === 'gemini models') return 'gemini';
+  if (trimmed === 'claude and gpt models') return 'claude-third-party';
+  return null;
+}
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function extractNativeUsageObservations(parsed, observedAt, evidenceSha) {
+  if (!isPlainObject(parsed.command) ||
+      parsed.status !== 'SUCCESS' ||
+      parsed.command.name !== 'usage' ||
+      !isPlainObject(parsed.command.data) ||
+      !Array.isArray(parsed.command.data.groups)) {
+    return { ok: false, code: 'AGY_USAGE_FIELDS_UNAVAILABLE', observations: [] };
+  }
+
+  const observations = [];
+  const seenBucketIds = new Set();
+  const seenGroupWindows = new Set();
+
+  for (const groupEntry of parsed.command.data.groups) {
+    if (!isPlainObject(groupEntry)) {
+      return { ok: false, code: 'AGY_USAGE_BUCKET_INVALID', observations: [] };
+    }
+    const group = resolveNativeUsageGroupName(groupEntry.name);
+    if (!group) {
+      return { ok: false, code: 'AGY_USAGE_BUCKET_INVALID', observations: [] };
+    }
+    if (!Array.isArray(groupEntry.buckets)) {
+      return { ok: false, code: 'AGY_USAGE_FIELDS_UNAVAILABLE', observations: [] };
+    }
+    for (const bucket of groupEntry.buckets) {
+      if (!isPlainObject(bucket)) {
+        return { ok: false, code: 'AGY_USAGE_BUCKET_INVALID', observations: [] };
+      }
+      const bucketId = typeof bucket.id === 'string' ? bucket.id : null;
+      const spec = bucketId && Object.prototype.hasOwnProperty.call(NATIVE_USAGE_BUCKETS, bucketId)
+        ? NATIVE_USAGE_BUCKETS[bucketId]
+        : null;
+      if (!spec) {
+        return { ok: false, code: 'AGY_USAGE_BUCKET_INVALID', observations: [] };
+      }
+      if (spec.group !== group || bucket.window !== spec.window) {
+        return { ok: false, code: 'AGY_USAGE_BUCKET_MISMATCH', observations: [] };
+      }
+      const groupWindowKey = `${group}:${spec.window}`;
+      if (seenBucketIds.has(bucketId) || seenGroupWindows.has(groupWindowKey)) {
+        return { ok: false, code: 'AGY_USAGE_DUPLICATE_BUCKET', observations: [] };
+      }
+      const remainingPct = fractionToPercent(bucket.remaining_fraction);
+      if (remainingPct === null) {
+        return { ok: false, code: 'AGY_USAGE_BUCKET_INVALID', observations: [] };
+      }
+      let resetAt = null;
+      if (bucket.reset_time !== undefined && bucket.reset_time !== null) {
+        resetAt = normalizeUsageResetIso(bucket.reset_time);
+        if (!resetAt) {
+          return { ok: false, code: 'AGY_USAGE_RESET_TIME_INVALID', observations: [] };
+        }
+      }
+      let exhausted = remainingPct === 0;
+      if (bucket.exhausted !== undefined) {
+        if (typeof bucket.exhausted !== 'boolean') {
+          return { ok: false, code: 'AGY_USAGE_BUCKET_INVALID', observations: [] };
+        }
+        if (bucket.exhausted !== (remainingPct === 0)) {
+          return { ok: false, code: 'AGY_USAGE_CONTRADICTORY_BUCKET', observations: [] };
+        }
+        exhausted = bucket.exhausted;
+      }
+      seenBucketIds.add(bucketId);
+      seenGroupWindows.add(groupWindowKey);
+      observations.push({
+        source: 'AGY_CLI_USAGE_JSON',
+        client_kind: 'agy-cli',
+        group,
+        window: spec.window,
+        bucket_id: bucketId,
+        observed_at: observedAt,
+        remaining_pct: remainingPct,
+        exhausted,
+        reset_at: resetAt,
+        evidence_sha256: evidenceSha
+      });
+    }
+  }
+
+  if (!observations.length) {
+    return { ok: false, code: 'AGY_USAGE_FIELDS_UNAVAILABLE', observations: [] };
+  }
+  return { ok: true, code: 'AGY_USAGE_OBSERVED', observations };
 }
 
 function normalizeUsageResetIso(value) {
@@ -241,8 +370,25 @@ function probeUsage({
     .update(agyContract.redactSecrets(rawStdout, 256 * 1024))
     .digest('hex')
     .toUpperCase();
-  const observations = [];
-  if (Array.isArray(parsed.groups)) {
+  const hasNativeEnvelope = Object.prototype.hasOwnProperty.call(parsed, 'command');
+  let observations = [];
+  if (hasNativeEnvelope) {
+    const native = extractNativeUsageObservations(parsed, observedAt, evidenceSha);
+    if (!native.ok) {
+      return {
+        ok: false,
+        status: 'UNKNOWN',
+        code: native.code,
+        source: 'AGY_CLI_USAGE_JSON',
+        observed_at: observedAt,
+        evidence_sha256: evidenceSha,
+        observations: [],
+        groups: {},
+        no_retry: true
+      };
+    }
+    observations = native.observations;
+  } else if (Array.isArray(parsed.groups)) {
     for (const entry of parsed.groups) {
       observations.push(...extractWindowEntry(entry, null, observedAt, evidenceSha));
     }
