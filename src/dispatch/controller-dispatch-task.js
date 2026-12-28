@@ -4037,7 +4037,7 @@ async function main(argv){
   const resource=selectPoolResource(ROOT,e);
   assert(resource,'POOL_WORKSPACE_NOT_REGISTERED');
   const result=poolStore.releaseArchivedTaskSlot(ROOT,poolIdentityFromManifest(ROOT,e,resource),
-   {confirmation:argv[4],probe:probeOperatorArchiveOccupancy});
+   {confirmation:argv[4],probe:probeOperatorArchiveOccupancy,workspaceBaseline:derivedScope.baseline});
   assert(result.ok,result.code);
   return result;
  }
