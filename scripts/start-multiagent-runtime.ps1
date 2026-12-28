@@ -43,6 +43,11 @@ $recoveryServices = @()
 # identity before the first legacy process can be stopped. DryRun remains a
 # read-only preview so it can report the intended replacement safely.
 if (!$DryRun) {
+    $observerFence = Join-Path $dataRoot 'state\runtime-observer-ownership'
+    if ((Test-Path -LiteralPath $observerFence) -and
+        @(Get-ChildItem -LiteralPath $observerFence -Filter '*.stop.json' -File).Count -gt 0) {
+        throw 'RUNTIME_OBSERVER_REPLACEMENT_IN_PROGRESS_NO_START'
+    }
     if ($MaintenanceId) {
         if ($MaintenanceId -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
             throw 'RUNTIME_QUIESCENCE_ID_INVALID'
@@ -103,7 +108,12 @@ if (!$DryRun) {
             ($_ -ne 'ACTIVE_BINDING_UNREADABLE' -or $admission.archived_compatibility_pointer_verified -ne $true)
         })
         if ($unrelated.Count -gt 0 -or $admission.first_start_unmatched_send_intents -ne 0 -or
-            $scope.maintenance.active_send_records -ne $admission.archived_stopped_send_records -or $scope.maintenance.running_receiver_claims -ne 0) {
+            $scope.maintenance.active_send_records -ne $admission.archived_stopped_send_records -or $scope.maintenance.running_receiver_claims -ne 0 -or
+            ($null -ne $scope.maintenance.active_agy_executions -and $scope.maintenance.active_agy_executions -ne 0) -or
+            ($null -ne $scope.maintenance.unreadable_agy_executions -and $scope.maintenance.unreadable_agy_executions -ne 0) -or
+            ($null -ne $scope.maintenance.unreadable_send_records -and $scope.maintenance.unreadable_send_records -ne 0) -or
+            ($null -ne $scope.maintenance.unreadable_receiver_claims -and $scope.maintenance.unreadable_receiver_claims -ne 0) -or
+            ($null -ne $scope.maintenance.unreadable_send_intents -and $scope.maintenance.unreadable_send_intents -ne 0)) {
             $scopeOutput | ForEach-Object { Write-Output $_ }
             throw 'RUNTIME_PATH_SCOPE_BLOCKED'
         }
@@ -139,6 +149,9 @@ foreach ($svc in $registry) {
             $needsStop = $true
             $stopCode = 'UNVERIFIED_RUNTIME_REPLACED'
         } else {
+            if ($partialRecovery) {
+                throw 'RUNTIME_LEGACY_GRACEFUL_STOP_PATH_UNAVAILABLE'
+            }
             $needsStop = $true
         }
     }

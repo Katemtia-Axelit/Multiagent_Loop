@@ -805,3 +805,111 @@ test('a registered workspace may invoke only the repository consumer by a worksp
   fs.writeFileSync(hooksFile, JSON.stringify(config));
   assert.throws(() => verifyWakeHook(workspace, CODE_ROOT), /WAKE_HOOK_NOT_REGISTERED/);
 });
+
+test('historical DISPATCHED and NEEDS_CONTROLLER_DECISION stay active unless verified-archived', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cutover-historical-active-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'TASK_HIST_DISPATCHED_1.json'), JSON.stringify({
+    task_id: 'TASK-HIST-1', task_token: 'TASK_HIST_DISPATCHED_1', state: 'DISPATCHED'
+  }));
+  fs.writeFileSync(path.join(stateDir, 'TASK_HIST_DECISION_2.json'), JSON.stringify({
+    task_id: 'TASK-HIST-2', task_token: 'TASK_HIST_DECISION_2', state: 'NEEDS_CONTROLLER_DECISION'
+  }));
+  let active = runtimePathScope.inspectActiveTasks(root);
+  assert.strictEqual(active.count, 2);
+  assert.deepStrictEqual(active.by_state, { DISPATCHED: 1, NEEDS_CONTROLLER_DECISION: 1 });
+
+  const { bindingDigest } = require('../../src/core/cursor-wake-binding-store.js');
+  const workspace = path.join(root, 'ws');
+  const archive = {
+    schema_version: 1, kind: 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY',
+    task_id: 'TASK-HIST-2', task_token: 'TASK_HIST_DECISION_2', workspace,
+    binding_sha256: 'c'.repeat(64), delivery_outcome: 'UNKNOWN', no_retry: true,
+    archived_at: '2026-12-28T00:00:00.000Z',
+    authorization: { confirmation: 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' },
+    source_snapshot: { sources: {}, lifecycle: {} }
+  };
+  const archivedBinding = {
+    schema_version: 1, state: 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY', no_retry: true,
+    task_id: 'TASK-HIST-2', task_token: 'TASK_HIST_DECISION_2', expected_workspace: workspace,
+    operator_archived_at: archive.archived_at, operator_archive_sha256: bindingDigest(archive)
+  };
+  fs.mkdirSync(path.join(stateDir, 'cursor-wake-binding-archives'), { recursive: true });
+  fs.mkdirSync(path.join(stateDir, 'cursor-wake-bindings'), { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'cursor-wake-binding-archives', 'TASK_HIST_DECISION_2.json'), JSON.stringify(archive));
+  fs.writeFileSync(path.join(stateDir, 'cursor-wake-bindings', 'TASK_HIST_DECISION_2.json'), JSON.stringify({
+    schema_version: 1, scope_version: 1, record_kind: 'BINDING_SNAPSHOT',
+    task_id: 'TASK-HIST-2', task_token: 'TASK_HIST_DECISION_2', workspace, binding: archivedBinding
+  }));
+  active = runtimePathScope.inspectActiveTasks(root);
+  assert.strictEqual(active.count, 1);
+  assert.deepStrictEqual(active.by_state, { DISPATCHED: 1 });
+});
+
+test('hasDurableDispatchEvidence fails closed on corrupt AGY records and excludes only verified pre-submit failures', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cutover-agy-dispatch-evidence-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'batch-ledgers'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state', 'agy-cli'), { recursive: true });
+  const token = 'TASK_TOKEN_AGY_BATCH_001';
+  fs.writeFileSync(path.join(root, 'batch-ledgers', 'TASK_BATCH_AGY.json'), JSON.stringify({
+    batch_id: 'TASK_BATCH_AGY', status: 'OPEN', tasks: [{ task_id: 'TASK_AGY_1', task_token: token }]
+  }));
+  const planFile = path.join(root, 'state', 'agy-cli', `${token}.plan.json`);
+  fs.writeFileSync(planFile, JSON.stringify({
+    schema_version: 1, executor: 'agy-cli',
+    task_id: 'TASK_AGY_1', task_token: token, status: 'FAILED_NOT_SUBMITTED',
+    submission_state: 'NOT_SUBMITTED', no_retry: true, runner_pid: 2147483647,
+    started_at: '2026-12-28T00:00:00.000Z', completed_at: '2026-12-28T00:00:01.000Z',
+    error_code: 'AGY_SPAWN_FAILED'
+  }));
+  let active = runtimePathScope.inspectActiveTasks(root);
+  assert.strictEqual(active.count, 0);
+  assert.deepStrictEqual(active.errors, []);
+
+  const valid = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+  for (const changes of [{ runner_pid: null }, { runner_pid: process.pid },
+    { completed_at: 'invalid' }, { error_code: null }]) {
+    fs.writeFileSync(planFile, JSON.stringify({ ...valid, ...changes }));
+    assert.strictEqual(runtimePathScope.inspectActiveTasks(root).count, 1);
+  }
+
+  fs.writeFileSync(planFile, JSON.stringify({
+    task_id: 'TASK_AGY_1', task_token: token, status: 'COMPLETED', no_retry: true
+  }));
+  active = runtimePathScope.inspectActiveTasks(root);
+  assert.strictEqual(active.count, 1);
+  assert.deepStrictEqual(active.by_state, { DISPATCHED: 1 });
+
+  fs.writeFileSync(planFile, '{corrupt');
+  active = runtimePathScope.inspectActiveTasks(root);
+  assert.ok(active.errors.includes('TASK_DISPATCH_EVIDENCE_SCAN_FAILED'));
+});
+
+test('start cutover refuses to start or stop while an observer stop fence is active', { skip: process.platform !== 'win32' }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-cutover-stop-fence-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const script = path.join(root, 'start-multiagent-runtime.ps1');
+  const common = path.join(root, 'multiagent-runtime-common.ps1');
+  const marker = path.join(root, 'mutated.txt');
+  fs.copyFileSync(path.join(CODE_ROOT, 'scripts', 'start-multiagent-runtime.ps1'), script);
+  fs.mkdirSync(path.join(root, 'state', 'runtime-observer-ownership'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'state', 'runtime-observer-ownership', 'controller-activity-watchdog.stop.json'),
+    JSON.stringify({ schema_version: 1, action: 'STOP_AFTER_CYCLE' }));
+  fs.writeFileSync(common, [
+    'function Get-MultiagentCodeRoot { return $PSScriptRoot }',
+    'function Get-MultiagentDataRoot { return $PSScriptRoot }',
+    "function Get-MultiagentServiceRegistry { return @([pscustomobject]@{ id='demo'; source='src\\demo.js'; legacy='demo.js'; pid_file='demo.pid'; args=@() }) }",
+    "function Get-MultiagentServiceProcess { return $null }",
+    `function Stop-MultiagentService { Set-Content -LiteralPath '${marker.replace(/'/g, "''")}' -Value 'stop'; return [pscustomobject]@{ ok=$true } }`,
+    `function Start-MultiagentService { Set-Content -LiteralPath '${marker.replace(/'/g, "''")}' -Value 'start'; return [pscustomobject]@{ ok=$true } }`
+  ].join('\n'));
+  const result = spawnSync('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-File', script, '-Service', 'demo'
+  ], { encoding: 'utf8' });
+  assert.strictEqual(result.status, 1);
+  assert.match(result.stdout + result.stderr, /RUNTIME_OBSERVER_REPLACEMENT_IN_PROGRESS_NO_START/);
+  assert.strictEqual(fs.existsSync(marker), false);
+});

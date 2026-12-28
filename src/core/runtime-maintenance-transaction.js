@@ -54,6 +54,69 @@ function readTransaction(root, maintenanceId) {
   }
 }
 
+function hashRegularFileBounded(filePath, expectedSize) {
+  const hash = crypto.createHash('sha256');
+  const buf = Buffer.allocUnsafe(65536);
+  const fd = fs.openSync(filePath, 'r');
+  let readTotal = 0;
+  try {
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      readTotal += n;
+      if (readTotal > expectedSize) throw Error('LIMIT');
+      hash.update(buf.subarray(0, n));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (readTotal !== expectedSize) throw Error('LIMIT');
+  return hash.digest('hex');
+}
+
+function listActiveObserverStopFences(root) {
+  const dir = path.join(root, 'state', 'runtime-observer-ownership');
+  let names;
+  try {
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return ['OBSERVER_OWNERSHIP_DIR_INVALID'];
+    names = fs.readdirSync(dir).filter((name) => name.endsWith('.stop.json')).sort();
+  } catch (error) {
+    return error.code === 'ENOENT' ? [] : ['OBSERVER_OWNERSHIP_SCAN_FAILED'];
+  }
+  return names;
+}
+
+function createAgyPidAliveProbe() {
+  const cache = new Map();
+  return (pid, _record, terminalMs) => {
+    if (!Number.isSafeInteger(pid) || pid < 1) return null;
+    try { process.kill(pid, 0); }
+    catch (error) { return error.code === 'ESRCH' ? false : null; }
+    if (process.platform !== 'win32' || !Number.isFinite(terminalMs)) return true;
+    try {
+      let inv = cache.get(pid);
+      if (!inv) {
+        inv = require('./runtime-admission-recovery.js').inventory(pid);
+        cache.set(pid, inv);
+      }
+      if (inv?.complete !== true) return null;
+      if (inv.matches === 0) return false;
+      const createdMs = Date.parse(inv.created || '');
+      if (inv.matches === 1 && Number.isFinite(createdMs) && createdMs > terminalMs) return false;
+      return true;
+    } catch {
+      return null;
+    }
+  };
+}
+
+function quiescenceInspectOptions(options = {}) {
+  return {
+    isPidAlive: typeof options.isPidAlive === 'function' ? options.isPidAlive : createAgyPidAliveProbe()
+  };
+}
+
 function recordManifest(root) {
   const records = [];
   let unreadable = 0;
@@ -86,10 +149,8 @@ function recordManifest(root) {
         }
         if (!stat.isFile() || stat.size > 8 * 1024 * 1024 || totalBytes + stat.size > MAX_TOTAL_BYTES ||
             records.length >= MAX_RECORDS) throw Error('LIMIT');
-        const bytes = fs.readFileSync(item.absolute);
-        if (totalBytes + bytes.length > MAX_TOTAL_BYTES) throw Error('LIMIT');
-        totalBytes += bytes.length;
-        records.push({ key_sha256: digest(relative), content_sha256: digest(bytes) });
+        totalBytes += stat.size;
+        records.push({ key_sha256: digest(relative), content_sha256: hashRegularFileBounded(item.absolute, stat.size) });
       } catch { unreadable++; }
     }
   }
@@ -142,7 +203,7 @@ function observeProcesses(processProbe) {
 }
 
 function prepare(root, { maintenanceId, authorizationReference, operator = 'operator',
-  processProbe = require('./cutover-cli.js').processes, now = () => new Date() } = {}) {
+  processProbe = require('./cutover-cli.js').processes, isPidAlive, now = () => new Date() } = {}) {
   if (typeof maintenanceId !== 'string' || !maintenanceId) throw Error('RUNTIME_QUIESCENCE_ID_REQUIRED');
   if (typeof authorizationReference !== 'string' || !/^[A-Z0-9][A-Z0-9._:-]{2,95}$/.test(authorizationReference)) {
     throw Error('MAINTENANCE_AUTHORIZATION_REFERENCE_REQUIRED');
@@ -183,7 +244,7 @@ function prepare(root, { maintenanceId, authorizationReference, operator = 'oper
       record_manifest: manifest.records,
       record_manifest_digest: manifest.digest,
       record_count: manifest.records.length,
-      intent_count: quiescence.inspect(root).send_intent_records,
+      intent_count: quiescence.inspect(root, quiescenceInspectOptions({ isPidAlive })).send_intent_records,
       process_observation: observeProcesses(processProbe),
       cursor_stop_proof: 'UNAVAILABLE_NO_SUPPORTED_PROVIDER',
       shared_ui_lease: 'UNPROBED',
@@ -197,7 +258,7 @@ function prepare(root, { maintenanceId, authorizationReference, operator = 'oper
 
 function refreshTelemetrySnapshot(root, { maintenanceId, confirmation,
   processProbe = require('./cutover-cli.js').processes,
-  cursorProcessProbe = cursorProcessInventory.inspect, now = () => new Date() } = {}) {
+  cursorProcessProbe = cursorProcessInventory.inspect, isPidAlive, now = () => new Date() } = {}) {
   if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
   if (confirmation !== 'REFRESH_KNOWN_RUNTIME_TELEMETRY') throw Error('MAINTENANCE_TELEMETRY_REFRESH_CONFIRMATION_REQUIRED');
   const lock = quiescence.acquireMaintenanceControl(root, 'maintenance-telemetry-snapshot-refresh');
@@ -206,10 +267,11 @@ function refreshTelemetrySnapshot(root, { maintenanceId, confirmation,
     if (!transaction || transaction.phase !== 'PREPARED_NOT_QUIESCENT' || transaction.new_runtime_admission_opened_at) {
       throw Error('MAINTENANCE_TRANSACTION_NOT_REFRESHABLE');
     }
-    const latch = quiescence.inspect(root);
+    const latch = quiescence.inspect(root, quiescenceInspectOptions({ isPidAlive }));
     if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId ||
         latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
         latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents ||
+        latch.active_agy_executions || latch.unreadable_agy_executions ||
         latch.shared_ui_lease !== 'ABSENT') throw Error('MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN');
     let services;
     try { services = processProbe(); } catch { throw Error('MAINTENANCE_SERVICE_INVENTORY_INCOMPLETE'); }
@@ -246,14 +308,17 @@ function refreshTelemetrySnapshot(root, { maintenanceId, confirmation,
 }
 
 function maintenanceGate(root, maintenanceId, { processProbe = require('./cutover-cli.js').processes,
-  cursorProcessProbe = cursorProcessInventory.inspect } = {}) {
+  cursorProcessProbe = cursorProcessInventory.inspect, isPidAlive } = {}) {
   const transaction = readTransaction(root, maintenanceId);
   if (!transaction) throw Error('MAINTENANCE_TRANSACTION_NOT_PREPARED');
-  const latch = quiescence.inspect(root);
+  const latch = quiescence.inspect(root, quiescenceInspectOptions({ isPidAlive }));
   if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId) throw Error('MAINTENANCE_LATCH_NOT_BOUND');
   if (latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
       latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents) {
     throw Error('MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN');
+  }
+  if ((latch.active_agy_executions || 0) > 0 || (latch.unreadable_agy_executions || 0) > 0) {
+    throw Error('MAINTENANCE_AGY_EXECUTION_DRAIN_NOT_PROVEN');
   }
   if (latch.shared_ui_lease !== 'ABSENT') throw Error('MAINTENANCE_SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
   let processes;
@@ -292,12 +357,19 @@ function preStop(root, options = {}) {
     cursor_task_generation_proof: evidence.taskScopedStopProven
       ? evidence.activeTaskSessionEnds.tasks.map((task) => ({ task_token: task.task_token,
         status: task.status, generation_id: task.generation_id, proof_sha256: task.proof_sha256 })) : [],
-    send_records: 0, receiver_claims: 0, shared_ui_lease: 'ABSENT',
+    send_records: 0, receiver_claims: 0,
+    agy_executions: { active: evidence.latch.active_agy_executions || 0,
+      unreadable: evidence.latch.unreadable_agy_executions || 0 },
+    observer_stop_fence_active: listActiveObserverStopFences(root).length > 0,
+    shared_ui_lease: 'ABSENT',
     record_manifest_matches: true, side_effects: [] };
 }
 
 function verifyStarted(root, options = {}) {
   const evidence = maintenanceGate(root, options.maintenanceId, options);
+  if (listActiveObserverStopFences(root).length > 0) {
+    throw Error('OBSERVER_STOP_FENCE_ACTIVE');
+  }
   const rows = evidence.processes.services;
   if (rows.some((row) => row.probe_status !== 'IDENTIFIED_RUNNING' || row.from_repo !== true ||
       row.matching_processes !== 1 || !Number.isInteger(row.pid) ||
@@ -324,9 +396,9 @@ function verifyStarted(root, options = {}) {
 }
 
 function startPreflight(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes,
-  cursorProcessProbe = cursorProcessInventory.inspect } = {}) {
+  cursorProcessProbe = cursorProcessInventory.inspect, isPidAlive } = {}) {
   if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
-  const evidence = maintenanceGate(root, maintenanceId, { processProbe, cursorProcessProbe });
+  const evidence = maintenanceGate(root, maintenanceId, { processProbe, cursorProcessProbe, isPidAlive });
   if (evidence.activeTasks.errors?.length || evidence.activeTasks.count !== 0) {
     throw Error('MAINTENANCE_ACTIVE_TASK_SCAN_NOT_CLEAR');
   }
@@ -350,7 +422,7 @@ function startPreflight(root, { maintenanceId, processProbe = require('./cutover
 
 function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
   processProbe = require('./cutover-cli.js').processes,
-  cursorProcessProbe = cursorProcessInventory.inspect, now = () => new Date() } = {}) {
+  cursorProcessProbe = cursorProcessInventory.inspect, isPidAlive, now = () => new Date() } = {}) {
   if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
   if (confirmation !== 'RECONCILE_STALE_REVIEW_EVENTS_NO_REDISPATCH') {
     throw Error('MAINTENANCE_REVIEW_EVENT_RECONCILIATION_CONFIRMATION_REQUIRED');
@@ -361,11 +433,14 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
     if (!transaction || transaction.phase !== 'PREPARED_NOT_QUIESCENT' || transaction.new_runtime_admission_opened_at) {
       throw Error('MAINTENANCE_TRANSACTION_NOT_RECONCILABLE');
     }
-    const latch = quiescence.inspect(root);
+    const latch = quiescence.inspect(root, quiescenceInspectOptions({ isPidAlive }));
     if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId ||
         latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
         latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents ||
         latch.shared_ui_lease !== 'ABSENT') throw Error('MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN');
+    if ((latch.active_agy_executions || 0) > 0 || (latch.unreadable_agy_executions || 0) > 0) {
+      throw Error('MAINTENANCE_AGY_EXECUTION_DRAIN_NOT_PROVEN');
+    }
     let processes;
     try { processes = processProbe(); } catch { throw Error('MAINTENANCE_SERVICE_INVENTORY_INCOMPLETE'); }
     const expectedServices = runtimeServices.SERVICES.map((row) => row.id).sort();
@@ -551,9 +626,10 @@ function reconcileObservedReviewEvents(root, { maintenanceId, confirmation,
   } finally { lock.release(); }
 }
 
-function ensureRuntimePreflight(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes } = {}) {
+function ensureRuntimePreflight(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes, isPidAlive } = {}) {
   if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
-  const latch = quiescence.inspect(root);
+  if (listActiveObserverStopFences(root).length > 0) throw Error('OBSERVER_STOP_FENCE_ACTIVE');
+  const latch = quiescence.inspect(root, quiescenceInspectOptions({ isPidAlive }));
   if (latch.state !== 'OPEN' || latch.maintenance_id !== maintenanceId) throw Error('RUNTIME_ENSURE_MAINTENANCE_NOT_OPEN');
   const transaction = readTransaction(root, maintenanceId);
   if (!transaction || !transaction.cutover_verified_at || !transaction.new_runtime_admission_opened_at) {
@@ -565,6 +641,9 @@ function ensureRuntimePreflight(root, { maintenanceId, processProbe = require('.
   if (latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
       latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents) {
     throw Error('RUNTIME_ENSURE_SEND_RECEIVER_STATE_NOT_CLEAR');
+  }
+  if ((latch.active_agy_executions || 0) > 0 || (latch.unreadable_agy_executions || 0) > 0) {
+    throw Error('RUNTIME_ENSURE_AGY_EXECUTIONS_NOT_CLEAR');
   }
   const active = runtimePathScope.inspectActiveTasks(root);
   if (active.errors?.length) throw Error('RUNTIME_ENSURE_TASK_SCAN_NOT_CLEAR');
@@ -590,11 +669,11 @@ function ensureRuntimePreflight(root, { maintenanceId, processProbe = require('.
 }
 
 function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js').processes,
-  cursorProcessProbe = cursorProcessInventory.inspect, now = () => new Date() } = {}) {
+  cursorProcessProbe = cursorProcessInventory.inspect, isPidAlive, now = () => new Date() } = {}) {
   if (!validMaintenanceId(maintenanceId)) throw Error('RUNTIME_QUIESCENCE_ID_INVALID');
   const transaction = readTransaction(root, maintenanceId);
   if (!transaction) return { ok: false, code: 'MAINTENANCE_TRANSACTION_NOT_PREPARED' };
-  const maintenance = quiescence.inspect(root);
+  const maintenance = quiescence.inspect(root, quiescenceInspectOptions({ isPidAlive }));
   const transactionIsCurrent = maintenance.maintenance_id === maintenanceId;
   const transactionDisposition = maintenance.state === 'DRAINING' && transactionIsCurrent ? 'CURRENT_DRAINING' :
     !transactionIsCurrent ? 'SUPERSEDED_PRESERVED_NOT_REUSABLE' :
@@ -651,6 +730,11 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   if (maintenance.active_send_records || maintenance.unreadable_send_records ||
       maintenance.running_receiver_claims || maintenance.unreadable_receiver_claims ||
       maintenance.admission_lock !== 'ABSENT') blockers.push('SEND_OR_RECEIVER_DRAIN_NOT_PROVEN');
+  if ((maintenance.active_agy_executions || 0) > 0 || (maintenance.unreadable_agy_executions || 0) > 0) {
+    blockers.push('AGY_EXECUTION_DRAIN_NOT_PROVEN');
+  }
+  const observerStopFences = listActiveObserverStopFences(root);
+  if (observerStopFences.length > 0) blockers.push('OBSERVER_STOP_FENCE_ACTIVE');
   if (activeTasks.count > 0) blockers.push('ACTIVE_TASKS_PRESENT');
   if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
   if (currentManifest.unreadable > 0) blockers.push('CURRENT_RECORD_SNAPSHOT_UNREADABLE');
@@ -684,6 +768,15 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
     active_tasks: activeTasks,
     active_task_session_end_evidence: activeTaskSessionEnds,
     cursor_process_tree: cursorProcessTree,
+    agy_executions: {
+      active: maintenance.active_agy_executions || 0,
+      unreadable: maintenance.unreadable_agy_executions || 0,
+      summary: maintenance.agy_execution_summary || null
+    },
+    observer_stop_fence: {
+      active: observerStopFences.length > 0,
+      count: observerStopFences.length
+    },
     cursor_write_stop_proven: taskStopProven,
     late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :
       activeTaskSessionEnds.all_active_sessions_ended
@@ -734,4 +827,4 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
 
 module.exports = { SCOPE, transactionPath, readTransaction, recordManifest, prepare, refreshTelemetrySnapshot,
   maintenanceGate, preStop, verifyStarted, startPreflight, reconcileObservedReviewEvents,
-  ensureRuntimePreflight, inspect, hookFenceConfigured };
+  ensureRuntimePreflight, inspect, hookFenceConfigured, listActiveObserverStopFences, createAgyPidAliveProbe };

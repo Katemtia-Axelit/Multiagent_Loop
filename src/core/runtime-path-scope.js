@@ -18,17 +18,51 @@ const TERMINAL_TASK_STATES = new Set(['CONTROLLER_READY', 'DISPATCH_FAILED', 'NO
   'DISPATCH_EVIDENCE_MISMATCH', 'DISPATCH_RECEIPT_CONFIRMED', 'RECIPIENT_RECEIPT_CONFIRMED']);
 const REGISTERED_TASK_STATES = new Set(['REGISTERED_NOT_DISPATCHED', 'BATCH_REGISTERED_NOT_DISPATCHED']);
 
+function readSafeJsonRecord(filePath, maxBytes = 8 * 1024 * 1024) {
+  let stat;
+  try { stat = fs.lstatSync(filePath); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maxBytes) {
+    throw new Error('TASK_DISPATCH_EVIDENCE_UNSAFE_FILE');
+  }
+  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+}
+
 function hasDurableDispatchEvidence(dataRoot, row) {
   const token = rowToken(row);
   if (!token) return false;
   if (fs.existsSync(path.join(dataRoot, 'dispatches', `${token}.json`)) ||
-      fs.existsSync(path.join(dataRoot, 'state', 'cursor-build-invocations', `${token}.json`)) ||
-      fs.existsSync(path.join(dataRoot, 'state', 'agy-cli', `${token}.plan.json`)) ||
-      fs.existsSync(path.join(dataRoot, 'state', 'agy-build-invocations', `${token}.json`))) return true;
+      fs.existsSync(path.join(dataRoot, 'state', 'cursor-build-invocations', `${token}.json`))) return true;
+  for (const agyFile of [
+    path.join(dataRoot, 'state', 'agy-cli', `${token}.plan.json`),
+    path.join(dataRoot, 'state', 'agy-cli', `${token}.agent.json`),
+    path.join(dataRoot, 'state', 'agy-build-invocations', `${token}.json`)
+  ]) {
+    const agyRecord = readSafeJsonRecord(agyFile);
+    if (agyRecord) {
+      if (agyRecord.task_token !== token || (row.task_id && agyRecord.task_id !== row.task_id)) {
+        throw new Error('TASK_DISPATCH_RUNTIME_IDENTITY_MISMATCH');
+      }
+      let runnerStopped = false;
+      if (Number.isSafeInteger(agyRecord.runner_pid) && agyRecord.runner_pid > 0) {
+        try { process.kill(agyRecord.runner_pid, 0); }
+        catch (error) { runnerStopped = error.code === 'ESRCH'; }
+      }
+      const completed = Date.parse(agyRecord.completed_at || '');
+      const started = Date.parse(agyRecord.started_at || '');
+      const agyNotSubmitted = agyRecord.schema_version === 1 && agyRecord.executor === 'agy-cli' &&
+        agyRecord.status === 'FAILED_NOT_SUBMITTED' && agyRecord.submission_state === 'NOT_SUBMITTED' &&
+        agyRecord.no_retry === true && runnerStopped && Number.isFinite(started) &&
+        Number.isFinite(completed) && completed >= started &&
+        typeof agyRecord.error_code === 'string' && agyRecord.error_code.length > 0;
+      if (!agyNotSubmitted) return true;
+    }
+  }
   const runtimeFile = path.join(dataRoot, 'state', 'dispatch-auto-runtime', `${token}.json`);
-  let runtime = null;
-  try { runtime = JSON.parse(fs.readFileSync(runtimeFile, 'utf8')); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const runtime = readSafeJsonRecord(runtimeFile);
   if (runtime && (runtime.task_token !== token || (row.task_id && runtime.task_id !== row.task_id)))
     throw new Error('TASK_DISPATCH_RUNTIME_IDENTITY_MISMATCH');
   // A recorded spawn failure is explicit evidence that the detached Worker
@@ -40,17 +74,13 @@ function hasDurableDispatchEvidence(dataRoot, row) {
   const intentFile = path.join(dataRoot, 'state', 'dispatch-auto', `${token}.json`);
   if (!workerSpawnFailed && fs.existsSync(intentFile)) return true;
   const journalFile = path.join(dataRoot, 'state', 'cursor-focus-free', `${token}.json`);
-  try {
-    const journal = JSON.parse(fs.readFileSync(journalFile, 'utf8'));
-    if (journal?.task_token === token && (!row.task_id || journal.task_id === row.task_id) &&
-      (journal.state === 'CONFIRMED' || Boolean(journal.submit_intent_at))) return true;
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
+  const journal = readSafeJsonRecord(journalFile);
+  if (journal?.task_token === token && (!row.task_id || journal.task_id === row.task_id) &&
+    (journal.state === 'CONFIRMED' || Boolean(journal.submit_intent_at))) return true;
   const claimsDir = path.join(dataRoot, 'state', 'cursor-wake-event-claims');
   try {
     for (const name of fs.readdirSync(claimsDir).filter(entry => entry.endsWith('.json'))) {
-      const claim = JSON.parse(fs.readFileSync(path.join(claimsDir, name), 'utf8'));
+      const claim = readSafeJsonRecord(path.join(claimsDir, name));
       if (claim?.task_token === token && (!row.task_id || claim.task_id === row.task_id)) return true;
     }
   } catch (error) {
@@ -251,7 +281,7 @@ function inspectRuntimePathScope(options = {}) {
   const serviceScopes = [];
   const activeTasks = options.activeTasks || inspectActiveTasks(dataRoot);
   let maintenance;
-  try { maintenance = runtimeQuiescence.inspect(dataRoot); }
+  try { maintenance = runtimeQuiescence.inspect(dataRoot, options); }
   catch { maintenance = { state: 'UNKNOWN', admission: 'UNKNOWN', cutover_ready: false }; }
   if (maintenance.state === 'DRAINING') errors.push('RUNTIME_QUIESCENCE_IN_PROGRESS');
   if (maintenance.state === 'UNKNOWN' || maintenance.admission === 'UNKNOWN') errors.push('RUNTIME_QUIESCENCE_STATE_UNKNOWN');
