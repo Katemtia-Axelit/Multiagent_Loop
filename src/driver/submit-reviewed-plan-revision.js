@@ -3,7 +3,7 @@
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto');
 const {DATA_ROOT:root}=require('../core/paths');
 const {readTaskBinding}=require('../core/cursor-wake-binding-store');
-const {reviewedPlan}=require('../core/reviewed-plan-evidence');
+const {reviewedPlan,unboundTypoPlanForRevision}=require('../core/reviewed-plan-evidence');
 const pool=require('../core/worker-pool-store');
 const {acquireAdmission}=require('../core/runtime-quiescence');
 const {acquireSharedCursorLock}=require('../core/cursor-shared-lock');
@@ -38,16 +38,21 @@ function revisionPlanMatchesBinding(proof,binding,originalSha){
  return UUID.test(proof?.conversation_id||'')&&proof.plan_sha256===originalSha&&
   (binding.conversation_id===null||binding.conversation_id===proof.conversation_id);
 }
-function prove(token,originalSha){
+function prove(token,originalSha,{unboundTypo=false}={}){
  check(/^[A-Z0-9_]{12,110}$/.test(token||'')&&/^[A-F0-9]{64}$/.test(originalSha||''),'REVISION_ID_INVALID');
  const file=(dir)=>path.join(root,dir,token+'.json');
  const e=json(file('tasks')),m=json(file('dispatch-plans')),binding=readTaskBinding(root,token);
  check(e.task_token===token&&m.task_token===token&&m.task_id===e.task_id&&e.mode==='Plan'&&
   e.mutation==='READ_ONLY'&&binding?.state==='ARMED'&&binding.phase==='PlanReady'&&binding.no_retry===true&&
   !fs.existsSync(path.join(root,'state','cursor-build-invocations',token+'.json')),'REVISION_BINDING_INVALID');
+ const recoveryDir=path.join(root,'recovery-evidence');
+ check(!fs.existsSync(path.join(recoveryDir,token+'.plan-revision-intent.json'))&&
+  !fs.existsSync(path.join(recoveryDir,token+'.plan-revision-result.json')),'REVISION_ALREADY_CLAIMED_NO_RETRY');
  const profile=e.phase_model_profiles?.plan||e.model_profile;
- const proof=reviewedPlan({root,m,e,binding,expectedModel:binding.plan_expected_model||binding.expected_model,
-  expectedDecision:'NEEDS_FOLLOWUP'});
+ const expectedModel=binding.plan_expected_model||binding.expected_model;
+ const proof=unboundTypo
+  ?unboundTypoPlanForRevision({root,m,e,binding,expectedModel,originalSha})
+  :reviewedPlan({root,m,e,binding,expectedModel,expectedDecision:'NEEDS_FOLLOWUP'});
  check(revisionPlanMatchesBinding(proof,binding,originalSha),
   'REVISION_PLAN_ID_MISMATCH');
  const leases=pool.readLeases(root).filter(l=>l.task_token===token||norm(l.workspace_path)===norm(e.workspace));
@@ -57,20 +62,20 @@ function prove(token,originalSha){
   locks[0].lease_epoch===leases[0].lease_epoch,'REVISION_SLOT_NOT_EXCLUSIVE');
  return {e,m,binding,profile,proof,lease:leases[0]};
 }
-async function submitRevision(token,originalSha,reviewId,requestFile,confirmed){
+async function submitRevision(token,originalSha,reviewId,requestFile,confirmed,{unboundTypo=false}={}){
  check(confirmed===true&&UUID.test(reviewId||''),'REVISION_REVIEW_REQUIRED');
  const request=bytes(requestFile,8000).toString('utf8');
  const admission=acquireAdmission(root,'submit-reviewed-plan-revision');
  let lock,driver,created=false,attempted=false,resultFile,base;
  try{
-  let p=prove(token,originalSha);
+  let p=prove(token,originalSha,{unboundTypo});
   const options=driverOptionsFor(root,p.e,{pendingObservation:true,modelProfile:p.profile});
   check(options.target&&options.cdpPageId&&options.windowId,'REVISION_TARGET_UNPROVEN');
   for(const k of ['window_id','cdp_page_id','browser_key','target_key'])
    check(!p.lease[k]||p.lease[k]===({window_id:options.windowId,cdp_page_id:options.cdpPageId,
     browser_key:options.browserKey,target_key:options.targetKey})[k],'REVISION_LEASE_TARGET_MISMATCH');
   lock=await acquireSharedCursorLock(root,token,{browserKey:options.browserKey});
-  p=prove(token,originalSha);
+  p=prove(token,originalSha,{unboundTypo});
   driver=new PrimaryCursorCDPDriver(options);
   // The registered-target verifier independently observed this physical identity.
   // Subsequent guards check continuity of that same HWND, process and CDP page.
@@ -93,7 +98,7 @@ async function submitRevision(token,originalSha,reviewId,requestFile,confirmed){
    (await driver.readPrompt()).trim()==='','REVISION_COMPOSER_NOT_IDLE');
   const marker='PLAN_REVISION_REQUEST_'+crypto.randomUUID();
   const prompt=revisionPrompt(marker,token,p.e.task_id,p.m.plan_token,request);
-  const dir=path.join(os.homedir(),'.cursor','controller-loop','recovery-evidence');
+  const dir=path.join(root,'recovery-evidence');
   fs.mkdirSync(dir,{recursive:true});
   const intentFile=path.join(dir,token+'.plan-revision-intent.json');
   resultFile=path.join(dir,token+'.plan-revision-result.json');
@@ -105,7 +110,21 @@ async function submitRevision(token,originalSha,reviewId,requestFile,confirmed){
   else once(backup,original);
   base={schema_version:1,task_token:token,task_id:p.e.task_id,conversation_id:p.proof.conversation_id,
    marker,plan_sha256:originalSha,prompt_sha256:sha(prompt),review_id:reviewId,
-   created_at:new Date().toISOString(),no_retry:true};
+   created_at:new Date().toISOString(),no_retry:true,
+   ...(unboundTypo?{
+    origin_kind:'UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO',
+    original_collection_absent:true,original_collection_sha256:null,
+    original_accepted:false,original_token_verified:false,
+    original_generation_id:p.proof.generation_id,
+    original_handoff_sha256:p.proof.handoff_sha256,
+    original_response_sha256:p.proof.response_sha256,
+    original_transcript_path:p.proof.transcript_path,
+    original_transcript_sha256:p.proof.transcript_sha256,
+    original_plan_path:p.proof.plan_file,
+    original_plan_typo_token:p.proof.typo_token,
+    original_plan_typo_edit_kind:p.proof.edit_kind,
+    original_plan_typo_edit_index:p.proof.edit_index
+   }:{})};
   record(intentFile,base);created=true;
   await driver.writePrompt(prompt);
   await verify(false);
@@ -141,10 +160,17 @@ async function submitRevision(token,originalSha,reviewId,requestFile,confirmed){
  }
 }
 if(require.main===module){
- const [token,sha256,reviewId,requestFile,confirmation,...extra]=process.argv.slice(2);
+ const args=process.argv.slice(2);
  Promise.resolve().then(()=>{
-  check(!extra.length&&confirmation==='CONTROLLER_CONFIRMED','USAGE: node submit-reviewed-plan-revision.js TOKEN ORIGINAL_SHA REVIEW_TURN_ID REQUEST_FILE CONTROLLER_CONFIRMED');
-  return submitRevision(token,sha256,reviewId,requestFile,true);
+  if(args.length===5&&args[4]==='CONTROLLER_CONFIRMED'){
+   const [token,sha256,reviewId,requestFile]=args;
+   return submitRevision(token,sha256,reviewId,requestFile,true);
+  }
+  if(args.length===6&&args[4]==='UNBOUND_SINGLE_CHAR_TYPO'&&args[5]==='CONTROLLER_CONFIRMED'){
+   const [token,sha256,reviewId,requestFile]=args;
+   return submitRevision(token,sha256,reviewId,requestFile,true,{unboundTypo:true});
+  }
+  throw Error('USAGE: node submit-reviewed-plan-revision.js TOKEN ORIGINAL_SHA REVIEW_TURN_ID REQUEST_FILE [UNBOUND_SINGLE_CHAR_TYPO] CONTROLLER_CONFIRMED');
  }).then(result=>{console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1})
   .catch(error=>{console.error(JSON.stringify({ok:false,error:String(error.message||error),no_retry:true}));process.exitCode=1});
 }

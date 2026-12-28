@@ -63,10 +63,23 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expec
   body.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token,
   'REVIEWED_PLAN_TOKEN_MISMATCH');
  const revision=c.revision_evidence;
- if(revision)check(revision.source==='CONTROLLER_CONFIRMED_SAME_CONVERSATION_REVISION'&&
-  /^PLAN_REVISION_REQUEST_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(revision.marker||'')&&
-  UUID.test(revision.review_message_id||'')&&/^[A-F0-9]{64}$/.test(revision.response_sha256||''),
-  'REVIEWED_PLAN_REVISION_IDENTITY_INVALID');
+ if(revision){
+  check(revision.source==='CONTROLLER_CONFIRMED_SAME_CONVERSATION_REVISION'&&
+   /^PLAN_REVISION_REQUEST_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(revision.marker||'')&&
+   UUID.test(revision.review_message_id||'')&&/^[A-F0-9]{64}$/.test(revision.response_sha256||''),
+   'REVIEWED_PLAN_REVISION_IDENTITY_INVALID');
+  if(revision.revision_kind==='UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO'||revision.original_collection_sha256===null){
+   check(revision.revision_kind==='UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO'&&
+    revision.original_collection_absent===true&&revision.original_collection_sha256===null&&
+    revision.original_accepted===false&&revision.original_token_verified===false&&
+    UUID.test(revision.original_generation_id||'')&&revision.original_generation_id!==id.generation_id&&
+    /^[A-F0-9]{64}$/.test(revision.original_plan_sha256||'')&&revision.original_plan_sha256!==p.sha256&&
+    /^[A-F0-9]{64}$/.test(revision.original_handoff_sha256||'')&&
+    /^[A-F0-9]{64}$/.test(revision.original_response_sha256||'')&&
+    /^[A-F0-9]{64}$/.test(revision.original_transcript_sha256||''),
+    'REVIEWED_PLAN_REVISION_IDENTITY_INVALID');
+  }
+ }
  return {conversation_id:id.conversation_id,generation_id:id.generation_id,model:r.model,
   revision_marker:revision?.marker||null,
   plan_file:p.path,plan_sha256:p.sha256,collection_sha256:digest,
@@ -312,4 +325,58 @@ function closedPlanFollowup({root,token,expectedWorkspace,binding=null,successor
    plan_sha256:sha(bytes(plans[0],200000)),collection_sha256:digest,source:'CLOSED_REVIEWED_PLAN_NO_CLAIM'};
  } catch(error) {if(diagnostic)throw error;return null;}
 }
-module.exports={isModelUnavailableTerminal,reviewedPlanForStoppedArchive,reviewedPlan,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};
+// Unbound single-char TASK_TOKEN typo candidate when no original collection exists.
+// Original remains unaccepted; only a controller-reviewed revision can bind it.
+function unboundTypoPlanForRevision({root,m,e,binding,expectedModel,originalSha,findTranscripts=null,traceRoot=null,plansDir=null}){
+ const token=m?.task_token;
+ check(/^[A-Z0-9_]{12,110}$/.test(token||'')&&/^[A-F0-9]{64}$/.test(originalSha||'')&&
+  binding?.task_id===m?.task_id&&binding.task_token===token&&binding.plan_token===m?.plan_token&&
+  UUID.test(binding.codex_thread_id||'')&&workspace(binding.expected_workspace)===workspace(e?.workspace)&&
+  binding.state==='ARMED'&&binding.phase==='PlanReady'&&binding.no_retry===true&&
+  (!binding.conversation_id||UUID.test(binding.conversation_id)),
+  'REVIEWED_PLAN_BINDING_INVALID');
+ check(!fs.existsSync(path.join(root,'collections',token+'.json'))&&
+  !fs.existsSync(path.join(root,'reviews',token+'.json'))&&
+  !fs.existsSync(path.join(root,'state','cursor-build-invocations',token+'.json'))&&
+  !fs.existsSync(path.join(root,'recovery-evidence',token+'.plan-revision-intent.json'))&&
+  !fs.existsSync(path.join(root,'recovery-evidence',token+'.plan-revision-result.json')),
+  'UNBOUND_TYPO_REVISION_NOT_ELIGIBLE');
+ const taskFile=path.join(root,'tasks',token+'.json'),task=json(taskFile),
+  state=json(path.join(root,'state',token+'.json')),
+  dispatch=json(path.join(root,'dispatches',token+'.json')),
+  envFile=path.join(root,'envelopes',token+'.json');
+ check(task.task_token===token&&task.task_id===m.task_id&&task.mode==='Plan'&&task.mutation==='READ_ONLY'&&
+  workspace(task.workspace)===workspace(e.workspace)&&
+  state.task_token===token&&state.collection_commit==null&&
+  ['READY','DISPATCHED','RUNNING','NO_HANDOFF'].includes(state.state)&&
+  dispatch.status==='SUBMITTED'&&dispatch.task_token===token&&dispatch.task_id===m.task_id&&
+  dispatch.requested_mode==='Plan'&&dispatch.verified_mode==='Plan'&&dispatch.no_retry===true&&
+  dispatch.envelope_sha256===sha(bytes(taskFile))&&
+  (!fs.existsSync(envFile)||dispatch.envelope_sha256===sha(bytes(envFile))),
+  'UNBOUND_TYPO_DISPATCH_OR_STATE_INVALID');
+ const {probeUnboundTypoPlan}=require('./plan-artifact-proof.js');
+ const {findTaskTranscript}=require('./cursor-task-transcript.js');
+ const located=typeof findTranscripts==='function'?findTranscripts(token):findTaskTranscript(token);
+ const probeOpts={expectedTaskId:m.task_id,expectedPlanToken:m.plan_token,dataRoot:root,
+  ...(traceRoot?{traceRoot}:{}),...(plansDir?{plansDir}:{})};
+ const matches=(located?.matches||[]).map(x=>probeUnboundTypoPlan(token,x.path,probeOpts)).filter(Boolean);
+ check(matches.length===1,'UNBOUND_TYPO_CANDIDATE_NOT_UNIQUE');
+ const proof=matches[0];
+ check(proof.accepted===false&&proof.token_in_plan===false&&proof.original_collection_absent===true&&
+  proof.plan_sha256===originalSha&&proof.model===expectedModel&&
+  workspace(proof.workspace)===workspace(e.workspace)&&
+  workspace(path.dirname(path.resolve(proof.plan_path)))===workspace(binding.plans_directory)&&
+  (!binding.conversation_id||binding.conversation_id===proof.conversation_id)&&
+  (dispatch.conversation_id===proof.conversation_id||
+   (dispatch.conversation_id==null&&dispatch.conversation_binding_pending===true)),
+  'UNBOUND_TYPO_CANDIDATE_MISMATCH');
+ return {conversation_id:proof.conversation_id,generation_id:proof.generation_id,model:proof.model,
+  plan_file:proof.plan_path,plan_sha256:proof.plan_sha256,
+  handoff_path:proof.handoff_path,handoff_sha256:proof.handoff_sha256,
+  response_sha256:proof.response_sha256,transcript_path:proof.transcript_path,
+  transcript_sha256:proof.transcript_sha256,typo_token:proof.typo_token,
+  edit_kind:proof.edit_kind,edit_index:proof.edit_index,
+  accepted:false,original_collection_absent:true,
+  source:'UNBOUND_SINGLE_CHAR_TYPO_CREATEPLAN_NO_COLLECTION'};
+}
+module.exports={isModelUnavailableTerminal,reviewedPlanForStoppedArchive,reviewedPlan,unboundTypoPlanForRevision,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};
