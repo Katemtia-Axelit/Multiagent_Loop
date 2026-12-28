@@ -967,7 +967,10 @@ function collectAgyPlan(token) {
       if (membership.ledger.status !== 'OPEN' || membership.row.resolution) {
         return { kind: 'FAIL', code: 'LATE_HANDOFF_AFTER_TERMINAL_RESOLUTION' };
       }
-      if (prior?.state !== 'RUNNING') writeStateUnlocked(token, 'RUNNING', { operation: 'collect-plan', executor: 'agy-cli' });
+      if (prior?.state !== 'RUNNING') writeStateUnlocked(token, 'RUNNING',
+        { operation: 'collect-plan', executor: 'agy-cli' },
+        { kind: prior?.state === 'NEEDS_CONTROLLER_DECISION' && dispatch.status === 'AGY_PUBLIC_RESULT_VERIFIED'
+          ? 'CONTROLLER_RESUME' : 'NORMAL' });
       let derivedProposal = null;
       if (task.derived_build_scope) {
         try {
