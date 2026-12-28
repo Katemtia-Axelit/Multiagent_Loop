@@ -1291,7 +1291,7 @@ function summarizeStreamAnomaly(parsedEvents, reduced, {
 
 const READ_ONLY_RECOVERABLE_TOOL_NAMES = Object.freeze(new Set(['read_file']));
 const EDIT_RECOVERABLE_TOOL_NAMES = Object.freeze(new Set(['edit_file']));
-const ALLOWED_EDIT_RECOVERY_STREAM_TOOLS = Object.freeze(new Set(['read_file', 'edit_file']));
+const ALLOWED_EDIT_RECOVERY_STREAM_TOOLS = Object.freeze(new Set(['read_file', 'edit_file', 'write_file']));
 const EDIT_RECOVERY_KIND = 'EDIT_TOOL_ERROR_RECOVERY';
 const EDIT_RECOVERY_STATUS = 'RECOVERED_INTERMEDIATE_EDIT_TOOL_ERROR_NO_RETRY';
 const RECOVERABLE_INTERMEDIATE_STREAM_REASONS = Object.freeze(new Set([
@@ -1302,7 +1302,7 @@ const FORBIDDEN_RECOVERY_ERROR_TEXT_RE = /\b(?:permission|auto-denied|headless\s
 const FORBIDDEN_VISIBLE_RESPONSE_MARKER_RE = /(?:headless\s+mode\s+cannot\s+prompt|was\s+auto-denied|\b(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|UNAUTHENTICATED|AUTH_REQUIRED)\b)/i;
 
 function isSafeEditTargetRelPath(value) {
-  return typeof value === 'string' && checkBoundedFile(value) === value;
+  return typeof value === 'string' && value !== '[EXTERNAL_PATH]' && checkBoundedFile(value) === value;
 }
 
 /**
@@ -1569,10 +1569,11 @@ function classifyRecoveredIntermediateToolError(parsedEvents, reduced = null, op
 }
 
 /**
- * Pure predicate distinguishing an intermediate `edit_file` tool error that was
- * followed by a strictly later successful `edit_file` on an otherwise intact,
- * non-truncated, conflict-free Build stream with no unknown tools.
- * Unknown edit targets remain `null` and are never inferred.
+ * Pure predicate distinguishing intermediate `edit_file` (and optional mixed
+ * `read_file`) tool errors where every error is followed by a strictly later
+ * successful same-kind tool step on an otherwise intact, non-truncated,
+ * conflict-free Build stream with only `read_file`, `edit_file`, and non-error
+ * `write_file` steps. Unknown targets remain `null` and are never inferred.
  */
 function classifyRecoveredIntermediateEditToolError(parsedEvents, reduced = null, options = {}) {
   const { rejected, addReject, stepUpdates, errorEntries, responseSha, responseChars } =
@@ -1586,19 +1587,24 @@ function classifyRecoveredIntermediateEditToolError(parsedEvents, reduced = null
     if (/^(?:tool|tool_call)$/i.test(stepType)) {
       if (!ALLOWED_EDIT_RECOVERY_STREAM_TOOLS.has(toolName)) {
         addReject('UNKNOWN_OR_DISALLOWED_TOOL_PRESENT');
-      }
-      if (EDIT_RECOVERABLE_TOOL_NAMES.has(toolName) &&
-          ev.target_path_rel !== null && ev.target_path_rel !== undefined &&
+      } else if (ev.target_path_rel !== null && ev.target_path_rel !== undefined &&
           !isSafeEditTargetRelPath(ev.target_path_rel)) {
         addReject('EDIT_TARGET_PATH_INVALID');
       }
     }
     if (ev.is_error !== true) continue;
+    if ((ev.error_classification && ev.error_classification !== 'UNKNOWN') ||
+        ev.error_type || ev.error_code) {
+      addReject('PROVIDER_REPORTED_TOOL_ERROR');
+      continue;
+    }
     if (!/^(?:tool|tool_call)$/i.test(stepType)) {
       addReject('NON_TOOL_STEP_ERROR');
       continue;
     }
-    if (!EDIT_RECOVERABLE_TOOL_NAMES.has(toolName)) {
+    const isEditError = EDIT_RECOVERABLE_TOOL_NAMES.has(toolName);
+    const isReadError = READ_ONLY_RECOVERABLE_TOOL_NAMES.has(toolName);
+    if (!isEditError && !isReadError) {
       addReject('TOOL_ERROR_NOT_RECOVERABLE_EDIT_ALLOWLIST');
       continue;
     }
@@ -1615,18 +1621,20 @@ function classifyRecoveredIntermediateEditToolError(parsedEvents, reduced = null
       addReject('EDIT_TARGET_PATH_INVALID');
       continue;
     }
-    const laterEdit = stepUpdates.find((later) =>
+    const laterSameKind = stepUpdates.find((later) =>
       later.order > order &&
       /^(?:tool|tool_call)$/i.test(later.ev.step_type || '') &&
-      EDIT_RECOVERABLE_TOOL_NAMES.has(later.ev.tool_name || '') &&
+      later.ev.tool_name === toolName &&
       later.ev.is_error !== true &&
       /^(?:DONE|COMPLETED)$/i.test(later.ev.state || '') &&
       Number.isInteger(later.ev.step_index) &&
       later.ev.step_index > ev.step_index &&
       (targetPathRel === null || later.ev.target_path_rel === targetPathRel)
     );
-    if (!laterEdit) {
-      addReject('EDIT_ERROR_NOT_FOLLOWED_BY_SUCCESSFUL_EDIT');
+    if (!laterSameKind) {
+      addReject(isEditError
+        ? 'EDIT_ERROR_NOT_FOLLOWED_BY_SUCCESSFUL_EDIT'
+        : 'READ_ERROR_NOT_FOLLOWED_BY_SUCCESSFUL_READ');
       continue;
     }
     recoveredToolErrors.push({
@@ -1635,8 +1643,15 @@ function classifyRecoveredIntermediateEditToolError(parsedEvents, reduced = null
       tool_name: toolName,
       state: ev.state ?? null,
       target_path_rel: targetPathRel,
-      later_successful_edit_step_index: laterEdit.ev.step_index
+      ...(isEditError
+        ? { later_successful_edit_step_index: laterSameKind.ev.step_index }
+        : { later_successful_read_step_index: laterSameKind.ev.step_index })
     });
+  }
+
+  if (rejected.size === 0 && recoveredToolErrors.length > 0 &&
+      !recoveredToolErrors.some((e) => EDIT_RECOVERABLE_TOOL_NAMES.has(e.tool_name))) {
+    addReject('EDIT_RECOVERY_REQUIRES_EDIT_TOOL_ERROR');
   }
 
   const eligible = rejected.size === 0 && recoveredToolErrors.length === errorEntries.length && recoveredToolErrors.length > 0;
@@ -1739,15 +1754,30 @@ function verifyRecoveredAgyBuildEditSidecarShape(recovery, inv, binding, task) {
   if (!Array.isArray(recovery.recovered_tool_errors) || recovery.recovered_tool_errors.length === 0) {
     return false;
   }
-  const errorsValid = recovery.recovered_tool_errors.every((e) =>
-    e &&
-    EDIT_RECOVERABLE_TOOL_NAMES.has(e.tool_name) &&
-    Number.isInteger(e.step_index) && e.step_index >= 0 &&
-    Number.isInteger(e.later_successful_edit_step_index) &&
-    e.later_successful_edit_step_index > e.step_index &&
-    (e.target_path_rel === null || isSafeEditTargetRelPath(e.target_path_rel))
-  );
+  const errorsValid = recovery.recovered_tool_errors.every((e) => {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) return false;
+    if (!Number.isInteger(e.step_index) || e.step_index < 0) return false;
+    if (e.target_path_rel !== null && !isSafeEditTargetRelPath(e.target_path_rel)) return false;
+    if (EDIT_RECOVERABLE_TOOL_NAMES.has(e.tool_name)) {
+      return (
+        Number.isInteger(e.later_successful_edit_step_index) &&
+        e.later_successful_edit_step_index > e.step_index &&
+        e.later_successful_read_step_index === undefined
+      );
+    }
+    if (READ_ONLY_RECOVERABLE_TOOL_NAMES.has(e.tool_name)) {
+      return (
+        Number.isInteger(e.later_successful_read_step_index) &&
+        e.later_successful_read_step_index > e.step_index &&
+        e.later_successful_edit_step_index === undefined
+      );
+    }
+    return false;
+  });
   if (!errorsValid) return false;
+  if (!recovery.recovered_tool_errors.some((e) => EDIT_RECOVERABLE_TOOL_NAMES.has(e.tool_name))) {
+    return false;
+  }
   const canonical = canonicalizeArtifactFingerprints(recovery.artifact_fingerprints);
   const digest = artifactFingerprintsSha256(recovery.artifact_fingerprints);
   return (
