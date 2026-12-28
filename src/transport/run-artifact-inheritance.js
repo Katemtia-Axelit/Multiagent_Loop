@@ -968,6 +968,8 @@ function renderInheritancePromptSection(spec, verification = null) {
     `Contract SHA-256: ${checkRes.contract_sha256}`,
     `Source Run: task_token=${norm.source_task_token} executor=${norm.source_executor} outcome=${norm.source_outcome} (read-only; do NOT resume or retry prior session/token)`,
     ...(verification?.degradation_reason ? [`Degradation Notice: ${verification.degradation_reason}`] : []),
+    'Source Evidence (read-only, relative to controller data root):',
+    ...norm.source_evidence.map((e) => `- ${e.kind}: ${e.rel_path} (SHA-256 ${e.sha256})`),
     'Locked Completed Artifacts (DO NOT MODIFY):',
     ...completedLines,
     'Verified Partial Artifacts (continue only inside remaining_write_scope):',

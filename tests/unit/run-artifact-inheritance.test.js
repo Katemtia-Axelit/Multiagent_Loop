@@ -285,6 +285,8 @@ test('cross-session new Run inherits verified AGY FAILED_UNKNOWN_NO_RETRY artifa
     assert.equal(envelope.prompt.includes('RUN ARTIFACT INHERITANCE'), true);
     assert.equal(envelope.prompt.includes('src/part1.js'), true);
     assert.equal(envelope.prompt.includes('ITEM-2'), true);
+    assert.equal(envelope.prompt.includes(inheritance.source_evidence[0].rel_path), true);
+    assert.equal(envelope.prompt.includes(inheritance.source_evidence[0].sha256), true);
 
     process.env.CONTROLLER_LOOP_WS_MAIN = repo;
     process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
