@@ -109,6 +109,18 @@ test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
   assert.equal(ambiguousProof({...ambiguousResult,response_sha256:'BAD'}),null);
   assert.equal(ambiguousProof(ambiguousResult,{...ambiguousJournal,plan_token:'OTHER'}),null);
   assert.equal(ambiguousProof({...ambiguousResult,conversation_id:'other'}),null);
+  // A verified public footer is not a committed Plan when stream binding failed.
+  const visible='Public plan\nPLAN_TOKEN: '+planToken;
+  const complete={...ambiguousResult,response_chars:visible.length,visible_response_sanitized:visible,
+   visible_response_truncated:false,response_sha256:crypto.createHash('sha256').update(visible).digest('hex').toUpperCase()};
+  const completeJournal={...ambiguousJournal,visible_response_truncated:false,
+   sanitized_error:'AGY_VISIBLE_STREAM_AMBIGUOUS Visible response stream could not be bound uniquely to the terminal result'};
+  assert.equal(ambiguousProof(complete,completeJournal)?.kind,'STOPPED_AGY_PLAN_AMBIGUOUS_VISIBLE_UNKNOWN');
+  assert.equal(ambiguousProof({...complete,response_sha256:'BAD'},completeJournal),null);
+  assert.equal(ambiguousProof(complete,{...completeJournal,sanitized_error:'unclassified'}),null);
+  assert.equal(ambiguousProof(complete,{...completeJournal,plan_token:'OTHER'}),null);
+  assert.equal(ambiguousProof({...complete,conversation_id:'other'},completeJournal),null);
+
   // An exact pre-init eligibility error has no observed model or conversation.
   const eligibility='Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF';
   const preinit={...original,plan_token:planToken,exit_code:1,error_code:'AGY_EXIT_1',
