@@ -21,6 +21,25 @@ const CONV_ID = '11111111-2222-4333-8444-555555555555';
 const TASK_TOKEN = 'DOT_AGY_TEST_TOKEN_20261227_01';
 const PLAN_TOKEN = 'PLAN_AGY_TEST_TOKEN_20261227_01';
 
+test('unscoped v1 countdown expires only the shared restriction at its original time', () => {
+  const legacy = { schema_version: 1, executor: 'agy-cli', status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED', overage_policy: 'DENY_PAID_OVERAGE',
+    error_code: 'AGY_QUOTA_EXHAUSTED', source_task_token: TASK_TOKEN,
+    model: 'claude-opus-5-5-medium', observed_at: '2026-12-27T18:11:32.373Z',
+    sanitized_message: '5-hour third-party usage limit reached. Resets in 4h26m43s.' };
+  const decision = (record, model, time) => c.quotaScopeAllows(model, record, { now: () => new Date(time) });
+  for (const model of ['claude-sonnet-5-5-medium', 'gemini-4-neon-high']) {
+    assert.equal(decision(legacy, model, '2026-12-27T22:38:15.372Z').allow, false);
+    assert.equal(decision(legacy, model, '2026-12-27T22:38:15.373Z').allow, true);
+    for (const change of [{ scope: 'invalid' }, { model_group: 'claude-third-party' },
+      { executor: 'other' }, { sanitized_message: '5-hour limit reached.' },
+      { sanitized_message: 'Resets in 4h26m43s. Resets in 2h00m00s.' },
+      { observed_at: 'invalid' }, { reset_at: 'invalid' }]) {
+      assert.equal(decision({ ...legacy, ...change }, model, '2026-12-27T23:00:00Z').allow, false);
+    }
+  }
+});
+
 test('user AGY profiles map to the locally listed CLI IDs without broadening effort or context', () => {
   for (const [model, reasoning, id, effort] of [
     ['Gemini Helium', 'High', 'gemini-helium-high', 'high'],
@@ -431,10 +450,6 @@ test('provider-group quota isolation separates evidenced Claude exhaustion from 
     { ...claudeQuota, scope: c.QUOTA_SCOPE_SHARED },
     { ...claudeQuota, source_submission_state: 'UNKNOWN', overage_policy: 'ALLOW_PAID' }
   ]) {
-    if (bad.overage_policy === 'ALLOW_PAID') {
-      assert.equal(c.quotaScopeAllows('gemini-helium-high', bad).allow, true);
-      continue;
-    }
     const verdict = c.quotaScopeAllows('gemini-helium-high', bad);
     assert.equal(verdict.allow, false, JSON.stringify(bad));
   }
@@ -534,6 +549,122 @@ test('multi-group quota evidence respects actual expiry and fails closed on miss
   assert.equal(c.quotaExpiryMs({ expires_at: 'nope' }).code, 'QUOTA_EXPIRY_INVALID');
 });
 
+test('v2 groups are the sole authority: expired shared evidence never blocks Gemini, and advisory top-level fields never override groups', () => {
+  const now = new Date('2026-12-28T07:00:00.000Z');
+  const entry = (model, expires_at, scope = 'PROVIDER_GROUP') => ({
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope,
+    model_group: scope === 'SHARED_OR_UNKNOWN' ? 'SHARED_OR_UNKNOWN' : c.providerGroupOf(model),
+    model, ...(expires_at ? { expires_at } : {})
+  });
+  const status = (groups, extra = {}) => ({
+    schema_version: c.QUOTA_EVIDENCE_SCHEMA, executor: 'agy-cli',
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'PROVIDER_GROUP',
+    model: 'gemini-helium-high', model_group: 'gemini', groups, ...extra
+  });
+
+  // Shared entry positively expired at 06:00Z; Gemini remains blocked until 09:00Z.
+  const sharedExpired = status([
+    entry(null, '2026-12-28T06:00:00.000Z', 'SHARED_OR_UNKNOWN'),
+    entry('gemini-helium-high', '2026-12-28T09:00:00.000Z')
+  ]);
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', sharedExpired, { now }).code,
+    'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', sharedExpired,
+    { now: new Date('2026-12-28T09:00:00.000Z') }).allow, true);
+
+  // Shared entry unexpired blocks every model, regardless of advisory top-level scope.
+  const sharedActive = status([
+    entry(null, '2026-12-28T08:00:00.000Z', 'SHARED_OR_UNKNOWN'),
+    entry('gemini-helium-high', '2026-12-28T09:00:00.000Z')
+  ], { scope: 'SHARED_OR_UNKNOWN' });
+  for (const model of ['claude-opus-5-5-medium', 'gemini-helium-high', 'unlisted-model']) {
+    assert.equal(c.quotaScopeAllows(model, sharedActive, { now }).code,
+      'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+  }
+  // Once shared expires, surviving Claude still blocks Claude while Gemini is allowed.
+  const sharedExpiredClaude = status([
+    entry(null, '2026-12-28T06:00:00.000Z', 'SHARED_OR_UNKNOWN'),
+    entry('claude-opus-5-5-medium', '2026-12-28T09:00:00.000Z')
+  ]);
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', sharedExpiredClaude, { now }).allow, true);
+  assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', sharedExpiredClaude, { now }).code,
+    'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+});
+
+test('quotaEvidenceRank is monotone: unknown and invalid expiry outrank any finite expiry', () => {
+  const finite = c.quotaEvidenceRank({ expires_at: '2026-12-28T09:00:00.000Z' });
+  const laterFinite = c.quotaEvidenceRank({ expires_at: '2026-12-28T12:00:00.000Z' });
+  const unknown = c.quotaEvidenceRank({ observed_at: '2026-12-28T05:00:00.000Z' });
+  const invalid = c.quotaEvidenceRank({ expires_at: 'not-a-date' });
+  const contradictory = c.quotaEvidenceRank({
+    expires_at: '2026-12-28T09:00:00.000Z', reset_at: '2026-12-28T08:00:00.000Z'
+  });
+  const invalidMarker = c.quotaEvidenceRank({ expires_at_invalid: true });
+  assert.equal(finite.order, Date.parse('2026-12-28T09:00:00.000Z'));
+  assert.ok(laterFinite.order > finite.order);
+  assert.equal(unknown.order, Number.POSITIVE_INFINITY);
+  assert.equal(invalid.order, Number.POSITIVE_INFINITY);
+  assert.equal(contradictory.order, Number.POSITIVE_INFINITY);
+  assert.equal(invalidMarker.order, Number.POSITIVE_INFINITY);
+  assert.equal(unknown.invalid, false);
+  assert.equal(invalid.invalid, true);
+  assert.equal(contradictory.invalid, true);
+  assert.equal(invalidMarker.invalid, true);
+});
+
+test('bounded legacy explicit countdown parses Resets in 4h26m43s at the exact expiry boundary and rejects ambiguous evidence', () => {
+  const observedAt = '2026-12-27T18:11:32.373Z';
+  const exactExpiry = Date.parse('2026-12-27T22:38:15.373Z');
+  const legacy = (extra = {}) => ({
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'PROVIDER_GROUP',
+    model: 'claude-opus-5-5-medium', model_group: 'claude-third-party',
+    observed_at: observedAt,
+    sanitized_message: '5-hour third-party usage limit reached. Resets in 4h26m43s. Switch to Gemini models or wait for your limit to reset.',
+    ...extra
+  });
+
+  const parsed = c.quotaLegacyCountdownExpiryMs(legacy());
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.ms, exactExpiry);
+  assert.equal(c.quotaEvidenceExpiryMs(legacy()).ms, exactExpiry);
+
+  // 1ms before expiry Claude stays blocked; at the exact expiry it is positively expired.
+  const before = c.quotaScopeAllows('claude-sonnet-5-5-medium', legacy(),
+    { now: new Date('2026-12-27T22:38:15.372Z') });
+  assert.equal(before.code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  const at = c.quotaScopeAllows('claude-sonnet-5-5-medium', legacy(),
+    { now: new Date('2026-12-27T22:38:15.373Z') });
+  assert.equal(at.allow, true);
+  assert.equal(at.code, 'QUOTA_EVIDENCE_EXPIRED_NO_ACTIVE_EXHAUSTION');
+  // Gemini was never blocked by the Claude-only legacy record.
+  assert.equal(c.quotaScopeAllows('gemini-helium-high', legacy(),
+    { now: new Date('2026-12-27T22:38:15.372Z') }).allow, true);
+
+  // Negative: generic text, elapsed-time-only, model identity, missing/invalid observed_at.
+  const negatives = [
+    legacy({ sanitized_message: '5-hour third-party usage limit reached. Switch to Gemini models.' }),
+    legacy({ observed_at: undefined }),
+    legacy({ observed_at: 'not-a-timestamp' }),
+    legacy({ sanitized_message: 'Resets in 4h60m43s' }),
+    legacy({ sanitized_message: 'Resets in 4h26m60s' }),
+    legacy({ sanitized_message: 'Resets in 6h00m00s' }),
+    legacy({ sanitized_message: 'Resets in 4h26m43s. Resets in 4h26m44s' }),
+    legacy({ sanitized_message: 'Resets in 4h26m43s. Reset time 22:00.' }),
+    legacy({ sanitized_message: 'Resets in 4h26m43s', expires_at: '2026-12-27T23:00:00.000Z' }),
+    legacy({ sanitized_message: 'Resets in 4h26m43s', reset_at: '2026-12-27T23:00:00.000Z' }),
+    legacy({ schema_version: 2 }),
+  ];
+  for (const bad of negatives) {
+    assert.equal(c.quotaLegacyCountdownExpiryMs(bad), null, JSON.stringify(bad));
+    const verdict = c.quotaScopeAllows('claude-sonnet-5-5-medium', bad,
+      { now: new Date('2026-12-27T23:59:59.000Z') });
+    assert.equal(verdict.allow, false, JSON.stringify(bad));
+  }
+});
+
 test('exhausted legacy evidence with missing or BOGUS scope denies Gemini even with a known Claude model', () => {
   const now = new Date('2026-12-28T05:00:00.000Z');
   const base = {
@@ -563,9 +694,9 @@ test('exhausted legacy evidence with missing or BOGUS scope denies Gemini even w
       assert.equal(verdict.quota_scope, c.QUOTA_SCOPE_SHARED);
     }
   }
-  // Paid overage denial remains intact: relaxing overage_policy never blocks.
+  // A conflicting paid-overage policy must not authorize a submission.
   assert.equal(c.quotaScopeAllows('gemini-helium-high',
-    { ...base, overage_policy: 'ALLOW_PAID' }, { now }).allow, true);
+    { ...base, overage_policy: 'ALLOW_PAID' }, { now }).allow, false);
 });
 
 test('planTerminalProtocolVerdict classifies real Helium terminal shapes without repairing or retrying', () => {

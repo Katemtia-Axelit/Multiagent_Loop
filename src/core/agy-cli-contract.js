@@ -85,7 +85,12 @@ const QUOTA_MODEL_GROUPS = Object.freeze(Object.fromEntries(
 ));
 const QUOTA_GROUP_EXPIRY_MS = 5 * 60 * 60 * 1000;
 const QUOTA_EVIDENCE_LIMIT = 32;
-const QUOTA_EVIDENCE_SCHEMA = 1;
+const QUOTA_EVIDENCE_SCHEMA = 2;
+const QUOTA_EXPIRY_KEYS = Object.freeze([
+  'expires_at', 'reset_at', 'reset_time', 'quota_reset_at', 'expires_epoch_ms', 'reset_epoch_ms'
+]);
+const QUOTA_COUNTDOWN_RE = /\bResets\s+in\s+(\d+)h(\d{1,2})m(\d{1,2})s\b/gi;
+const QUOTA_RESET_PHRASE_RE = /(?<!\w)(?:resets?\s+(?:in|at)|reset\s+time|quota\s+reset|usage\s+limit\s+reset|expires?\s+at|expiration\s+time)(?!\w)/gi;
 
 function providerGroupOf(model) {
   if (typeof model !== 'string' || !Object.hasOwn(QUOTA_MODEL_GROUPS, model)) return QUOTA_SCOPE_SHARED;
@@ -115,9 +120,8 @@ function parseFiniteEpochMs(value) {
  */
 function quotaExpiryMs(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
-  const keys = ['expires_at', 'reset_at', 'reset_time', 'quota_reset_at', 'expires_epoch_ms', 'reset_epoch_ms'];
   const found = [];
-  for (const key of keys) {
+  for (const key of QUOTA_EXPIRY_KEYS) {
     if (record[key] === undefined || record[key] === null) continue;
     const ms = parseFiniteEpochMs(record[key]);
     if (ms === null) return { ok: false, code: 'QUOTA_EXPIRY_INVALID', ms: null };
@@ -130,12 +134,107 @@ function quotaExpiryMs(record) {
   return { ok: true, code: 'OK', ms: found[0].ms };
 }
 
+/**
+ * Bounded legacy-only compatibility: a validated v1 quota-exhausted record
+ * without structured expiry may carry exactly one explicit provider countdown
+ * (`Resets in 4h26m43s`) anchored to its own original valid `observed_at`.
+ * Never infer a reset from generic error text, elapsed time alone, or model.
+ * Ambiguous, conflicting, malformed, or absent evidence fails closed.
+ */
+function quotaLegacyCountdownExpiryMs(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  const unscopedV1 = record.schema_version === 1 && record.scope === undefined &&
+    record.model_group === undefined && record.executor === 'agy-cli' &&
+    record.error_code === 'AGY_QUOTA_EXHAUSTED' &&
+    typeof record.source_task_token === 'string' && /^[A-Z0-9_]{12,110}$/.test(record.source_task_token);
+  if ((!unscopedV1 && record.schema_version !== undefined) || Array.isArray(record.groups)) return null;
+  if (record.status !== 'EXHAUSTED' || record.failure_category !== 'QUOTA_EXHAUSTED' ||
+      record.overage_policy !== 'DENY_PAID_OVERAGE' ||
+      (!unscopedV1 && record.scope !== QUOTA_SCOPE_PROVIDER_GROUP && record.scope !== QUOTA_SCOPE_SHARED)) {
+    return null;
+  }
+  if (quotaExpiryMs(record) !== null) return null;
+  const observedMs = parseFiniteEpochMs(record.observed_at);
+  if (observedMs === null || typeof record.sanitized_message !== 'string') return null;
+  const matches = [...record.sanitized_message.matchAll(QUOTA_COUNTDOWN_RE)];
+  if (matches.length !== 1) return null;
+  const phraseCount = [...record.sanitized_message.matchAll(QUOTA_RESET_PHRASE_RE)].length;
+  if (phraseCount !== 1) return null;
+  const [, hoursRaw, minutesRaw, secondsRaw] = matches[0];
+  const hours = Number(hoursRaw);
+  const minutes = Number(minutesRaw);
+  const seconds = Number(secondsRaw);
+  if (!Number.isSafeInteger(hours) || !Number.isSafeInteger(minutes) || !Number.isSafeInteger(seconds) ||
+      hours < 0 || minutes >= 60 || seconds >= 60 ||
+      /^0\d+$/.test(minutesRaw) || /^0\d+$/.test(secondsRaw)) {
+    return null;
+  }
+  const durationMs = ((hours * 60 + minutes) * 60 + seconds) * 1000;
+  if (durationMs <= 0 || durationMs > QUOTA_GROUP_EXPIRY_MS) return null;
+  const expiryMs = observedMs + durationMs;
+  return Number.isSafeInteger(expiryMs) && expiryMs > observedMs
+    ? { ok: true, code: 'OK', ms: expiryMs }
+    : { ok: false, code: 'QUOTA_EXPIRY_INVALID', ms: null };
+}
+
+function quotaEvidenceExpiryMs(record) {
+  const structured = quotaExpiryMs(record);
+  if (structured !== null) return structured;
+  return quotaLegacyCountdownExpiryMs(record);
+}
+
+/**
+ * A validated legacy quota-exhausted record that carries a structured expiry
+ * field AND an explicit countdown must agree, otherwise its reset evidence is
+ * contradictory and must fail closed.
+ */
+function quotaLegacyEvidenceConsistent(record) {
+  const structured = quotaExpiryMs(record);
+  if (structured === null) return true;
+  if (!structured.ok) return false;
+  if ((record.schema_version !== undefined && record.schema_version !== 1) || Array.isArray(record.groups)) return true;
+  if (typeof record.sanitized_message !== 'string') return true;
+  if (!new RegExp(QUOTA_COUNTDOWN_RE.source, QUOTA_COUNTDOWN_RE.flags).test(record.sanitized_message)) return true;
+  const stripped = { ...record };
+  for (const key of QUOTA_EXPIRY_KEYS) delete stripped[key];
+  const countdown = quotaLegacyCountdownExpiryMs(stripped);
+  return countdown !== null && countdown.ok && countdown.ms === structured.ms;
+}
+
+/**
+ * Rank expiry facts monotonically: unknown/unbounded and invalid expiry are
+ * +Infinity and can never be shortened by a later finite expiry.
+ */
+function quotaEvidenceRank(entry) {
+  if (entry && entry.expires_at_invalid === true) {
+    return { order: Number.POSITIVE_INFINITY, invalid: true };
+  }
+  const expiry = quotaExpiryMs(entry);
+  if (expiry && !expiry.ok) {
+    return { order: Number.POSITIVE_INFINITY, invalid: true };
+  }
+  return { order: expiry ? expiry.ms : Number.POSITIVE_INFINITY, invalid: false };
+}
+
 function quotaEvidenceDeny(requestedModel, code, quota_model = null) {
   return {
     allow: false, code, quota_scope: QUOTA_SCOPE_SHARED,
     requested_model: requestedModel || null,
     quota_model, requested_group: providerGroupOf(requestedModel)
   };
+}
+
+function quotaGroupEntryValid(entry) {
+  return entry.status === 'EXHAUSTED' && entry.failure_category === 'QUOTA_EXHAUSTED' &&
+    entry.overage_policy === 'DENY_PAID_OVERAGE';
+}
+
+function quotaGroupScopeValid(entry) {
+  if (entry.scope === QUOTA_SCOPE_SHARED && entry.model_group === QUOTA_SCOPE_SHARED) return true;
+  return entry.scope === QUOTA_SCOPE_PROVIDER_GROUP &&
+    typeof entry.model === 'string' &&
+    providerGroupOf(entry.model) !== QUOTA_SCOPE_SHARED &&
+    entry.model_group === providerGroupOf(entry.model);
 }
 
 /**
@@ -147,50 +246,64 @@ function quotaEvidenceDeny(requestedModel, code, quota_model = null) {
  *     even when `model` is allowlisted and known.
  *   - Only a positively expired evidence entry may be ignored; unknown,
  *     invalid, or contradictory expiry fails closed.
- *   - Multi-group records persist independent provider-group exhaustion
+ *   - v2 and multi-group records persist independent provider-group exhaustion
  *     evidence; an unexpired other group remains blocked.
  */
 function quotaScopeAllows(requestedModel, quotaStatus, { now = () => new Date() } = {}) {
   const requestedGroup = providerGroupOf(requestedModel);
   const deny = quotaEvidenceDeny.bind(null, requestedModel);
 
-  if (!quotaStatus || quotaStatus.status !== 'EXHAUSTED' ||
-      quotaStatus.failure_category !== 'QUOTA_EXHAUSTED' ||
-      quotaStatus.overage_policy !== 'DENY_PAID_OVERAGE') {
+  const noActive = quotaStatus && quotaStatus.schema_version === QUOTA_EVIDENCE_SCHEMA &&
+    quotaStatus.executor === EXECUTOR_ID &&
+    ((quotaStatus.status === 'NO_ACTIVE_EXHAUSTION' && quotaStatus.overage_policy === 'DENY_PAID_OVERAGE') ||
+     (quotaStatus.status === 'ACTIVE' && quotaStatus.overage_policy === null &&
+      quotaStatus.error_code === null && quotaStatus.sanitized_message === '')) &&
+    quotaStatus.failure_category === null &&
+    quotaStatus.scope === QUOTA_SCOPE_PROVIDER_GROUP && quotaStatus.model_group === null &&
+    quotaStatus.model === null && Array.isArray(quotaStatus.groups) && quotaStatus.groups.length === 0;
+  if (quotaStatus == null || noActive) {
     return { allow: true, code: 'NO_PROVEN_QUOTA_EXHAUSTION', quota_scope: null,
       requested_model: requestedModel || null, quota_model: null,
       quota_group: null, requested_group: requestedGroup };
+  }
+  if (typeof quotaStatus !== 'object' || Array.isArray(quotaStatus) ||
+      quotaStatus.status !== 'EXHAUSTED' || quotaStatus.failure_category !== 'QUOTA_EXHAUSTED' ||
+      quotaStatus.overage_policy !== 'DENY_PAID_OVERAGE') {
+    return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
   }
 
   const nowMs = parseFiniteEpochMs(typeof now === 'function' ? now() : now);
   if (nowMs === null) return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
 
   if (quotaStatus.schema_version === QUOTA_EVIDENCE_SCHEMA && Array.isArray(quotaStatus.groups)) {
-    // Only a positively valid scoped record may carry independent group entries;
-    // missing/invalid scope fails closed even if `model` is allowlisted.
-    if (quotaStatus.scope !== QUOTA_SCOPE_PROVIDER_GROUP ||
-        !quotaStatus.model ||
-        providerGroupOf(quotaStatus.model) === QUOTA_SCOPE_SHARED ||
-        quotaStatus.model_group !== providerGroupOf(quotaStatus.model)) {
+    // In v2, `groups` is the sole authority; top-level scope/model are advisory
+    // provenance and must never shortcut or override group evaluation. Reject
+    // only contradictory advisory scope (shared scope with no shared evidence).
+    const groups = quotaStatus.groups;
+    if (quotaStatus.scope !== QUOTA_SCOPE_PROVIDER_GROUP &&
+        quotaStatus.scope !== QUOTA_SCOPE_SHARED) {
       return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
     }
-    const groups = quotaStatus.groups;
+    if (quotaStatus.scope === QUOTA_SCOPE_SHARED &&
+        !groups.some((entry) => entry && typeof entry === 'object' &&
+          entry.model_group === QUOTA_SCOPE_SHARED)) {
+      return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
+    }
     if (!groups.length) return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
     for (const entry of groups) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
         return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
       }
-      const expiry = quotaExpiryMs(entry);
+      if (!quotaGroupEntryValid(entry) || !quotaGroupScopeValid(entry) ||
+          entry.expires_at_invalid === true) {
+        return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', entry.model || quotaStatus.model || null);
+      }
+      const expiry = quotaEvidenceExpiryMs(entry);
       if (expiry && !expiry.ok) {
         return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', entry.model || quotaStatus.model || null);
       }
       if (expiry && expiry.ms <= nowMs) continue;
-      if (entry.status !== 'EXHAUSTED' || entry.failure_category !== 'QUOTA_EXHAUSTED' ||
-          entry.overage_policy !== 'DENY_PAID_OVERAGE' ||
-          entry.scope !== QUOTA_SCOPE_PROVIDER_GROUP ||
-          typeof entry.model !== 'string' ||
-          entry.model_group !== providerGroupOf(entry.model) ||
-          providerGroupOf(entry.model) === QUOTA_SCOPE_SHARED) {
+      if (entry.scope === QUOTA_SCOPE_SHARED) {
         return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', entry.model || quotaStatus.model || null);
       }
       if (providerGroupOf(entry.model) === requestedGroup) {
@@ -214,6 +327,17 @@ function quotaScopeAllows(requestedModel, quotaStatus, { now = () => new Date() 
   // Legacy single-record compatibility requires valid scope and a matching
   // provider group; exhausted evidence with missing/invalid scope is never
   // promoted into an independent group allowance.
+  if (quotaStatus.schema_version === 1 && quotaStatus.scope === undefined &&
+      quotaStatus.model_group === undefined) {
+    const expiry = quotaLegacyCountdownExpiryMs(quotaStatus);
+    if (expiry?.ok && expiry.ms <= nowMs) {
+      return { allow: true, code: 'QUOTA_EVIDENCE_EXPIRED_NO_ACTIVE_EXHAUSTION',
+        quota_scope: QUOTA_SCOPE_SHARED, requested_model: requestedModel,
+        quota_model: quotaStatus.model || null, quota_group: QUOTA_SCOPE_SHARED,
+        requested_group: requestedGroup, expires_at: new Date(expiry.ms).toISOString() };
+    }
+    return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
+  }
   if (quotaStatus.scope !== QUOTA_SCOPE_PROVIDER_GROUP ||
       !quotaStatus.model ||
       providerGroupOf(quotaStatus.model) === QUOTA_SCOPE_SHARED ||
@@ -221,8 +345,11 @@ function quotaScopeAllows(requestedModel, quotaStatus, { now = () => new Date() 
       quotaStatus.model_group !== providerGroupOf(quotaStatus.model)) {
     return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model || null);
   }
-  const expiry = quotaExpiryMs(quotaStatus);
+  const expiry = quotaEvidenceExpiryMs(quotaStatus);
   if (expiry && !expiry.ok) {
+    return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model);
+  }
+  if (expiry && !quotaLegacyEvidenceConsistent(quotaStatus)) {
     return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', quotaStatus.model);
   }
   if (expiry && expiry.ms <= nowMs) {
@@ -1016,6 +1143,11 @@ module.exports = {
   providerGroupOf,
   quotaScopeAllows,
   quotaExpiryMs,
+  quotaEvidenceExpiryMs,
+  quotaLegacyCountdownExpiryMs,
+  quotaLegacyEvidenceConsistent,
+  quotaEvidenceRank,
+  QUOTA_EXPIRY_KEYS,
   QUOTA_GROUP_EXPIRY_MS,
   QUOTA_EVIDENCE_LIMIT,
   QUOTA_EVIDENCE_SCHEMA,

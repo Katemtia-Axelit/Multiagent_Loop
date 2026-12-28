@@ -974,7 +974,7 @@ test('provider-group quota gating blocks Claude and shared/unknown scopes while 
     // New quota records persist the provider group and scope.
     const recorded = agyRunner.recordQuotaExhausted(root, {
       taskToken: 'DOT_AGY_QUOTA_RECORD_TEST_01',
-      model: 'claude-opus-5-5-medium',
+      model: 'claude-opus-5-5-medium', scope: 'PROVIDER_GROUP', modelGroup: 'claude-third-party',
       errorCode: 'AGY_QUOTA_EXHAUSTED',
       submissionState: 'UNKNOWN',
       sanitizedMessage: 'RESOURCE_EXHAUSTED (code 429)'
@@ -998,7 +998,7 @@ test('independent provider-group quota exhaustion persists in both orders, respe
   try {
     // Claude -> Gemini order.
     agyRunner.recordQuotaExhausted(root, {
-      taskToken: 'DOT_QUOTA_CLAUDE_01', model: 'claude-opus-5-5-medium',
+      taskToken: 'DOT_QUOTA_CLAUDE_01', model: 'claude-opus-5-5-medium', scope: 'PROVIDER_GROUP', modelGroup: 'claude-third-party',
       errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
       sanitizedMessage: '5-hour third-party usage limit reached', expiresAt: future, now
     });
@@ -1008,7 +1008,7 @@ test('independent provider-group quota exhaustion persists in both orders, respe
     assert.equal(agyContract.quotaScopeAllows('claude-sonnet-5-5-medium', afterClaude, { now }).allow, false);
 
     agyRunner.recordQuotaExhausted(root, {
-      taskToken: 'DOT_QUOTA_GEMINI_01', model: 'gemini-helium-high',
+      taskToken: 'DOT_QUOTA_GEMINI_01', model: 'gemini-helium-high', scope: 'PROVIDER_GROUP', modelGroup: 'gemini',
       errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
       sanitizedMessage: 'HTTP 429 RESOURCE_EXHAUSTED', expiresAt: later, now
     });
@@ -1021,7 +1021,7 @@ test('independent provider-group quota exhaustion persists in both orders, respe
     }
     // Expiry is honored without inventing any reset time: no expires_at means no expiry inference.
     const noExpiry = agyRunner.recordQuotaExhausted(path.join(base, 'none'), {
-      taskToken: 'DOT_QUOTA_NONE_01', model: 'claude-opus-5-5-medium',
+      taskToken: 'DOT_QUOTA_NONE_01', model: 'claude-opus-5-5-medium', scope: 'PROVIDER_GROUP', modelGroup: 'claude-third-party',
       errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
       sanitizedMessage: 'RESOURCE_EXHAUSTED', now
     });
@@ -1029,7 +1029,7 @@ test('independent provider-group quota exhaustion persists in both orders, respe
     assert.equal(noExpiry.groups[0].expires_at, undefined);
     // An expired incoming record never overwrites an unexpired group.
     const expiredReplay = agyRunner.recordQuotaExhausted(root, {
-      taskToken: 'DOT_QUOTA_CLAUDE_02', model: 'claude-opus-5-5-medium',
+      taskToken: 'DOT_QUOTA_CLAUDE_02', model: 'claude-opus-5-5-medium', scope: 'PROVIDER_GROUP', modelGroup: 'claude-third-party',
       errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
       sanitizedMessage: 'old evidence', expiresAt: past, now
     });
@@ -1043,7 +1043,7 @@ test('independent provider-group quota exhaustion persists in both orders, respe
     assert.equal(shared.scope, 'SHARED_OR_UNKNOWN');
     assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', shared, { now }).allow, false);
     assert.equal(agyRunner.recordQuotaExhausted(path.join(base, 'shared'), {
-      taskToken: 'DOT_QUOTA_SHARED_02', model: 'gemini-helium-high',
+      taskToken: 'DOT_QUOTA_SHARED_02', model: 'gemini-helium-high', scope: 'PROVIDER_GROUP', modelGroup: 'gemini',
       errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
       sanitizedMessage: 'RESOURCE_EXHAUSTED', expiresAt: future, now
     }).scope, 'SHARED_OR_UNKNOWN');
@@ -1056,7 +1056,7 @@ test('independent provider-group quota exhaustion persists in both orders, respe
       source_task_token: 'DOT_QUOTA_LEGACY_01', source_submission_state: 'UNKNOWN'
     }));
     const upgraded = agyRunner.recordQuotaExhausted(legacyRoot, {
-      taskToken: 'DOT_QUOTA_GEMINI_02', model: 'gemini-helium-high',
+      taskToken: 'DOT_QUOTA_GEMINI_02', model: 'gemini-helium-high', scope: 'PROVIDER_GROUP', modelGroup: 'gemini',
       errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
       sanitizedMessage: 'HTTP 429', expiresAt: future, now
     });
@@ -1067,12 +1067,12 @@ test('independent provider-group quota exhaustion persists in both orders, respe
     // Reverse order in a fresh root: Gemini -> Claude.
     const revRoot = path.join(base, 'reverse');
     agyRunner.recordQuotaExhausted(revRoot, {
-      taskToken: 'DOT_QUOTA_GEMINI_03', model: 'gemini-helium-high',
+      taskToken: 'DOT_QUOTA_GEMINI_03', model: 'gemini-helium-high', scope: 'PROVIDER_GROUP', modelGroup: 'gemini',
       errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
       sanitizedMessage: '429', expiresAt: future, now
     });
     agyRunner.recordQuotaExhausted(revRoot, {
-      taskToken: 'DOT_QUOTA_CLAUDE_03', model: 'claude-opus-5-5-medium',
+      taskToken: 'DOT_QUOTA_CLAUDE_03', model: 'claude-opus-5-5-medium', scope: 'PROVIDER_GROUP', modelGroup: 'claude-third-party',
       errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
       sanitizedMessage: '429', expiresAt: later, now
     });
@@ -1094,7 +1094,7 @@ test('independent provider-group quota exhaustion persists in both orders, respe
       'let out = null;',
       'for (let i = 0; i < 40; i++) {',
       '  try { out = r.recordQuotaExhausted(process.env.CONTROLLER_LOOP_ROOT, {',
-      '    taskToken: "DOT_CONC_" + args[0] + "_" + i, model: args[1],',
+      '    taskToken: "DOT_CONC_" + args[0] + "_" + i, model: args[1], scope: "PROVIDER_GROUP", modelGroup: args[1].startsWith("claude-") ? "claude-third-party" : "gemini",',
       '    errorCode: "AGY_QUOTA_EXHAUSTED", submissionState: "UNKNOWN",',
       '    sanitizedMessage: "HTTP 429", expiresAt: "2026-12-28T09:00:00.000Z", now }); break;',
       '  } catch (e) { if (e.code !== "AGY_QUOTA_STATUS_LOCK_BUSY" || i === 39) throw e; wait(15); }',
@@ -1138,7 +1138,7 @@ test('recording a group exhaustion preserves unexpired legacy unknown/global res
     source_submission_state: 'UNKNOWN', ...extra
   });
   const recordClaude = (root) => agyRunner.recordQuotaExhausted(root, {
-    taskToken: 'DOT_QUOTA_CLAUDE_SHARED', model: 'claude-opus-5-5-medium',
+    taskToken: 'DOT_QUOTA_CLAUDE_SHARED', model: 'claude-opus-5-5-medium', scope: 'PROVIDER_GROUP', modelGroup: 'claude-third-party',
     errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
     sanitizedMessage: '5-hour third-party usage limit reached', expiresAt: future, now
   });
@@ -1205,7 +1205,7 @@ test('concurrent independent group writers survive a busy status lock and fail c
     const sleepCalls = [];
     let releaseAfter = 2;
     const acquireWithRetry = () => agyRunner.recordQuotaExhausted(heldRoot, {
-      taskToken: 'DOT_QUOTA_BUSY_01', model: 'claude-opus-5-5-medium',
+      taskToken: 'DOT_QUOTA_BUSY_01', model: 'claude-opus-5-5-medium', scope: 'PROVIDER_GROUP', modelGroup: 'claude-third-party',
       errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
       sanitizedMessage: 'HTTP 429', expiresAt, now,
       lockRetries: 2, lockRetryDelayMs: 0, lockSleep: () => {
@@ -1224,7 +1224,7 @@ test('concurrent independent group writers survive a busy status lock and fail c
     // Permanent lock contention must throw conservatively without overwriting state.
     fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce: 'external-holder' }));
     assert.throws(() => agyRunner.recordQuotaExhausted(heldRoot, {
-      taskToken: 'DOT_QUOTA_BUSY_02', model: 'gemini-helium-high',
+      taskToken: 'DOT_QUOTA_BUSY_02', model: 'gemini-helium-high', scope: 'PROVIDER_GROUP', modelGroup: 'gemini',
       errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
       sanitizedMessage: 'HTTP 429', expiresAt, now,
       lockRetries: 1, lockRetryDelayMs: 0, lockSleep: () => {}
@@ -1250,7 +1250,7 @@ test('concurrent independent group writers survive a busy status lock and fail c
       'const now = () => new Date("2026-12-28T05:00:00.000Z");',
       'const args = process.argv.slice(1);',
       'r.recordQuotaExhausted(process.env.CONTROLLER_LOOP_ROOT, {',
-      '  taskToken: "DOT_CONC_LOCK_" + args[0], model: args[1],',
+      '  taskToken: "DOT_CONC_LOCK_" + args[0], model: args[1], scope: "PROVIDER_GROUP", modelGroup: args[1].startsWith("claude-") ? "claude-third-party" : "gemini",',
       '  errorCode: "AGY_QUOTA_EXHAUSTED", submissionState: "UNKNOWN",',
       '  sanitizedMessage: "HTTP 429", expiresAt: "2026-12-28T09:00:00.000Z", now });'
     ].join('\n');
@@ -1276,6 +1276,306 @@ test('concurrent independent group writers survive a busy status lock and fail c
       assert.equal(agyContract.quotaScopeAllows(model, concurrent, { now }).code,
         'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
     }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('monotone quota state survives global/unknown interleaving in both directions and out-of-order expiry evidence', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-quota-monotone-'));
+  const t5 = new Date('2026-12-28T05:00:00.000Z');
+  const t7 = new Date('2026-12-28T07:00:00.000Z');
+  const t9 = new Date('2026-12-28T09:00:00.000Z');
+  const t10 = new Date('2026-12-28T10:00:00.000Z');
+  const claude = (token, expires_at, observed_at) => ({
+    taskToken: token, model: 'claude-opus-5-5-medium', scope: 'PROVIDER_GROUP', modelGroup: 'claude-third-party',
+    errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
+    sanitized_message: '5-hour third-party usage limit reached',
+    ...(expires_at ? { expiresAt: expires_at } : {}), observed_at
+  });
+  const globalStatus = (observed_at, expires_at) => ({
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'SHARED_OR_UNKNOWN',
+    model_group: 'SHARED_OR_UNKNOWN', model: null,
+    source_task_token: 'DOT_QUOTA_GLOBAL', source_submission_state: 'UNKNOWN',
+    sanitized_message: 'global quota restriction', observed_at,
+    ...(expires_at ? { expires_at } : {})
+  });
+  const allows = (status, model, now) =>
+    agyContract.quotaScopeAllows(model, status, { now });
+  try {
+    // Direction 1: Claude -> unknown/global -> Claude.
+    const root1 = path.join(base, 'claude-global-claude');
+    fs.mkdirSync(path.join(root1, 'state', 'agy-cli'), { recursive: true });
+    fs.writeFileSync(agyRunner.quotaStatusPath(root1), JSON.stringify(
+      agyRunner.mergeQuotaExhaustionRecord(null, claude('DOT_C1', '2026-12-28T09:00:00.000Z', t5.toISOString()), t5)));
+    const afterGlobal = agyRunner.mergeQuotaExhaustionRecord(
+      agyRunner.readQuotaStatus(root1),
+      globalStatus('2026-12-28T05:30:00.000Z', '2026-12-28T06:00:00.000Z'), t5);
+    const afterClaude2 = agyRunner.mergeQuotaExhaustionRecord(afterGlobal,
+      claude('DOT_C2', '2026-12-28T09:30:00.000Z', '2026-12-28T04:45:00.000Z'), t5);
+    assert.equal(afterClaude2.scope, 'SHARED_OR_UNKNOWN');
+    // Both Gemini and Claude are blocked until the global entry is positively expired.
+    for (const model of ['gemini-helium-high', 'claude-sonnet-5-5-medium']) {
+      assert.equal(allows(afterClaude2, model, t5).code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+    }
+    const expiredGlobal = agyRunner.mergeQuotaExhaustionRecord(afterClaude2,
+      claude('DOT_C3', '2026-12-28T10:00:00.000Z', t7.toISOString()), t7);
+    assert.equal(expiredGlobal.groups.some((g) => g.model_group === 'SHARED_OR_UNKNOWN'), false);
+    assert.equal(allows(expiredGlobal, 'gemini-helium-high', t7).allow, true);
+    assert.equal(allows(expiredGlobal, 'claude-sonnet-5-5-medium', t7).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+    const afterClaudeExpiry = agyRunner.mergeQuotaExhaustionRecord(expiredGlobal,
+      claude('DOT_C4', '2026-12-28T04:00:00.000Z', '2026-12-28T08:00:00.000Z'), t10);
+    assert.equal(allows(afterClaudeExpiry, 'gemini-helium-high', t10).allow, true);
+    assert.equal(allows(afterClaudeExpiry, 'claude-sonnet-5-5-medium', t10).allow, true);
+
+    // Direction 2: unknown/global -> Claude -> unknown/global (unbounded global).
+    const root2 = path.join(base, 'global-claude-global');
+    const unboundedGlobal = globalStatus('2026-12-28T04:00:00.000Z', undefined);
+    const g1 = agyRunner.mergeQuotaExhaustionRecord(null, unboundedGlobal, t5);
+    const g2 = agyRunner.mergeQuotaExhaustionRecord(g1,
+      claude('DOT_C5', '2026-12-28T09:00:00.000Z', '2026-12-28T05:00:00.000Z'), t5);
+    const g3 = agyRunner.mergeQuotaExhaustionRecord(g2, unboundedGlobal, t7);
+    assert.equal(g3.groups.find((g) => g.model_group === 'SHARED_OR_UNKNOWN').expires_at, undefined);
+    assert.equal(allows(g3, 'gemini-helium-high', t10).code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+    // A later finite expiry can never shorten an unknown/unbounded global entry.
+    const g4 = agyRunner.mergeQuotaExhaustionRecord(g3,
+      globalStatus('2026-12-28T08:00:00.000Z', '2026-12-28T06:00:00.000Z'), t7);
+    assert.equal(g4.groups.find((g) => g.model_group === 'SHARED_OR_UNKNOWN').expires_at, undefined);
+    assert.equal(allows(g4, 'claude-sonnet-5-5-medium', t10).code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+    // An unknown/unbounded same-group entry never erases a longer finite expiry.
+    const finiteClaude = agyRunner.mergeQuotaExhaustionRecord(null,
+      claude('DOT_C6', '2026-12-28T10:00:00.000Z', '2026-12-28T04:00:00.000Z'), t5);
+    const unknownClaude = agyRunner.mergeQuotaExhaustionRecord(finiteClaude,
+      claude('DOT_C7', undefined, '2026-12-28T06:00:00.000Z'), t7);
+    assert.equal(unknownClaude.groups.find((g) => g.model_group === 'claude-third-party').expires_at, undefined);
+    const shorterFinite = agyRunner.mergeQuotaExhaustionRecord(unknownClaude,
+      claude('DOT_C8', '2026-12-28T06:00:00.000Z', '2026-12-28T07:00:00.000Z'), t7);
+    assert.equal(shorterFinite.groups.find((g) => g.model_group === 'claude-third-party').expires_at, undefined);
+
+    // Out-of-order same-group max: observed_at reversed relative to expires_at.
+    const maxRoot = path.join(base, 'out-of-order-max');
+    const lateObservationEarlyExpiry = claude('DOT_OLD_EARLY', '2026-12-28T06:00:00.000Z', '2026-12-28T07:00:00.000Z');
+    const earlyObservationLateExpiry = claude('DOT_OLD_LATE', '2026-12-28T10:00:00.000Z', '2026-12-28T04:00:00.000Z');
+    const max12 = agyRunner.mergeQuotaExhaustionRecord(
+      agyRunner.mergeQuotaExhaustionRecord(null, lateObservationEarlyExpiry, t5),
+      earlyObservationLateExpiry, t5);
+    const max21 = agyRunner.mergeQuotaExhaustionRecord(
+      agyRunner.mergeQuotaExhaustionRecord(null, earlyObservationLateExpiry, t5),
+      lateObservationEarlyExpiry, t5);
+    assert.equal(max12.groups[0].expires_at, '2026-12-28T10:00:00.000Z');
+    assert.equal(max21.groups[0].expires_at, '2026-12-28T10:00:00.000Z');
+    assert.equal(allows(max12, 'claude-sonnet-5-5-medium', t7).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+
+    // Invalid/contradictory expiry markers remain fail-closed and are never cleared.
+    const invalidRoot = path.join(base, 'invalid-expiry');
+    const invalid = agyRunner.mergeQuotaExhaustionRecord(null,
+      { ...claude('DOT_INVALID', undefined, t5.toISOString()), expiresAt: 'not-a-date' }, t5);
+    assert.equal(invalid.groups[0].expires_at_invalid, true);
+    assert.equal(allows(invalid, 'claude-sonnet-5-5-medium', t10).code,
+      'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+    const afterValid = agyRunner.mergeQuotaExhaustionRecord(invalid,
+      claude('DOT_VALID_AFTER', '2026-12-28T06:00:00.000Z', t7.toISOString()), t7);
+    assert.equal(afterValid.groups[0].expires_at_invalid, true);
+    assert.equal(allows(afterValid, 'claude-sonnet-5-5-medium', t10).code,
+      'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+
+    // Fail-closed on malformed legacy scope/model_group during migration.
+    for (const malformed of [
+      { ...globalStatus('2026-12-28T04:00:00.000Z'), scope: 'BOGUS' },
+      { ...globalStatus('2026-12-28T04:00:00.000Z'), model_group: 'gemini' },
+      { ...globalStatus('2026-12-28T04:00:00.000Z'), model: 'claude-opus-5-5-medium', model_group: 'gemini' }
+    ]) {
+      const migrated = agyRunner.mergeQuotaExhaustionRecord(malformed,
+        claude('DOT_GEMINI', '2026-12-28T09:00:00.000Z', t5.toISOString()), t5);
+      assert.equal(allows(migrated, 'gemini-helium-high', t5).code,
+        'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+      assert.equal(allows(migrated, 'claude-sonnet-5-5-medium', t5).code,
+        'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('bounded legacy explicit countdown migrates at exact expiry and rejects ambiguous reset evidence', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-quota-legacy-countdown-'));
+  const exact = new Date('2026-12-27T22:38:15.373Z');
+  const before = new Date('2026-12-27T22:38:15.372Z');
+  const after = new Date('2026-12-27T22:38:15.373Z');
+  const legacy = (extra = {}) => ({
+    status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE', scope: 'PROVIDER_GROUP',
+    model: 'claude-opus-5-5-medium', model_group: 'claude-third-party',
+    source_task_token: 'DOT_INFRA_AGY_CLAUDE_FAILURE_GUIDE_20261228_0210',
+    source_submission_state: 'UNKNOWN',
+    observed_at: '2026-12-27T18:11:32.373Z',
+    sanitized_message: '5-hour third-party usage limit reached. Resets in 4h26m43s. Switch to Gemini models or wait for your limit to reset.',
+    ...extra
+  });
+  const writeLegacy = (root, value) => {
+    fs.mkdirSync(path.join(agyRunner.quotaStatusPath(root), '..'), { recursive: true });
+    fs.writeFileSync(agyRunner.quotaStatusPath(root), JSON.stringify(value));
+  };
+  const geminiRecord = () => ({
+    taskToken: 'DOT_QUOTA_GEMINI_AFTER_LEGACY', model: 'gemini-helium-high', scope: 'PROVIDER_GROUP', modelGroup: 'gemini',
+    errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
+    sanitizedMessage: 'HTTP 429', expiresAt: '2026-12-27T23:30:00.000Z'
+  });
+  try {
+    const positiveRoot = path.join(base, 'positive');
+    writeLegacy(positiveRoot, legacy());
+    assert.equal(agyContract.quotaScopeAllows('claude-sonnet-5-5-medium',
+      agyRunner.readQuotaStatus(positiveRoot), { now: before }).code,
+      'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+    assert.equal(agyContract.quotaScopeAllows('gemini-helium-high',
+      agyRunner.readQuotaStatus(positiveRoot), { now: before }).allow, true);
+    assert.equal(agyContract.quotaScopeAllows('claude-sonnet-5-5-medium',
+      agyRunner.readQuotaStatus(positiveRoot), { now: exact }).code,
+      'QUOTA_EVIDENCE_EXPIRED_NO_ACTIVE_EXHAUSTION');
+
+    // At exact expiry, migration prunes the legacy Claude restriction while
+    // preserving the newer independent Gemini evidence.
+    const pruned = agyRunner.recordQuotaExhausted(positiveRoot, { ...geminiRecord(), now: () => exact });
+    assert.equal(pruned.schema_version, agyContract.QUOTA_EVIDENCE_SCHEMA);
+    assert.deepEqual(pruned.groups.map((g) => g.model_group), ['gemini']);
+    assert.equal(pruned.groups[0].expires_at, '2026-12-27T23:30:00.000Z');
+    assert.equal(agyContract.quotaScopeAllows('claude-sonnet-5-5-medium', pruned, { now: after }).allow, true);
+    assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', pruned, { now: after }).code,
+      'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+
+    // Just before expiry, the derived expiry is persisted as an ordinary fact
+    // and obeys monotone maximum (a later finite expiry cannot shorten it).
+    const preservedRoot = path.join(base, 'preserved');
+    writeLegacy(preservedRoot, legacy());
+    const preserved = agyRunner.recordQuotaExhausted(preservedRoot, { ...geminiRecord(), now: () => before });
+    assert.equal(preserved.groups.find((g) => g.model_group === 'claude-third-party').expires_at,
+      '2026-12-27T22:38:15.373Z');
+    assert.equal(agyContract.quotaScopeAllows('claude-sonnet-5-5-medium', preserved, { now: before }).code,
+      'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+    const shortened = agyRunner.mergeQuotaExhaustionRecord(preserved, {
+      ...geminiRecord(), model: 'claude-opus-5-5-medium', modelGroup: 'claude-third-party', scope: 'PROVIDER_GROUP', taskToken: 'DOT_QUOTA_CLAUDE_SHORT',
+      expiresAt: '2026-12-27T22:00:00.000Z', observed_at: before.toISOString()
+    }, before);
+    assert.equal(shortened.groups.find((g) => g.model_group === 'claude-third-party').expires_at,
+      '2026-12-27T22:38:15.373Z');
+
+    // Negative evidence stays blocked and never shortens or clears a surviving
+    // restriction. Generic quota text with no explicit countdown never yields a
+    // derived expiry; malformed/ambiguous/conflicting countdown evidence fails
+    // closed under SHARED_OR_UNKNOWN.
+    const explicit = 'Resets in 4h26m43s';
+    const negatives = [
+      legacy({ sanitized_message: '5-hour third-party usage limit reached. Switch to Gemini models.' }),
+      legacy({ sanitized_message: explicit, observed_at: undefined }),
+      legacy({ sanitized_message: explicit, observed_at: 'invalid-time' }),
+      legacy({ sanitized_message: 'Resets in 4h60m43s' }),
+      legacy({ sanitized_message: 'Resets in 4h26m60s' }),
+      legacy({ sanitized_message: 'Resets in 4h26m43s. Resets in 4h26m44s' }),
+      legacy({ sanitized_message: explicit, expires_at: '2026-12-27T23:00:00.000Z' }),
+      legacy({ sanitized_message: explicit, reset_at: '2026-12-27T23:00:00.000Z' })
+    ];
+    for (const [i, bad] of negatives.entries()) {
+      const badRoot = path.join(base, 'negative-' + i);
+      writeLegacy(badRoot, bad);
+      const merged = agyRunner.recordQuotaExhausted(badRoot, { ...geminiRecord(), now: () => after });
+      const claudeDecision = agyContract.quotaScopeAllows('claude-sonnet-5-5-medium', merged, { now: after });
+      assert.equal(claudeDecision.allow, false, JSON.stringify(bad));
+      assert.equal(claudeDecision.expires_at ?? null, null, JSON.stringify(bad));
+      if (i > 0) {
+        // Ambiguous or malformed explicit countdown evidence fails closed globally.
+        assert.equal(claudeDecision.code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', JSON.stringify(bad));
+        assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', merged, { now: after }).code,
+          'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', JSON.stringify(bad));
+      } else {
+        // Generic quota text without an explicit countdown stays blocked in its
+        // proven group, with no derived expiry and no expiry-based reset.
+        assert.equal(claudeDecision.code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP', JSON.stringify(bad));
+        assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', merged, { now: after }).code,
+          'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP', JSON.stringify(bad));
+      }
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('quota writes require explicit consistent scope and group even for a known model', () => {
+  const now = new Date('2026-12-28T05:00:00.000Z');
+  const record = { taskToken: 'DOT_QUOTA_SCOPE_TEST', model: 'claude-opus-5-5-medium',
+    errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
+    sanitizedMessage: 'HTTP 429', observed_at: now.toISOString() };
+  for (const corrupt of [{ status: 'BROKEN' }, { status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED', overage_policy: 'DENY_PAID_OVERAGE', groups: [null] }]) {
+    assert.throws(() => agyRunner.mergeQuotaExhaustionRecord(corrupt, record, now),
+      /AGY_QUOTA_(?:STATUS|EVIDENCE)_INVALID/);
+    assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', corrupt, { now }).allow, false);
+  }
+  for (const extra of [{}, { scope: 'BOGUS', modelGroup: 'claude-third-party' },
+    { scope: 'PROVIDER_GROUP' }, { scope: 'PROVIDER_GROUP', modelGroup: 'gemini' }]) {
+    const status = agyRunner.mergeQuotaExhaustionRecord(null, { ...record, ...extra }, now);
+    for (const model of ['claude-sonnet-5-5-medium', 'gemini-helium-high']) {
+      assert.equal(agyContract.quotaScopeAllows(model, status, { now }).code,
+        'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+    }
+  }
+});
+
+test('quota persistence leaves prior state intact on write failure and recovers deterministically on retry', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-quota-write-failure-'));
+  const fixed = new Date('2026-12-28T05:00:00.000Z');
+  const now = () => fixed;
+  const claudeRecord = (token) => ({
+    taskToken: token, model: 'claude-opus-5-5-medium', scope: 'PROVIDER_GROUP', modelGroup: 'claude-third-party',
+    errorCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'UNKNOWN',
+    sanitizedMessage: '429', expiresAt: '2026-12-28T09:00:00.000Z', now
+  });
+  try {
+    const root = path.join(base, 'atomic-write');
+    const prior = agyRunner.recordQuotaExhausted(root, claudeRecord('DOT_QUOTA_PRIOR'));
+    const statusFile = agyRunner.quotaStatusPath(root);
+    const lockFile = agyRunner.quotaStatusLockPath(root);
+    assert.equal(fs.existsSync(lockFile), false);
+    const priorBytes = fs.readFileSync(statusFile, 'utf8');
+    // Inject a writeAtomic failure by holding the lock with an unreadable
+    // directory state is unreliable across platforms; instead assert that a
+    // stale/non-owned lock and a busy lock never mutate prior state.
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, nonce: 'external-holder' }));
+    assert.throws(() => agyRunner.recordQuotaExhausted(root, claudeRecord('DOT_QUOTA_BUSY'), {
+      ...claudeRecord('DOT_QUOTA_BUSY'), lockRetries: 1, lockRetryDelayMs: 0, lockSleep: () => {}
+    }), (error) => error.code === 'AGY_QUOTA_STATUS_LOCK_BUSY');
+    assert.equal(fs.readFileSync(statusFile, 'utf8'), priorBytes);
+    assert.equal(agyRunner.readQuotaStatus(root).groups.length, prior.groups.length);
+    fs.unlinkSync(lockFile);
+    // Retry with the same evidence succeeds safely.
+    const retried = agyRunner.recordQuotaExhausted(root, claudeRecord('DOT_QUOTA_PRIOR'));
+    assert.equal(retried.groups[0].expires_at, '2026-12-28T09:00:00.000Z');
+    assert.equal(fs.existsSync(lockFile), false);
+    assert.equal(agyContract.quotaScopeAllows('gemini-helium-high', retried, { now }).allow, true);
+    assert.equal(agyContract.quotaScopeAllows('claude-sonnet-5-5-medium', retried, { now }).code,
+      'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+
+    // Inject a failure only at the atomic replacement of this test's status
+    // file. Permission bits do not reliably deny writes on Windows.
+    const renameSync = fs.renameSync;
+    try {
+      fs.renameSync = (source, destination) => {
+        if (destination === statusFile) throw Object.assign(new Error('injected rename failure'), { code: 'EACCES' });
+        return renameSync(source, destination);
+      };
+      assert.throws(() => agyRunner.recordQuotaExhausted(root, {
+        ...claudeRecord('DOT_QUOTA_WRITE_FAIL'), lockRetries: 0, lockRetryDelayMs: 0
+      }), (error) => error.code === 'EACCES');
+      assert.equal(fs.readFileSync(statusFile, 'utf8'), priorBytes);
+      assert.equal(fs.existsSync(lockFile), false);
+    } finally {
+      fs.renameSync = renameSync;
+    }
+    const recovered = agyRunner.recordQuotaExhausted(root, {
+      ...claudeRecord('DOT_QUOTA_RECOVER'), lockRetries: 0, lockRetryDelayMs: 0
+    });
+    assert.equal(recovered.groups[0].expires_at, '2026-12-28T09:00:00.000Z');
+    assert.equal(fs.existsSync(lockFile), false);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
@@ -1324,11 +1624,6 @@ test('Helium terminal protocol failures record structured verdicts without retry
       const add = runNode('src/batch/batch-supervisor.js', ['add', batchId, token,
         'DOT-AGY-HELIUM-001', 'Synthetic Helium terminal protocol verdict test'], scenarioEnv);
       assert.equal(add.status, 0, add.stderr + add.stdout);
-      agyRunner.recordQuotaExhausted(runRoot, {
-        taskToken: 'DOT_INFRA_AGY_CLAUDE_FAILURE_GUIDE_20261228_0210',
-        model: 'claude-opus-5-5-medium', errorCode: 'AGY_QUOTA_EXHAUSTED',
-        submissionState: 'UNKNOWN', sanitizedMessage: '5-hour third-party usage limit reached.'
-      });
       const manifestPath = path.join(runRoot, 'dispatch-plans', token + '.json');
       fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
       fs.writeFileSync(manifestPath, JSON.stringify({ plan_token: planToken, executor: 'agy-cli', task_token: token }));
