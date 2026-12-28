@@ -1874,6 +1874,48 @@ function stoppedUnboundSendEvidence(root,token,binding,state,runtime,receipt,int
  }
  return null;
 }
+// Registration failed before the AGY journal or CLI can be created. A missing
+// journal alone is insufficient: bind the exact stopped runner, diagnostic,
+// envelope, task, batch and unchanged workspace to an archive-only proof.
+function stoppedAgyRegistrationEvidence(root,m,e,binding,state,runtime,receipt,intent){
+ try{
+  const file=(...parts)=>path.join(root,...parts,m.task_token+'.json');
+  const envelope=file('envelopes'),task=file('tasks');
+  const log=path.join(root,'logs','dispatch-workers',m.task_token+'.log');
+  if(e.executor!=='agy-cli'||e.mode!=='Plan'||binding.executor!=='agy-cli'||
+   binding.state!=='ARMED'||binding.phase!=='PlanReady'||binding.no_retry!==true||
+   binding.conversation_id||binding.generation_id||state||receipt||
+   intent?.task_token!==m.task_token||intent.task_id!==m.task_id||intent.executor!=='agy-cli'||
+   intent.status!=='SEND_INTENT_NO_AUTO_RETRY'||runtime?.task_token!==m.task_token||
+   runtime.task_id!==m.task_id||runtime.status!=='CHILD_EXITED_WITHOUT_RECEIPT'||
+   runtime.runner_exit_code!==1||runtime.no_retry!==true||runtime.receipt_missing!==true||
+   runtime.state!=null||!runtime.runner_exited_at||runtime.runner_received_task_token!==m.task_token||
+   ![runtime.runner_pid,runtime.supervisor_pid].every(p=>Number.isSafeInteger(p)&&p>0)||
+   !runtime.envelope_sha256||runtime.envelope_sha256!==intent.envelope_sha256||
+   shaFile(envelope)!==intent.envelope_sha256||shaFile(task)!==intent.envelope_sha256||
+   fs.existsSync(file('state','agy-cli').replace(/\.json$/,'.plan.json'))||
+   fs.existsSync(file('state','agy-cli').replace(/\.json$/,'.agent.json'))||
+   fs.existsSync(file('state','agy-cli').replace(/\.json$/,'.build.json'))||
+   fs.existsSync(file('state','agy-build-invocations'))||
+   fs.existsSync(file('state','agy-plans').replace(/\.json$/,'.plan.md'))||
+   fs.existsSync(file('collections'))||claimRows(root,m.task_token).length!==0)return null;
+  const diagnostic=readMaybe(log);
+  if(diagnostic?.ok!==false||diagnostic.no_retry!==true||typeof diagnostic.error!=='string'||
+   !diagnostic.error.startsWith('CONTROLLER_register_FAILED:'))return null;
+  const detail=JSON.parse(diagnostic.error.slice('CONTROLLER_register_FAILED:'.length));
+  if(detail.ok!==false||detail.code!=='BATCH_LEDGER_LOCK_BUSY'||detail.reason!=='BATCH_LEDGER_LOCK_BUSY'||
+   detail.task_token!==m.task_token)return null;
+  const memberships=findCanonicalMembership(root,m.task_token);
+  if(memberships.length!==1||memberships[0].batch_id!==e.batch_id||
+   memberships[0].row.task_id!==m.task_id||memberships[0].ledger.status!=='OPEN'||
+   memberships[0].row.resolution)return null;
+  const base=derivedScope.baseline(e.workspace);
+  if(base.head!==binding.derived_scope_base?.head||base.dirty.length!==0)return null;
+  return {kind:'STOPPED_AGY_REGISTRATION_LOCK_BUSY_UNKNOWN',delivery_outcome:'UNKNOWN',no_retry:true,
+   envelope_sha256:shaFile(envelope),task_sha256:shaFile(task),worker_log_sha256:shaFile(log),
+   baseline_head:base.head,runner_pid:runtime.runner_pid,supervisor_pid:runtime.supervisor_pid};
+ }catch{return null}
+}
 function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
  // A failed headless Plan can have a real CLI terminal result but no dispatch
  // receipt. This proof permits archival only, never a retry or a successful Plan.
@@ -2041,19 +2083,20 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
   }
  }
  const stoppedAgy=stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent);
+ const stoppedAgyRegistration=stoppedAgyRegistrationEvidence(root,m,e,binding,state,runtime,receipt,intent);
  const stoppedUnbound=stoppedUnboundSendEvidence(root,m.task_token,binding,state,runtime,receipt,intent);
  const stoppedControllerReady=state?.state==='CONTROLLER_READY'&&
   (binding.phase==='BuildComplete'||stoppedReviewedPlan);
- assert(state?.task_token===m.task_token&&
+ assert(!!stoppedAgyRegistration||(state?.task_token===m.task_token&&
   (state.task_id===undefined||state.task_id===m.task_id)&&
-  (state.state==='DISPATCHED'||stoppedControllerReady||!!stoppedUnbound||!!stoppedAgy),
+  (state.state==='DISPATCHED'||stoppedControllerReady||!!stoppedUnbound||!!stoppedAgy)),
   'OPERATOR_ARCHIVE_LIFECYCLE_IDENTITY_MISMATCH');
  assert(intent?.task_token===m.task_token&&intent.task_id===m.task_id&&
   intent.status==='SEND_INTENT_NO_AUTO_RETRY','OPERATOR_ARCHIVE_INTENT_MISMATCH');
- assert(!!stoppedUnbound||!!stoppedAgy||(runtime?.task_token===m.task_token&&runtime.task_id===m.task_id&&
+ assert(!!stoppedUnbound||!!stoppedAgy||!!stoppedAgyRegistration||(runtime?.task_token===m.task_token&&runtime.task_id===m.task_id&&
   runtime.status==='RECEIPT_CONFIRMED'&&runtime.runner_exit_code===0&&typeof runtime.runner_exited_at==='string'),
   'OPERATOR_ARCHIVE_RUNNER_NOT_EXITED');
- assert(!!stoppedUnbound||!!stoppedAgy||(receipt?.task_token===m.task_token&&receipt.task_id===m.task_id&&receipt.status==='SUBMITTED'&&
+ assert(!!stoppedUnbound||!!stoppedAgy||!!stoppedAgyRegistration||(receipt?.task_token===m.task_token&&receipt.task_id===m.task_id&&receipt.status==='SUBMITTED'&&
   path.resolve(receipt.workspace||'').toLowerCase()===path.resolve(requestedWorkspace).toLowerCase()),
   'OPERATOR_ARCHIVE_RECEIPT_MISMATCH');
  const occupancy=occupancyProbe(root,m.task_token);
@@ -2074,12 +2117,13 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
   ...(stoppedTerminalEvidence?{reviewed_plan_terminal_evidence:stoppedTerminalEvidence}:{}),
   ...(stoppedUnbound?{stopped_unbound_send_evidence:stoppedUnbound}:{}),
   ...(stoppedAgy?{stopped_agy_plan_evidence:stoppedAgy}:{}),
+  ...(stoppedAgyRegistration?{stopped_agy_registration_evidence:stoppedAgyRegistration}:{}),
   source_snapshot:operatorArchiveSourceSnapshot(root,m.task_token,binding,occupancy,now),
   };
  const result=archiveActiveBinding(root,{taskId:m.task_id,taskToken:m.task_token,
   expectedWorkspace:requestedWorkspace,expectedActiveSha256:bindingDigest(binding),archiveRecord:record});
  return {...result,task_id:m.task_id,task_token:m.task_token,delivery_outcome:'UNKNOWN',no_retry:true,
-  previous_runner_state:state.state,late_event_policy:'NO_ACTIVE_TASK_BINDING'};
+  previous_runner_state:state?.state||null,late_event_policy:'NO_ACTIVE_TASK_BINDING'};
 }
 function settledPlanWakeMismatch(root,prior,claim,resolvesPriorTaskToken){
  assert(resolvesPriorTaskToken===prior.task_token,'PRIOR_PLAN_FAILURE_REVIEW_REQUIRED');
@@ -4095,5 +4139,5 @@ module.exports={closedDirectAgentBatchMatches,directAgentTokenTail,directAgentRe
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
  inspectBindingScope,hookFor,knownHookModelId,
  resolveTaskToken,
- terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,stoppedAgyPlanEvidence,explicitAgyBuildFiles,
+ terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,stoppedAgyPlanEvidence,stoppedAgyRegistrationEvidence,explicitAgyBuildFiles,
  preClickMenuRecoveryEvidence,acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
