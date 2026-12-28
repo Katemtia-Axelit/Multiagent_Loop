@@ -6,9 +6,11 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { discoverMihomoPipe, inspectMihomo, latestProbeStatus, planDevListener,
-  probeDevelopmentEgress, readMihomoPanelStatus, readVergeScriptStage, refreshVergeScriptStage,
-  runDevelopmentCommand, stageVergeScript } = require('../../src/dev-env/mihomo-dev-scope.js');
+const { DEV_SERVICE_TARGETS, classifyDevProxyFault, discoverMihomoPipe, inspectMihomo,
+  latestProbeStatus, latestRecoveryStatus, planDevListener, probeDevelopmentEgress, putJson,
+  rankHealthyCandidates, readMihomoPanelStatus, readVergeScriptStage, recoverDevelopmentProxy,
+  refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript } = require('../../src/dev-env/mihomo-dev-scope.js');
+const { main: cliMain } = require('../../src/dev-env/mihomo-dev-cli.js');
 
 test('read-only Mihomo status returns counts and never exposes proxy/group names', async () => {
   const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
@@ -294,4 +296,453 @@ test('explicit development command is refused unless the exact routed listener i
       ...(endpoint === '/configs' ? { listeners: [{ name: 'different', listen: '127.0.0.1', port: 17897, proxy: 'MAL-DEV-PROXY' }] } : {}) }) });
   assert.equal(mismatch.code, 'DEV_LISTENER_CONFIG_NOT_CONFIGURED');
   assert.equal(spawnCount, 1);
+});
+
+function selectorResponses({
+  groupType = 'Selector',
+  nowMember = 'node-orig',
+  members = ['node-orig', 'node-fast', 'node-backup'],
+  extraGroup = null,
+  extraListener = null,
+  rules = [],
+  providerExtra = []
+} = {}) {
+  const recent = '2026-12-28T09:59:30.000Z';
+  const proxies = {
+    'node-orig': { name: 'node-orig', type: 'AnyTLS', history: [{ delay: 300, time: recent }] },
+    'node-fast': { name: 'node-fast', type: 'AnyTLS', history: [{ delay: 45, time: recent }] },
+    'node-backup': { name: 'node-backup', type: 'AnyTLS', history: [{ delay: 95, time: recent }] },
+    'PRIVATE-DEFAULT': { name: 'PRIVATE-DEFAULT', type: 'Selector', all: ['node-orig'], now: 'node-orig' },
+    'STEAM-GAME': { name: 'STEAM-GAME', type: 'URLTest', all: ['node-backup'], now: 'node-backup' },
+    'MAL-DEV-PROXY': { name: 'MAL-DEV-PROXY', type: groupType, all: members, now: nowMember }
+  };
+  if (extraGroup) proxies[extraGroup.name] = extraGroup;
+  const listeners = [{ name: 'mal-dev-loopback', listen: '127.0.0.1', port: 17897, proxy: 'MAL-DEV-PROXY' }];
+  if (extraListener) listeners.push(extraListener);
+  const providerProxies = [
+    { name: 'node-orig' }, { name: 'node-fast' }, { name: 'node-backup' },
+    ...providerExtra.map(name => ({ name }))
+  ];
+  return {
+    '/version': { version: 'v1.19.33' },
+    '/configs': { mode: 'rule', secret: 'super-secret-token', listeners },
+    '/proxies': { proxies },
+    '/rules': { rules },
+    '/providers/proxies': { providers: { p: { type: 'Proxy', proxies: providerProxies } } },
+    '/providers/rules': { providers: {} }
+  };
+}
+
+test('per-service egress probe checks allowlisted services, rejects unknown targets, and preserves partial failure visibility', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-services-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    const invalid = await probeDevelopmentEgress({ dataRoot, services: ['invalid-svc'] });
+    assert.deepEqual(invalid, { ok: false, code: 'DEV_SERVICE_TARGET_INVALID' });
+
+    const seenTargets = [];
+    const result = await probeDevelopmentEgress({
+      dataRoot,
+      services: ['npm', 'github'],
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => selectorResponses({ groupType: 'Fallback' })[endpoint],
+      connect: (_host, _port, done) => done(true),
+      spawnSync: (_node, args) => {
+        const script = args[2];
+        seenTargets.push(script);
+        if (script.includes(DEV_SERVICE_TARGETS.npm.url)) return { status: 0, stdout: '{"status":200,"ok":true}' };
+        return { status: 0, stdout: '{"error_code":"ETIMEDOUT"}' };
+      }
+    });
+    assert.equal(seenTargets.length, 2);
+    assert.equal(result.code, 'PROBE_EVENT_RECORDED');
+    assert.equal(result.event.state, 'UNREACHABLE');
+    assert.equal(result.event.reason, 'ETIMEDOUT');
+    assert.equal(result.event.services.npm.state, 'REACHABLE');
+    assert.equal(result.event.services.github.state, 'UNREACHABLE');
+    assert.equal(result.event.services.github.reason, 'ETIMEDOUT');
+    const fresh = latestProbeStatus(dataRoot, '2026-12-28T10:01:00.000Z');
+    assert.equal(fresh.state, 'UNREACHABLE');
+    assert.equal(fresh.services.npm.state, 'REACHABLE');
+    assert.equal(latestProbeStatus(dataRoot, '2026-12-28T10:06:00.000Z').state, 'UNKNOWN');
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('rankHealthyCandidates and explicit selector staging enforce low-latency ordering and remain uninstalled', () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-selector-stage-'));
+  try {
+    const snapshot = planningSnapshot();
+    const ranked = rankHealthyCandidates(snapshot, { excludeNames: ['fast-node'] });
+    assert.equal(ranked.ok, true);
+    assert.deepEqual(ranked.candidates.map(item => item.name), ['slow-node']);
+
+    const selectorPlan = planDevListener(snapshot, { port: 17897, occupied_tcp_ports: [], group_type: 'selector' });
+    assert.equal(selectorPlan.ok, true);
+    assert.equal(selectorPlan.scope.group_type, 'selector');
+    const config = { proxies: [{ name: 'fast-node' }, { name: 'slow-node' }], 'proxy-groups': [], listeners: [] };
+    vm.runInNewContext(`${selectorPlan.script}\nmain(config);`, { config });
+    assert.equal(config['proxy-groups'][0].type, 'select');
+    assert.deepEqual(Array.from(config['proxy-groups'][0].proxies), ['fast-node', 'slow-node']);
+
+    const staged = stageVergeScript(snapshot, { port: 17897, occupied_tcp_ports: [], group_type: 'selector' }, dataRoot);
+    assert.equal(staged.ok, true);
+    assert.equal(staged.manifest.state, 'STAGED_NOT_INSTALLED');
+    assert.equal(staged.manifest.installed, false);
+    assert.equal(staged.manifest.group_type, 'selector');
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('recoverDevelopmentProxy reports non-mutating BLOCKED with staged metadata when MAL-DEV-PROXY is absent', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-missing-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    const staged = stageVergeScript(planningSnapshot(), { port: 17897, occupied_tcp_ports: [] }, dataRoot);
+    assert.equal(staged.ok, true);
+    let spawned = false;
+    let putCalled = false;
+    const result = await recoverDevelopmentProxy({
+      dataRoot,
+      apply: false,
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => probeResponses({ group: false })[endpoint],
+      putJson: async () => { putCalled = true; },
+      connect: (_host, _port, done) => done(false),
+      spawnSync: () => { spawned = true; return { status: 0 }; }
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'DEV_GROUP_NOT_CONFIGURED');
+    assert.equal(result.state, 'BLOCKED');
+    assert.equal(result.mutated, false);
+    assert.equal(result.fault_attribution, 'DEV_GROUP_MISSING');
+    assert.equal(result.stage_state, 'STAGED_NOT_INSTALLED');
+    assert.equal(result.stage_sha256, staged.manifest.script_sha256);
+    assert.equal(Object.hasOwn(result, 'script'), false);
+    assert.equal(spawned, false);
+    assert.equal(putCalled, false);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('recoverDevelopmentProxy distinguishes native fallback from selector recovery and refuses fallback pinning', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-modes-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    let putCalled = false;
+    const common = {
+      dataRoot,
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      putJson: async () => { putCalled = true; },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => ({ status: 0, stdout: '{"error_code":"ECONNRESET"}' })
+    };
+
+    const fallbackRes = await recoverDevelopmentProxy({
+      ...common,
+      apply: true,
+      getJson: async (_pipe, endpoint) => selectorResponses({ groupType: 'Fallback' })[endpoint]
+    });
+    assert.equal(fallbackRes.ok, false);
+    assert.equal(fallbackRes.code, 'DEV_FALLBACK_PINNING_REFUSED');
+    assert.equal(fallbackRes.state, 'NATIVE_FALLBACK_ONLY');
+    assert.equal(fallbackRes.mode, 'NATIVE_FALLBACK_ONLY');
+    assert.equal(fallbackRes.mutated, false);
+    assert.equal(putCalled, false);
+
+    const drySelector = await recoverDevelopmentProxy({
+      ...common,
+      apply: false,
+      getJson: async (_pipe, endpoint) => selectorResponses({ groupType: 'Selector' })[endpoint]
+    });
+    assert.equal(drySelector.ok, false);
+    assert.equal(drySelector.code, 'SCOPED_MUTATION_OPT_IN_REQUIRED');
+    assert.equal(drySelector.mode, 'SELECTOR_DRY_RUN');
+    assert.equal(drySelector.mutated, false);
+    assert.equal(putCalled, false);
+
+    const urlTestRes = await recoverDevelopmentProxy({
+      ...common,
+      apply: true,
+      getJson: async (_pipe, endpoint) => selectorResponses({ groupType: 'URLTest' })[endpoint]
+    });
+    assert.equal(urlTestRes.ok, false);
+    assert.equal(urlTestRes.code, 'DEV_GROUP_UNSUPPORTED_GROUP_TYPE');
+    assert.equal(urlTestRes.fault_attribution, 'DEV_GROUP_UNSAFE');
+    assert.equal(putCalled, false);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('scoped PUT guard and recoverDevelopmentProxy refuse shared references, wrong endpoints, and unsafe members', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-guards-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    await assert.rejects(() => putJson('\\\\.\\pipe\\other', '/proxies/MAL-DEV-PROXY', { name: 'x' }),
+      { code: 'MIHOMO_PRODUCTION_PIPE_ID_INVALID' });
+    await assert.rejects(() => putJson(pipe, '/proxies/GLOBAL', { name: 'x' }),
+      { code: 'SCOPED_PUT_ENDPOINT_FORBIDDEN' });
+    await assert.rejects(() => putJson(pipe, '/configs', { mode: 'global' }),
+      { code: 'SCOPED_PUT_ENDPOINT_FORBIDDEN' });
+
+    let putCalled = false;
+    const base = {
+      dataRoot,
+      apply: true,
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      putJson: async () => { putCalled = true; },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => ({ status: 0, stdout: '{"status":200,"ok":true}' })
+    };
+
+    const sharedGroup = await recoverDevelopmentProxy({
+      ...base,
+      getJson: async (_pipe, endpoint) => selectorResponses({
+        extraGroup: { name: 'OTHER-GROUP', type: 'Selector', all: ['MAL-DEV-PROXY'] }
+      })[endpoint]
+    });
+    assert.equal(sharedGroup.code, 'DEV_GROUP_SHARED_REFERENCE');
+    assert.equal(sharedGroup.fault_attribution, 'DEV_GROUP_UNSAFE');
+
+    const sharedRule = await recoverDevelopmentProxy({
+      ...base,
+      getJson: async (_pipe, endpoint) => selectorResponses({
+        rules: [{ type: 'DOMAIN-SUFFIX', payload: 'example.com', proxy: 'MAL-DEV-PROXY' }]
+      })[endpoint]
+    });
+    assert.equal(sharedRule.code, 'DEV_GROUP_SHARED_REFERENCE');
+
+    const sharedListener = await recoverDevelopmentProxy({
+      ...base,
+      getJson: async (_pipe, endpoint) => selectorResponses({
+        extraListener: { name: 'other-listener', listen: '127.0.0.1', port: 7897, proxy: 'MAL-DEV-PROXY' }
+      })[endpoint]
+    });
+    assert.equal(sharedListener.code, 'DEV_LISTENER_CONFIG_SHARED_REFERENCE');
+    assert.equal(sharedListener.fault_attribution, 'DEV_LISTENER_UNSAFE');
+
+    const unsafeMember = await recoverDevelopmentProxy({
+      ...base,
+      getJson: async (_pipe, endpoint) => selectorResponses({
+        members: ['node-orig', 'DIRECT']
+      })[endpoint]
+    });
+    assert.equal(unsafeMember.code, 'DEV_GROUP_UNSAFE_OR_EMPTY');
+    assert.equal(putCalled, false);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('opt-in selector recovery uses exact PUT/readback, verifies post-switch egress, and sanitizes logs', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-recover-ok-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    const puts = [];
+    const result = await recoverDevelopmentProxy({
+      dataRoot,
+      apply: true,
+      services: ['npm', 'github'],
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => {
+        if (endpoint === '/proxies/MAL-DEV-PROXY') return responses['/proxies'].proxies['MAL-DEV-PROXY'];
+        return responses[endpoint];
+      },
+      putJson: async (_pipe, endpoint, body) => {
+        puts.push({ endpoint, body });
+        responses['/proxies'].proxies['MAL-DEV-PROXY'].now = body.name;
+      },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => {
+        const current = responses['/proxies'].proxies['MAL-DEV-PROXY'].now;
+        if (current === 'node-fast') return { status: 0, stdout: '{"status":200,"ok":true}' };
+        return { status: 0, stdout: '{"error_code":"ETIMEDOUT"}' };
+      }
+    });
+    assert.deepEqual(puts, [{ endpoint: '/proxies/MAL-DEV-PROXY', body: { name: 'node-fast' } }]);
+    assert.equal(result.ok, true);
+    assert.equal(result.code, 'DEV_PROXY_RECOVERED_VERIFIED');
+    assert.equal(result.state, 'RECOVERED');
+    assert.equal(result.mode, 'SELECTOR_RECOVERY');
+    assert.equal(result.mutated, true);
+    assert.equal(result.verified, true);
+    assert.equal(result.services.npm.state, 'REACHABLE');
+    assert.equal(result.services.github.state, 'REACHABLE');
+    assert.equal(responses['/proxies'].proxies['PRIVATE-DEFAULT'].now, 'node-orig');
+    assert.equal(responses['/proxies'].proxies['STEAM-GAME'].now, 'node-backup');
+
+    const stored = fs.readFileSync(path.join(dataRoot, 'health', 'dev-proxy-recovery.json'), 'utf8');
+    const serialized = JSON.stringify(result) + stored;
+    for (const secret of ['node-orig', 'node-fast', 'node-backup', 'PRIVATE-DEFAULT', 'STEAM-GAME', 'super-secret-token', '0123456789abcdef'])
+      assert.equal(serialized.includes(secret), false);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('post-switch verification failure rolls back prior member and enforces bounded retry/debounce', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-rollback-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    let clockMs = Date.parse('2026-12-28T10:00:00.000Z');
+    const puts = [];
+    let allowHealthy = false;
+    const opts = {
+      dataRoot,
+      apply: true,
+      services: ['npm', 'github'],
+      now: () => new Date(clockMs).toISOString(),
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => {
+        if (endpoint === '/proxies/MAL-DEV-PROXY') return responses['/proxies'].proxies['MAL-DEV-PROXY'];
+        return responses[endpoint];
+      },
+      putJson: async (_pipe, endpoint, body) => {
+        puts.push({ endpoint, body });
+        responses['/proxies'].proxies['MAL-DEV-PROXY'].now = body.name;
+      },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => allowHealthy
+        ? { status: 0, stdout: '{"status":200,"ok":true}' }
+        : { status: 0, stdout: '{"error_code":"ETIMEDOUT"}' }
+    };
+
+    const attempt1 = await recoverDevelopmentProxy(opts);
+    assert.equal(attempt1.ok, false);
+    assert.equal(attempt1.code, 'POST_SWITCH_VERIFICATION_FAILED');
+    assert.equal(attempt1.mutated, true);
+    assert.equal(attempt1.verified, false);
+    assert.equal(attempt1.rollback_state, 'ATTEMPTED_OK');
+    assert.equal(attempt1.attempt, 1);
+    assert.equal(responses['/proxies'].proxies['MAL-DEV-PROXY'].now, 'node-orig');
+    assert.deepEqual(puts.map(p => p.body.name), ['node-fast', 'node-orig']);
+
+    clockMs += 10_000;
+    const debounced = await recoverDevelopmentProxy(opts);
+    assert.equal(debounced.ok, false);
+    assert.equal(debounced.code, 'RECOVERY_DEBOUNCED');
+    assert.equal(puts.length, 2);
+
+    clockMs += 30_000;
+    const attempt2 = await recoverDevelopmentProxy(opts);
+    assert.equal(attempt2.ok, false);
+    assert.equal(attempt2.code, 'POST_SWITCH_VERIFICATION_FAILED');
+    assert.equal(attempt2.attempt, 2);
+    assert.equal(attempt2.rollback_state, 'ATTEMPTED_OK');
+    assert.deepEqual(puts.slice(2).map(p => p.body.name), ['node-backup', 'node-orig']);
+
+    clockMs += 40_000;
+    const exhausted = await recoverDevelopmentProxy(opts);
+    assert.equal(exhausted.ok, false);
+    assert.equal(exhausted.code, 'RECOVERY_BUDGET_EXHAUSTED');
+    assert.equal(exhausted.mutated, false);
+    assert.equal(puts.length, 4);
+    assert.equal(latestRecoveryStatus(dataRoot, new Date(clockMs).toISOString()).attempts_in_window, 2);
+
+    clockMs += 11 * 60_000;
+    allowHealthy = true;
+    const recoveredHealthy = await recoverDevelopmentProxy(opts);
+    assert.equal(recoveredHealthy.ok, true);
+    assert.equal(recoveredHealthy.code, 'DEV_PROXY_HEALTHY');
+    assert.equal(latestRecoveryStatus(dataRoot, new Date(clockMs).toISOString()).attempts_in_window, 0);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('CLI heal defaults to read-only, exposes explicit --apply opt-in, and rejects invalid flags', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-cli-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    let putCount = 0;
+    const sharedDeps = {
+      dataRoot,
+      healOptions: {
+        now: () => '2026-12-28T10:00:00.000Z',
+        discoverPipe: () => ({ ok: true, pipePath: pipe }),
+        getJson: async (_pipe, endpoint) => endpoint === '/proxies/MAL-DEV-PROXY'
+          ? responses['/proxies'].proxies['MAL-DEV-PROXY']
+          : responses[endpoint],
+        putJson: async (_pipe, _endpoint, body) => {
+          putCount++;
+          responses['/proxies'].proxies['MAL-DEV-PROXY'].now = body.name;
+        },
+        connect: (_host, _port, done) => done(true),
+        spawnSync: () => responses['/proxies'].proxies['MAL-DEV-PROXY'].now === 'node-fast'
+          ? { status: 0, stdout: '{"status":200,"ok":true}' }
+          : { status: 0, stdout: '{"error_code":"ETIMEDOUT"}' }
+      }
+    };
+
+    const readOnly = await cliMain(['heal'], sharedDeps);
+    assert.equal(readOnly.ok, false);
+    assert.equal(readOnly.result.code, 'SCOPED_MUTATION_OPT_IN_REQUIRED');
+    assert.equal(putCount, 0);
+
+    const applied = await cliMain(['heal', '--services', 'npm,github', '--apply'], sharedDeps);
+    assert.equal(applied.ok, true);
+    assert.equal(applied.result.code, 'DEV_PROXY_RECOVERED_VERIFIED');
+    assert.equal(putCount, 1);
+
+    assert.equal((await cliMain(['heal', '--bogus'], sharedDeps)).code, 'USAGE');
+    assert.equal((await cliMain(['probe', '--services', 'invalid'], sharedDeps)).result.code, 'DEV_SERVICE_TARGET_INVALID');
+    assert.equal(classifyDevProxyFault({ pipeOk: false }), 'PIPE_UNAVAILABLE');
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('access denial never rotates and uncertain scoped writes cannot be retried', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-denial-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    const responses = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    let puts = 0;
+    let denied = true;
+    let healthy = false;
+    const opts = {
+      dataRoot, apply: true, now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => endpoint === '/proxies/MAL-DEV-PROXY'
+        ? responses['/proxies'].proxies['MAL-DEV-PROXY'] : responses[endpoint],
+      putJson: async () => { puts++; throw new Error('synthetic timeout'); },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => ({ status: 0, stdout: JSON.stringify({ status: healthy ? 200 : denied ? 403 : 503, ok: healthy }) })
+    };
+    const access = await recoverDevelopmentProxy(opts);
+    assert.equal(access.code, 'DEV_SERVICE_ACCESS_DENIED_NO_SWITCH');
+    assert.equal(puts, 0);
+    denied = false;
+    const uncertain = await recoverDevelopmentProxy(opts);
+    assert.equal(uncertain.mutation_state, 'UNKNOWN');
+    assert.equal(uncertain.mutated, null);
+    assert.equal(uncertain.no_retry, true);
+    const blocked = await recoverDevelopmentProxy(opts);
+    assert.equal(blocked.code, 'SCOPED_SWITCH_OUTCOME_UNKNOWN');
+    assert.equal(puts, 1);
+    healthy = true;
+    assert.equal((await recoverDevelopmentProxy(opts)).code, 'SCOPED_SWITCH_OUTCOME_UNKNOWN');
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('rechecks exclusive developer scope immediately before switching', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-scope-change-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    const normal = selectorResponses();
+    const changed = selectorResponses({ extraGroup: {
+      name: 'SHARED', type: 'Selector', all: ['MAL-DEV-PROXY'], now: 'MAL-DEV-PROXY'
+    } });
+    let reads = 0;
+    let puts = 0;
+    const result = await recoverDevelopmentProxy({
+      dataRoot, apply: true, now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => {
+        if (endpoint === '/proxies') reads++;
+        return (reads >= 3 ? changed : normal)[endpoint];
+      },
+      putJson: async () => { puts++; },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => ({ status: 0, stdout: JSON.stringify({ status: 503, ok: false }) })
+    });
+    assert.equal(result.code, 'DEV_PROXY_SCOPE_CHANGED_NO_SWITCH');
+    assert.equal(puts, 0);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
 });
