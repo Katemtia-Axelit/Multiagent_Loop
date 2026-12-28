@@ -136,6 +136,7 @@ function executeAgyRun({
   let eventsBytes = 0;
   let eventsTruncated = false;
   let seq = 0;
+  let visibleDeltaChars = 0;
   const parsedEvents = [];
   let stdoutRemainder = '';
   let stderrText = '';
@@ -147,6 +148,7 @@ function executeAgyRun({
     if (!ev || eventsFd === null) return;
     const diskRecord = { ...ev };
     delete diskRecord._visible_response;
+    delete diskRecord._visible_delta;
     const line = JSON.stringify(diskRecord) + '\n';
     const bytes = Buffer.byteLength(line, 'utf8');
     if (eventsBytes + bytes > agyContract.MAX_EVENTS_FILE_BYTES) {
@@ -160,6 +162,13 @@ function executeAgyRun({
   function processLine(rawLine) {
     const ev = agyContract.parseStreamJsonLine(rawLine, { workspace, seq: ++seq });
     if (!ev) return;
+    if (typeof ev._visible_delta === 'string') {
+      visibleDeltaChars += ev._visible_delta.length;
+      if (visibleDeltaChars > agyContract.MAX_VISIBLE_STREAM_CHARS) {
+        ev._visible_delta = null;
+        ev.visible_delta_truncated = true;
+      }
+    }
     parsedEvents.push(ev);
     persistSanitizedEvent(ev);
   }
@@ -185,13 +194,13 @@ function executeAgyRun({
       });
     } catch (error) {
       spawnError = error;
-      closeEventsFd();
       const reduced = agyContract.reduceStreamEvents(parsedEvents, {
         requestedModel: built.model,
         taskToken,
         planToken,
         phase
       });
+      closeEventsFd();
       resolve({
         local_invocation_id: localInvocationId,
         prompt_delivery: built.prompt_delivery,
@@ -246,13 +255,24 @@ function executeAgyRun({
         processLine(stdoutRemainder);
         stdoutRemainder = '';
       }
-      closeEventsFd();
       const reduced = agyContract.reduceStreamEvents(parsedEvents, {
         requestedModel: built.model,
         taskToken,
         planToken,
         phase
       });
+      if (reduced.visible_response_source === 'agent_response' && !reduced.result_is_error) {
+        const projection = agyContract.sanitizeVisibleResponse(reduced.visible_response, agyContract.MAX_VISIBLE_STREAM_CHARS);
+        persistSanitizedEvent({
+          type: 'visible_stream_projection',
+          conversation_id: reduced.conversation_id,
+          response_sha256: reduced.response_sha256,
+          response_chars: reduced.response_chars,
+          visible_response_sanitized: projection.text,
+          visible_response_truncated: projection.truncated
+        });
+      }
+      closeEventsFd();
       resolve({
         local_invocation_id: localInvocationId,
         prompt_delivery: built.prompt_delivery,
