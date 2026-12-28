@@ -42,6 +42,9 @@ const agyRunner=require('../driver/agy-primary-task-runner.js');
 const {PrimaryCursorCDPDriver,strictPlanBuildPageProbe}=require('../driver/cursor-primary-cdp-driver.js');
 const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.js');
 const {checkProfile}=require('../core/cursor-model-profile.js');
+const {validateControllerIdentity,canonicalControllerIdentity,controllerIdentityEqual,validateSafeBoundary}=require('../core/controller-client-identity.js');
+const {evaluateControllerAction}=require('../core/controller-quota-policy.js');
+const {readControllerControlState}=require('../dispatcher/message-store.js');
 const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
 const {workspacePath,workspaceIdFor,workspaceIds}=require('../core/workspace-registry.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
@@ -85,7 +88,8 @@ const MANIFEST_FIELDS=new Set(['schema_version','task_token','task_id','batch_id
   'build_mutation','build_allowed_write_files','build_scope_policy','first_hook_observation',
   'run_artifact_inheritance',
  'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only',
- 'codex_wake_disposition','executor','executor_fallback','worker_id']);
+ 'codex_wake_disposition','executor','executor_fallback','worker_id',
+ 'controller_identity','controller_switch_evidence']);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const shaFile=f=>sha(fs.readFileSync(f));
 function codexWakeDisposition(m,hasExplicitTarget){
@@ -159,6 +163,18 @@ function parseManifest(raw,token){
  assert(m.executor===undefined||['cursor','agy-cli'].includes(m.executor),'INVALID_EXECUTOR');
  assert(m.executor_fallback===undefined||['NONE','CURSOR_NEXT_TASK_ONLY'].includes(m.executor_fallback),'INVALID_EXECUTOR_FALLBACK');
  assert(m.worker_id===undefined||(typeof m.worker_id==='string'&&poolContract.ID.test(m.worker_id)),'INVALID_WORKER_ID');
+ if(m.controller_identity!==undefined){
+  const ctrlCheck=validateControllerIdentity(m.controller_identity,{requireExecutionControl:true,requireSessionId:true});
+  assert(ctrlCheck.ok,ctrlCheck.code);
+  m.controller_identity=ctrlCheck.normalized;
+  if(ctrlCheck.normalized.client_kind==='agy-cli'){
+   assert(m.codex_thread_id!==undefined,'AGY_CONTROLLER_REQUIRES_ORIGINAL_CODEX_TARGET');
+  }
+ }
+ if(m.controller_switch_evidence!==undefined){
+  assert(m.controller_switch_evidence&&typeof m.controller_switch_evidence==='object'&&
+   !Array.isArray(m.controller_switch_evidence),'INVALID_CONTROLLER_SWITCH_EVIDENCE');
+ }
  assert(m.resolves_prior_task_token===undefined||safePlanToken(m.resolves_prior_task_token),
   'INVALID_PRIOR_TASK_RESOLUTION_TOKEN');
  const hasCodexThreadId=m.codex_thread_id!==undefined;
@@ -294,6 +310,18 @@ function contract(m,body,{root=ROOT}={}){
   e.executor='agy-cli';
   if(m.executor_fallback)e.executor_fallback=m.executor_fallback;
   if(m.worker_id)e.worker_id=m.worker_id;
+ }
+ if(m.controller_identity!==undefined){
+  e.controller_identity=canonicalControllerIdentity(m.controller_identity);
+  if(e.controller_identity.client_kind==='agy-cli'){
+   e.origin_controller={
+    logical_controller_id:e.controller_identity.logical_controller_id,
+    client_kind:'codex',
+    session_id:m.codex_thread_id,
+    controller_class:e.controller_identity.controller_class,
+    role_mode:'EXECUTION_CONTROL'
+   };
+  }
  }
  const issues=[...validateTask(e),...agyContract.validateAgyTaskContract(m,e)];
  assert(!issues.length,'INVALID_CONTRACT:'+issues.join(','));
@@ -481,8 +509,69 @@ function recordPreflightAttempt(m,{result,code,diagnostic},{root=ROOT,now=()=>ne
   return true;
  }catch{return false}
 }
+function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date()}={}){
+ if(!m?.controller_identity)return {authorized:true,mode:'LEGACY_CODEX',control_state:null};
+ const ctrlCheck=validateControllerIdentity(m.controller_identity,{requireExecutionControl:true,requireSessionId:true});
+ assert(ctrlCheck.ok,ctrlCheck.code);
+ const identity=ctrlCheck.normalized;
+ const controlRes=readControllerControlState(identity.logical_controller_id,{dataRoot:root,now});
+ assert(controlRes.ok,controlRes.code||'CONTROLLER_CONTROL_UNREADABLE');
+ const controlRecord=controlRes.record;
+ if(identity.client_kind==='codex'){
+  if(controlRecord){
+   assert(controlRecord.control_plane?.active_controllers_count===1&&
+    controllerIdentityEqual(controlRecord.control_plane?.acting_controller,identity),
+    'CODEX_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND');
+  }
+  return {authorized:true,mode:'LOGICAL_CODEX',controller_identity:identity,control_state:controlRecord};
+ }
+ assert(UUID.test(m.codex_thread_id||''),'AGY_CONTROLLER_REQUIRES_ORIGINAL_CODEX_TARGET');
+ const origin=e?.origin_controller||{
+  logical_controller_id:identity.logical_controller_id,
+  client_kind:'codex',
+  session_id:m.codex_thread_id,
+  controller_class:identity.controller_class,
+  role_mode:'EXECUTION_CONTROL'
+ };
+ if(controlRecord){
+  assert(controlRecord.control_plane?.state==='HANDOVER_COMMITTED'&&
+   controlRecord.control_plane?.active_controllers_count===1&&
+   controllerIdentityEqual(controlRecord.control_plane?.acting_controller,identity)&&
+   controlRecord.origin_controller?.session_id===m.codex_thread_id,
+   'AGY_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND');
+ }
+ const evidence=m.controller_switch_evidence;
+ assert(evidence&&typeof evidence==='object'&&!Array.isArray(evidence),'AGY_CONTROLLER_SWITCH_EVIDENCE_REQUIRED_NO_SEND');
+ const boundary=validateSafeBoundary(evidence.in_flight_checks);
+ assert(boundary.ok,boundary.code);
+ const targetReceiver=evidence.target_receiver||origin;
+ const evalRes=evaluateControllerAction({
+  action:'EVALUATE_AGY_CONTROLLER_WORKER_REQUEST',
+  currentController:identity,
+  originController:origin,
+  targetController:targetReceiver,
+  observations:evidence.observations||[],
+  agyQuotaStatus:evidence.agy_quota_status??null,
+  receiverProof:evidence.receiver_proof||null,
+  policy:evidence.policy||{},
+  now
+ });
+ assert(evalRes.allow===true,evalRes.code||'AGY_CONTROLLER_QUOTA_OR_RECEIVER_UNVERIFIED_NO_SEND');
+ if(poolEnabled(root)){
+  const resource=selectPoolResource(root,poolQuery(e,m));
+  if(resource)assert(resource.controller_id===m.codex_thread_id,'AGY_CONTROLLER_POOL_ORIGIN_MISMATCH_NO_SEND');
+ }
+ return {authorized:true,mode:'AGY_GEMINI_CONTROLLER_BOUNDARY_VERIFIED',
+  controller_identity:identity,origin_controller:origin,quota_evaluation:evalRes,control_state:controlRecord};
+}
 function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new Date(),
   ensureWindowFn=ensurePoolWorkspaceWindow,observeTargetFn=observePoolTargetIdentity}={}){
+ try{assertControllerDispatchAuthorized(root,m,e,{now});}
+ catch(error){
+  const code=/^[A-Z0-9_]{1,80}$/.test(error?.code||error?.message||'')?String(error.code||error.message):'CONTROLLER_IDENTITY_PREFLIGHT_REJECTED';
+  recordPreflightAttempt(m,{result:'BLOCKED',code,diagnostic:{code}},{root,now});
+  throw error;
+ }
  const stage=prepareFn(m,e,{root});
  let inheritanceCheck=stage.inheritance_verification||null;
  if(e?.run_artifact_inheritance&&!inheritanceCheck){
@@ -1103,6 +1192,8 @@ function recoverConfirmedPlan(m,e,{root=ROOT,inspectOnly=false}={}){
   assert(acquired.ok,acquired.code);
   try{
    const receipt=require('../driver/cursor-primary-task-runner.js').buildReceipt(e,j,digest,journalFile,{root,workerId:resource.worker_id});
+   if(e.controller_identity)receipt.controller_identity=e.controller_identity;
+   if(e.origin_controller)receipt.origin_controller=e.origin_controller;
    receipt.conversation_id=proof.conversation_id;receipt.conversation_binding_pending=false;
    receipt.recovery={kind:'CONFIRMED_UI_JOURNAL_AND_TERMINAL_PLAN',journal_sha256:shaFile(journalFile),
     intent_sha256:shaFile(intentFile),plan_sha256:proof.plan_sha256,conversation_id:proof.conversation_id,
@@ -1151,6 +1242,8 @@ function prepareAgyPlanBinding(m,e,{root=ROOT,workspace=e.workspace,now=()=>new 
   task_id:m.task_id,task_token:m.task_token,plan_token:m.plan_token,phase:'PlanReady',
   expected_workspace:normalizedWorkspace,expected_model:planSpec.model,
   plan_expected_model:planSpec.model,build_expected_model:buildSpec.model,
+  ...(e.controller_identity?{controller_identity:e.controller_identity}:{}),
+  ...(e.origin_controller?{origin_controller:e.origin_controller}:{}),
   ...(derivedBase?{derived_scope_base:derivedBase}:{}),
   ...(e.run_artifact_inheritance?{inheritance_contract_sha256:runInheritance.hashCanonical(e.run_artifact_inheritance),
    source_task_token:e.run_artifact_inheritance.source_task_token}:{}),
@@ -1187,12 +1280,13 @@ function selectExecutorForNewTask(root,m,e){
 }
 function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWakeBinding,
  startWorkerFn=startSendWorker,observeTargetFn=observePoolTargetIdentity,
- ensureWindowFn=ensurePoolWorkspaceWindow}={}){
+ ensureWindowFn=ensurePoolWorkspaceWindow,now=()=>new Date()}={}){
  // The official primary runner takes the same admission lease for preflight.
  // Do that first, then reacquire admission only for the durable intent. Holding
  // the lease around preflight deadlocks by contract: the child sees EEXIST.
  const isAgy=e.executor==='agy-cli';
- const ready=preflightFn(m,e,{root});
+ assertControllerDispatchAuthorized(root,m,e,{now});
+ const ready=preflightFn(m,e,{root,now});
  const query=poolQuery(e,m);
  const resource=selectPoolResource(root,query);
  assert(!poolEnabled(root)||resource,'POOL_EXECUTOR_RESOURCE_NOT_REGISTERED_NO_SEND');
@@ -1279,6 +1373,8 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
      ...(observedTarget?{browser_key:observedTarget.browser_key,target_key:observedTarget.target_key,
       slot_id:observedTarget.slot_id,window_id:observedTarget.window_id,
       cdp_page_id:observedTarget.cdp_page_id,identity_sha256:observedTarget.identity_sha256}:{})}:{}),
+    ...(e.controller_identity?{controller_identity:e.controller_identity}:{}),
+    ...(e.origin_controller?{origin_controller:e.origin_controller}:{}),
     status:'SEND_INTENT_NO_AUTO_RETRY',created_at:new Date().toISOString()
     },null,2)+'\n',{encoding:'utf8',flag:'wx'});
   }catch(error){
@@ -3437,6 +3533,8 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   ...(!knownHookModelId(buildProfile(m))?{build_hook_pending:true,
    build_model_profile_sha256:modelProfileDigest(buildProfile(m))}:{}),
   codex_thread_id:codexThreadId,codex_thread_title:codexThreadTitle,
+  ...(e.controller_identity?{controller_identity:e.controller_identity}:{}),
+  ...(e.origin_controller?{origin_controller:e.origin_controller}:{}),
   codex_wake_disposition:wakeDisposition.value,
   codex_wake_disposition_source:wakeDisposition.source,
   codex_wake_receipt_only:wakeDisposition.value==='RECEIPT_ONLY_PROBE',
@@ -3953,6 +4051,8 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
     inheritance_degradation_reason:inheritanceCheck.degradation_reason||null}:{}),
    ...(poolLease?{worker_id:poolLease.resource.worker_id,project_id:poolLease.resource.project_id,
     controller_id:poolLease.resource.controller_id,identity_sha256:poolLease.lease.identity_sha256}:{}),
+   ...(e.controller_identity?{controller_identity:e.controller_identity}:{}),
+   ...(e.origin_controller?{origin_controller:e.origin_controller}:{}),
    base_head:base?.head||null,runner_pid:process.pid,created_at:intentCreatedAt};
   const rawPlanText=fs.readFileSync(binding.build_plan_file,'utf8').trim();
   // The reviewed artifact is the complete contract. Never silently omit its
@@ -4683,6 +4783,8 @@ async function main(argv){
   const fallback=m.executor==='agy-cli'?selectExecutorForNewTask(ROOT,m,e):null;
   return {ok:true,stage:'PLAN_ONLY_NO_MUTATIONS',token,
    ...(m.executor==='agy-cli'?{executor:'agy-cli',executor_selection:fallback}:{}),
+   ...(e.controller_identity?{controller_identity:e.controller_identity,
+    origin_controller:e.origin_controller||null}:{}),
    model_profile:profiles.plan,
    plan_model_profile:profiles.plan,build_model_profile:profiles.build,
    phase_write_profiles:e.phase_write_profiles||{
@@ -4713,4 +4815,4 @@ module.exports={stoppedAgyTruncatedBuildEvidence,recoverAgyBuildToolError,explic
  inspectBindingScope,hookFor,knownHookModelId,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,stoppedAgyPlanEvidence,stoppedAgyRegistrationEvidence,stoppedAgyDirectAgentEvidence,explicitAgyBuildFiles,
- preClickMenuRecoveryEvidence,acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};
+ preClickMenuRecoveryEvidence,acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification,assertControllerDispatchAuthorized};

@@ -1515,3 +1515,193 @@ test('legitimate infra AGY terminal and failure events route to authorized INFRA
     assert.equal(messageRoute(rec, repo, num), null, JSON.stringify(rec.task_id));
   }
 });
+
+test('AGY Gemini controller continuation binds identity, enforces SEND_INTENT before CLI, rejects replay, and separates L0 from L3/processed', () => {
+  const {
+    ingestEnvelope: ingest,
+    readMessage: readMsg,
+    queueAgyContinuation: queueCodex,
+    commitControllerHandover,
+    sendAgyControllerContinuation,
+    recordAgyControllerContinuationReadback,
+    recordAgyControllerContinuationProcessed
+  } = require('../../src/dispatcher/message-store.js');
+  const { main } = require('../../src/dispatcher/dispatcher-cli.js');
+  const { buildHandoverRecord, legacyCodexIdentity, validateControllerIdentity } =
+    require('../../src/core/controller-client-identity.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-agy-ctrl-cont-'));
+  try {
+    const codexThread = '01a2785c-625d-79a1-b728-68899efd09e7';
+    const agySession = '78fd4745-df10-4597-9ec6-b49e5490259d';
+    const origin = legacyCodexIdentity({
+      logicalControllerId: 'ctrl:Multiagent_Loop:main',
+      codexThreadId: codexThread
+    }).normalized;
+    const agyCtrl = validateControllerIdentity({
+      logical_controller_id: 'ctrl:Multiagent_Loop:main',
+      client_kind: 'agy-cli',
+      session_id: agySession,
+      role_mode: 'EXECUTION_CONTROL',
+      model: 'gemini-helium-high'
+    }, { requireExecutionControl: true }).normalized;
+
+    // Legacy Codex digest compatibility: omitting controller_identity yields identical digest
+    const legacyEnv = fixture(root, {
+      message_id: '31100001-0000-4000-8000-000000000001',
+      target: { role: 'sub_controller', id: codexThread }
+    });
+    const legacyIngest = ingest(legacyEnv, { dataRoot: root });
+    assert.equal(legacyIngest.code, 'ACCEPTED_LOCAL_NOT_SENT');
+
+    // AGY Claude execution control rejected at ingest
+    const claudeRejected = ingest(fixture(root, {
+      message_id: '31100001-0000-4000-8000-000000000002',
+      target: { role: 'sub_controller', id: agySession },
+      controller_identity: { ...agyCtrl, model: 'claude-opus-5-5-medium' },
+      origin_controller: origin
+    }), { dataRoot: root });
+    assert.equal(claudeRejected.code, 'ENVELOPE_REJECTED');
+
+    // Commit durable handover so AGY Gemini is the sole active acting controller
+    const nowIso = '2026-12-28T12:00:00.000Z';
+    const handoverRec = buildHandoverRecord({
+      projectId: 'Multiagent_Loop',
+      logicalControllerId: 'ctrl:Multiagent_Loop:main',
+      handoverEpoch: 1,
+      boundaryKind: 'QUOTA_SAFE_PAUSE',
+      originController: origin,
+      fromController: origin,
+      toController: agyCtrl,
+      inFlightChecks: { active_send_intent: false, active_build_intent: false, active_turn: false },
+      receiverProof: {
+        verified: true,
+        source: 'AGY_PROBE',
+        logical_controller_id: 'ctrl:Multiagent_Loop:main',
+        client_kind: 'agy-cli',
+        session_id: agySession,
+        observed_at: nowIso,
+        idle: true
+      },
+      quotaEvidenceRef: 'CODEX_8PCT_AGY_60PCT',
+      reasonCode: 'CODEX_WEEKLY_THRESHOLD_REACHED',
+      recordedAt: nowIso
+    });
+    assert.equal(commitControllerHandover(handoverRec, {
+      dataRoot: root,
+      quotaEvaluation: { allow: true },
+      now: () => nowIso
+    }).ok, true);
+
+    const agyEnv = {
+      schema_version: 1,
+      message_id: '31100001-0000-4000-8000-000000000003',
+      kind: 'system_event',
+      source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+      target: { role: 'sub_controller', id: agySession },
+      project_id: 'Multiagent_Loop',
+      task_id: 'DOT-INFRA-86-311-AGY-CTRL-20261228',
+      controller_identity: agyCtrl,
+      origin_controller: origin,
+      body: JSON.stringify({
+        project_id: 'Multiagent_Loop',
+        task_id: 'DOT-INFRA-86-311-AGY-CTRL-20261228',
+        task_token: 'DOT_INFRA_86_311_AGY_CTRL_20261228',
+        evidence_sha256: 'E'.repeat(64)
+      })
+    };
+    const accepted = ingest(agyEnv, { dataRoot: root });
+    assert.equal(accepted.code, 'ACCEPTED_LOCAL_NOT_SENT');
+
+    // Replay with swapped session_id fails identity conflict
+    assert.equal(ingest({
+      ...agyEnv,
+      controller_identity: { ...agyCtrl, session_id: '99999999-9999-4999-8999-999999999999' }
+    }, { dataRoot: root }).code, 'MESSAGE_ID_CONFLICT_NO_RETRY');
+
+    // Codex queue adapter refuses AGY controller_identity
+    assert.equal(queueCodex(agyEnv.message_id, { dataRoot: root, offlineBlock: false }).code,
+      'AGY_CONTINUATION_CLIENT_MISMATCH_NO_SEND');
+
+    // Non-production root without stub refuses before SEND_INTENT
+    assert.equal(sendAgyControllerContinuation(agyEnv.message_id, { dataRoot: root, offlineBlock: false }).code,
+      'EXTERNAL_TRANSPORT_DISABLED_FOR_NONPRODUCTION_ROOT_NO_SEND');
+    assert.equal(readMsg(agyEnv.message_id, { dataRoot: root }).record.delivery_state, 'ACCEPTED_LOCAL_NOT_SENT');
+
+    // Verify SEND_INTENT is persisted before invoking CLI, and accepted does NOT mark received/processed
+    let intentBeforeSpawn = false;
+    let calls = 0;
+    const sent = main(['agy-controller-continuation', agyEnv.message_id], {
+      dataRoot: root,
+      offlineBlock: false,
+      now: () => nowIso,
+      runAgyCli: (_exe, argv) => {
+        calls++;
+        const mid = readMsg(agyEnv.message_id, { dataRoot: root }).record;
+        intentBeforeSpawn = mid.delivery_state === 'SEND_INTENT' &&
+          mid.send_adapter === 'AGY_CLI_CONTROLLER_CONTINUATION';
+        assert.ok(argv.includes('--conversation'));
+        assert.ok(argv.includes(agySession));
+        return {
+          status: 0,
+          stdout: [
+            JSON.stringify({ type: 'init', conversation_id: agySession, model: 'gemini-helium-high' }),
+            JSON.stringify({ type: 'result', conversation_id: agySession, status: 'success', is_error: false, response: 'OK' })
+          ].join('\n'),
+          stderr: ''
+        };
+      }
+    });
+    assert.equal(intentBeforeSpawn, true);
+    assert.equal(sent.ok, true);
+    assert.equal(sent.code, 'AGY_CONTINUATION_ACCEPTED_UNVERIFIED');
+    assert.equal(sent.receipt_levels.L0_TOOL_ACCEPTED, true);
+    assert.equal(sent.receipt_levels.L3_EXACT_READBACK, false);
+    assert.equal(sent.recipient_received, false);
+    assert.equal(sent.recipient_processed, false);
+    assert.equal(calls, 1);
+
+    // Duplicate send prohibited
+    assert.equal(sendAgyControllerContinuation(agyEnv.message_id, {
+      dataRoot: root,
+      offlineBlock: false,
+      runAgyCli: () => { throw new Error('must not replay'); }
+    }).code, 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY');
+
+    // Separate L3 readback & processed
+    const stored = readMsg(agyEnv.message_id, { dataRoot: root }).record;
+    assert.equal(recordAgyControllerContinuationProcessed(agyEnv.message_id, 'resp_1', 'resp_1',
+      { dataRoot: root }).code, 'AGY_CONTINUATION_PROCESS_BINDING_MISMATCH_NO_WRITE');
+
+    const rb = recordAgyControllerContinuationReadback(agyEnv.message_id, agySession, 'resp_1', 'evt-agy-1',
+      stored.final_body_sha256, { dataRoot: root, now: () => nowIso });
+    assert.equal(rb.ok, true);
+    assert.equal(rb.recipient_received, true);
+    assert.equal(rb.recipient_processed, false);
+    assert.equal(rb.receipt_levels.L3_EXACT_READBACK, true);
+
+    const proc = recordAgyControllerContinuationProcessed(agyEnv.message_id, 'resp_1', 'resp_1',
+      { dataRoot: root, now: () => nowIso });
+    assert.equal(proc.ok, true);
+    assert.equal(proc.recipient_received, true);
+    assert.equal(proc.recipient_processed, true);
+
+    // Unknown AGY CLI outcome remains no-retry
+    const unknownEnv = {
+      ...agyEnv,
+      message_id: '31100001-0000-4000-8000-000000000004'
+    };
+    ingest(unknownEnv, { dataRoot: root });
+    const unk = sendAgyControllerContinuation(unknownEnv.message_id, {
+      dataRoot: root,
+      offlineBlock: false,
+      runAgyCli: () => ({ status: null, error: { code: 'ETIMEDOUT' }, stdout: '', stderr: '' })
+    });
+    assert.equal(unk.ok, false);
+    assert.equal(unk.code, 'SEND_OUTCOME_UNKNOWN_NO_RETRY');
+    assert.equal(sendAgyControllerContinuation(unknownEnv.message_id, {
+      dataRoot: root,
+      offlineBlock: false,
+      runAgyCli: () => { throw new Error('must not retry unknown'); }
+    }).code, 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

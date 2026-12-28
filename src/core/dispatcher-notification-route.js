@@ -1,5 +1,11 @@
 'use strict';
 
+const {
+  validateControllerIdentity,
+  canonicalControllerIdentity,
+  controllerIdentityEqual
+} = require('./controller-client-identity.js');
+
 // Explicitly authorized notification destinations. This is not a general cross-repository sender.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const INFRA = 'Katemtia-Axelit/Multiagent_Loop';
@@ -73,6 +79,36 @@ function registeredOriginalControllerRoute(record, details = null) {
   const detailsRegistration = parsedDetails?.registered_target;
   const acting = record.acting_controller_id || parsedDetails?.acting_controller_id || null;
   const reviewReceiver = record.review_receiver || parsedDetails?.review_receiver || null;
+  const recordIdentity = record.controller_identity ?? null;
+  const detailsIdentity = parsedDetails?.controller_identity ?? null;
+  const recordOrigin = record.origin_controller ?? null;
+  const detailsOrigin = parsedDetails?.origin_controller ?? null;
+  let controllerIdentity = null;
+  let originController = null;
+  if (recordIdentity !== null || detailsIdentity !== null) {
+    if (recordIdentity !== null && detailsIdentity !== null &&
+        !controllerIdentityEqual(recordIdentity, detailsIdentity)) return null;
+    const checked = validateControllerIdentity(recordIdentity ?? detailsIdentity, {
+      requireExecutionControl: true,
+      requireSessionId: true
+    });
+    if (!checked.ok) return null;
+    controllerIdentity = checked.normalized;
+  }
+  if (recordOrigin !== null || detailsOrigin !== null) {
+    if (recordOrigin !== null && detailsOrigin !== null &&
+        !controllerIdentityEqual(recordOrigin, detailsOrigin)) return null;
+    const checkedOrigin = validateControllerIdentity(recordOrigin ?? detailsOrigin, {
+      requireExecutionControl: true,
+      requireSessionId: true
+    });
+    if (!checkedOrigin.ok || checkedOrigin.normalized.client_kind !== 'codex') return null;
+    originController = checkedOrigin.normalized;
+  }
+  if (controllerIdentity && originController &&
+      controllerIdentity.logical_controller_id !== originController.logical_controller_id) {
+    return null;
+  }
   const actingRole = (typeof acting === 'string' && acting === 'main-controller') ? 'dot'
     : (typeof acting === 'string' && UUID.test(acting)) ? 'sub_controller' : null;
   const actingAllowed = (acting === null && reviewReceiver === null) ||
@@ -105,11 +141,20 @@ function registeredOriginalControllerRoute(record, details = null) {
       record.project_id !== projectId || record.task_id !== taskId ||
       (record.kind === 'system_event' && record.source?.role === 'runner' &&
         record.source.id !== 'cursor-hook-wake-consumer')) return null;
+  if (originController && originController.session_id !== threadId) return null;
+  if (controllerIdentity) {
+    if (controllerIdentity.client_kind === 'codex' && controllerIdentity.session_id !== threadId) return null;
+    if (controllerIdentity.client_kind === 'agy-cli' && (!originController || originController.session_id !== threadId)) {
+      return null;
+    }
+  }
   return { repo: INFRA, issue: 32, marker: 'DOT-INFRA-32-CONTINUATION-EVIDENCE-20261225-1148',
     title_marker: null, fallback_prs: Object.freeze([]),
     target_thread_id: threadId, target_thread_source: registration.target_thread_source || 'REGISTERED_TASK_BINDING',
     registered_controller_id: threadId,
     acting_controller_id: acting, review_receiver: reviewReceiver,
+    ...(controllerIdentity ? { controller_identity: canonicalControllerIdentity(controllerIdentity) } : {}),
+    ...(originController ? { origin_controller: canonicalControllerIdentity(originController) } : {}),
     project_id: projectId, task_id: taskId, task_token: taskToken,
     conversation_id: conversationId, workspace_sha256: workspaceSha256 };
 }
@@ -273,6 +318,61 @@ function agyOriginalControllerRoute(record, details = null) {
   };
 }
 
+function agyGeminiControllerRoute(record, details = null) {
+  if (!record || typeof record !== 'object' || record.target?.role !== 'sub_controller') return null;
+  if (!['system_event', 'task_handoff'].includes(record.kind)) return null;
+  let parsed = null;
+  if (details && typeof details === 'string') { try { parsed = JSON.parse(details); } catch {} }
+  else if (details && typeof details === 'object') parsed = details;
+  if (!parsed) { try { parsed = JSON.parse(record.original_body || '{}'); } catch {} }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+  const ctrlRaw = record.controller_identity ?? parsed.controller_identity ?? null;
+  const originRaw = record.origin_controller ?? parsed.origin_controller ?? null;
+  if (record.controller_identity && parsed.controller_identity &&
+      !controllerIdentityEqual(record.controller_identity, parsed.controller_identity)) return null;
+  if (record.origin_controller && parsed.origin_controller &&
+      !controllerIdentityEqual(record.origin_controller, parsed.origin_controller)) return null;
+
+  const ctrlCheck = validateControllerIdentity(ctrlRaw, {
+    requireExecutionControl: true,
+    requireSessionId: true
+  });
+  const originCheck = validateControllerIdentity(originRaw, {
+    requireExecutionControl: true,
+    requireSessionId: true
+  });
+  if (!ctrlCheck.ok || ctrlCheck.normalized.client_kind !== 'agy-cli') return null;
+  if (!originCheck.ok || originCheck.normalized.client_kind !== 'codex') return null;
+  if (ctrlCheck.normalized.logical_controller_id !== originCheck.normalized.logical_controller_id) return null;
+  if (record.target.id !== ctrlCheck.normalized.session_id) return null;
+
+  const projectId = record.project_id;
+  const taskId = record.task_id;
+  if (typeof projectId !== 'string' || !REGISTERED_PROJECTS.includes(projectId) ||
+      (parsed.project_id !== undefined && parsed.project_id !== projectId)) return null;
+  if (typeof taskId !== 'string' || !/^[A-Z0-9][A-Z0-9_-]{3,110}$/i.test(taskId) ||
+      (parsed.task_id !== undefined && parsed.task_id !== taskId)) return null;
+  if (parsed.task_token !== undefined &&
+      (typeof parsed.task_token !== 'string' || !/^[A-Z0-9_]{12,110}$/.test(parsed.task_token) ||
+       parsed.task_token.replace(/_/g, '-') !== taskId)) return null;
+  if (parsed.evidence_sha256 !== undefined &&
+      (typeof parsed.evidence_sha256 !== 'string' || !/^[A-F0-9]{64}$/.test(parsed.evidence_sha256))) {
+    return null;
+  }
+
+  return {
+    route_kind: 'AGY_CLI_GEMINI_CONTROLLER',
+    logical_controller_id: ctrlCheck.normalized.logical_controller_id,
+    controller_identity: ctrlCheck.normalized,
+    origin_controller: originCheck.normalized,
+    project_id: projectId,
+    task_id: taskId,
+    task_token: parsed.task_token || null,
+    evidence_sha256: parsed.evidence_sha256 || null
+  };
+}
+
 function messageRoute(record, repo, number, options = {}) {
   // AGY events are bound to the registered original controller and project.
   // Never fall through to the infrastructure diagnostic route for a learning task,
@@ -395,4 +495,5 @@ function messageRoute(record, repo, number, options = {}) {
   return null;
 }
 module.exports = { INFRA, LEARNING, INFRA_ROUTE_REGISTRY, LEARNING_ROUTE_REGISTRY, targetAllowed, messageRoute,
-  registeredOriginalControllerRoute, agyOriginalControllerRoute, taskHandoffRoute, preflightTaskHandoffRoute };
+  registeredOriginalControllerRoute, agyOriginalControllerRoute, agyGeminiControllerRoute,
+  taskHandoffRoute, preflightTaskHandoffRoute };
