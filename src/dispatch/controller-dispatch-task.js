@@ -2162,6 +2162,54 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
    delivery_outcome:'UNKNOWN',no_retry:true};
  }catch{return null}
 }
+// Archive a stopped, bound AGY Build with an intact successful result whose
+// visible disk projection was truncated. This does not mark the Build complete.
+function stoppedAgyTruncatedBuildEvidence(root,m,e,binding,state,runtime,receipt,intent){
+ try{
+  if(e.executor!=='agy-cli'||binding?.executor!=='agy-cli'||binding.state!=='ARMED'||
+   binding.phase!=='BuildComplete'||binding.no_retry!==true||binding.task_id!==m.task_id||
+   binding.task_token!==m.task_token||binding.plan_token!==m.plan_token||
+   canonicalWorkspacePath(binding.expected_workspace)!==canonicalWorkspacePath(e.workspace)||
+   state?.task_token!==m.task_token||state.state!=='CONTROLLER_READY'||
+   runtime?.task_token!==m.task_token||runtime.task_id!==m.task_id||
+   runtime.state!=='NEEDS_CONTROLLER_DECISION'||runtime.runner_exit_code!==2||!runtime.runner_exited_at||
+   intent?.task_token!==m.task_token||intent.task_id!==m.task_id||
+   intent.status!=='SEND_INTENT_NO_AUTO_RETRY'||receipt)return null;
+  const file=path.join(root,'state','agy-build-invocations',m.task_token+'.json');
+  const j=readMaybe(file),eventFile=path.join(root,'state','agy-cli',m.task_token+'.build.events.jsonl');
+  const model=agyContract.resolveAgyProfile(buildProfile(m)).model;
+  if(j?.executor!=='agy-cli'||j.task_id!==m.task_id||j.task_token!==m.task_token||
+   j.plan_token!==m.plan_token||j.status!=='BUILD_EXEC_UNCERTAIN_NO_RETRY'||
+   j.outcome!=='AGY_BUILD_STREAM_TRUNCATED'||j.submission_state!=='UNKNOWN'||j.no_retry!==true||
+   j.model_verified!==true||j.requested_model!==model||j.observed_model!==model||
+   !agyContract.isValidUuid(j.conversation_id)||j.conversation_id!==binding.conversation_id||
+   j.observed_conversation_id!==j.conversation_id||j.plan_local_invocation_id!==binding.plan_local_invocation_id||
+   j.plan_sha256!==binding.build_plan_sha256||j.plan_review_sha256!==binding.plan_review_sha256||
+   j.plan_supplement_sha256!==binding.plan_supplement_sha256||j.events_file!==eventFile||
+   j.events_truncated!==false||j.events_dropped_count!==0||j.visible_response_truncated!==true||
+   j.stream_anomaly?.tool_error_count!==0||
+   JSON.stringify(j.stream_anomaly?.reason_codes)!==JSON.stringify(['TRUNCATED_DISK_PROJECTION'])||
+   j.scope_diff_verdict?.status!=='WITHIN_FROZEN_SCOPE'||
+   !Array.isArray(j.scope_diff_verdict.violations)||j.scope_diff_verdict.violations.length||
+   !Array.isArray(j.scope_diff_verdict.intent_violations)||j.scope_diff_verdict.intent_violations.length||
+   j.approved_write_scope_sha256!==binding.approved_write_scope_sha256||
+   shaFile(eventFile)!==j.events_sha256)return null;
+  const st=fs.lstatSync(eventFile);
+  if(!st.isFile()||st.isSymbolicLink()||st.size>8*1024*1024)return null;
+  const events=fs.readFileSync(eventFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  const init=events.filter(x=>x.type==='init'),results=events.filter(x=>x.type==='result');
+  if(init.length!==1||results.length!==1||init[0].model!==model||
+   init[0].conversation_id!==j.conversation_id||results[0].conversation_id!==j.conversation_id||
+   results[0].status!=='SUCCESS'||results[0].is_error!==false||
+   events.some(x=>x.conversation_id&&x.conversation_id!==j.conversation_id))return null;
+  const end=Date.parse(j.failed_at||'');
+  const alive=require('../core/runtime-maintenance-transaction.js').createAgyPidAliveProbe();
+  if(!Number.isFinite(end)||alive(j.runner_pid,j,end)!==false)return null;
+  return {kind:'STOPPED_AGY_BUILD_TRUNCATED_UNKNOWN',conversation_id:j.conversation_id,
+   local_invocation_id:j.local_invocation_id,invocation_sha256:shaFile(file),
+   events_sha256:j.events_sha256,plan_sha256:j.plan_sha256,delivery_outcome:'UNKNOWN',no_retry:true};
+ }catch{return null}
+}
 function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmation,
  occupancyProbe=probeOperatorArchiveOccupancy,now=()=>new Date()}={}){
  assert(confirmation==='USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY','OPERATOR_ARCHIVE_CONFIRMATION_REQUIRED');
@@ -2224,6 +2272,7 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
  }
  const stoppedAgy=stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent);
  const stoppedAgyRegistration=stoppedAgyRegistrationEvidence(root,m,e,binding,state,runtime,receipt,intent);
+ const stoppedAgyBuild=stoppedAgyTruncatedBuildEvidence(root,m,e,binding,state,runtime,receipt,intent);
  const stoppedUnbound=stoppedUnboundSendEvidence(root,m.task_token,binding,state,runtime,receipt,intent);
  const stoppedControllerReady=state?.state==='CONTROLLER_READY'&&
   (binding.phase==='BuildComplete'||stoppedReviewedPlan);
@@ -2233,10 +2282,10 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
   'OPERATOR_ARCHIVE_LIFECYCLE_IDENTITY_MISMATCH');
  assert(intent?.task_token===m.task_token&&intent.task_id===m.task_id&&
   intent.status==='SEND_INTENT_NO_AUTO_RETRY','OPERATOR_ARCHIVE_INTENT_MISMATCH');
- assert(!!stoppedUnbound||!!stoppedAgy||!!stoppedAgyRegistration||(runtime?.task_token===m.task_token&&runtime.task_id===m.task_id&&
+ assert(!!stoppedUnbound||!!stoppedAgy||!!stoppedAgyRegistration||!!stoppedAgyBuild||(runtime?.task_token===m.task_token&&runtime.task_id===m.task_id&&
   runtime.status==='RECEIPT_CONFIRMED'&&runtime.runner_exit_code===0&&typeof runtime.runner_exited_at==='string'),
   'OPERATOR_ARCHIVE_RUNNER_NOT_EXITED');
- assert(!!stoppedUnbound||!!stoppedAgy||!!stoppedAgyRegistration||(receipt?.task_token===m.task_token&&receipt.task_id===m.task_id&&receipt.status==='SUBMITTED'&&
+ assert(!!stoppedUnbound||!!stoppedAgy||!!stoppedAgyRegistration||!!stoppedAgyBuild||(receipt?.task_token===m.task_token&&receipt.task_id===m.task_id&&receipt.status==='SUBMITTED'&&
   path.resolve(receipt.workspace||'').toLowerCase()===path.resolve(requestedWorkspace).toLowerCase()),
   'OPERATOR_ARCHIVE_RECEIPT_MISMATCH');
  const occupancy=occupancyProbe(root,m.task_token);
@@ -2257,6 +2306,7 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
   ...(stoppedTerminalEvidence?{reviewed_plan_terminal_evidence:stoppedTerminalEvidence}:{}),
   ...(stoppedUnbound?{stopped_unbound_send_evidence:stoppedUnbound}:{}),
   ...(stoppedAgy?{stopped_agy_plan_evidence:stoppedAgy}:{}),
+  ...(stoppedAgyBuild?{stopped_agy_build_evidence:stoppedAgyBuild}:{}),
   ...(stoppedAgyRegistration?{stopped_agy_registration_evidence:stoppedAgyRegistration}:{}),
   source_snapshot:operatorArchiveSourceSnapshot(root,m.task_token,binding,occupancy,now),
   };
@@ -4373,7 +4423,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={stoppedAgyTruncatedBuildEvidence,closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,prepareAgyPlanBinding,selectExecutorForNewTask,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
