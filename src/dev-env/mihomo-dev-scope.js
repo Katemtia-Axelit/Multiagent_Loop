@@ -14,6 +14,7 @@ const DEV_NAME = /(?:^|[-_ ])(?:dev|develop|development|开发|工程)(?:$|[-_ ]
 const DEV_GROUP_NAME = 'MAL-DEV-PROXY';
 const DEV_LISTENER_NAME = 'mal-dev-loopback';
 const DEV_LISTENER_PORT = 17897;
+const BUILT_IN_GLOBAL_NAME = 'GLOBAL';
 const BLOCKED = new Set(['DIRECT', 'REJECT', 'GLOBAL', 'COMPATIBLE', 'PASS', 'BLOCK', 'DROP']);
 const PROBE_RELATIVE_PATH = path.join('health', 'dev-proxy-egress.json');
 const RECOVERY_RELATIVE_PATH = path.join('health', 'dev-proxy-recovery.json');
@@ -149,16 +150,24 @@ function planningData(proxies, providerResult, config, rules) {
         ? Number(value.history.at(-1)?.delay) : null,
       last_delay_observed_at: Array.isArray(value.history) && value.history.length
         ? String(value.history.at(-1)?.time || '') : '' }));
-  const listeners = Array.isArray(config?.listeners) ? config.listeners.map(listener => ({
+  const listenersPresent = Array.isArray(config?.listeners);
+  const listeners = listenersPresent ? config.listeners.map(listener => ({
     name: String(listener?.name || ''), port: Number(listener?.port), listen: String(listener?.listen || ''),
-    proxy: String(listener?.proxy || '')
-  })) : [];
+    proxy: String(listener?.proxy || ''),
+    ...(listener?.type !== undefined ? { type: String(listener.type) } : {})
+  })) : null;
   const devGroupKeyMismatch = proxyEntries.some(([key, value]) =>
     value && ((key === DEV_GROUP_NAME && value.name !== DEV_GROUP_NAME) ||
       (key !== DEV_GROUP_NAME && value.name === DEV_GROUP_NAME)));
+  const globalKeyMismatch = proxyEntries.some(([key, value]) =>
+    value && ((key === BUILT_IN_GLOBAL_NAME && value.name !== BUILT_IN_GLOBAL_NAME) ||
+      (key !== BUILT_IN_GLOBAL_NAME && value.name === BUILT_IN_GLOBAL_NAME)));
   const devGroupRuleRefs = Array.isArray(rules) ? rules.filter(rule => rule && rule.proxy === DEV_GROUP_NAME).length : 0;
+  const globalRuleRefs = Array.isArray(rules) ? rules.filter(rule => rule && rule.proxy === BUILT_IN_GLOBAL_NAME).length : null;
   return { provider_members: members, groups, provider_leaves: leaves, listeners,
-    dev_group_key_mismatch: devGroupKeyMismatch, dev_group_rule_refs: devGroupRuleRefs };
+    listeners_source: listenersPresent ? 'configs_api' : 'omitted',
+    dev_group_key_mismatch: devGroupKeyMismatch, global_key_mismatch: globalKeyMismatch,
+    dev_group_rule_refs: devGroupRuleRefs, global_rule_refs: globalRuleRefs };
 }
 
 async function inspectMihomo(pipePath, options = {}) {
@@ -235,19 +244,57 @@ async function readMihomoPanelStatus(options = {}) {
     try { connect('127.0.0.1', DEV_LISTENER_PORT, finish); }
     catch { finish('UNKNOWN'); }
   });
-  const listenerConfig = developmentListenerInfo(snapshot);
+  let listenerConfig = developmentListenerInfo(snapshot);
+  if (listenerConfig.state === 'UNKNOWN' && listener.state === 'LISTENING')
+    listenerConfig = await resolveListenerEvidence(found.pipePath, snapshot, options);
   const dataRoot = options.dataRoot || DATA_ROOT;
+  const listenerDiagnostic = {
+    port: DEV_LISTENER_PORT,
+    ...listener,
+    config_state: listenerConfig.state,
+    process_identity: 'UNKNOWN',
+    ...(listenerConfig.evidence_source && listenerConfig.evidence_source !== 'configs_api' ? {
+      evidence_source: listenerConfig.evidence_source,
+      other_listener_refs_verified: listenerConfig.other_listener_refs_verified === true,
+      ...(listenerConfig.connection_proof ? { connection_proof: listenerConfig.connection_proof } : {}),
+      ...(listenerConfig.reason ? { config_reason: listenerConfig.reason } : {})
+    } : {})
+  };
   return { state: 'OBSERVED', version: snapshot.version, mode: snapshot.mode,
     group_count: snapshot.group_summary.groups_total,
     provider_count: snapshot.proxy_providers.state === 'OBSERVED' ? snapshot.proxy_providers.count : null,
     provider_state: snapshot.proxy_providers.state,
     development_group_count: snapshot.group_summary.development_group_count,
     development_group_state: snapshot.group_summary.development_group_count > 0 ? 'CONFIGURED' : 'NOT_CONFIGURED',
-    development_listener: { port: DEV_LISTENER_PORT, ...listener, config_state: listenerConfig.state,
-      process_identity: 'UNKNOWN' },
+    development_listener: listenerDiagnostic,
     external_connectivity: latestProbeStatus(dataRoot, snapshot.observed_at),
     development_recovery: latestRecoveryStatus(dataRoot, snapshot.observed_at),
     observed_at: snapshot.observed_at, source: 'Mihomo named-pipe read-only API + bounded loopback TCP connect' };
+}
+
+function isBuiltInNonRoutingGlobal(group, snapshot, groups) {
+  if (!group || snapshot?.mode !== 'rule') return false;
+  if (group.name !== BUILT_IN_GLOBAL_NAME) return false;
+  if (group.key && group.key !== BUILT_IN_GLOBAL_NAME) return false;
+  if (String(group.type || '').toLowerCase() !== 'selector') return false;
+  if (snapshot?.planning_data?.global_key_mismatch === true) return false;
+  const globalMatches = groups.filter(item =>
+    item?.name === BUILT_IN_GLOBAL_NAME || item?.key === BUILT_IN_GLOBAL_NAME);
+  if (globalMatches.length !== 1) return false;
+  if (groups.some(item => item?.name !== BUILT_IN_GLOBAL_NAME && Array.isArray(item?.members) &&
+      item.members.includes(BUILT_IN_GLOBAL_NAME))) return false;
+  const globalRuleRefs = snapshot?.planning_data?.global_rule_refs;
+  if (!Number.isInteger(globalRuleRefs) || globalRuleRefs !== 0) return false;
+  return true;
+}
+
+function hasSharedGroupReference(snapshot, groups) {
+  return groups.some(other =>
+    other &&
+    other.name !== DEV_GROUP_NAME &&
+    Array.isArray(other.members) &&
+    other.members.includes(DEV_GROUP_NAME) &&
+    !isBuiltInNonRoutingGlobal(other, snapshot, groups));
 }
 
 function inspectDevScopeDetails(snapshot) {
@@ -260,8 +307,7 @@ function inspectDevScopeDetails(snapshot) {
       (group.key && group.key !== DEV_GROUP_NAME) || group.name !== DEV_GROUP_NAME)
     return { ok: false, state: 'AMBIGUOUS', member_count: 0 };
   const groupType = String(group.type || 'UNKNOWN').toLowerCase();
-  const referencedByGroup = groups.some(other => other && other.name !== DEV_GROUP_NAME &&
-    Array.isArray(other.members) && other.members.includes(DEV_GROUP_NAME));
+  const referencedByGroup = hasSharedGroupReference(snapshot, groups);
   const referencedByRule = Number(snapshot?.planning_data?.dev_group_rule_refs || 0) > 0;
   if (referencedByGroup || referencedByRule)
     return { ok: false, state: 'SHARED_REFERENCE', group_type: groupType, member_count: 0 };
@@ -302,19 +348,222 @@ function developmentGroupInfo(snapshot) {
   };
 }
 
-function developmentListenerInfo(snapshot) {
-  const listeners = snapshot?.planning_data?.listeners;
-  if (!Array.isArray(listeners)) return { state: 'UNKNOWN', reason: 'LISTENER_CONFIG_UNAVAILABLE' };
+function validateListenerList(listeners, evidenceSource) {
+  if (!Array.isArray(listeners))
+    return { state: 'UNKNOWN', reason: 'LISTENER_CONFIG_UNAVAILABLE', evidence_source: evidenceSource,
+      other_listener_refs_verified: false };
   const matches = listeners.filter(item => item?.name === DEV_LISTENER_NAME);
-  if (!matches.length) return { state: 'NOT_CONFIGURED' };
-  if (matches.length !== 1) return { state: 'AMBIGUOUS' };
+  if (!matches.length)
+    return { state: 'NOT_CONFIGURED', evidence_source: evidenceSource, other_listener_refs_verified: true };
+  if (matches.length !== 1)
+    return { state: 'AMBIGUOUS', evidence_source: evidenceSource, other_listener_refs_verified: false };
   const shared = listeners.some(item => item?.name !== DEV_LISTENER_NAME &&
     (Number(item?.port) === DEV_LISTENER_PORT || item?.proxy === DEV_GROUP_NAME));
-  if (shared) return { state: 'SHARED_REFERENCE' };
+  if (shared)
+    return { state: 'SHARED_REFERENCE', evidence_source: evidenceSource, other_listener_refs_verified: false };
   const item = matches[0];
-  if (item.port !== DEV_LISTENER_PORT || item.listen !== '127.0.0.1' || item.proxy !== DEV_GROUP_NAME)
-    return { state: 'UNSAFE_CONFIGURATION' };
-  return { state: 'CONFIGURED' };
+  const typeValue = item.type === undefined ? '' : String(item.type).toLowerCase();
+  if (Number(item.port) !== DEV_LISTENER_PORT || String(item.listen || '') !== '127.0.0.1' ||
+      item.proxy !== DEV_GROUP_NAME || (typeValue && typeValue !== 'mixed'))
+    return { state: 'UNSAFE_CONFIGURATION', evidence_source: evidenceSource, other_listener_refs_verified: false };
+  return { state: 'CONFIGURED', evidence_source: evidenceSource, other_listener_refs_verified: true };
+}
+
+function developmentListenerInfo(snapshot) {
+  const listeners = snapshot?.planning_data?.listeners;
+  return validateListenerList(listeners, 'configs_api');
+}
+
+function normalizeEffectiveListenerInput(input) {
+  if (Array.isArray(input)) return input;
+  if (input && typeof input === 'object' && Array.isArray(input.listeners)) return input.listeners;
+  return null;
+}
+
+function verifyOwnConnectionProof(connectionsPayload, identity) {
+  const targetHost = new URL(CANDIDATE_HEALTH_URL).hostname.toLowerCase();
+  const list = connectionsPayload?.connections;
+  if (!Array.isArray(list))
+    return { ok: false, reason: 'CONNECTION_PROOF_SHAPE_UNKNOWN' };
+  const sourceIP = String(identity?.sourceIP || '');
+  const sourcePort = Number(identity?.sourcePort);
+  if (sourceIP !== '127.0.0.1' || !Number.isInteger(sourcePort) || sourcePort <= 0 || sourcePort > 65535)
+    return { ok: false, reason: 'CONNECTION_PROOF_SOURCE_INVALID' };
+  const matches = list.filter(conn =>
+    conn && typeof conn === 'object' && conn.metadata &&
+    String(conn.metadata.sourceIP || '') === sourceIP &&
+    Number(conn.metadata.sourcePort) === sourcePort);
+  if (matches.length !== 1)
+    return { ok: false, reason: matches.length ? 'CONNECTION_PROOF_AMBIGUOUS' : 'CONNECTION_PROOF_NOT_FOUND' };
+  const metadata = matches[0].metadata;
+  const chains = matches[0].chains;
+  if (String(metadata.inboundName || '') !== DEV_LISTENER_NAME)
+    return { ok: false, reason: 'CONNECTION_PROOF_INBOUND_MISMATCH' };
+  if (Number(metadata.inboundPort) !== DEV_LISTENER_PORT)
+    return { ok: false, reason: 'CONNECTION_PROOF_PORT_MISMATCH' };
+  if (String(metadata.host || '').toLowerCase() !== targetHost)
+    return { ok: false, reason: 'CONNECTION_PROOF_TARGET_MISMATCH' };
+  if (!Array.isArray(chains) || !chains.includes(DEV_GROUP_NAME))
+    return { ok: false, reason: 'CONNECTION_PROOF_CHAIN_MISMATCH' };
+  return {
+    ok: true,
+    state: 'VERIFIED',
+    source: 'own_connection_proof',
+    inbound_name: DEV_LISTENER_NAME,
+    inbound_port: DEV_LISTENER_PORT,
+    group_name: DEV_GROUP_NAME,
+    status_code: Number.isInteger(identity?.statusCode) ? identity.statusCode : 200
+  };
+}
+
+async function proveLoopbackListenerViaConnection(pipePath, options = {}) {
+  const now = options.now || (() => new Date().toISOString());
+  if (options.targetUrl !== undefined && options.targetUrl !== CANDIDATE_HEALTH_URL)
+    return { ok: false, reason: 'CONNECTION_PROOF_TARGET_OVERRIDE_FORBIDDEN' };
+  if (typeof pipePath !== 'string' || !PIPE.test(pipePath))
+    return { ok: false, reason: 'MIHOMO_PRODUCTION_PIPE_ID_INVALID' };
+  if (typeof options.proveListenerConnection === 'function') {
+    try {
+      const injected = await options.proveListenerConnection({
+        pipePath,
+        host: '127.0.0.1',
+        port: DEV_LISTENER_PORT,
+        targetUrl: CANDIDATE_HEALTH_URL
+      });
+      if (!injected || injected.ok !== true)
+        return { ok: false, reason: sanitizeErrorCode(injected?.reason, 'CONNECTION_PROOF_FAILED') };
+      if (injected.connectionsPayload && injected.identity)
+        return { ...verifyOwnConnectionProof(injected.connectionsPayload, injected.identity), observed_at: now() };
+      return { ok: false, reason: 'CONNECTION_PROOF_EVIDENCE_INCOMPLETE' };
+    } catch (error) {
+      return { ok: false, reason: sanitizeErrorCode(error?.code, 'CONNECTION_PROOF_FAILED') };
+    }
+  }
+  const target = new URL(CANDIDATE_HEALTH_URL);
+  const targetPort = target.port ? Number(target.port) : 443;
+  const connectHost = `${target.hostname}:${targetPort}`;
+  const net = require('node:net');
+  const get = options.getJson || getJson;
+  return new Promise(resolve => {
+    const socket = new net.Socket();
+    let settled = false;
+    let headerBuf = '';
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      try { socket.destroy(); } catch {}
+      resolve({ ...result, observed_at: now() });
+    };
+    socket.setTimeout(6000);
+    socket.once('timeout', () => finish({ ok: false, reason: 'CONNECTION_PROOF_TIMEOUT' }));
+    socket.once('error', error => finish({ ok: false, reason: sanitizeErrorCode(error?.code, 'CONNECTION_PROOF_CONNECT_FAILED') }));
+    socket.once('connect', () => {
+      const sourceIP = socket.localAddress;
+      const sourcePort = socket.localPort;
+      if (sourceIP !== '127.0.0.1' || !Number.isInteger(sourcePort) || sourcePort <= 0 || sourcePort > 65535)
+        return finish({ ok: false, reason: 'CONNECTION_PROOF_SOURCE_INVALID' });
+      socket.write(`CONNECT ${connectHost} HTTP/1.1\r\nHost: ${connectHost}\r\n\r\n`);
+      const onData = chunk => {
+        headerBuf += chunk.toString('ascii');
+        if (headerBuf.length > 8192) {
+          socket.removeListener('data', onData);
+          return finish({ ok: false, reason: 'CONNECTION_PROOF_HEADER_TOO_LARGE' });
+        }
+        const headerEnd = headerBuf.indexOf('\r\n\r\n');
+        if (headerEnd === -1) return;
+        socket.removeListener('data', onData);
+        const statusLine = headerBuf.slice(0, headerEnd).split('\r\n')[0] || '';
+        const match = /^HTTP\/1\.[01]\s+(\d{3})\b/.exec(statusLine);
+        const statusCode = match ? Number(match[1]) : 0;
+        if (statusCode !== 200)
+          return finish({ ok: false, reason: statusCode ? `CONNECTION_PROOF_HTTP_${statusCode}` : 'CONNECTION_PROOF_HTTP_INVALID' });
+        (async () => {
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const payload = await get(pipePath, '/connections', 2500);
+            const proof = verifyOwnConnectionProof(payload, { sourceIP, sourcePort, statusCode });
+            if (proof.reason !== 'CONNECTION_PROOF_NOT_FOUND' || attempt === 3) return finish(proof);
+            await new Promise(resolve => setTimeout(resolve, 150));
+          }
+        })().catch(error => finish({ ok: false, reason: sanitizeErrorCode(error?.code, 'CONNECTION_PROOF_QUERY_FAILED') }));
+      };
+      socket.on('data', onData);
+    });
+    socket.connect(DEV_LISTENER_PORT, '127.0.0.1');
+  });
+}
+
+function parseEffectiveVergeListeners(text) {
+  if (typeof text !== 'string' || text.length > 2 * 1024 * 1024) return null;
+  const lines = text.split(/\r?\n/);
+  if (lines.filter(line => /^(?:listeners|["']listeners["']|<<)\s*:/.test(line)).length !== 1 ||
+      lines.some(line => /^\s*---\s*$/.test(line))) return null;
+  const start = lines.findIndex(line => line === 'listeners:');
+  if (start < 0) return null;
+  const result = [];
+  let item = null;
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    if (/^[A-Za-z][A-Za-z0-9_-]*:/.test(line)) break;
+    const match = /^(- |  )([a-zA-Z][a-zA-Z0-9_-]*):\s*([A-Za-z0-9_.-]+)\s*$/.exec(line);
+    if (!match || !['name', 'type', 'listen', 'port', 'udp', 'proxy'].includes(match[2])) return null;
+    if (match[1] === '- ') { item = {}; result.push(item); }
+    if (!item || Object.hasOwn(item, match[2])) return null;
+    item[match[2]] = match[2] === 'port' ? Number(match[3]) : match[3];
+  }
+  return result;
+}
+
+function readEffectiveVergeListeners() {
+  if (process.platform !== 'win32' || !process.env.APPDATA) return null;
+  const file = path.join(process.env.APPDATA, 'io.github.clash-verge-rev.clash-verge-rev', 'clash-verge.yaml');
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 2 * 1024 * 1024) return null;
+    return parseEffectiveVergeListeners(fs.readFileSync(file, 'utf8'));
+  } catch { return null; }
+}
+async function resolveListenerEvidence(pipePath, snapshot, options = {}) {
+  const configsInfo = developmentListenerInfo(snapshot);
+  if (configsInfo.state !== 'UNKNOWN') return configsInfo;
+  const effectiveList = normalizeEffectiveListenerInput(
+    options.effectiveListenerConfig ?? snapshot?.planning_data?.effective_listeners ??
+      ((!options.getJson && !options.proveListenerConnection) ? readEffectiveVergeListeners() : null)
+  );
+  const effectiveInfo = effectiveList ? validateListenerList(effectiveList, 'effective_runtime_config') : null;
+  if (effectiveInfo && effectiveInfo.state !== 'CONFIGURED')
+    return effectiveInfo;
+  const proof = await proveLoopbackListenerViaConnection(pipePath, options);
+  if (!proof.ok)
+    return {
+      state: 'UNKNOWN',
+      reason: proof.reason || 'LISTENER_OWNERSHIP_UNPROVEN',
+      evidence_source: effectiveInfo ? 'effective_runtime_config' : 'configs_omitted',
+      other_listener_refs_verified: false,
+      connection_proof: 'FAILED'
+    };
+  if (effectiveInfo && effectiveInfo.state === 'CONFIGURED')
+    return {
+      state: 'CONFIGURED',
+      evidence_source: 'effective_config_and_connection_proof',
+      other_listener_refs_verified: true,
+      connection_proof: 'VERIFIED'
+    };
+  return {
+    state: 'UNKNOWN',
+    reason: 'LISTENER_OTHER_REFS_UNVERIFIED',
+    evidence_source: 'own_connection_proof',
+    other_listener_refs_verified: false,
+    connection_proof: 'VERIFIED'
+  };
+}
+
+function isDevListenerProvenForProbe(listenerConfig) {
+  return listenerConfig?.state === 'CONFIGURED' || listenerConfig?.connection_proof === 'VERIFIED';
+}
+
+function isDevListenerProvenForMutation(listenerConfig) {
+  return listenerConfig?.state === 'CONFIGURED' && listenerConfig?.other_listener_refs_verified !== false;
 }
 
 function connectLoopbackListener(options = {}) {
@@ -592,7 +841,7 @@ function runSingleServiceProbe(serviceId, options = {}) {
   const spawnSync = options.spawnSync || cp.spawnSync;
   const node = options.node || process.execPath;
   const now = options.now || (() => new Date().toISOString());
-  const script = `fetch(${JSON.stringify(target.url)},{signal:AbortSignal.timeout(4500)}).then(r=>process.stdout.write(JSON.stringify({status:r.status,ok:r.ok}))).catch(e=>process.stdout.write(JSON.stringify({error_code:e.cause?.code||e.code||'FETCH_FAILED'})));`;
+  const script = `fetch(${JSON.stringify(target.url)},{signal:AbortSignal.timeout(15000)}).then(r=>process.stdout.write(JSON.stringify({status:r.status,ok:r.ok}))).catch(e=>process.stdout.write(JSON.stringify({error_code:e.name==='TimeoutError'?'PROBE_TIMEOUT':e.cause?.code||e.code||'FETCH_FAILED'})));`;
   const childEnv = {};
   for (const key of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP'])
     if (typeof process.env[key] === 'string') childEnv[key] = process.env[key];
@@ -602,7 +851,7 @@ function runSingleServiceProbe(serviceId, options = {}) {
     NO_PROXY: '', no_proxy: ''
   });
   const startedMs = Date.now();
-  const child = spawnSync(node, ['--use-env-proxy', '-e', script], { encoding: 'utf8', timeout: 5000,
+  const child = spawnSync(node, ['--use-env-proxy', '-e', script], { encoding: 'utf8', timeout: 18000,
     windowsHide: true, maxBuffer: 4096, env: childEnv });
   const latencyMs = Math.max(0, Date.now() - startedMs);
   let response = null;
@@ -636,12 +885,14 @@ async function probeDevelopmentEgress(options = {}) {
   }
   const snapshot = await inspectMihomo(found.pipePath, { getJson: options.getJson, now, includePlanningData: true });
   const group = developmentGroupInfo(snapshot);
-  const listenerConfig = developmentListenerInfo(snapshot);
+  const listenerConfig = snapshot.ok
+    ? await resolveListenerEvidence(found.pipePath, snapshot, options)
+    : { state: 'UNKNOWN', reason: snapshot.code };
   const listener = await connectLoopbackListener(options);
-  if (!snapshot.ok || group.state !== 'CONFIGURED' || listenerConfig.state !== 'CONFIGURED' || listener !== true) {
+  if (!snapshot.ok || group.state !== 'CONFIGURED' || !isDevListenerProvenForProbe(listenerConfig) || listener !== true) {
     const reason = !snapshot.ok ? snapshot.code :
       group.state !== 'CONFIGURED' ? `DEV_GROUP_${group.state}` :
-      listenerConfig.state !== 'CONFIGURED' ? `DEV_LISTENER_CONFIG_${listenerConfig.state}` : 'DEV_LISTENER_NOT_LISTENING';
+      !isDevListenerProvenForProbe(listenerConfig) ? `DEV_LISTENER_CONFIG_${listenerConfig.state}` : 'DEV_LISTENER_NOT_LISTENING';
     const services = normalized.explicit ? Object.fromEntries(requestedServices.map(id => [id,
       { state: 'NOT_PROBED', reason, status_code: null, latency_ms: null, observed_at: now(), probe_target: DEV_SERVICE_TARGETS[id].url }])) : undefined;
     return recordProbeObservation(dataRoot, { state: 'NOT_PROBED', reason, candidate_digest: group.candidate_digest,
@@ -743,8 +994,7 @@ function resolveEligibleRefreshLeaves(snapshot) {
 
   if (data.dev_group_key_mismatch === true)
     return { ok: false, code: 'DEV_GROUP_AMBIGUOUS' };
-  const referencedByGroup = data.groups.some(other => other &&
-    Array.isArray(other.members) && other.members.includes(DEV_GROUP_NAME));
+  const referencedByGroup = hasSharedGroupReference(snapshot, data.groups);
   const referencedByRule = Number(data.dev_group_rule_refs || 0) > 0;
   if (referencedByGroup || referencedByRule)
     return { ok: false, code: 'DEV_GROUP_SHARED_REFERENCE' };
@@ -1136,12 +1386,16 @@ async function recoverDevelopmentProxy(options = {}) {
   }
 
   const scopeDetails = inspectDevScopeDetails(snapshot);
-  const listenerConfig = developmentListenerInfo(snapshot);
+  const listenerConfig = await resolveListenerEvidence(found.pipePath, snapshot, options);
   const listening = await connectLoopbackListener(options);
 
-  if (!scopeDetails.ok || listenerConfig.state !== 'CONFIGURED' || listening !== true) {
+  const listenerAllowsProbe = isDevListenerProvenForProbe(listenerConfig);
+  const listenerAllowsMutation = isDevListenerProvenForMutation(listenerConfig);
+  const listenerReady = apply ? listenerAllowsMutation : listenerAllowsProbe;
+
+  if (!scopeDetails.ok || !listenerReady || listening !== true) {
     const code = !scopeDetails.ok ? `DEV_GROUP_${scopeDetails.state}` :
-      listenerConfig.state !== 'CONFIGURED' ? `DEV_LISTENER_CONFIG_${listenerConfig.state}` : 'DEV_LISTENER_NOT_LISTENING';
+      !listenerReady ? `DEV_LISTENER_CONFIG_${listenerConfig.state}` : 'DEV_LISTENER_NOT_LISTENING';
     const fault = classifyDevProxyFault({
       pipeOk: true, snapshotOk: true,
       groupState: scopeDetails.state,
@@ -1152,7 +1406,11 @@ async function recoverDevelopmentProxy(options = {}) {
       ok: false, code, state: 'BLOCKED',
       mode: scopeDetails.group_type === 'selector' ? 'SELECTOR_RECOVERY' :
         scopeDetails.group_type === 'fallback' ? 'NATIVE_FALLBACK_ONLY' : 'UNCONFIGURED',
-      fault_attribution: fault, observed_at: now(), mutated: false, verified: false, ...stageMeta
+      fault_attribution: fault, observed_at: now(), mutated: false, verified: false,
+      ...(listenerConfig.reason ? { listener_reason: listenerConfig.reason } : {}),
+      ...(listenerConfig.evidence_source ? { listener_evidence_source: listenerConfig.evidence_source } : {}),
+      ...(listenerConfig.connection_proof ? { listener_connection_proof: listenerConfig.connection_proof } : {}),
+      ...stageMeta
     };
     if (apply) recordRecovery(result);
     return result;
@@ -1311,11 +1569,13 @@ async function recoverDevelopmentProxy(options = {}) {
 
     const freshSnapshot = await inspectMihomo(found.pipePath, { getJson: options.getJson, now, includePlanningData: true });
     const freshScope = inspectDevScopeDetails(freshSnapshot);
-    const freshListener = developmentListenerInfo(freshSnapshot);
+    const freshListener = freshSnapshot.ok
+      ? await resolveListenerEvidence(found.pipePath, freshSnapshot, options)
+      : { state: 'UNKNOWN', other_listener_refs_verified: false };
     if (!freshSnapshot.ok || !freshScope.ok || freshScope.group_type !== 'selector' ||
         freshScope.candidate_digest !== scopeDetails.candidate_digest ||
         freshScope.current_member !== previousMember || !freshScope.members.includes(targetCandidate) ||
-        freshListener.state !== 'CONFIGURED')
+        !isDevListenerProvenForMutation(freshListener))
       return { ok: false, code: 'DEV_PROXY_SCOPE_CHANGED_NO_SWITCH', state: 'BLOCKED', mode,
         mutated: false, verified: false };
 
@@ -1385,7 +1645,8 @@ async function recoverDevelopmentProxy(options = {}) {
 }
 
 module.exports = { CANDIDATE_DELAY_TIMEOUT_MS, CANDIDATE_HEALTH_URL, DEV_LISTENER_PORT, DEV_SERVICE_TARGETS,
-  MAX_CANDIDATE_REFRESH_CONCURRENCY, MAX_CANDIDATE_REFRESH_COUNT, classifyDevProxyFault, discoverMihomoPipe,
-  inspectMihomo, latestProbeStatus, latestRecoveryStatus, planDevListener, probeDevelopmentEgress,
-  putJson, rankHealthyCandidates, readMihomoPanelStatus, readVergeScriptStage, recordProbeObservation,
-  recoverDevelopmentProxy, refreshCandidateDelays, refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript };
+  MAX_CANDIDATE_REFRESH_CONCURRENCY, MAX_CANDIDATE_REFRESH_COUNT, classifyDevProxyFault, developmentListenerInfo,
+  discoverMihomoPipe, inspectMihomo, latestProbeStatus, latestRecoveryStatus, planDevListener, probeDevelopmentEgress,
+  parseEffectiveVergeListeners, proveLoopbackListenerViaConnection, putJson, rankHealthyCandidates, readMihomoPanelStatus, readVergeScriptStage,
+  recordProbeObservation, recoverDevelopmentProxy, refreshCandidateDelays, refreshVergeScriptStage,
+  resolveListenerEvidence, runDevelopmentCommand, stageVergeScript, verifyOwnConnectionProof };
