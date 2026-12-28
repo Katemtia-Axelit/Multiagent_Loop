@@ -67,7 +67,7 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
  }finally{fs.rmSync(root,{recursive:true,force:true})}
 
  // Logical controller identity compatibility + AGY controller -> Cursor Worker safe-boundary gates
- const ctrlRoot=fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-ctrl-identity-'));
+ const ctrlRoot=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-ctrl-identity-')));
  const priorMainWorkspace=process.env.CONTROLLER_LOOP_WS_MAIN;
  process.env.CONTROLLER_LOOP_WS_MAIN=ctrlRoot;
  try{
