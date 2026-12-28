@@ -83,8 +83,8 @@ function probeVersion({ agyExe = null, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS } = 
 }
 
 /**
- * Execute one Antigravity CLI turn (`plan` or `build`) and capture sanitized
- * `stream-json` events into `DATA_ROOT/state/agy-cli/<TOKEN>.<phase>.events.jsonl`.
+ * Execute one Antigravity CLI turn (`plan`, `build`, or `agent`) and capture
+ * sanitized `stream-json` events into `DATA_ROOT/state/agy-cli/<TOKEN>.<phase>.events.jsonl`.
  */
 function executeAgyRun({
   root,

@@ -138,6 +138,53 @@ if (mode === 'accept-edits') {
     process.stderr.write('AGY_STUB_FULL_PLAN_MISSING\\n');
     process.exit(4);
   }
+  if (scenario === 'agent-permission-denied') {
+    process.stdout.write(JSON.stringify({
+      type: 'step_update', step_index: 0, step_type: 'TOOL_CALL',
+      tool_name: 'run_command', state: 'ERROR', is_error: true, path: 'src/app.js'
+    }) + '\\n');
+    process.stderr.write('tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'result', status: 'SUCCESS', is_error: false, response: ''
+    }) + '\\n');
+    process.exit(0);
+  }
+  if (scenario === 'agent-missing-token') {
+    fs.writeFileSync(path.join(process.cwd(), 'src', 'app.js'), 'module.exports = "updated-no-token";\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'step_update', step_index: 0, step_type: 'TOOL_CALL',
+      tool_name: 'edit_file', state: 'COMPLETED', path: 'src/app.js'
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'result', status: 'SUCCESS', response: 'Applied change without footer.'
+    }) + '\\n');
+    process.exit(0);
+  }
+  if (scenario === 'agent-dirty-tamper') {
+    fs.writeFileSync(path.join(process.cwd(), 'src', 'app.js'), 'module.exports = "updated";\\n');
+    fs.writeFileSync(path.join(process.cwd(), 'dirty.txt'), 'clobbered-user-edit\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'step_update', step_index: 0, step_type: 'TOOL_CALL',
+      tool_name: 'edit_file', state: 'COMPLETED', path: 'src/app.js'
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'result', status: 'SUCCESS', response: 'Tampered dirty file.\\nTASK_TOKEN: ' + token
+    }) + '\\n');
+    process.exit(0);
+  }
+  if (scenario === 'agent-truncated') {
+    fs.writeFileSync(path.join(process.cwd(), 'src', 'app.js'), 'module.exports = "updated";\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'result', status: 'SUCCESS', response: 'X'.repeat(9000) + '\\nTASK_TOKEN: ' + token
+    }) + '\\n');
+    process.exit(0);
+  }
+  if (process.env.FAKE_AGY_DIRECT_AGENT === '1') {
+    if (args.includes('--conversation')) {
+      process.stderr.write('AGY_STUB_DIRECT_AGENT_MUST_NOT_PASS_CONVERSATION\\n');
+      process.exit(5);
+    }
+  }
   if (process.env.FAKE_AGY_SUPPLEMENT &&
       (!prompt.includes('PLAN_END_SENTINEL') || !prompt.includes('CONTROLLER REVIEW SUPPLEMENT') ||
        !prompt.includes('Keep the service default false'))) {
@@ -161,6 +208,7 @@ if (mode === 'accept-edits') {
   process.stdout.write(JSON.stringify({
     type: 'result',
     status: 'success',
+    ...(process.env.FAKE_AGY_DIRECT_AGENT === '1' ? { conversation_id: conv } : {}),
     response: 'Build complete.\\nTASK_TOKEN: ' + token
   }) + '\\n');
   process.exit(0);
@@ -1742,5 +1790,274 @@ test('AGY driver defaults to 4-hour timeout, honors explicit timeoutMs override,
     if (prevDelay === undefined) delete process.env.FAKE_AGY_DELAY_MS;
     else process.env.FAKE_AGY_DELAY_MS = prevDelay;
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('direct AGY Agent executes accept-edits new session, enforces scope/baseline/model, collects, reviews, and releases slot', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-direct-agent-ok-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeSyntheticRepo(base, 'ws-main');
+  const stub = makeFakeAgyStub(base);
+  const token = 'DOT_AGY_DIRECT_AGENT_OK_20261228';
+  const batchId = 'BATCH_AGY_DIRECT_AGENT_OK';
+  const env = {
+    CONTROLLER_LOOP_ROOT: root,
+    CONTROLLER_LOOP_WS_MAIN: repo,
+    CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_VERIFY_TARGET: '1',
+    CONTROLLER_LOOP_WAKE_POST_COMMENT: '1',
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1',
+    FAKE_AGY_SCENARIO: 'happy',
+    FAKE_AGY_DIRECT_AGENT: '1'
+  };
+
+  try {
+    const saved = { ws: process.env.CONTROLLER_LOOP_WS_MAIN, agy: process.env.CONTROLLER_LOOP_TOOL_AGY };
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+    try {
+      poolStore.writeConfig(root, {
+        schema_version: 1,
+        capacity: 1,
+        resources: [{
+          worker_id: 'agy-direct-1',
+          project_id: 'proj-synth',
+          workspace_id: 'main',
+          workspace_path: repo,
+          controller_id: 'e9f00000-0000-4000-8000-000000000011',
+          executor: 'agy-cli',
+          status: 'REGISTERED'
+        }]
+      });
+    } finally {
+      if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+      if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+    }
+
+    fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'dispatch-prompts'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'dispatch-plans', token + '.json'), JSON.stringify({
+      schema_version: 1,
+      executor: 'agy-cli',
+      task_token: token,
+      task_id: 'DOT-AGY-DIRECT-001',
+      batch_id: batchId,
+      batch_title: 'Synthetic AGY Direct Agent Test',
+      create_batch_if_missing: true,
+      purpose: 'Verify direct AGY Agent accept-edits new session lifecycle',
+      mode: 'Agent',
+      mutation: 'ALLOW',
+      allowed_write_files: ['src/app.js'],
+      model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+      deliverables: ['src/app.js'],
+      max_tool_calls: 10,
+      max_debug_cycles: 1,
+      workspace: repo
+    }, null, 2));
+    fs.writeFileSync(
+      path.join(root, 'dispatch-prompts', token + '.md'),
+      'Directly update src/app.js in accept-edits mode while preserving dirty.txt untouched. '.repeat(3)
+    );
+
+    const planOut = runNode('src/dispatch/controller-dispatch-task.js', ['plan', token], env);
+    assert.equal(planOut.status, 0, planOut.stderr + planOut.stdout);
+    assert.equal(planOut.json.executor, 'agy-cli');
+
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Synthetic AGY Direct Agent Test'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, token, 'DOT-AGY-DIRECT-001',
+      'Verify direct AGY Agent accept-edits new session lifecycle'], env).status, 0);
+
+    const prep = runNode('src/dispatch/controller-dispatch-task.js', ['prepare', token], env);
+    assert.equal(prep.status, 0, prep.stderr + prep.stdout);
+    const pre = runNode('src/dispatch/controller-dispatch-task.js', ['preflight', token], env);
+    assert.equal(pre.status, 0, pre.stderr + pre.stdout);
+
+    // Verify controller-dispatch-task.js#run writes direct agent intent without fabricating a Plan binding.
+    const runStubScript = [
+      'const d = require("./src/dispatch/controller-dispatch-task.js");',
+      'const { m, e } = d.load(process.argv[1]);',
+      'const out = d.run(m, e, { root: process.env.CONTROLLER_LOOP_ROOT, startWorkerFn: (mm, ready) => ({ stage: "SUBMISSION_STARTED", sha256: ready.sha256 }) });',
+      'process.stdout.write(JSON.stringify(out));'
+    ].join(' ');
+    const runRes = cp.spawnSync(process.execPath, ['-e', runStubScript, token], {
+      cwd: CODE_ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env: { ...process.env, ...env }
+    });
+    assert.equal(runRes.status, 0, runRes.stdout + runRes.stderr);
+    const intentJson = JSON.parse(fs.readFileSync(path.join(root, 'state', 'dispatch-auto', token + '.json'), 'utf8'));
+    assert.equal(intentJson.execution_kind, 'DIRECT_AGENT');
+    assert.equal(intentJson.requested_mode, 'Agent');
+    assert.equal(fs.existsSync(bindingStore.taskBindingPath(root, token)), false);
+    assert.equal(fs.existsSync(bindingStore.activeBindingPath(root)), false);
+
+    // Execute direct Agent turn via agy-primary-task-runner.
+    const sendOut = runNode('src/driver/agy-primary-task-runner.js', ['send', token], {
+      ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-direct-1'
+    });
+    assert.equal(sendOut.status, 0, sendOut.stdout + sendOut.stderr);
+    assert.equal(sendOut.json.ok, true);
+    assert.equal(sendOut.json.phase, 'agent');
+    assert.equal(sendOut.json.execution_kind, 'DIRECT_AGENT');
+    assert.equal(sendOut.json.requested_model, 'gemini-helium-high');
+    assert.equal(sendOut.json.observed_model, 'gemini-helium-high');
+    assert.equal(sendOut.json.model_verified, true);
+    assert.equal(sendOut.json.provider_generation_id, null);
+    assert.equal(sendOut.json.usage_observed, false);
+    assert.equal(sendOut.json.scope_diff_verdict.status, 'WITHIN_FROZEN_SCOPE');
+    assert.equal(fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.agent.json')), true);
+    assert.equal(fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.agent.events.jsonl')), true);
+    assert.equal(fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.plan.json')), false);
+    assert.equal(fs.existsSync(path.join(root, 'state', 'agy-plans', token + '.plan.md')), false);
+    assert.equal(fs.existsSync(bindingStore.taskBindingPath(root, token)), false);
+
+    // Duplicate send must fail closed (no-retry).
+    const replay = runNode('src/driver/agy-primary-task-runner.js', ['send', token], {
+      ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-direct-1'
+    });
+    assert.notEqual(replay.status, 0);
+
+    // Verify preexisting dirty file preserved and scoped edit applied.
+    assert.equal(fs.readFileSync(path.join(repo, 'dirty.txt'), 'utf8'), 'preexisting-user-edit\n');
+    assert.equal(fs.readFileSync(path.join(repo, 'src', 'app.js'), 'utf8'), 'module.exports = "updated";\n');
+
+    // Collect -> Review ACCEPTED -> Close Batch -> Settle Slot.
+    const colOut = runNode('src/collect/controller-loop.js', ['collect', token], env);
+    assert.equal(colOut.status, 0, colOut.stdout + colOut.stderr);
+    assert.equal(colOut.json.execution_kind, 'DIRECT_AGENT');
+    const colJson = JSON.parse(fs.readFileSync(path.join(root, 'collections', token + '.json'), 'utf8'));
+    assert.equal(colJson.identity.provider_generation_id, null);
+    assert.equal(colJson.usage_evidence.usage_observed, false);
+    assert.equal(colJson.scope_diff_verdict.status, 'WITHIN_FROZEN_SCOPE');
+
+    // Settle before review/batch close must fail closed.
+    const earlySettle = runNode('src/dispatch/controller-dispatch-task.js', ['settle-task-slot', token], env);
+    assert.notEqual(earlySettle.status, 0);
+
+    const revOut = runNode('src/collect/controller-loop.js', ['review', token, 'ACCEPTED', 'Direct agent verified'], env);
+    assert.equal(revOut.status, 0, revOut.stdout + revOut.stderr);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['resolve', batchId, token, 'ACCEPTED', 'Done'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['close', batchId], env).status, 0);
+
+    const settled = runNode('src/dispatch/controller-dispatch-task.js', ['settle-task-slot', token], env);
+    assert.equal(settled.status, 0, settled.stdout + settled.stderr);
+    assert.equal(settled.json.code, 'REVIEWED_DIRECT_AGENT_SLOT_RELEASED');
+    assert.equal(poolStore.readLease(root, 'agy-direct-1'), null);
+    assert.equal(poolStore.readWorkspaceLock(root, repo), null);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('direct AGY Agent negative cases classify refused vs unknown cleanly without collecting or releasing', () => {
+  const scenarios = [
+    { name: 'build-out-of-scope', expectedCode: 'AGY_DIRECT_AGENT_SCOPE_VIOLATION', submissionState: 'UNKNOWN', unknownSlot: true },
+    { name: 'agent-dirty-tamper', expectedCode: 'AGY_DIRECT_AGENT_SCOPE_VIOLATION', submissionState: 'UNKNOWN', unknownSlot: true },
+    { name: 'agent-permission-denied', expectedCode: 'AGY_DIRECT_AGENT_PERMISSION_DENIED', submissionState: 'UNKNOWN', unknownSlot: true },
+    { name: 'agent-missing-token', expectedCode: 'AGY_RESPONSE_TOKEN_MISMATCH', submissionState: 'UNKNOWN', unknownSlot: true },
+    { name: 'wrong-model', expectedCode: 'AGY_MODEL_BINDING_MISMATCH', submissionState: 'UNKNOWN', unknownSlot: true },
+    { name: 'agent-truncated', expectedCode: 'AGY_DIRECT_AGENT_STREAM_TRUNCATED', submissionState: 'UNKNOWN', unknownSlot: true },
+    { name: 'network', expectedCode: 'AGY_NETWORK_ERROR', submissionState: 'NOT_SUBMITTED', unknownSlot: false },
+    { name: 'quota', expectedCode: 'AGY_QUOTA_EXHAUSTED', submissionState: 'NOT_SUBMITTED', unknownSlot: false }
+  ];
+
+  for (const [idx, s] of scenarios.entries()) {
+    const base = fs.mkdtempSync(path.join(realTmpDir(), `agy-direct-neg-${idx}-`));
+    const root = path.join(base, 'data-root');
+    fs.mkdirSync(root, { recursive: true });
+    const repo = makeSyntheticRepo(base, 'ws-main');
+    const stub = makeFakeAgyStub(base);
+    const token = `DOT_AGY_DIRECT_NEG_${idx}_20261228`;
+    const batchId = `BATCH_AGY_NEG_${idx}_20261228`;
+    const env = {
+      CONTROLLER_LOOP_ROOT: root,
+      CONTROLLER_LOOP_WS_MAIN: repo,
+      CONTROLLER_LOOP_TOOL_AGY: stub,
+      CONTROLLER_LOOP_WAKE_OFFLINE: '1',
+      FAKE_AGY_SCENARIO: s.name,
+      FAKE_AGY_DIRECT_AGENT: '1'
+    };
+
+    try {
+      const saved = { ws: process.env.CONTROLLER_LOOP_WS_MAIN, agy: process.env.CONTROLLER_LOOP_TOOL_AGY };
+      process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+      process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+      try {
+        poolStore.writeConfig(root, {
+          schema_version: 1,
+          capacity: 1,
+          resources: [{
+            worker_id: 'agy-neg-1',
+            project_id: 'proj-synth',
+            workspace_id: 'main',
+            workspace_path: repo,
+            controller_id: 'e9f00000-0000-4000-8000-000000000012',
+            executor: 'agy-cli',
+            status: 'REGISTERED'
+          }]
+        });
+        assert.equal(poolStore.acquireSlotLease(root, {
+          worker_id: 'agy-neg-1', project_id: 'proj-synth', workspace_id: 'main',
+          workspace_path: repo, controller_id: 'e9f00000-0000-4000-8000-000000000012',
+          executor: 'agy-cli', task_id: `DOT-AGY-NEG-${idx}`, task_token: token, owner: 'test-neg'
+        }).ok, true);
+      } finally {
+        if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+        if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+      }
+
+      fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+      fs.mkdirSync(path.join(root, 'dispatch-prompts'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'dispatch-plans', token + '.json'), JSON.stringify({
+        schema_version: 1,
+        executor: 'agy-cli',
+        task_token: token,
+        task_id: `DOT-AGY-NEG-${idx}`,
+        batch_id: batchId,
+        batch_title: `Synthetic AGY Direct Neg ${idx}`,
+        create_batch_if_missing: true,
+        purpose: 'Verify direct AGY Agent failure classification and fail-closed gating',
+        mode: 'Agent',
+        mutation: 'ALLOW',
+        allowed_write_files: ['src/app.js'],
+        model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+        deliverables: ['src/app.js'],
+        max_tool_calls: 10,
+        max_debug_cycles: 1,
+        workspace: repo
+      }, null, 2));
+      fs.writeFileSync(
+        path.join(root, 'dispatch-prompts', token + '.md'),
+        'Update src/app.js in accept-edits mode while preserving dirty.txt untouched. '.repeat(3)
+      );
+
+      assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, `Synthetic AGY Direct Neg ${idx}`], env).status, 0);
+      assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, token, `DOT-AGY-NEG-${idx}`,
+        'Verify direct AGY Agent failure classification and fail-closed gating'], env).status, 0);
+      assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['prepare', token], env).status, 0);
+
+      const sendOut = runNode('src/driver/agy-primary-task-runner.js', ['send', token], {
+        ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-neg-1'
+      });
+      assert.notEqual(sendOut.status, 0, s.name);
+      assert.equal(sendOut.json.ok, false, s.name);
+      assert.equal(sendOut.json.code, s.expectedCode, s.name + ': ' + JSON.stringify(sendOut.json));
+      assert.equal(sendOut.json.submission_state, s.submissionState, s.name);
+      assert.equal(sendOut.json.no_retry, true, s.name);
+      assert.equal(fs.existsSync(path.join(root, 'dispatches', token + '.json')), false, s.name);
+      assert.equal(fs.existsSync(bindingStore.taskBindingPath(root, token)), false, s.name);
+
+      const journal = JSON.parse(fs.readFileSync(path.join(root, 'state', 'agy-cli', token + '.agent.json'), 'utf8'));
+      assert.equal(journal.protocol_verdict, undefined, s.name);
+      assert.equal(journal.submission_state, s.submissionState, s.name);
+
+      const lease = poolStore.readLease(root, 'agy-neg-1');
+      assert.equal(lease.state, s.unknownSlot ? 'UNKNOWN' : 'ACTIVE', s.name);
+
+      const colOut = runNode('src/collect/controller-loop.js', ['collect', token], env);
+      assert.notEqual(colOut.status, 0, s.name);
+      assert.equal(fs.existsSync(path.join(root, 'collections', token + '.json')), false, s.name);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   }
 });

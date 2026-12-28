@@ -18,6 +18,7 @@
  */
 
 const crypto = require('node:crypto');
+const { validateScope } = require('./scope-policy.js');
 
 const EXECUTOR_ID = 'agy-cli';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -537,6 +538,19 @@ function scanPromptSecrets(prompt, maxChars = MAX_PROMPT_CHARS) {
   return { ok: true, code: 'OK' };
 }
 
+function isAgyDirectAgent(task) {
+  return Boolean(task && task.executor === EXECUTOR_ID && task.mode === 'Agent');
+}
+
+function validateDirectAgentWriteScope(writeScope) {
+  const issues = validateScope({ kind: 'files', files: writeScope }, { mode: 'ALLOW' });
+  if (Array.isArray(writeScope)) {
+    const lower = writeScope.map((p) => String(p).toLowerCase());
+    if (new Set(lower).size !== lower.length) issues.push('DUPLICATE_WRITE_SCOPE');
+  }
+  return issues.length ? ['AGY_DIRECT_AGENT_WRITE_SCOPE_INVALID'] : [];
+}
+
 /**
  * Build verified Antigravity CLI argv without shell interpolation.
  * Does not assume stdin unless caller explicitly selects `'stdin'`.
@@ -549,7 +563,7 @@ function buildAgyArgs({
   prompt,
   promptDelivery = DEFAULT_PROMPT_DELIVERY
 } = {}) {
-  const mode = phase === 'build' ? 'accept-edits' : phase === 'plan' ? 'plan' : null;
+  const mode = (phase === 'build' || phase === 'agent') ? 'accept-edits' : phase === 'plan' ? 'plan' : null;
   if (!mode) throw new Error('AGY_PHASE_INVALID');
   const spec = ALLOWED_MODELS[model];
   if (!spec) throw new Error('AGY_MODEL_UNSUPPORTED');
@@ -557,7 +571,9 @@ function buildAgyArgs({
   if (phase === 'build') {
     if (!isValidUuid(conversationId)) throw new Error('AGY_BUILD_CONVERSATION_ID_REQUIRED');
   } else if (conversationId !== null && conversationId !== undefined) {
-    throw new Error('AGY_PLAN_MUST_START_NEW_CONVERSATION');
+    throw new Error(phase === 'plan'
+      ? 'AGY_PLAN_MUST_START_NEW_CONVERSATION'
+      : 'AGY_AGENT_MUST_START_NEW_CONVERSATION');
   }
   if (promptDelivery === 'stdin') {
     throw new Error('AGY_STDIN_DELIVERY_UNVERIFIED');
@@ -1178,6 +1194,15 @@ function validateAgyTaskContract(manifest, envelope) {
   if (!['Plan', 'Agent'].includes(envelope?.mode)) {
     issues.push('AGY_UNSUPPORTED_MODE');
   }
+  if (envelope?.mode === 'Agent') {
+    if (manifest.plan_token !== undefined) {
+      issues.push('AGY_DIRECT_AGENT_PLAN_TOKEN_FORBIDDEN');
+    }
+    if (envelope.mutation !== 'ALLOW') {
+      issues.push('AGY_DIRECT_AGENT_REQUIRES_ALLOW_MUTATION');
+    }
+    issues.push(...validateDirectAgentWriteScope(envelope.write_scope));
+  }
   const planProfile = envelope?.phase_model_profiles?.plan || envelope?.model_profile;
   const buildProfile = envelope?.phase_model_profiles?.build || envelope?.model_profile;
   try { resolveAgyProfile(planProfile); } catch (e) { issues.push(e.message); }
@@ -1230,5 +1255,7 @@ module.exports = {
   QUOTA_EVIDENCE_SCHEMA,
   planTerminalProtocolVerdict,
   canFallbackNextTaskToCursor,
+  isAgyDirectAgent,
+  validateDirectAgentWriteScope,
   validateAgyTaskContract
 };
