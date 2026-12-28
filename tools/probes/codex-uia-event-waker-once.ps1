@@ -18,7 +18,8 @@
   [string]$CodexThreadTitleBase64='',
   [switch]$DiagnosticLog,
   [switch]$InspectOnly,
-  [switch]$ReceiptOnly
+  [switch]$ReceiptOnly,
+  [string]$DataRoot=''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -272,6 +273,101 @@ function Get-MessageSha256([string]$Text) {
   try {
     return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))).Replace('-','').ToUpperInvariant()
   } finally { $sha.Dispose() }
+}
+function Clear-ExactMachineDraft([System.Windows.Automation.ValuePattern]$ValuePattern,[string]$ExpectedMessage) {
+  $draftCleanup = 'NOT_EXACT_DRAFT_PRESERVED'
+  $matchedBefore = $false
+  $matchesAfter = $false
+  $normalizedExpected = Normalize-Message $ExpectedMessage
+  try {
+    $currentBefore = [string]$ValuePattern.Current.Value
+    if ((Normalize-Message $currentBefore) -ceq $normalizedExpected) {
+      $matchedBefore = $true
+      $ValuePattern.SetValue('')
+      Start-Sleep -Milliseconds 100
+      $currentAfter = [string]$ValuePattern.Current.Value
+      if ([string]::IsNullOrWhiteSpace($currentAfter)) {
+        $draftCleanup = 'CLEARED'
+      } else {
+        $draftCleanup = 'CLEAR_READBACK_FAILED'
+        $matchesAfter = (Normalize-Message $currentAfter) -ceq $normalizedExpected
+      }
+    }
+  } catch { $draftCleanup = 'CLEAR_FAILED' }
+  return [ordered]@{
+    draft_cleanup = $draftCleanup
+    composer_matched_machine_message_before_cleanup = $matchedBefore
+    current_composer_matches_machine_message = $matchesAfter
+  }
+}
+function Resolve-EffectiveDataRoot {
+  if (-not [string]::IsNullOrWhiteSpace($DataRoot)) { return $DataRoot }
+  if (-not [string]::IsNullOrWhiteSpace($env:CONTROLLER_LOOP_ROOT)) { return $env:CONTROLLER_LOOP_ROOT }
+  return ''
+}
+function Enter-SendBoundaryAdmission([string]$Root) {
+  if ([string]::IsNullOrWhiteSpace($Root)) { return @{ ok=$true; lock_stream=$null; lock_path='' } }
+  $stateDir = Join-Path $Root 'state'
+  $lockPath = Join-Path $stateDir 'runtime-maintenance-admission.lock'
+  $stream = $null
+  try {
+    if (-not (Test-Path -LiteralPath $stateDir -PathType Container)) {
+      New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+    }
+    $stream = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $meta = (@{ owner='codex-uia-event-waker-send-boundary'; pid=$PID; acquired_at=[DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress) + "`n"
+    $bytes = [Text.Encoding]::UTF8.GetBytes($meta)
+    $stream.Write($bytes, 0, $bytes.Length)
+    $stream.Flush()
+  } catch [System.IO.IOException] {
+    return @{ ok=$false; code='RUNTIME_ADMISSION_BUSY_NO_SEND'; lock_stream=$null; lock_path='' }
+  } catch {
+    return @{ ok=$false; code='RUNTIME_ADMISSION_UNAVAILABLE_NO_SEND'; lock_stream=$null; lock_path='' }
+  }
+  try {
+    $maintPath = Join-Path $stateDir 'runtime-maintenance.json'
+    if (Test-Path -LiteralPath $maintPath -PathType Leaf) {
+      $maint = Get-Content -LiteralPath $maintPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($maint.schema_version -ne 1 -or -not $maint.state) {
+        throw 'RUNTIME_ADMISSION_UNAVAILABLE_NO_SEND'
+      }
+      if ([string]$maint.state -ne 'OPEN') {
+        throw 'RUNTIME_QUIESCING_NO_SEND'
+      }
+    }
+    $scopedPath = Join-Path (Join-Path $stateDir 'cursor-wake-bindings') ($TaskToken + '.json')
+    $activePath = Join-Path $stateDir 'cursor-wake-binding.json'
+    $bindingPath = if (Test-Path -LiteralPath $scopedPath -PathType Leaf) { $scopedPath } elseif (Test-Path -LiteralPath $activePath -PathType Leaf) { $activePath } else { '' }
+    if (-not $bindingPath) {
+      throw 'SEND_BOUNDARY_BINDING_MISMATCH_NO_SEND'
+    }
+    $rawBinding = Get-Content -LiteralPath $bindingPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $binding = if ($rawBinding.record_kind -eq 'BINDING_SNAPSHOT' -and $rawBinding.binding) { $rawBinding.binding } else { $rawBinding }
+    if ($binding.state -ne 'ARMED' -or $binding.no_retry -ne $true -or
+        [string]$binding.task_id -cne $TaskId -or [string]$binding.task_token -cne $TaskToken -or
+        [string]$binding.plan_token -cne $PlanToken -or [string]$binding.phase -cne $Phase -or
+        [string]$binding.codex_thread_id -cne $CodexThreadId -or
+        [string]$binding.expected_model -cne $ExpectedModel -or
+        (Normalize-Workspace ([string]$binding.expected_workspace)) -ne (Normalize-Workspace $ExpectedWorkspace) -or
+        (-not [string]::IsNullOrWhiteSpace([string]$binding.conversation_id) -and [string]$binding.conversation_id -cne $ConversationId)) {
+      throw 'SEND_BOUNDARY_BINDING_MISMATCH_NO_SEND'
+    }
+    return @{ ok=$true; lock_stream=$stream; lock_path=$lockPath }
+  } catch {
+    Exit-SendBoundaryAdmission @{ lock_stream=$stream; lock_path=$lockPath }
+    $errCode = [string]$_.Exception.Message
+    if ($errCode -notmatch '^[A-Z0-9_]{3,80}$') { $errCode = 'RUNTIME_ADMISSION_UNAVAILABLE_NO_SEND' }
+    return @{ ok=$false; code=$errCode; lock_stream=$null; lock_path='' }
+  }
+}
+function Exit-SendBoundaryAdmission([hashtable]$Admission) {
+  if (-not $Admission) { return }
+  if ($Admission.lock_stream) {
+    try { $Admission.lock_stream.Dispose() } catch { }
+  }
+  if ($Admission.lock_path) {
+    try { Remove-Item -LiteralPath $Admission.lock_path -Force -ErrorAction SilentlyContinue } catch { }
+  }
 }
 
 function Write-Diagnostic([string]$Stage) {
@@ -833,6 +929,16 @@ if ($InspectOnly) {
   exit 0
 }
 
+$effectiveDataRoot = Resolve-EffectiveDataRoot
+$sendAdmission = Enter-SendBoundaryAdmission $effectiveDataRoot
+if (-not $sendAdmission.ok) {
+  New-Result $sendAdmission.code $false @{
+    generation_id=$event.generation_id
+    send_attempted=$false
+  } | ConvertTo-Json -Compress
+  exit 4
+}
+try {
 $currentValue = $valuePattern.Current.Value
 if (-not [string]::IsNullOrWhiteSpace([string]$currentValue)) {
   $composerValue = [string]$currentValue
@@ -844,24 +950,32 @@ if (-not [string]::IsNullOrWhiteSpace([string]$currentValue)) {
   exit 4
 }
 try { $valuePattern.SetValue($message) } catch {
-  New-Result 'COMPOSER_SET_VALUE_FAILED_NO_SEND' $false @{generation_id=$event.generation_id} | ConvertTo-Json -Compress
+  New-Result 'COMPOSER_SET_VALUE_FAILED_NO_SEND' $false @{generation_id=$event.generation_id;send_attempted=$false} | ConvertTo-Json -Compress
   exit 4
 }
 Write-Diagnostic 'draft_written'
 Start-Sleep -Milliseconds 200
 $valuePattern = Get-ValuePatternSafe $composer
 if (-not $valuePattern) {
-  New-Result 'COMPOSER_VALUE_PATTERN_LOST_NO_SEND' $false @{generation_id=$event.generation_id} | ConvertTo-Json -Compress
+  New-Result 'COMPOSER_VALUE_PATTERN_LOST_NO_SEND' $false @{generation_id=$event.generation_id;send_attempted=$false} | ConvertTo-Json -Compress
   exit 4
 }
 $draft = $valuePattern.Current.Value
 if ((Normalize-Message ([string]$draft)) -cne (Normalize-Message $message)) {
+  $cleanupResult = Clear-ExactMachineDraft $valuePattern $message
+  Write-Diagnostic ('draft_cleanup_' + ([string]$cleanupResult.draft_cleanup).ToLowerInvariant())
   New-Result 'DRAFT_READBACK_MISMATCH_NO_SEND' $false @{
     generation_id=$event.generation_id
+    send_attempted=$false
     draft_length=([string]$draft).Length
     expected_length=$message.Length
     draft_lines=(Normalize-Message ([string]$draft)).Split([char]10).Count
     expected_lines=(Normalize-Message $message).Split([char]10).Count
+    machine_message_length=$message.Length
+    machine_message_sha256=$machineMessageSha256
+    draft_cleanup=$cleanupResult.draft_cleanup
+    composer_matched_machine_message_before_cleanup=$cleanupResult.composer_matched_machine_message_before_cleanup
+    current_composer_matches_machine_message=$cleanupResult.current_composer_matches_machine_message
   } | ConvertTo-Json -Compress
   exit 4
 }
@@ -875,25 +989,17 @@ $sendButtons = @($elements | Where-Object {
 })
 $sendPattern = $null
 if ($sendButtons.Count -ne 1 -or -not $sendButtons[0].TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$sendPattern)) {
-  $draftCleanup = 'NOT_EXACT_DRAFT_PRESERVED'
-  $draftMatchedMachineMessageBeforeCleanup = $false
-  try {
-    if ((Normalize-Message ([string]$valuePattern.Current.Value)) -ceq (Normalize-Message $message)) {
-      $draftMatchedMachineMessageBeforeCleanup = $true
-      $valuePattern.SetValue('')
-      Start-Sleep -Milliseconds 100
-      if ([string]::IsNullOrWhiteSpace([string]$valuePattern.Current.Value)) { $draftCleanup = 'CLEARED' }
-      else { $draftCleanup = 'CLEAR_READBACK_FAILED' }
-    }
-  } catch { $draftCleanup = 'CLEAR_FAILED' }
-  Write-Diagnostic ('draft_cleanup_' + $draftCleanup.ToLowerInvariant())
+  $cleanupResult = Clear-ExactMachineDraft $valuePattern $message
+  Write-Diagnostic ('draft_cleanup_' + ([string]$cleanupResult.draft_cleanup).ToLowerInvariant())
   New-Result 'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND' $false @{
     generation_id=$event.generation_id
+    send_attempted=$false
     visible_send_button_count=$sendButtons.Count
-    draft_cleanup=$draftCleanup
+    draft_cleanup=$cleanupResult.draft_cleanup
     machine_message_length=$message.Length
     machine_message_sha256=$machineMessageSha256
-    composer_matched_machine_message_before_cleanup=$draftMatchedMachineMessageBeforeCleanup
+    composer_matched_machine_message_before_cleanup=$cleanupResult.composer_matched_machine_message_before_cleanup
+    current_composer_matches_machine_message=$cleanupResult.current_composer_matches_machine_message
     foreground_is_target=([CodexUiaWakerNative]::GetForegroundWindow() -eq $windowHandle)
   } | ConvertTo-Json -Compress
   exit 4
@@ -918,6 +1024,9 @@ try { $sendPattern.Invoke() } catch {
   exit 5
 }
 Write-Diagnostic 'uia_send_button_invoke_returned'
+} finally {
+  Exit-SendBoundaryAdmission $sendAdmission
+}
 
 $verifyDeadline = [DateTime]::UtcNow.AddSeconds(30)
 $confirmed = $false

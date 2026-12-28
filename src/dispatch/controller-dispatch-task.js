@@ -3070,9 +3070,18 @@ function preSendPlanReadyFailure(claim){
  ];
  const terminalPreSendStages=new Set(['plans_root_verified','bound_generation_validated',
   'target_thread_busy_waiting','post_idle_composer_pattern_verified','draft_readback_verified',
+  ...(claim.status==='DRAFT_READBACK_MISMATCH_NO_SEND'?[
+   'draft_written','draft_cleanup_cleared','draft_cleanup_not_exact_draft_preserved',
+   'draft_cleanup_clear_readback_failed','draft_cleanup_clear_failed']:[]),
   ...(claim.status==='TARGET_THREAD_OR_MODE_MISMATCH'?['initial_control_tree_read']:[])]);
  if(!terminalPreSendStages.has(stages.at(-1))||
   !checkpointBranches.some(branch=>branch.every(stage=>stages.includes(stage))))return false;
+ if(claim.status==='DRAFT_READBACK_MISMATCH_NO_SEND'){
+  return claim.receiver_exit_code===4&&
+   ['target_thread_and_composer_verified','post_idle_composer_pattern_verified','draft_written']
+    .every(stage=>stages.includes(stage))&&
+   !stages.includes('draft_readback_verified');
+ }
  if(claim.status==='TARGET_THREAD_OR_MODE_MISMATCH'&&stages.at(-1)==='initial_control_tree_read'){
   return ['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
    'expected_generation_found','transcript_success_verified','plan_binding_verified','bound_generation_validated',

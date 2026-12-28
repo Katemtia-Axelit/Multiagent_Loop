@@ -171,15 +171,46 @@ function reviewedRevisionForBinding({root,m,e,binding,expectedModel,claims,compl
    c.receiver_ok===false&&c.receiver_send_attempted===false&&c.receiver_send_method==null&&
    Array.isArray(c.receiver_stages)&&c.receiver_stages.at(-1)==='post_idle_composer_pattern_verified'&&
    !c.receiver_stages.some(s=>/send_button_invoke|enter_sent|message_marker_readback_verified|draft_written/.test(s)));
-  check(confirmed.length===1&&refused.length===1&&
+  if(confirmed.length===1&&refused.length===1&&
    Number.isFinite(Date.parse(refused[0].completed_at))&&
-   Date.parse(refused[0].completed_at)<Date.parse(confirmed[0].claimed_at),
+   Date.parse(refused[0].completed_at)<Date.parse(confirmed[0].claimed_at)){
+   const proof={schema_version:1,selected_claim_sha256:sha(JSON.stringify(confirmed[0])),
+    excluded_claim_sha256:[sha(JSON.stringify(refused[0]))]};
+   if(binding.phase==='BuildComplete')check(JSON.stringify(binding.reviewed_revision_claim_selection)===JSON.stringify(proof),
+    'REVIEWED_REVISION_SELECTION_CHANGED');
+   return {...revision,revision_claim_selection:proof};
+  }
+  const missingOriginal=plans.filter(c=>matches(c)&&c.generation_id!==revision.generation_id&&
+   c.status==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&c.receiver_status===c.status&&
+   c.receiver_exit_code===3&&c.receiver_ok===false&&c.receiver_send_attempted===false&&
+   c.receiver_send_method==null&&Array.isArray(c.receiver_stages)&&
+   c.receiver_stages.at(-1)==='transcript_success_verified'&&
+   ['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+    'response_journal_read','expected_generation_found','transcript_success_verified']
+    .every(s=>c.receiver_stages.includes(s))&&
+   !c.receiver_stages.some(s=>/invoke|draft|submit|enter_sent|message_marker/.test(s)));
+  const draftCleanupStages=new Set(['draft_cleanup_cleared','draft_cleanup_not_exact_draft_preserved',
+   'draft_cleanup_clear_readback_failed','draft_cleanup_clear_failed']);
+  const draftMismatchRevision=plans.filter(c=>matches(c)&&c.generation_id===revision.generation_id&&
+   c.status==='DRAFT_READBACK_MISMATCH_NO_SEND'&&c.receiver_status===c.status&&
+   c.receiver_exit_code===4&&c.receiver_ok===false&&c.receiver_send_attempted!==true&&
+   c.receiver_send_method==null&&Array.isArray(c.receiver_stages)&&
+   ['expected_generation_found','transcript_success_verified','plan_binding_verified',
+    'bound_generation_validated','target_thread_and_composer_verified',
+    'post_idle_composer_pattern_verified','draft_written'].every(s=>c.receiver_stages.includes(s))&&
+   (c.receiver_stages.at(-1)==='draft_written'||draftCleanupStages.has(c.receiver_stages.at(-1)))&&
+   !c.receiver_stages.includes('draft_readback_verified')&&
+   !c.receiver_stages.some(s=>/(?:uia_)?send_button_invoke_(?:start|returned)|enter_sent|message_marker_readback_verified|send_attempted/i.test(s)));
+  check(missingOriginal.length===1&&draftMismatchRevision.length===1&&
+   Number.isFinite(Date.parse(missingOriginal[0].completed_at))&&
+   Number.isFinite(Date.parse(draftMismatchRevision[0].claimed_at))&&
+   Date.parse(missingOriginal[0].completed_at)<Date.parse(draftMismatchRevision[0].claimed_at),
    'REVIEWED_REVISION_CLAIMS_NOT_PROVEN');
-  const proof={schema_version:1,selected_claim_sha256:sha(JSON.stringify(confirmed[0])),
-   excluded_claim_sha256:[sha(JSON.stringify(refused[0]))]};
-  if(binding.phase==='BuildComplete')check(JSON.stringify(binding.reviewed_revision_claim_selection)===JSON.stringify(proof),
+  const noWakeProof={schema_version:1,selected_claim_sha256:sha(JSON.stringify(draftMismatchRevision[0])),
+   excluded_claim_sha256:[sha(JSON.stringify(missingOriginal[0]))]};
+  if(binding.phase==='BuildComplete')check(JSON.stringify(binding.reviewed_revision_claim_selection)===JSON.stringify(noWakeProof),
    'REVIEWED_REVISION_SELECTION_CHANGED');
-  return {...revision,revision_claim_selection:proof};
+  return {...revision,revision_claim_selection:noWakeProof,wake_confirmed:false};
  }
  const same=c=>c.task_id===m.task_id&&c.task_token===m.task_token&&c.no_retry===true&&
   c.conversation_id===binding.conversation_id&&c.model===expectedModel&&

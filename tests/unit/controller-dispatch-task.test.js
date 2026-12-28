@@ -481,4 +481,46 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   assert.strictEqual(ordIntent.quota_gate.source,'AGY_CLI_USAGE_JSON');
   console.log(JSON.stringify({ok:true,ordinary_agy_quota_wiring_tests:'PASSED'},null,2));
  }finally{if(priorOrdWorkspace===undefined)delete process.env.CONTROLLER_LOOP_WS_MAIN;else process.env.CONTROLLER_LOOP_WS_MAIN=priorOrdWorkspace;fs.rmSync(ordRoot,{recursive:true,force:true})}
+
+ // Reviewed revision 0045 shape: original EXPECTED_GENERATION_PLAN_BINDING_MISSING +
+ // revision DRAFT_READBACK_MISMATCH_NO_SEND both proven NOT_SENT -> arm selects exact revision and retains both claims.
+ const revRoot=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-rev-0045-')));
+ try{
+  const {reviewedRevisionWithoutWake}=require('../../src/dispatch/controller-dispatch-task.js');
+  const token='DOT_INFRA_REV_0045_TEST_20261229',id='DOT-INFRA-REV-0045-TEST-20261229',
+   planToken='DOT_INFRA_REV_0045_PLAN_20261229',
+   cid='11111111-1111-4111-8111-111111111111',origGen='22222222-2222-4222-8222-222222222222',
+   revGen='33333333-3333-4333-8333-333333333333',thread='44444444-4444-4444-8444-444444444444',
+   workspace=path.join(revRoot,'ws'),model='gpt-6.2-astra-max';
+  const baseClaim=(generation,status)=>({phase:'PlanReady',task_id:id,task_token:token,no_retry:true,
+   conversation_id:cid,generation_id:generation,model,workspace,
+   event:{hook_event_name:'afterAgentResponse',conversation_id:cid,generation_id:generation,model,workspace_roots:[workspace]},
+   binding:{task_id:id,task_token:token,plan_token:planToken,codex_thread_id:thread,expected_model:model,expected_workspace:workspace,conversation_id:null},
+   status,receiver_status:status,receiver_ok:false,receiver_send_method:null});
+  const origClaim={...baseClaim(origGen,'EXPECTED_GENERATION_PLAN_BINDING_MISSING'),receiver_exit_code:3,
+   receiver_send_attempted:false,claimed_at:'2026-12-29T00:00:00Z',completed_at:'2026-12-29T00:00:01Z',
+   receiver_stages:['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+    'response_journal_read','expected_generation_found','transcript_success_verified']};
+  const revClaim={...baseClaim(revGen,'DRAFT_READBACK_MISMATCH_NO_SEND'),receiver_exit_code:4,
+   receiver_send_attempted:false,claimed_at:'2026-12-29T00:00:02Z',completed_at:'2026-12-29T00:00:03Z',
+   receiver_stages:['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+    'response_journal_read','expected_generation_found','transcript_success_verified','plan_binding_verified',
+    'bound_generation_validated','target_thread_and_composer_verified','post_idle_composer_pattern_verified',
+    'draft_written','draft_cleanup_cleared']};
+  const m={task_id:id,task_token:token,plan_token:planToken},e={workspace},
+   binding={codex_thread_id:thread,phase:'PlanReady'},proven={conversation_id:cid,generation_id:revGen};
+  const selected=reviewedRevisionWithoutWake(revRoot,m,e,binding,[origClaim,revClaim],model,proven);
+  assert.ok(selected);
+  assert.strictEqual(selected.generation_id,revGen);
+  assert.strictEqual(selected.revision_claim_selection.selected_claim_sha256,
+   crypto.createHash('sha256').update(JSON.stringify(revClaim)).digest('hex').toUpperCase());
+  assert.deepStrictEqual(selected.revision_claim_selection.excluded_claim_sha256,
+   [crypto.createHash('sha256').update(JSON.stringify(origClaim)).digest('hex').toUpperCase()]);
+  // Reject unknown/uncertain send, send_attempted=true, draft_readback_verified, or duplicate generation.
+  assert.strictEqual(reviewedRevisionWithoutWake(revRoot,m,e,binding,[origClaim,{...revClaim,receiver_send_attempted:true}],model,proven),null);
+  assert.strictEqual(reviewedRevisionWithoutWake(revRoot,m,e,binding,[origClaim,{...revClaim,status:'SEND_UNCERTAIN_NO_RETRY',receiver_status:'SEND_UNCERTAIN_NO_RETRY'}],model,proven),null);
+  assert.strictEqual(reviewedRevisionWithoutWake(revRoot,m,e,binding,[origClaim,{...revClaim,receiver_stages:[...revClaim.receiver_stages,'draft_readback_verified']}],model,proven),null);
+  assert.strictEqual(reviewedRevisionWithoutWake(revRoot,m,e,binding,[origClaim,revClaim,{...revClaim}],model,proven),null);
+  console.log(JSON.stringify({ok:true,reviewed_revision_0045_tests:'PASSED'},null,2));
+ }finally{fs.rmSync(revRoot,{recursive:true,force:true})}
 })().catch(e=>{console.error(e.stack||e);process.exitCode=1});

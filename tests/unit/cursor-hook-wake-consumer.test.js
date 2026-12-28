@@ -380,6 +380,108 @@ function run(){
       escalateContinuationRequired:()=>{calls++;}});
     assert.equal(calls,0);
   });
+  check('admission lock is released before synchronous receiver idle waiting while exclusive claim stays durable',()=>{
+    const dataRoot=setup();
+    let lockDuringReceiver=null;
+    let claimDuringReceiver=null;
+    let passedRoot=null;
+    const result=consume(event,{dataRoot,wakerPath:waker,
+      runClaimOptions:{escalateWakeFailure:false,escalateRunnerPhaseTerminal:false,
+        escalateContinuationRequired:false,
+        spawnSyncFn:(exe,args,opts)=>{
+          lockDuringReceiver=fs.existsSync(runtimeQuiescence.lockPath(dataRoot));
+          passedRoot=opts.env.CONTROLLER_LOOP_ROOT;
+          const claimDir=path.join(dataRoot,'state','cursor-wake-event-claims');
+          const names=fs.readdirSync(claimDir).filter(x=>x.endsWith('.json'));
+          claimDuringReceiver=JSON.parse(fs.readFileSync(path.join(claimDir,names[0]),'utf8'));
+          return {status:0,stdout:'{"code":"VALIDATED_NO_SEND","ok":true}\n',stderr:''};
+        }}});
+    assert.equal(result.status,'VALIDATED_NO_SEND');
+    assert.equal(lockDuringReceiver,false);
+    assert.equal(passedRoot,dataRoot);
+    assert.equal(claimDuringReceiver.status,'WAKE_RECEIVER_RUNNING_NO_RETRY');
+    assert.equal(claimDuringReceiver.no_retry,true);
+    assert.equal(fs.existsSync(runtimeQuiescence.lockPath(dataRoot)),false);
+  });
+  check('maintenance and binding changes are rejected at the runClaim send boundary without spawning receiver',()=>{
+    const maintRoot=setup();
+    const key=require('node:crypto').createHash('sha256').update([baseBinding.task_token,baseBinding.phase,uuidA,uuidC].join('\n')).digest('hex');
+    const claimFile=path.join(maintRoot,'state','cursor-wake-event-claims',key+'.json');
+    fs.mkdirSync(path.dirname(claimFile),{recursive:true});
+    const claim={schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',no_retry:true,
+      task_id:baseBinding.task_id,task_token:baseBinding.task_token,phase:baseBinding.phase,
+      conversation_id:uuidA,generation_id:uuidC,workspace:baseBinding.expected_workspace,model:baseBinding.expected_model,
+      binding:baseBinding,event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}};
+    fs.writeFileSync(claimFile,JSON.stringify(claim));
+    runtimeQuiescence.begin(maintRoot,{reason:'TEST_MAINTENANCE_BOUNDARY'});
+    let spawned=0;
+    const maintRes=runClaim(claimFile,{dataRoot:maintRoot,wakerPath:waker,enforceSendBoundary:true,
+      escalateWakeFailure:false,escalateRunnerPhaseTerminal:false,escalateContinuationRequired:false,
+      spawnSyncFn:()=>{spawned++;return {status:0,stdout:'{}',stderr:''}}});
+    assert.equal(maintRes.status,'RUNTIME_QUIESCING_NO_SEND');
+    assert.equal(maintRes.receiver_send_attempted,false);
+    assert.equal(spawned,0);
+
+    const changedRoot=setup({...baseBinding,expected_model:'other-model'});
+    const changedClaimFile=path.join(changedRoot,'state','cursor-wake-event-claims',key+'.json');
+    fs.mkdirSync(path.dirname(changedClaimFile),{recursive:true});
+    fs.writeFileSync(changedClaimFile,JSON.stringify(claim));
+    const changedRes=runClaim(changedClaimFile,{dataRoot:changedRoot,wakerPath:waker,enforceSendBoundary:true,
+      escalateWakeFailure:false,escalateRunnerPhaseTerminal:false,escalateContinuationRequired:false,
+      spawnSyncFn:()=>{spawned++;return {status:0,stdout:'{}',stderr:''}}});
+    assert.equal(changedRes.status,'CLAIM_BINDING_CHANGED_NO_SEND');
+    assert.equal(changedRes.receiver_send_attempted,false);
+    assert.equal(spawned,0);
+  });
+  check('DRAFT_READBACK_MISMATCH_NO_SEND records proven no-send cleanup metadata without message text',()=>{
+    const claimFile=path.join(root,'claim-draft-mismatch-cleanup.json');
+    fs.writeFileSync(claimFile,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',
+      no_retry:true,task_id:baseBinding.task_id,task_token:baseBinding.task_token,phase:'PlanReady',
+      binding:{...baseBinding,phase:'PlanReady'},
+      event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
+    const hash='B'.repeat(64);
+    const cleared=runClaimWithoutEscalation(claimFile,{wakerPath:waker,spawnSyncFn:()=>({status:4,
+      stdout:JSON.stringify({code:'DRAFT_READBACK_MISMATCH_NO_SEND',ok:false,send_attempted:false,
+        machine_message_length:210,machine_message_sha256:hash,
+        composer_matched_machine_message_before_cleanup:true,
+        current_composer_matches_machine_message:false,draft_cleanup:'CLEARED'})+'\n',
+      stderr:'UIA_WAKE_STAGE:draft_written\nUIA_WAKE_STAGE:draft_cleanup_cleared\n'})});
+    assert.equal(cleared.status,'DRAFT_READBACK_MISMATCH_NO_SEND');
+    assert.equal(cleared.receiver_send_attempted,false);
+    assert.equal(cleared.receiver_draft_cleanup,'CLEARED');
+    assert.equal(cleared.receiver_composer_matched_machine_message_before_cleanup,true);
+    assert.equal(cleared.receiver_current_composer_matches_machine_message,false);
+    assert.equal(cleared.receiver_machine_message_sha256,hash);
+
+    const preservedFile=path.join(root,'claim-draft-mismatch-preserved.json');
+    fs.writeFileSync(preservedFile,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',
+      no_retry:true,task_id:baseBinding.task_id,task_token:baseBinding.task_token,phase:'PlanReady',
+      binding:{...baseBinding,phase:'PlanReady'},
+      event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+        model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
+    const preserved=runClaimWithoutEscalation(preservedFile,{wakerPath:waker,spawnSyncFn:()=>({status:4,
+      stdout:JSON.stringify({code:'DRAFT_READBACK_MISMATCH_NO_SEND',ok:false,send_attempted:false,
+        machine_message_length:210,machine_message_sha256:hash,
+        composer_matched_machine_message_before_cleanup:false,
+        current_composer_matches_machine_message:false,draft_cleanup:'NOT_EXACT_DRAFT_PRESERVED'})+'\n',
+      stderr:'UIA_WAKE_STAGE:draft_written\nUIA_WAKE_STAGE:draft_cleanup_not_exact_draft_preserved\n'})});
+    assert.equal(preserved.receiver_send_attempted,false);
+    assert.equal(preserved.receiver_draft_cleanup,'NOT_EXACT_DRAFT_PRESERVED');
+    assert.equal(preserved.receiver_composer_matched_machine_message_before_cleanup,false);
+  });
+  check('waker script guards exact draft cleanup and send-boundary admission without holding lock during idle wait',()=>{
+    const source=fs.readFileSync(path.resolve(__dirname,'../../tools/probes/codex-uia-event-waker-once.ps1'),'utf8');
+    assert.match(source,/function Clear-ExactMachineDraft/);
+    assert.match(source,/function Enter-SendBoundaryAdmission/);
+    assert.match(source,/function Exit-SendBoundaryAdmission/);
+    const idleIdx=source.indexOf('target_thread_idle_readback_complete');
+    const enterIdx=source.indexOf('$sendAdmission = Enter-SendBoundaryAdmission');
+    const setIdx=source.indexOf('$valuePattern.SetValue($message)');
+    const exitIdx=source.indexOf('Exit-SendBoundaryAdmission $sendAdmission');
+    assert.ok(idleIdx>0&&enterIdx>idleIdx&&setIdx>enterIdx&&exitIdx>setIdx);
+  });
   console.log('RESULT: '+passed+' passed, 0 failed');
 }
 try{run()}finally{fs.rmSync(root,{recursive:true,force:true})}
