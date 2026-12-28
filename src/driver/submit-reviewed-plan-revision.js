@@ -38,6 +38,21 @@ function revisionPlanMatchesBinding(proof,binding,originalSha){
  return UUID.test(proof?.conversation_id||'')&&proof.plan_sha256===originalSha&&
   (binding.conversation_id===null||binding.conversation_id===proof.conversation_id);
 }
+function verifiedRevisionTarget(options,lease){
+ const target=options?.target;
+ check(target&&options.windowId&&options.cdpPageId&&target.identity_observed===true&&
+  (target.executor||'cursor')==='cursor'&&target.worker_id===lease?.worker_id&&
+  norm(target.workspace_path)===norm(lease?.workspace_path),'REVISION_TARGET_UNPROVEN');
+ for(const k of ['window_id','cdp_page_id','browser_key','target_key']){
+  const observed={window_id:options.windowId,cdp_page_id:options.cdpPageId,
+   browser_key:options.browserKey,target_key:options.targetKey}[k];
+  check(typeof lease?.[k]==='string'&&lease[k].length>0&&lease[k]===observed&&
+   target[k]===observed,'REVISION_LEASE_TARGET_MISMATCH');
+ }
+ check(Number.isInteger(target.owner_pid)&&target.owner_pid>0&&target.process_started_at,
+  'REVISION_PHYSICAL_IDENTITY_UNPROVEN');
+ return target;
+}
 function prove(token,originalSha,{unboundTypo=false}={}){
  check(/^[A-Z0-9_]{12,110}$/.test(token||'')&&/^[A-F0-9]{64}$/.test(originalSha||''),'REVISION_ID_INVALID');
  const file=(dir)=>path.join(root,dir,token+'.json');
@@ -69,19 +84,13 @@ async function submitRevision(token,originalSha,reviewId,requestFile,confirmed,{
  let lock,driver,created=false,attempted=false,resultFile,base;
  try{
   let p=prove(token,originalSha,{unboundTypo});
-  const options=driverOptionsFor(root,p.e,{pendingObservation:true,modelProfile:p.profile});
-  check(options.target&&options.cdpPageId&&options.windowId,'REVISION_TARGET_UNPROVEN');
-  for(const k of ['window_id','cdp_page_id','browser_key','target_key'])
-   check(!p.lease[k]||p.lease[k]===({window_id:options.windowId,cdp_page_id:options.cdpPageId,
-    browser_key:options.browserKey,target_key:options.targetKey})[k],'REVISION_LEASE_TARGET_MISMATCH');
+  const options=driverOptionsFor(root,{...p.e,worker_id:p.lease.worker_id},{pendingObservation:true,modelProfile:p.profile});
+  const physical=verifiedRevisionTarget(options,p.lease);
   lock=await acquireSharedCursorLock(root,token,{browserKey:options.browserKey});
   p=prove(token,originalSha,{unboundTypo});
   driver=new PrimaryCursorCDPDriver(options);
   // The registered-target verifier independently observed this physical identity.
   // Subsequent guards check continuity of that same HWND, process and CDP page.
-  const physical=options.target;
-  check(Number.isInteger(physical.owner_pid)&&physical.owner_pid>0&&physical.process_started_at&&
-   physical.window_id===options.windowId&&physical.cdp_page_id===options.cdpPageId,'REVISION_PHYSICAL_IDENTITY_UNPROVEN');
   driver.boundPhysical={handle:physical.window_id,page:physical.cdp_page_id,pid:physical.owner_pid,
    started:physical.process_started_at};
   driver.boundChat=p.proof.conversation_id;
@@ -174,4 +183,4 @@ if(require.main===module){
  }).then(result=>{console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1})
   .catch(error=>{console.error(JSON.stringify({ok:false,error:String(error.message||error),no_retry:true}));process.exitCode=1});
 }
-module.exports={revisionPrompt,revisionPlanMatchesBinding,prove,submitRevision};
+module.exports={revisionPrompt,revisionPlanMatchesBinding,verifiedRevisionTarget,prove,submitRevision};

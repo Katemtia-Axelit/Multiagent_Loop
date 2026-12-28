@@ -351,8 +351,16 @@ function buildReceipt(e,j,digest,journalPath,{root=ROOT,workerId=process.env.CON
 function resolveObservedTarget(root,e,{ensureWindow=false,pendingObservation=false}={}){
  if(!fs.existsSync(poolStore.configPath(root)))return null;
  const config=poolStore.readConfig(root);
- const resource=config.resources.find(r=>poolContract.normalizeWorkspace(r.workspace_path)===poolContract.normalizeWorkspace(e.workspace));
- if(!resource)throw Error('POOL_WORKSPACE_NOT_REGISTERED');
+ const candidates=config.resources.filter(r=>poolContract.normalizeWorkspace(r.workspace_path)===poolContract.normalizeWorkspace(e.workspace)&&
+  (!e.worker_id||r.worker_id===e.worker_id)&&poolContract.supportsExecutor(r,'cursor'));
+ if(candidates.length!==1)throw Error('POOL_WORKSPACE_NOT_REGISTERED');
+ const resource=candidates[0];
+ // Match the normal dispatcher: a cross-executor slot's default AGY
+ // identity cannot be used as the Cursor physical target.
+ const cursorResource={...resource,executor:'cursor'};
+ if((resource.executor||'cursor')!=='cursor'){
+  delete cursorResource.target_key;delete cursorResource.window_id;delete cursorResource.cdp_page_id;
+ }
  const script=path.join(CODE_ROOT,'src','driver','cursor-primary-cdp-cutover.ps1');
  const stages=ensureWindow?['EnsureWorkspaceWindow','ObserveTarget','VerifyTarget']:['VerifyTarget'];
  let observation=null;
@@ -391,7 +399,7 @@ function resolveObservedTarget(root,e,{ensureWindow=false,pendingObservation=fal
  }
  if(!observation||!observation.evidence_true||!observation.window_id||!observation.cdp_page_id)
   throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
- const bound=targetContract.resolveResourceTarget({...resource,window_id:observation.window_id,
+ const bound=targetContract.resolveResourceTarget({...cursorResource,window_id:observation.window_id,
   cdp_page_id:observation.cdp_page_id},registry,{window_id:observation.window_id,
   worker_id:resource.worker_id,cdp_page_id:observation.cdp_page_id,workspace_path:resource.workspace_path,evidence:true});
  return Object.freeze({...bound,owner_pid:pendingObservation?observation.owner_pid:null,

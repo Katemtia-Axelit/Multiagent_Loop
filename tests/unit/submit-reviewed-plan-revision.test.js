@@ -1,8 +1,23 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
-const {revisionPrompt,revisionPlanMatchesBinding,submitRevision}=require('../../src/driver/submit-reviewed-plan-revision');
+const {revisionPrompt,revisionPlanMatchesBinding,verifiedRevisionTarget,submitRevision}=require('../../src/driver/submit-reviewed-plan-revision');
 const marker='PLAN_REVISION_REQUEST_11111111-1111-4111-8111-111111111111';
 const token='DOT_TEST_TASK_20261226',plan='DOT_TEST_PLAN_20261226',id='DOT-TEST-TASK-20261226';
+test('revision requires the observed Cursor target of the exact cross-executor lease',()=>{
+ const lease={worker_id:'agy-learning-worker-4',workspace_path:'C:/fixture/learn',
+  window_id:'7082242',cdp_page_id:'DF4B47C67376EC26A4874A02BDA8480F',browser_key:'browser',target_key:'target'};
+ const target={...lease,executor:'cursor',identity_observed:true,owner_pid:123,process_started_at:'2026-12-28T00:00:00Z'};
+ const options={target,windowId:lease.window_id,cdpPageId:lease.cdp_page_id,browserKey:lease.browser_key,targetKey:lease.target_key};
+ assert.equal(verifiedRevisionTarget(options,lease),target);
+ for(const k of ['window_id','cdp_page_id','browser_key','target_key']){
+  assert.throws(()=>verifiedRevisionTarget(options,{...lease,[k]:null}),/REVISION_LEASE_TARGET_MISMATCH/);
+  assert.throws(()=>verifiedRevisionTarget(options,{...lease,[k]:'other'}),/REVISION_LEASE_TARGET_MISMATCH/);
+ }
+ assert.throws(()=>verifiedRevisionTarget({...options,target:{...target,worker_id:'other'}},lease),/REVISION_TARGET_UNPROVEN/);
+ assert.throws(()=>verifiedRevisionTarget({...options,target:{...target,executor:'agy-cli'}},lease),/REVISION_TARGET_UNPROVEN/);
+ assert.throws(()=>verifiedRevisionTarget({...options,target:{...target,identity_observed:false}},lease),/REVISION_TARGET_UNPROVEN/);
+ assert.throws(()=>verifiedRevisionTarget({...options,target:{...target,owner_pid:null}},lease),/REVISION_PHYSICAL_IDENTITY_UNPROVEN/);
+});
 test('revision prompt preserves task and exact Plan token without requesting a Build',()=>{
  const prompt=revisionPrompt(marker,token,id,plan,'Limit changes to the approved application files.');
  assert.ok(prompt.startsWith(marker+'\nTASK_TOKEN: '+token+'\nTASK_ID: '+id+'\n'));
