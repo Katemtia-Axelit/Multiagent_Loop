@@ -685,3 +685,181 @@ test('AGY Build terminal wake verifies against the build invocation and enforces
     assert.equal(agyContract.isValidLocalInvocationId(AGY_INV), true);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('AGY original-controller continuation routes PlanReady, BuildComplete, DirectAgent and failures without touching Dot or other projects', () => {
+  const { continueAgyToOriginalController } = require('../../src/dispatcher/wake-failure-escalation.js');
+  const { recordQueueContinuationReadback, recordQueueContinuationProcessed } = require('../../src/dispatcher/message-store.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orig-ctrl-cont-'));
+  const queueCalls = [];
+  const runQueue = (file, argv) => {
+    queueCalls.push({ file, argv });
+    return { status: 0, stdout: 'queued', stderr: '' };
+  };
+  try {
+    // 1. Sample-1252-like PlanReady + BuildComplete sharing same conversation_id, distinct from Dot event
+    writeAgyBinding(root, 'PlanReady');
+    writeAgyPlanJournal(root);
+    const planCont = continueAgyToOriginalController('runner-phase-terminal', {
+      dataRoot: root, phase: 'PlanReady', taskToken: AGY_TASK_TOKEN,
+      targetThreadId: AGY_THREAD, targetThreadSource: 'MANIFEST_OVERRIDE',
+      targetThreadTitle: 'Multiagent Loop | infrastructure', runQueue, offlineBlock: false
+    });
+    assert.equal(planCont.ok, true, String(planCont.code));
+    assert.equal(planCont.code, 'QUEUE_ACCEPTED_UNVERIFIED');
+    assert.equal(planCont.delivery_state, 'QUEUE_ACCEPTED_UNVERIFIED');
+    assert.equal(planCont.accepted_local, true);
+    assert.equal(planCont.queue_attempted, true);
+    assert.equal(planCont.recipient_received, false);
+    assert.equal(planCont.recipient_processed, false);
+    assert.equal(planCont.evidence_source, 'agy-cli-plan-journal');
+    assert.ok(planCont.blockers.includes('RECIPIENT_READBACK_UNVERIFIED'));
+    assert.equal(queueCalls.length, 1);
+    assert.equal(queueCalls[0].argv[2], AGY_THREAD);
+
+    // Distinct message_id from legacy Dot event
+    const dotPlan = escalateRunnerPhaseTerminal(null, null, {
+      ...agyOptions(root, []), phase: 'PlanReady', taskToken: AGY_TASK_TOKEN,
+      targetThreadId: AGY_THREAD, targetThreadSource: 'MANIFEST_OVERRIDE',
+      targetThreadTitle: 'Multiagent Loop | infrastructure',
+      agyTerminalWake: { phase: 'PlanReady', eventType: 'runner-phase-terminal' }
+    });
+    assert.equal(dotPlan.ok, true);
+    assert.notEqual(planCont.event_message_id, dotPlan.event_message_id);
+
+    // Offline / blocked transport must not consume continuation ledger
+    const offlineRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orig-ctrl-offline-'));
+    try {
+      writeAgyBinding(offlineRoot, 'PlanReady');
+      writeAgyPlanJournal(offlineRoot);
+      const blocked = continueAgyToOriginalController('runner-phase-terminal', {
+        dataRoot: offlineRoot, phase: 'PlanReady', taskToken: AGY_TASK_TOKEN,
+        targetThreadId: AGY_THREAD, targetThreadSource: 'MANIFEST_OVERRIDE',
+        targetThreadTitle: 'Multiagent Loop | infrastructure', offlineBlock: true
+      });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+      assert.equal(blocked.queue_attempted, false);
+      assert.equal(fs.existsSync(path.join(offlineRoot, 'state', 'agy-original-controller-continuations')), false);
+    } finally { fs.rmSync(offlineRoot, { recursive: true, force: true }); }
+
+    // Same-conversation BuildComplete (separate local_invocation_id) + native readback & processed
+    const buildInv = 'agy_inv_e9f00000-0000-4000-8000-0000000000cc';
+    writeAgyBinding(root, 'BuildComplete');
+    writeAgyBuildRecord(root, { local_invocation_id: buildInv });
+    const buildCont = continueAgyToOriginalController('runner-phase-terminal', {
+      dataRoot: root, phase: 'BuildComplete', taskToken: AGY_TASK_TOKEN,
+      targetThreadId: AGY_THREAD, targetThreadSource: 'MANIFEST_OVERRIDE',
+      targetThreadTitle: 'Multiagent Loop | infrastructure', runQueue, offlineBlock: false
+    });
+    assert.equal(buildCont.ok, true, String(buildCont.code));
+    assert.equal(buildCont.phase, 'BuildComplete');
+    assert.equal(buildCont.conversation_id, AGY_CONV);
+    assert.equal(buildCont.local_invocation_id, buildInv);
+    assert.equal(buildCont.evidence_source, 'agy-cli-build-invocation');
+    assert.equal(queueCalls.length, 2);
+
+    // Duplicate BuildComplete is rejected without resending
+    const dupBuild = continueAgyToOriginalController('runner-phase-terminal', {
+      dataRoot: root, phase: 'BuildComplete', taskToken: AGY_TASK_TOKEN,
+      targetThreadId: AGY_THREAD, targetThreadSource: 'MANIFEST_OVERRIDE',
+      targetThreadTitle: 'Multiagent Loop | infrastructure', runQueue, offlineBlock: false
+    });
+    assert.equal(dupBuild.ok, false);
+    assert.equal(dupBuild.code, 'AGY_WAKE_DUPLICATE_NO_SEND');
+    assert.equal(queueCalls.length, 2);
+
+    // Readback & processed progression on Build continuation
+    const storedBuild = readMessage(buildCont.event_message_id, { dataRoot: root }).record;
+    const rbTurn = 'e9f00000-0000-4000-8000-0000000000dd';
+    const priorTurn = 'e9f00000-0000-4000-8000-0000000000dc';
+    const rb = recordQueueContinuationReadback(buildCont.event_message_id, AGY_THREAD, rbTurn,
+      'readback-evt-1', storedBuild.final_body_sha256, priorTurn, { dataRoot: root });
+    assert.equal(rb.ok, true);
+    assert.equal(rb.recipient_received, true);
+    assert.equal(rb.recipient_processed, false);
+    const proc = recordQueueContinuationProcessed(buildCont.event_message_id, rbTurn, rbTurn, { dataRoot: root });
+    assert.equal(proc.ok, true);
+    assert.equal(proc.recipient_received, true);
+    assert.equal(proc.recipient_processed, true);
+
+    // 2. DirectAgent terminal & NOT_SUBMITTED failure (no Plan binding created)
+    const directRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orig-direct-'));
+    try {
+      const directToken = 'DOT_INFRA_86_DIRECT_CONT_SYNTH_20261228';
+      const directTaskId = 'DOT-INFRA-86-DIRECT-CONT-SYNTH-20261228';
+      const directInv = 'agy_inv_e9f00000-0000-4000-8000-0000000000ee';
+      fs.mkdirSync(path.join(directRoot, 'state', 'worker-pool', 'leases'), { recursive: true });
+      fs.writeFileSync(path.join(directRoot, 'state', 'worker-pool', 'config.json'),
+        JSON.stringify({ schema_version: 1, capacity: 1, resources: [] }));
+      fs.writeFileSync(path.join(directRoot, 'state', 'worker-pool', 'leases', 'w-direct.json'), JSON.stringify({
+        schema_version: 1, worker_id: 'w-direct', project_id: 'Multiagent_Loop',
+        workspace_id: 'main', workspace_path: AGY_WORKSPACE, controller_id: AGY_THREAD,
+        task_id: directTaskId, task_token: directToken, state: 'ACTIVE', lease_epoch: 1, executor: 'agy-cli'
+      }));
+      fs.mkdirSync(path.join(directRoot, 'state', 'agy-cli'), { recursive: true });
+      fs.writeFileSync(path.join(directRoot, 'state', 'agy-cli', directToken + '.agent.json'), JSON.stringify({
+        schema_version: 1, executor: 'agy-cli', phase: 'agent', execution_kind: 'DIRECT_AGENT',
+        task_id: directTaskId, task_token: directToken, workspace: AGY_WORKSPACE,
+        local_invocation_id: directInv, provider_generation_id: null,
+        conversation_id: AGY_CONV, requested_model: 'gemini-helium-high', observed_model: 'gemini-helium-high',
+        model_verified: true, no_retry: true, status: 'COMPLETED', submission_state: 'SUBMITTED',
+        scope_diff_verdict: { status: 'WITHIN_FROZEN_SCOPE' }
+      }));
+      // Wrong controller is rejected
+      const wrongDirect = continueAgyToOriginalController('runner-phase-terminal', {
+        dataRoot: directRoot, phase: 'DirectAgent', taskToken: directToken, workerId: 'w-direct',
+        targetThreadId: 'e9f00000-0000-4000-8000-0000000000f9', runQueue
+      });
+      assert.equal(wrongDirect.ok, false);
+      assert.equal(wrongDirect.code, 'AGY_WAKE_CONTROLLER_MISMATCH_NO_SEND');
+      const okDirect = continueAgyToOriginalController('runner-phase-terminal', {
+        dataRoot: directRoot, phase: 'DirectAgent', taskToken: directToken, workerId: 'w-direct',
+        targetThreadId: AGY_THREAD, runQueue, offlineBlock: false
+      });
+      assert.equal(okDirect.ok, true, String(okDirect.code));
+      assert.equal(okDirect.phase, 'DirectAgent');
+      assert.equal(okDirect.evidence_source, 'agy-cli-direct-agent-journal');
+      assert.equal(fs.existsSync(bindingStore.taskBindingPath(directRoot, directToken)), false);
+
+      // NOT_SUBMITTED failure with null conversation_id and UNKNOWN queue outcome (no retry)
+      const failToken = 'DOT_INFRA_86_DIRECT_FAIL_SYNTH_20261228';
+      const failTaskId = 'DOT-INFRA-86-DIRECT-FAIL-SYNTH-20261228';
+      const failInv = 'agy_inv_e9f00000-0000-4000-8000-0000000000ef';
+      fs.writeFileSync(path.join(directRoot, 'state', 'worker-pool', 'leases', 'w-direct.json'), JSON.stringify({
+        schema_version: 1, worker_id: 'w-direct', project_id: 'Multiagent_Loop',
+        workspace_id: 'main', workspace_path: AGY_WORKSPACE, controller_id: AGY_THREAD,
+        task_id: failTaskId, task_token: failToken, state: 'ACTIVE', lease_epoch: 1, executor: 'agy-cli'
+      }));
+      fs.writeFileSync(path.join(directRoot, 'state', 'agy-cli', failToken + '.agent.json'), JSON.stringify({
+        schema_version: 1, executor: 'agy-cli', phase: 'agent', execution_kind: 'DIRECT_AGENT',
+        task_id: failTaskId, task_token: failToken, workspace: AGY_WORKSPACE,
+        local_invocation_id: failInv, provider_generation_id: null,
+        conversation_id: null, requested_model: 'gemini-helium-high', observed_model: null,
+        model_verified: false, no_retry: true, status: 'FAILED_NOT_SUBMITTED',
+        submission_state: 'NOT_SUBMITTED', error_code: 'AGY_NETWORK_ERROR'
+      }));
+      let failCalls = 0;
+      const failCont = continueAgyToOriginalController('runner-wake-failure', {
+        dataRoot: directRoot, phase: 'DirectAgent', taskToken: failToken, workerId: 'w-direct',
+        targetThreadId: AGY_THREAD, offlineBlock: false,
+        runQueue: () => { failCalls++; return { status: 1, stdout: '', stderr: 'failed resume' }; }
+      });
+      assert.equal(failCont.ok, false);
+      assert.equal(failCont.code, 'SEND_OUTCOME_UNKNOWN_NO_RETRY');
+      assert.equal(failCont.send_state, 'NOT_SENT');
+      assert.equal(failCont.receiver_status, 'AGY_CLI_NOT_SUBMITTED_NO_RETRY');
+      assert.equal(failCont.resume_warning, true);
+      assert.equal(failCont.queue_attempted, true);
+      assert.equal(failCalls, 1);
+      // Must not retry on UNKNOWN
+      const replayFail = continueAgyToOriginalController('runner-wake-failure', {
+        dataRoot: directRoot, phase: 'DirectAgent', taskToken: failToken, workerId: 'w-direct',
+        targetThreadId: AGY_THREAD, offlineBlock: false,
+        runQueue: () => { failCalls++; return { status: 0, stdout: 'ok', stderr: '' }; }
+      });
+      assert.equal(replayFail.ok, false);
+      assert.equal(replayFail.code, 'AGY_WAKE_DUPLICATE_NO_SEND');
+      assert.equal(failCalls, 1);
+    } finally { fs.rmSync(directRoot, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

@@ -126,12 +126,66 @@ function preflightTaskHandoffRoute(record, options = {}) {
     { ok: false, code: result?.code || 'TASK_HANDOFF_ROUTE_TARGET_NOT_VERIFIED_NO_SEND', route,
       target_repo: route.repo, target_issue: number, diagnostic: result?.diagnostic || null };
 }
+function agyOriginalControllerRoute(record, details = null) {
+  if (!record || typeof record !== 'object' || record.kind !== 'system_event') return null;
+  if (record.source?.role !== 'runner' || record.source.id !== 'cursor-hook-wake-consumer') return null;
+  if (record.target?.role !== 'sub_controller' || !UUID.test(record.target?.id || '')) return null;
+  let parsed = null;
+  if (details && typeof details === 'string') { try { parsed = JSON.parse(details); } catch {} }
+  else if (details && typeof details === 'object') parsed = details;
+  if (!parsed) { try { parsed = JSON.parse(record.original_body || '{}'); } catch {} }
+  if (!parsed || typeof parsed !== 'object' || parsed.schema_version !== 1) return null;
+  if (parsed.executor !== 'agy-cli' || parsed.no_retry !== true) return null;
+  if (!['runner-phase-terminal', 'runner-wake-failure'].includes(parsed.event_type)) return null;
+  if (!['PlanReady', 'BuildComplete', 'DirectAgent'].includes(parsed.phase)) return null;
+  const taskId = parsed.task_id;
+  const taskToken = parsed.task_token;
+  const projectId = parsed.project_id;
+  const threadId = parsed.target_thread_id;
+  const conversationId = parsed.conversation_id ?? null;
+  const localInvocationId = parsed.local_invocation_id;
+  const workspaceSha256 = parsed.workspace_sha256;
+  if (typeof taskId !== 'string' || !/^[A-Z0-9][A-Z0-9_-]{3,110}$/i.test(taskId) ||
+      typeof taskToken !== 'string' || !/^[A-Z0-9_]{12,110}$/.test(taskToken) ||
+      record.task_id !== taskId) return null;
+  if (typeof projectId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/.test(projectId) ||
+      record.project_id !== projectId) return null;
+  if (!UUID.test(threadId || '') || threadId !== record.target.id) return null;
+  if (!/^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+      .test(localInvocationId || '')) return null;
+  if (typeof workspaceSha256 !== 'string' || !/^[A-F0-9]{64}$/.test(workspaceSha256)) return null;
+  if (parsed.event_type === 'runner-phase-terminal' && !UUID.test(conversationId || '')) return null;
+  if (parsed.event_type === 'runner-wake-failure' && conversationId !== null && !UUID.test(conversationId)) return null;
+  const learningRule = LEARNING_ROUTE_REGISTRY.find(rule =>
+    rule.task_id_pattern.test(taskId) || rule.project_id === projectId);
+  if (learningRule) {
+    if (projectId !== learningRule.project_id || !learningRule.task_id_pattern.test(taskId) ||
+        taskToken.replace(/_/g, '-') !== taskId || !learningRule.source_ids.includes(threadId)) return null;
+  }
+  return {
+    route_kind: 'CODEX_QUEUE_ORIGINAL_CONTROLLER',
+    target_thread_id: threadId,
+    target_thread_source: parsed.target_thread_source || null,
+    project_id: projectId,
+    task_id: taskId,
+    task_token: taskToken,
+    phase: parsed.phase,
+    conversation_id: conversationId,
+    local_invocation_id: localInvocationId,
+    workspace_sha256: workspaceSha256
+  };
+}
+
 function messageRoute(record, repo, number, options = {}) {
   // AGY events are bound to the registered original controller and project.
-  // Never fall through to the infrastructure diagnostic route for a learning task.
+  // Never fall through to the infrastructure diagnostic route for a learning task,
+  // and never misroute an original-controller queue continuation to GitHub comments.
   let agyDetails = options.details;
   if (!agyDetails) { try { agyDetails = JSON.parse(record?.original_body || '{}'); } catch {} }
   if (record?.kind === 'system_event' && agyDetails?.executor === 'agy-cli') {
+    if (record.target?.role === 'sub_controller' && !record.registered_target && !agyDetails?.registered_target) {
+      return null;
+    }
     const rule = LEARNING_ROUTE_REGISTRY.find(r => r.task_id_pattern.test(record.task_id || ''));
     if (rule) {
       const match = rule.task_id_pattern.exec(record.task_id);
@@ -201,4 +255,4 @@ function messageRoute(record, repo, number, options = {}) {
   return null;
 }
 module.exports = { INFRA, LEARNING, LEARNING_ROUTE_REGISTRY, targetAllowed, messageRoute,
-  registeredOriginalControllerRoute, taskHandoffRoute, preflightTaskHandoffRoute };
+  registeredOriginalControllerRoute, agyOriginalControllerRoute, taskHandoffRoute, preflightTaskHandoffRoute };

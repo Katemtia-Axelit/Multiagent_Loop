@@ -2061,3 +2061,145 @@ test('direct AGY Agent negative cases classify refused vs unknown cleanly withou
     }
   }
 });
+
+test('AGY executeSend and executeBuild emit original-controller continuation with offline block and injected runQueue', async () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-runner-cont-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeSyntheticRepo(base, 'ws-main');
+  const stub = makeFakeAgyStub(base);
+  const token = 'DOT_INFRA_86_RUNNER_CONT_20261228';
+  const taskId = 'DOT-INFRA-86-RUNNER-CONT-20261228';
+  const batchId = 'BATCH_AGY_RUNNER_CONT';
+  const threadId = 'e9f00000-0000-4000-8000-000000000041';
+  const env = {
+    CONTROLLER_LOOP_ROOT: root,
+    CONTROLLER_LOOP_WS_MAIN: repo,
+    CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1',
+    FAKE_AGY_SCENARIO: 'happy',
+    FAKE_AGY_DIRECT_AGENT: '1'
+  };
+
+  try {
+    const saved = { ws: process.env.CONTROLLER_LOOP_WS_MAIN, agy: process.env.CONTROLLER_LOOP_TOOL_AGY };
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+    try {
+      poolStore.writeConfig(root, {
+        schema_version: 1, capacity: 1,
+        resources: [{
+          worker_id: 'agy-cont-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+          workspace_path: repo, controller_id: threadId, executor: 'agy-cli', status: 'REGISTERED'
+        }]
+      });
+      assert.equal(poolStore.acquireSlotLease(root, {
+        worker_id: 'agy-cont-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+        workspace_path: repo, controller_id: threadId, executor: 'agy-cli',
+        task_id: taskId, task_token: token, owner: 'test-cont'
+      }).ok, true);
+    } finally {
+      if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+      if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+    }
+
+    fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'dispatch-prompts'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'dispatch-plans', token + '.json'), JSON.stringify({
+      schema_version: 1, executor: 'agy-cli', task_token: token, task_id: taskId,
+      batch_id: batchId, batch_title: 'Synthetic AGY Runner Continuation',
+      create_batch_if_missing: true, purpose: 'Verify direct agent continuation to original controller',
+      mode: 'Agent', mutation: 'ALLOW', allowed_write_files: ['src/app.js'],
+      model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+      deliverables: ['src/app.js'], max_tool_calls: 10, max_debug_cycles: 1, workspace: repo
+    }, null, 2));
+    fs.writeFileSync(path.join(root, 'dispatch-prompts', token + '.md'),
+      'Directly update src/app.js in accept-edits mode while preserving dirty.txt untouched. '.repeat(3));
+
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Synthetic AGY Runner Continuation'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, token, taskId,
+      'Verify direct agent continuation to original controller'], env).status, 0);
+    assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['prepare', token], env).status, 0);
+
+    // 1. Offline mode blocks external codex queue while keeping phase='DirectAgent' and no Plan binding
+    const offlineSend = runNode('src/driver/agy-primary-task-runner.js', ['send', token], {
+      ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-cont-1'
+    });
+    assert.equal(offlineSend.status, 0, offlineSend.stdout + offlineSend.stderr);
+    assert.equal(offlineSend.json.terminal_wake.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+    assert.equal(offlineSend.json.terminal_wake.phase, 'DirectAgent');
+    assert.equal(offlineSend.json.controller_continuation.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+    assert.equal(offlineSend.json.controller_continuation.phase, 'DirectAgent');
+    assert.equal(offlineSend.json.controller_continuation.target_thread_id, threadId);
+    assert.equal(offlineSend.json.controller_continuation.recipient_received, false);
+    assert.equal(offlineSend.json.controller_continuation.recipient_processed, false);
+    assert.equal(fs.existsSync(bindingStore.taskBindingPath(root, token)), false);
+
+    // 2. Programmatic executeSend with injected runQueue stub delivers to exact original controller thread
+    const token2 = 'DOT_INFRA_86_RUNNER_CONT2_20261228';
+    const taskId2 = 'DOT-INFRA-86-RUNNER-CONT2-20261228';
+    const batchId2 = 'BATCH_AGY_RUNNER_CONT2';
+    fs.writeFileSync(path.join(root, 'dispatch-plans', token2 + '.json'), JSON.stringify({
+      schema_version: 1, executor: 'agy-cli', task_token: token2, task_id: taskId2,
+      batch_id: batchId2, batch_title: 'Synthetic AGY Runner Continuation 2',
+      purpose: 'Verify direct agent continuation with runQueue stub',
+      mode: 'Agent', mutation: 'ALLOW', allowed_write_files: ['src/app.js'],
+      model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+      deliverables: ['src/app.js'], max_tool_calls: 10, max_debug_cycles: 1, workspace: repo
+    }, null, 2));
+    fs.writeFileSync(path.join(root, 'dispatch-prompts', token2 + '.md'),
+      'Directly update src/app.js in accept-edits mode while preserving dirty.txt untouched. '.repeat(3));
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId2, 'Synthetic AGY Runner Continuation 2'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId2, token2, taskId2,
+      'Verify direct agent continuation with runQueue stub'], env).status, 0);
+    const prepareSecond = runNode('src/dispatch/controller-dispatch-task.js', ['prepare', token2], env);
+    assert.equal(prepareSecond.status, 0, prepareSecond.stdout + prepareSecond.stderr);
+    poolStore.releaseSlotLease(root, {
+      worker_id: 'agy-cont-1', task_id: taskId, task_token: token, workspace_path: repo
+    });
+    const previousWorkspace = process.env.CONTROLLER_LOOP_WS_MAIN;
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    try {
+      assert.equal(poolStore.acquireSlotLease(root, {
+        worker_id: 'agy-cont-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+        workspace_path: repo, controller_id: threadId, executor: 'agy-cli',
+        task_id: taskId2, task_token: token2, owner: 'test-cont2'
+      }).ok, true);
+    } finally {
+      if (previousWorkspace === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN;
+      else process.env.CONTROLLER_LOOP_WS_MAIN = previousWorkspace;
+    }
+
+    // The runner's root is resolved at module load. Start a fresh process with
+    // the synthetic root and an injected queue stub, never the external CLI.
+    const script = `
+      const assert = require('node:assert/strict');
+      const runner = require('./src/driver/agy-primary-task-runner.js');
+      let calls = 0;
+      runner.executeSend(process.env.CONTROLLER_LOOP_ROOT, ${JSON.stringify(token2)}, {
+        agyExe: process.env.CONTROLLER_LOOP_TOOL_AGY,
+        continuationOfflineBlock: false,
+        runQueue: (_file, argv) => {
+          calls++; assert.equal(argv[2], ${JSON.stringify(threadId)});
+          return { status: 0, stdout: 'ok', stderr: '' };
+        }
+      }).then(out => {
+        assert.equal(out.ok, true);
+        assert.equal(out.controller_continuation.ok, true);
+        assert.equal(out.controller_continuation.code, 'QUEUE_ACCEPTED_UNVERIFIED');
+        assert.equal(out.controller_continuation.phase, 'DirectAgent');
+        assert.equal(out.controller_continuation.target_thread_id, ${JSON.stringify(threadId)});
+        assert.equal(out.controller_continuation.recipient_received, false);
+        assert.equal(out.controller_continuation.recipient_processed, false);
+        assert.equal(calls, 1);
+      }).catch(error => { console.error(error); process.exitCode = 1; });`;
+    const child = cp.spawnSync(process.execPath, ['-e', script], {
+      cwd: CODE_ROOT, encoding: 'utf8', timeout: 30000,
+      env: { ...process.env, ...env, CONTROLLER_LOOP_WAKE_OFFLINE: '1', CONTROLLER_LOOP_WORKER_ID: 'agy-cont-1' }
+    });
+    assert.equal(child.status, 0, child.stdout + child.stderr);
+    assert.equal(fs.existsSync(bindingStore.taskBindingPath(root, token2)), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

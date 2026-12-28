@@ -1036,3 +1036,133 @@ test('first-hook notices use the registered runner route and recheck evidence be
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('queueAgyContinuation persists SEND_INTENT before codex queue, refuses non-prod without stub, and separates receipt from processing', () => {
+  const { queueAgyContinuation, recordQueueContinuationReadback, recordQueueContinuationProcessed } =
+    require('../../src/dispatcher/message-store.js');
+  const { agyOriginalControllerRoute, messageRoute, INFRA } =
+    require('../../src/core/dispatcher-notification-route.js');
+  const { main } = require('../../src/dispatcher/dispatcher-cli.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-agy-queue-'));
+  try {
+    const threadId = '01a2785c-625d-79a1-b728-68899efd09e7';
+    const convId = '78fd4745-df10-4597-9ec6-b49e5490259d';
+    const invId = 'agy_inv_59c9f96c-de54-4e40-a5c7-e40f7954c306';
+    const details = {
+      schema_version: 1,
+      event_type: 'runner-phase-terminal',
+      executor: 'agy-cli',
+      task_id: 'DOT-INFRA-86-SAMPLE-1252-CONT',
+      task_token: 'DOT_INFRA_86_SAMPLE_1252_CONT',
+      project_id: 'Multiagent_Loop',
+      phase: 'BuildComplete',
+      conversation_id: convId,
+      local_invocation_id: invId,
+      target_thread_id: threadId,
+      workspace_sha256: 'A'.repeat(64),
+      send_state: 'CONFIRMED',
+      receiver_status: 'AGY_CLI_BUILD_COMPLETE_CONFIRMED',
+      no_retry: true
+    };
+    const envelope = {
+      schema_version: 1,
+      message_id: '11111111-2222-4333-8444-555555555551',
+      kind: 'system_event',
+      source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+      target: { role: 'sub_controller', id: threadId },
+      project_id: 'Multiagent_Loop',
+      task_id: details.task_id,
+      body: JSON.stringify(details)
+    };
+    assert.ok(agyOriginalControllerRoute(envelope, details));
+    assert.equal(messageRoute(envelope, INFRA, 125, { details }), null);
+    const ingested = ingestEnvelope(envelope, { dataRoot: root });
+    assert.equal(ingested.code, 'ACCEPTED_LOCAL_NOT_SENT');
+
+    // Non-production root without injected runQueue is refused before SEND_INTENT
+    assert.equal(queueAgyContinuation(envelope.message_id, { dataRoot: root, offlineBlock: false }).code,
+      'EXTERNAL_TRANSPORT_DISABLED_FOR_NONPRODUCTION_ROOT_NO_SEND');
+    assert.equal(readMessage(envelope.message_id, { dataRoot: root }).record.delivery_state,
+      'ACCEPTED_LOCAL_NOT_SENT');
+
+    // Offline block refuses without SEND_INTENT
+    assert.equal(queueAgyContinuation(envelope.message_id, { dataRoot: root, offlineBlock: true }).code,
+      'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+    assert.equal(readMessage(envelope.message_id, { dataRoot: root }).record.delivery_state,
+      'ACCEPTED_LOCAL_NOT_SENT');
+
+    // Verify SEND_INTENT is persisted BEFORE spawning codex queue
+    let intentSeenBeforeSpawn = false;
+    let queueCalls = 0;
+    const queued = main(['queue-agy-continuation', envelope.message_id], {
+      dataRoot: root,
+      offlineBlock: false,
+      runQueue: (file, argv) => {
+        queueCalls++;
+        const inFlight = readMessage(envelope.message_id, { dataRoot: root }).record;
+        intentSeenBeforeSpawn = inFlight.delivery_state === 'SEND_INTENT' &&
+          inFlight.send_adapter === 'CODEX_QUEUE_ORIGINAL_CONTROLLER';
+        assert.equal(argv[0], 'queue');
+        assert.equal(argv[1], '--thread');
+        assert.equal(argv[2], threadId);
+        assert.equal(argv[5], '--resume');
+        return { status: 0, stdout: 'queued', stderr: 'warning: failed resume' };
+      }
+    });
+    assert.equal(intentSeenBeforeSpawn, true);
+    assert.equal(queued.ok, true);
+    assert.equal(queued.code, 'QUEUE_ACCEPTED_UNVERIFIED');
+    assert.equal(queued.resume_warning, true);
+    assert.equal(queued.recipient_received, false);
+    assert.equal(queued.recipient_processed, false);
+    assert.equal(queueCalls, 1);
+
+    // Must not double-queue
+    assert.equal(queueAgyContinuation(envelope.message_id, { dataRoot: root, offlineBlock: false,
+      runQueue: () => { queueCalls++; return { status: 0 }; } }).code, 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY');
+    assert.equal(queueCalls, 1);
+
+    // Cannot mark processed before readback
+    const turnId = '22222222-2222-4333-8444-555555555552';
+    const priorTurnId = '22222222-2222-4333-8444-555555555550';
+    assert.equal(recordQueueContinuationProcessed(envelope.message_id, turnId, turnId, { dataRoot: root }).code,
+      'QUEUE_CONTINUATION_PROCESS_BINDING_MISMATCH_NO_WRITE');
+
+    // Hash mismatch rejected
+    assert.equal(recordQueueContinuationReadback(envelope.message_id, threadId, turnId, 'evt-1',
+      '0'.repeat(64), priorTurnId, { dataRoot: root }).code,
+    'QUEUE_CONTINUATION_READBACK_BODY_MISMATCH_NO_WRITE');
+
+    // Exact readback via CLI -> received=true, processed=false
+    const stored = readMessage(envelope.message_id, { dataRoot: root }).record;
+    const rb = main(['queue-continuation-readback', envelope.message_id, threadId, turnId, 'evt-1',
+      stored.final_body_sha256, priorTurnId], { dataRoot: root });
+    assert.equal(rb.ok, true);
+    assert.equal(rb.code, 'NATIVE_RECIPIENT_READBACK_CONFIRMED');
+    assert.equal(rb.recipient_received, true);
+    assert.equal(rb.recipient_processed, false);
+    assert.equal(rb.receipt_levels.L1_NEW_TURN, true);
+    assert.equal(rb.receipt_levels.L3_EXACT_READBACK, true);
+
+    // Processed via CLI -> received=true, processed=true
+    const proc = main(['queue-continuation-processed', envelope.message_id, turnId, turnId], { dataRoot: root });
+    assert.equal(proc.ok, true);
+    assert.equal(proc.code, 'NATIVE_INGRESS_PROCESSED');
+    assert.equal(proc.recipient_received, true);
+    assert.equal(proc.recipient_processed, true);
+
+    // Cross-project learning thread mismatch rejected by agyOriginalControllerRoute
+    assert.equal(agyOriginalControllerRoute({
+      ...envelope,
+      project_id: 'super-automation-learning-tool',
+      task_id: 'DOT-LEARN-117-CONT-TEST',
+      target: { role: 'sub_controller', id: threadId }
+    }, {
+      ...details,
+      project_id: 'super-automation-learning-tool',
+      task_id: 'DOT-LEARN-117-CONT-TEST',
+      task_token: 'DOT_LEARN_117_CONT_TEST',
+      target_thread_id: threadId
+    }), null);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

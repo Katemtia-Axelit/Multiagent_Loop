@@ -611,6 +611,37 @@ function emitAgyTerminalWake(root, e, eventType, options = {}) {
   }
 }
 
+function emitAgyOriginalControllerContinuation(root, e, eventType, options = {}) {
+  if (options.originalControllerQueue === false ||
+      process.env.CONTROLLER_LOOP_AGY_ORIGINAL_CONTROLLER_QUEUE === '0') {
+    return { ok: false, code: 'AGY_ORIGINAL_CONTROLLER_DISABLED_NO_SEND', no_retry: true,
+      recipient_received: false, recipient_processed: false };
+  }
+  try {
+    const offlineBlock = options.offlineBlock !== undefined
+      ? options.offlineBlock
+      : process.env.CONTROLLER_LOOP_WAKE_OFFLINE === '1';
+    const wakeOpts = agyWakeOptions(root, e, options);
+    return wakeEscalation.continueAgyToOriginalController(eventType, {
+      dataRoot: wakeOpts.dataRoot,
+      phase: wakeOpts.phase,
+      taskToken: wakeOpts.taskToken,
+      workerId: wakeOpts.workerId,
+      targetThreadId: wakeOpts.targetThreadId,
+      targetThreadSource: wakeOpts.targetThreadSource,
+      targetThreadTitle: wakeOpts.targetThreadTitle,
+      offlineBlock,
+      ...(options.runQueue ? { runQueue: options.runQueue } : {}),
+      ...(options.codexPath ? { codexPath: options.codexPath } : {}),
+      ...(options.now ? { now: options.now } : {})
+    });
+  } catch (error) {
+    return { ok: false, code: 'AGY_ORIGINAL_CONTROLLER_INTERNAL_NO_SEND',
+      error: String(error?.message || error).slice(0, 160),
+      no_retry: true, recipient_received: false, recipient_processed: false };
+  }
+}
+
 function buildAgyReceipt(e, journal, digest, journalPath, { root = DEFAULT_ROOT, workerId = null } = {}) {
   check(journal?.status === 'COMPLETED' && journal.submission_state === 'SUBMITTED', 'AGY_RECEIPT_PROOF_MISSING');
   check(journal.task_token === e.task_token && journal.task_id === e.task_id, 'AGY_RECEIPT_IDENTITY_MISMATCH');
@@ -685,7 +716,8 @@ function buildAgyPlanCliPrompt(canonicalPrompt, taskToken, planToken) {
   return trimmed.slice(0, -expectedFooter.length) + '\nPLAN_TOKEN: ' + planToken;
 }
 
-async function executeSend(root, token, { agyExe = null, promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY, timeoutMs = agyDriver.DEFAULT_TIMEOUT_MS } = {}) {
+async function executeSend(root, token, { agyExe = null, promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY, timeoutMs = agyDriver.DEFAULT_TIMEOUT_MS, runQueue = null, originalControllerQueue = true, continuationOfflineBlock } = {}) {
+  check(continuationOfflineBlock !== false || typeof runQueue === 'function', 'AGY_OFFLINE_OVERRIDE_REQUIRES_INJECTED_QUEUE');
   const { e, digest } = readEnvelope(root, token);
   gateBatch(e);
   noReuseAgy(root, token, e, { allowMatchingDispatchIntent: true, envelopeSha256: digest });
@@ -860,12 +892,16 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     };
     writeAtomic(journalPath, failedJournal);
     const wake = emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: 'PlanReady' });
+    const controllerContinuation = emitAgyOriginalControllerContinuation(root, e, 'runner-wake-failure', {
+      phase: 'PlanReady', runQueue, originalControllerQueue, offlineBlock: continuationOfflineBlock
+    });
     markPoolSlotUnknownIfLeased(root, e, 'AGY_PLAN_MUTATION_VIOLATION');
     invokeController(root, ['mark', token, 'NEEDS_CONTROLLER_DECISION', JSON.stringify({
       reason: 'AGY_PLAN_MUTATION_VIOLATION', no_retry: true
     })]);
     return { ok: false, stage: 'SUBMISSION', code: 'AGY_PLAN_MUTATION_VIOLATION',
-      submission_state: 'UNKNOWN', no_retry: true, terminal_wake: wake };
+      submission_state: 'UNKNOWN', no_retry: true, terminal_wake: wake,
+      controller_continuation: controllerContinuation };
   }
 
   const hasPermissionAutoDenied = isDirectAgent && (
@@ -987,9 +1023,12 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     };
     writeAtomic(journalPath, failedJournal);
 
-    const wakePhase = isDirectAgent ? 'BuildComplete' : 'PlanReady';
+    const wakePhase = isDirectAgent ? 'DirectAgent' : 'PlanReady';
     const wake = failure.submission_state === 'UNKNOWN'
       ? emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: wakePhase }) : null;
+    const controllerContinuation = emitAgyOriginalControllerContinuation(root, e, 'runner-wake-failure', {
+      phase: wakePhase, runQueue, originalControllerQueue, offlineBlock: continuationOfflineBlock
+    });
 
     if (failure.submission_state === 'UNKNOWN') {
       markPoolSlotUnknownIfLeased(root, e, failure.error_code);
@@ -1016,7 +1055,8 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       failure_category: failure.failure_category,
       submission_state: failure.submission_state,
       no_retry: true,
-      ...(wake ? { terminal_wake: wake } : {})
+      ...(wake ? { terminal_wake: wake } : {}),
+      controller_continuation: controllerContinuation
     };
   }
 
@@ -1100,8 +1140,12 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     no_retry: true
   })]);
 
+  const wakePhase = isDirectAgent ? 'DirectAgent' : 'PlanReady';
   const wake = emitAgyTerminalWake(root, e, 'runner-phase-terminal', {
-    phase: isDirectAgent ? 'BuildComplete' : 'PlanReady'
+    phase: wakePhase
+  });
+  const controllerContinuation = emitAgyOriginalControllerContinuation(root, e, 'runner-phase-terminal', {
+    phase: wakePhase, runQueue, originalControllerQueue, offlineBlock: continuationOfflineBlock
   });
 
   return {
@@ -1129,7 +1173,8 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     terminal_wake: { ...wake, wake_target: wake.wake_target ? {
       ...wake.wake_target, local_invocation_id: localInvocationId,
       provider_generation_id: reduced.provider_generation_id ?? null
-    } : undefined }
+    } : undefined },
+    controller_continuation: controllerContinuation
   };
 }
 
@@ -1149,7 +1194,9 @@ async function executeBuild({
   buildPrompt,
   agyExe = null,
   promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY,
-  timeoutMs = agyDriver.DEFAULT_TIMEOUT_MS
+  timeoutMs = agyDriver.DEFAULT_TIMEOUT_MS,
+  runQueue = null,
+  originalControllerQueue = true
 }) {
   check(intent && intent.status === 'BUILD_EXEC_INTENT_NO_RETRY' && intent.no_retry === true, 'AGY_BUILD_INTENT_INVALID');
   check(agyContract.isValidUuid(binding.conversation_id), 'AGY_BUILD_CONVERSATION_INVALID');
@@ -1242,8 +1289,14 @@ async function executeBuild({
     writeAtomic(intentFile, failedRecord);
     const wake = failure.submission_state === 'UNKNOWN'
       ? emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: 'BuildComplete' }) : null;
+    const controllerContinuation = emitAgyOriginalControllerContinuation(root, e, 'runner-wake-failure', {
+      phase: 'BuildComplete', runQueue, originalControllerQueue
+    });
     markPoolSlotUnknownIfLeased(root, e, failure.error_code);
-    throw Object.assign(new Error(failure.error_code), { terminal_wake: wake });
+    throw Object.assign(new Error(failure.error_code), {
+      terminal_wake: wake,
+      controller_continuation: controllerContinuation
+    });
   }
 
   const completedRecord = {
@@ -1270,7 +1323,10 @@ async function executeBuild({
   };
   writeAtomic(intentFile, completedRecord);
   const wake = emitAgyTerminalWake(root, e, 'runner-phase-terminal', { phase: 'BuildComplete' });
-  return { ...completedRecord, terminal_wake: wake };
+  const controllerContinuation = emitAgyOriginalControllerContinuation(root, e, 'runner-phase-terminal', {
+    phase: 'BuildComplete', runQueue, originalControllerQueue
+  });
+  return { ...completedRecord, terminal_wake: wake, controller_continuation: controllerContinuation };
 }
 
 async function runUnlocked(action, token, { root = DEFAULT_ROOT, agyExe = null, promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY } = {}) {

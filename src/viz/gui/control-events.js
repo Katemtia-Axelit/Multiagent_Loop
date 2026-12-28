@@ -90,9 +90,46 @@ function filesByRecentMtime(directory, limit = MAX_FILES_PER_SOURCE) {
   }).filter(Boolean).sort((a, b) => b.mtime - a.mtime).slice(0, limit);
 }
 
+function safeLocalInvocationId(value) {
+  return typeof value === 'string' && /^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? value : null;
+}
+
+function safeBlockers(list) {
+  if (!Array.isArray(list)) return null;
+  const out = [];
+  for (const item of list) {
+    const code = safeCode(item);
+    if (code && !out.includes(code)) out.push(code);
+    if (out.length >= 8) break;
+  }
+  return out.length ? out : null;
+}
+
+function deriveContinuationBlockers(value, details) {
+  const blockers = [];
+  const state = value.system_event_delivery?.state || value.delivery_state || null;
+  if (state === 'QUEUE_ACCEPTED_UNVERIFIED') {
+    blockers.push('QUEUE_ACCEPTED_UNVERIFIED', 'RECIPIENT_READBACK_UNVERIFIED', 'RECIPIENT_PROCESSING_UNVERIFIED');
+  } else if (state === 'GITHUB_COMMENT_CREATED_UNREAD') {
+    blockers.push('GITHUB_COMMENT_CREATED_UNREAD', 'RECIPIENT_READBACK_UNVERIFIED', 'RECIPIENT_PROCESSING_UNVERIFIED');
+  } else if (state === 'NATIVE_RECIPIENT_READBACK_CONFIRMED') {
+    blockers.push('RECIPIENT_PROCESSING_UNVERIFIED');
+  } else if (state && state !== 'NATIVE_INGRESS_PROCESSED' && state !== 'DOT_READBACK_CONFIRMED') {
+    blockers.push(state);
+  }
+  if (value.resume_warning === true) blockers.push('CODEX_RESUME_WARNING');
+  if (details?.send_state === 'NOT_SENT') blockers.push('NOT_SUBMITTED');
+  const lastObs = Array.isArray(value.transport_observations) ? value.transport_observations.at(-1) : null;
+  if (lastObs?.code && state === 'ACCEPTED_LOCAL_NOT_SENT') blockers.push(lastObs.code);
+  return safeBlockers(blockers);
+}
+
 function row({ at, taskId, taskToken, phase, status, errorCode, source, eventType, reference, intervalMs,
   conversationId, generationId, receiverStage, composerDiagnostics, transportDiagnostics, runId,
-  issue, now }) {
+  issue, executor, localInvocationId, providerGenerationId, targetThreadId, targetThreadSource,
+  sendState, deliveryState, sendAdapter, resumeWarning, recipientReceived, recipientProcessed,
+  evidenceSource, blockers, now }) {
   const timestamp = safeTime(at);
   const fresh = queueFreshness(timestamp, now);
   return {
@@ -114,6 +151,19 @@ function row({ at, taskId, taskToken, phase, status, errorCode, source, eventTyp
     transport_diagnostics: safeTransportDiagnostics(transportDiagnostics),
     run_id: safeRunId(runId),
     issue_ref: issueRef(issue) || issueRefFromStructured(issue),
+    ...(executor ? { executor: ['agy-cli', 'cursor'].includes(executor) ? executor : null } : {}),
+    ...(localInvocationId ? { local_invocation_id: safeLocalInvocationId(localInvocationId) } : {}),
+    ...(providerGenerationId !== undefined ? { provider_generation_id: safeUuid(providerGenerationId) } : {}),
+    ...(targetThreadId ? { target_thread_id: safeUuid(targetThreadId) } : {}),
+    ...(targetThreadSource ? { target_thread_source: safeCode(targetThreadSource) } : {}),
+    ...(sendState ? { send_state: safeCode(sendState) } : {}),
+    ...(deliveryState ? { delivery_state: safeCode(deliveryState) } : {}),
+    ...(sendAdapter ? { send_adapter: safeCode(sendAdapter) } : {}),
+    ...(typeof resumeWarning === 'boolean' ? { resume_warning: resumeWarning } : {}),
+    ...(typeof recipientReceived === 'boolean' ? { recipient_received: recipientReceived } : {}),
+    ...(typeof recipientProcessed === 'boolean' ? { recipient_processed: recipientProcessed } : {}),
+    ...(evidenceSource ? { evidence_source: safeLabel(evidenceSource) } : {}),
+    ...(blockers ? { blockers } : {}),
     freshness: fresh,
     evidence_kind: evidenceKind(fresh, /FAIL|ERROR|STALL|TIMEOUT|TERMINAL|DONE|CLOSE/.test(
       String(status || '') + ' ' + String(eventType || '')
@@ -130,7 +180,8 @@ function runnerPhaseDetails(value) {
       value?.source?.id !== 'cursor-hook-wake-consumer' || typeof value.original_body !== 'string') return null;
   try {
     const details = JSON.parse(value.original_body);
-    if (!['runner-wake-failure', 'runner-phase-terminal'].includes(details?.event_type)) return null;
+    if (!['runner-wake-failure', 'runner-phase-terminal', 'runner-continuation-required'].includes(details?.event_type))
+      return null;
     return details;
   } catch { return null; }
 }
@@ -172,21 +223,45 @@ function readRecentControlEvents(options = {}) {
     const runnerPhase = runnerPhaseDetails(value);
     if (runnerPhase) {
       const terminal = runnerPhase.event_type === 'runner-phase-terminal';
+      const deliveryState = delivery.state || value.delivery_state || null;
+      const sendAdapter = value.send_adapter || delivery.adapter || null;
+      const evidenceSource = runnerPhase.evidence_source ||
+        (runnerPhase.executor === 'agy-cli' ? 'agy-cli' : 'cursor-hook-wake-consumer');
       push({ at: value.received_at || value.created_at, taskId: runnerPhase.task_id || value.task_id,
         taskToken: runnerPhase.task_token || value.task_token, phase: runnerPhase.phase,
-        status: runnerPhase.receiver_status, errorCode: terminal ? null : runnerPhase.receiver_status,
-        source: terminal ? 'runner-phase-terminal' : 'runner-wake-failure',
-        eventType: terminal ? 'RUNNER_PHASE_TERMINAL' : 'RUNNER_WAKE_FAILURE',
-        reference: runnerPhase.claim_id || value.message_id,
+        status: runnerPhase.receiver_status,
+        errorCode: terminal ? delivery.error_code || value.send_error_code : (runnerPhase.error_code || runnerPhase.receiver_status),
+        source: terminal ? 'runner-phase-terminal'
+          : runnerPhase.event_type === 'runner-continuation-required' ? 'runner-continuation-required' : 'runner-wake-failure',
+        eventType: terminal ? 'RUNNER_PHASE_TERMINAL'
+          : runnerPhase.event_type === 'runner-continuation-required' ? 'RUNNER_CONTINUATION_REQUIRED' : 'RUNNER_WAKE_FAILURE',
+        reference: runnerPhase.claim_id || runnerPhase.local_invocation_id || value.message_id,
         conversationId: runnerPhase.conversation_id, generationId: runnerPhase.generation_id,
-        receiverStage: runnerPhase.receiver_stage, composerDiagnostics: runnerPhase.composer_diagnostics });
+        receiverStage: runnerPhase.receiver_stage, composerDiagnostics: runnerPhase.composer_diagnostics,
+        executor: runnerPhase.executor,
+        localInvocationId: runnerPhase.local_invocation_id,
+        providerGenerationId: runnerPhase.provider_generation_id,
+        targetThreadId: runnerPhase.target_thread_id,
+        targetThreadSource: runnerPhase.target_thread_source,
+        sendState: runnerPhase.send_state,
+        deliveryState,
+        sendAdapter,
+        resumeWarning: typeof value.resume_warning === 'boolean' ? value.resume_warning : undefined,
+        recipientReceived: value.recipient_received === true,
+        recipientProcessed: value.recipient_processed === true,
+        evidenceSource,
+        blockers: deriveContinuationBlockers(value, runnerPhase) });
       continue;
     }
     push({ at: value.received_at || value.created_at, taskId: value.task_id, taskToken: value.task_token,
       phase: value.kind, status: value.delivery_state || (value.recipient_received === true ? 'RECIPIENT_RECEIVED' : 'UNKNOWN'),
-      errorCode: delivery.error_code || delivery.code,
+      errorCode: delivery.error_code || delivery.code || value.send_error_code,
       runId: value.run_id, issue: delivery,
       source: 'dispatcher', eventType: value.kind, reference: value.message_id || path.basename(file, '.json'),
+      ...(value.send_adapter ? { sendAdapter: value.send_adapter, deliveryState: value.delivery_state,
+        recipientReceived: value.recipient_received === true, recipientProcessed: value.recipient_processed === true,
+        resumeWarning: typeof value.resume_warning === 'boolean' ? value.resume_warning : undefined,
+        evidenceSource: 'dispatcher/messages', blockers: deriveContinuationBlockers(value, null) } : {}),
       transportDiagnostics: delivery.transport_diagnostic || delivery.target_read_diagnostic ||
         value.transport_observations?.at(-1)?.diagnostic });
   }

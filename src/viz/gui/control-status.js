@@ -182,6 +182,24 @@ function slotIssueRef(value) {
   return typeof url === 'string' && ISSUE_URL.test(url) ? { url } : null;
 }
 
+function continuationProjection(event) {
+  if (!event || (!event.delivery_state && !event.send_adapter && !event.executor &&
+      !event.evidence_source && !Array.isArray(event.blockers))) return null;
+  return {
+    executor: event.executor || null,
+    phase: event.phase || 'UNKNOWN',
+    evidence_source: event.evidence_source || event.source || 'UNKNOWN',
+    delivery_state: event.delivery_state || event.status || 'UNKNOWN',
+    send_adapter: event.send_adapter || null,
+    local_invocation_id: event.local_invocation_id || null,
+    target_thread_id: event.target_thread_id || null,
+    resume_warning: event.resume_warning === true,
+    recipient_received: event.recipient_received === true,
+    recipient_processed: event.recipient_processed === true,
+    blockers: Array.isArray(event.blockers) ? event.blockers.slice(0, 8) : []
+  };
+}
+
 // Bounded, whitelisted dynamic-slot view derived only from existing projections.
 // No new I/O or authority; a receipt or saved history never becomes active evidence.
 function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system }) {
@@ -207,6 +225,14 @@ function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system })
   const routesByToken = new Map();
   for (const route of activeRoutes) {
     if (route.task_token && !routesByToken.has(route.task_token)) routesByToken.set(route.task_token, route);
+  }
+  const contByToken = new Map();
+  const contByTask = new Map();
+  for (const ev of eventItems) {
+    const proj = continuationProjection(ev);
+    if (!proj) continue;
+    if (ev.task_token && !contByToken.has(ev.task_token)) contByToken.set(ev.task_token, proj);
+    if (ev.task_id && !contByTask.has(ev.task_id)) contByTask.set(ev.task_id, proj);
   }
 
   const byKey = new Map();
@@ -293,6 +319,9 @@ function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system })
       if (task?.issue_ref && !slot.issue_ref) slot.issue_ref = slotIssueRef(task.issue_ref);
       const route = slot.task_token ? routesByToken.get(slot.task_token) : null;
       if (route && !slot.route_source) slot.route_source = 'TASK_SCOPED_BINDING';
+      const continuation = (slot.task_token && contByToken.get(slot.task_token)) ||
+        (slot.task_id && contByTask.get(slot.task_id)) || null;
+      if (continuation) slot.continuation = continuation;
       const freshness = slotFreshness(slot.source_at, now);
       const terminal = Boolean(run && /TERMINAL|RECEIPT|ACK/i.test(String(run.phase || ''))) ||
         (task?.evidence_kind === 'SAVED_HISTORY' && freshness === 'STALE');
@@ -360,6 +389,13 @@ async function readControlStatus(options = {}) {
       (run.task_id && issueByTask.get(run.task_id)) || null;
   }
   const taskLog = readControlTaskLogs({ dataRoot, now, queue, runSummaries, events: recentEvents });
+  const latestContEvent = (recentEvents.items || []).find((item) =>
+    item.send_adapter === 'CODEX_QUEUE_ORIGINAL_CONTROLLER' || item.executor === 'agy-cli' ||
+    ['runner-phase-terminal', 'runner-wake-failure', 'runner-continuation-required'].includes(item.source));
+  const latestContinuation = latestContEvent ? {
+    at: latestContEvent.at,
+    ...continuationProjection(latestContEvent)
+  } : null;
   const result = {
     observed_at: observedAt,
     proxy: {
@@ -374,7 +410,8 @@ async function readControlStatus(options = {}) {
       mode: 'ON_DEMAND', state: fs.existsSync(cli) ? 'ENTRY_AVAILABLE' : 'UNKNOWN',
       source: 'src/dispatcher/dispatcher-cli.js', observed_at: observedAt,
       latest_local_record_mtime: latestMessage ? new Date(latestMessage.mtime).toISOString() : null,
-      recipient_processing: 'UNKNOWN'
+      recipient_processing: latestContinuation?.recipient_processed === true ? 'PROCESSED' : 'UNKNOWN',
+      ...(latestContinuation ? { latest_continuation: latestContinuation } : {})
     },
     runner: {
       entry_state: fs.existsSync(runner) ? 'ENTRY_AVAILABLE' : 'UNKNOWN',

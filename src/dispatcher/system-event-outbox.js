@@ -49,13 +49,16 @@ function observedEvidenceMatches(details, dataRoot) {
 function agyTerminalEvidenceMatches(details, dataRoot) {
   if (!AGY_TERMINAL_EVENT_TYPES.has(details?.event_type) || details?.executor !== agyContract.EXECUTOR_ID ||
       details?.claim_id !== null || !AGY_LOCAL_INVOCATION.test(details?.local_invocation_id || '') ||
-      !['PlanReady', 'BuildComplete'].includes(details.phase))
+      !['PlanReady', 'BuildComplete', 'DirectAgent'].includes(details.phase))
     return false;
   const confirmed = details.event_type === 'runner-phase-terminal';
-  if (confirmed ? details.send_state !== 'CONFIRMED' : details.send_state !== 'UNKNOWN') return false;
+  if (confirmed ? details.send_state !== 'CONFIRMED' : !['UNKNOWN', 'NOT_SENT'].includes(details.send_state))
+    return false;
   const expectedReceiverStatus = confirmed
-    ? (details.phase === 'PlanReady' ? 'AGY_CLI_PLAN_READY_CONFIRMED' : 'AGY_CLI_BUILD_COMPLETE_CONFIRMED')
-    : 'AGY_CLI_UNKNOWN_NO_RETRY';
+    ? (details.phase === 'PlanReady' ? 'AGY_CLI_PLAN_READY_CONFIRMED'
+      : details.phase === 'BuildComplete' ? 'AGY_CLI_BUILD_COMPLETE_CONFIRMED'
+        : 'AGY_CLI_DIRECT_AGENT_CONFIRMED')
+    : (details.send_state === 'NOT_SENT' ? 'AGY_CLI_NOT_SUBMITTED_NO_RETRY' : 'AGY_CLI_UNKNOWN_NO_RETRY');
   if (details.receiver_status !== expectedReceiverStatus) return false;
   const ledgerDir = path.join(dataRoot, 'state', 'agy-terminal-wake-events');
   let ledger = [];
@@ -63,27 +66,39 @@ function agyTerminalEvidenceMatches(details, dataRoot) {
     .map(n => JSON.parse(fs.readFileSync(path.join(ledgerDir, n), 'utf8')))
     .filter(r => r.task_token === details.task_token); }
   catch (error) { if (error?.code !== 'ENOENT') return false; }
-  const expectedLedgerCount = details.phase === 'PlanReady' ? 0 : 1;
-  if (ledger.length !== expectedLedgerCount ||
-      ledger.some(r => (confirmed && r.receiver_status === expectedReceiverStatus)))
+  if (confirmed) {
+    const expectedLedgerCount = details.phase === 'BuildComplete' ? 1 : 0;
+    if (ledger.length !== expectedLedgerCount ||
+        ledger.some(r => r.receiver_status === expectedReceiverStatus ||
+          r.local_invocation_id === details.local_invocation_id))
+      return false;
+  } else if (ledger.some(r => r.local_invocation_id === details.local_invocation_id)) {
     return false;
+  }
   const eventSeed = [details.task_id, details.task_token, details.phase,
+    details.conversation_id || 'NO_CONVERSATION', details.local_invocation_id].join('\n');
+  const legacySeed = [details.task_id, details.task_token, details.phase,
     details.conversation_id, details.local_invocation_id].join('\n');
   const expectedMessageId = eventMessageId(`agy-cli:${details.event_type}:${eventSeed}`);
-  if (expectedMessageId !== details.observed_event_message_id)
+  const legacyMessageId = eventMessageId(`agy-cli:${details.event_type}:${legacySeed}`);
+  if (details.observed_event_message_id !== expectedMessageId &&
+      details.observed_event_message_id !== legacyMessageId)
     return false;
-  let binding;
-  try { binding = require('../core/cursor-wake-binding-store.js').readTaskBinding(dataRoot, details.task_token); }
-  catch { return false; }
-  if (!binding || binding.executor !== agyContract.EXECUTOR_ID || binding.no_retry !== true ||
-      binding.task_id !== details.task_id || binding.task_token !== details.task_token ||
-      binding.phase !== details.phase ||
-      binding.codex_thread_id !== details.target_thread_id ||
-      (binding.codex_wake_target_source ?? null) !== (details.target_thread_source ?? null) ||
-      (binding.codex_thread_title ?? null) !== (details.target_thread_title ?? null) ||
-      details.workspace_sha256 !== (typeof binding.expected_workspace === 'string'
-        ? sha256(binding.expected_workspace.toLowerCase()) : null))
-    return false;
+  const isDirectAgent = details.phase === 'DirectAgent';
+  let binding = null;
+  if (!isDirectAgent) {
+    try { binding = require('../core/cursor-wake-binding-store.js').readTaskBinding(dataRoot, details.task_token); }
+    catch { return false; }
+    if (!binding || binding.executor !== agyContract.EXECUTOR_ID || binding.no_retry !== true ||
+        binding.task_id !== details.task_id || binding.task_token !== details.task_token ||
+        binding.phase !== details.phase ||
+        binding.codex_thread_id !== details.target_thread_id ||
+        (binding.codex_wake_target_source ?? null) !== (details.target_thread_source ?? null) ||
+        (binding.codex_thread_title ?? null) !== (details.target_thread_title ?? null) ||
+        details.workspace_sha256 !== (typeof binding.expected_workspace === 'string'
+          ? sha256(binding.expected_workspace.toLowerCase()) : null))
+      return false;
+  }
   if (fs.existsSync(require('../core/worker-pool-store.js').configPath(dataRoot))) {
     const lease = require('../core/worker-pool-store.js').readLeases(dataRoot)
       .find(l => l.task_token === details.task_token);
@@ -93,16 +108,18 @@ function agyTerminalEvidenceMatches(details, dataRoot) {
   }
   const recordPath = details.phase === 'PlanReady'
     ? path.join(dataRoot, 'state', 'agy-cli', details.task_token + '.plan.json')
-    : path.join(dataRoot, 'state', 'agy-build-invocations', details.task_token + '.json');
+    : details.phase === 'BuildComplete'
+      ? path.join(dataRoot, 'state', 'agy-build-invocations', details.task_token + '.json')
+      : path.join(dataRoot, 'state', 'agy-cli', details.task_token + '.agent.json');
   let record;
   try { record = JSON.parse(fs.readFileSync(recordPath, 'utf8')); } catch { return false; }
-  const conversationId = details.phase === 'PlanReady'
-    ? record.conversation_id : (record.observed_conversation_id || record.conversation_id);
-  const observedModel = record.observed_model || (details.phase === 'PlanReady'
-    ? record.requested_model : (record.requested_model || binding.expected_model));
-  const planToken = record.plan_token || binding.plan_token || null;
-  const planSha256 = /^[a-f0-9]{64}$/i.test(record.plan_sha256 || '')
-    ? String(record.plan_sha256).toUpperCase() : null;
+  const conversationId = details.phase === 'BuildComplete'
+    ? (record.observed_conversation_id || record.conversation_id || null) : (record.conversation_id || null);
+  const observedModel = record.observed_model || (details.phase === 'BuildComplete'
+    ? (record.requested_model || binding?.expected_model) : record.requested_model);
+  const planToken = isDirectAgent ? null : (record.plan_token || binding?.plan_token || null);
+  const planSha256 = isDirectAgent ? null : (/^[a-f0-9]{64}$/i.test(record.plan_sha256 || '')
+    ? String(record.plan_sha256).toUpperCase() : null);
   if (record.executor !== agyContract.EXECUTOR_ID || record.task_id !== details.task_id ||
       record.task_token !== details.task_token || record.no_retry !== true ||
       conversationId !== details.conversation_id ||
@@ -110,21 +127,31 @@ function agyTerminalEvidenceMatches(details, dataRoot) {
       (record.provider_generation_id ?? null) !== (details.provider_generation_id ?? null) ||
       observedModel !== details.model ||
       planToken !== details.plan_token || planSha256 !== details.plan_sha256 ||
-      (record.workspace && details.wake_target?.expected_workspace !== record.workspace))
+      (record.workspace && details.wake_target?.expected_workspace !== record.workspace) ||
+      (isDirectAgent && details.workspace_sha256 !== (typeof record.workspace === 'string'
+        ? sha256(record.workspace.toLowerCase()) : null)))
     return false;
   const terminalOk = confirmed
-    ? (record.status === (details.phase === 'PlanReady' ? 'COMPLETED' : 'BUILD_EXEC_COMPLETED') &&
-      record.submission_state === 'SUBMITTED' && record.model_verified === true &&
-      agyContract.isValidUuid(conversationId) &&
-      (planToken === null || record.plan_file && fs.existsSync(record.plan_file) &&
-        sha256File(record.plan_file) === String(record.plan_sha256 || '').toUpperCase()))
-    : (record.status === (details.phase === 'PlanReady'
-        ? 'FAILED_UNKNOWN_NO_RETRY' : 'BUILD_EXEC_UNCERTAIN_NO_RETRY') &&
-      record.submission_state === 'UNKNOWN');
+    ? (details.phase === 'DirectAgent'
+      ? record.status === 'COMPLETED' && record.submission_state === 'SUBMITTED' &&
+        record.model_verified === true && agyContract.isValidUuid(conversationId) &&
+        record.scope_diff_verdict?.status === 'WITHIN_FROZEN_SCOPE'
+      : record.status === (details.phase === 'PlanReady' ? 'COMPLETED' : 'BUILD_EXEC_COMPLETED') &&
+        record.submission_state === 'SUBMITTED' && record.model_verified === true &&
+        agyContract.isValidUuid(conversationId) &&
+        (planToken === null || record.plan_file && fs.existsSync(record.plan_file) &&
+          sha256File(record.plan_file) === String(record.plan_sha256 || '').toUpperCase()))
+    : (details.send_state === 'NOT_SENT'
+      ? (record.status === (details.phase === 'BuildComplete' ? 'BUILD_EXEC_UNCERTAIN_NO_RETRY' : 'FAILED_NOT_SUBMITTED') &&
+        record.submission_state === 'NOT_SUBMITTED')
+      : (record.status === (details.phase === 'BuildComplete' ? 'BUILD_EXEC_UNCERTAIN_NO_RETRY' : 'FAILED_UNKNOWN_NO_RETRY') &&
+        record.submission_state === 'UNKNOWN'));
   if (!terminalOk) return false;
+  const expectedAction = details.phase === 'PlanReady' ? 'REVIEW_PLAN_AND_RECORD_RECEIPT'
+    : details.phase === 'BuildComplete' ? 'REVIEW_BUILD_COLLECTION' : 'REVIEW_DIRECT_AGENT_COLLECTION';
   const target = details.wake_target;
   if (!target || target.mismatch !== false || target.recipient_received !== false ||
-      target.wake_send_state !== (confirmed ? 'CONFIRMED' : 'UNKNOWN') ||
+      target.wake_send_state !== details.send_state ||
       target.expected_thread_id !== details.target_thread_id ||
       target.expected_thread_title !== (details.target_thread_title ?? null) ||
       target.conversation_id !== details.conversation_id ||
@@ -133,7 +160,7 @@ function agyTerminalEvidenceMatches(details, dataRoot) {
       target.select_or_click_wrong_thread !== false ||
       (details.local_invocation_id && target.local_invocation_id !== details.local_invocation_id) ||
       ((details.provider_generation_id ?? null) && target.provider_generation_id !== details.provider_generation_id) ||
-      details.recommended_action !== (details.phase === 'PlanReady' ? 'REVIEW_PLAN_AND_RECORD_RECEIPT' : 'REVIEW_BUILD_COLLECTION') ||
+      details.recommended_action !== expectedAction ||
       details.review_turn_id !== null || details.review_turn_source !== 'NATIVE_TARGET_READ_REQUIRED')
     return false;
   return true;
@@ -251,7 +278,7 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
       }
       if (details.wake_target && typeof details.wake_target === 'object' && !Array.isArray(details.wake_target)) {
         const target = details.wake_target;
-        lines.push('wake_send_state: ' + (['NOT_SENT', 'SEND_ATTEMPTED', 'UNKNOWN'].includes(target.wake_send_state)
+        lines.push('wake_send_state: ' + (['CONFIRMED', 'NOT_SENT', 'SEND_ATTEMPTED', 'UNKNOWN'].includes(target.wake_send_state)
           ? target.wake_send_state : 'UNKNOWN'));
         lines.push('recipient_received: ' + (target.recipient_received === true ? 'TRUE' : 'FALSE'));
         lines.push('wake_target: ' + JSON.stringify(target));
@@ -394,7 +421,7 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
       AGY_LOCAL_INVOCATION.test(details?.local_invocation_id || '');
     const identityValid = details?.schema_version === 1 && details.task_id === current.task_id &&
       /^[A-Z0-9_]{12,110}$/.test(details.task_token || '') &&
-      ['PlanReady', 'BuildComplete'].includes(details.phase) &&
+      (agyTerminal ? ['PlanReady', 'BuildComplete', 'DirectAgent'] : ['PlanReady', 'BuildComplete']).includes(details.phase) &&
       (details.claim_id === null
         ? (agyTerminal
           ? details.continuation_class === undefined &&
@@ -404,7 +431,7 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
             (details.event_type === 'runner-phase-terminal'
               ? details.send_state === 'CONFIRMED' && details.claim_status === null &&
                 details.receiver_exit_code === null && details.receiver_stage === null
-              : details.send_state === 'UNKNOWN' && details.claim_status === null &&
+              : ['UNKNOWN', 'NOT_SENT'].includes(details.send_state) && details.claim_status === null &&
                 details.receiver_exit_code === null && details.receiver_stage === null)
           : details.continuation_class === 'UNCLAIMED_REAL_TERMINAL' &&
             details.send_state === 'UNKNOWN' &&
@@ -412,7 +439,9 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
             details.receiver_exit_code === null &&
             details.receiver_stage === null)
         : /^[a-f0-9]{64}$/i.test(details.claim_id || '')) &&
-      UUID.test(details.conversation_id || '') &&
+      (agyTerminal && details.event_type === 'runner-wake-failure'
+        ? (details.conversation_id === null || UUID.test(details.conversation_id || ''))
+        : UUID.test(details.conversation_id || '')) &&
       (agyTerminal || UUID.test(details.generation_id || '')) &&
       UUID.test(details.target_thread_id || '') &&
       (details.claim_id !== null || details.observed_event_message_id === current.message_id);
@@ -445,7 +474,7 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
       eventType = 'runner-continuation-required';
     else if (identityValid && details.event_type === 'runner-phase-terminal' &&
         ((agyTerminal && details.send_state === 'CONFIRMED' &&
-          ['AGY_CLI_PLAN_READY_CONFIRMED', 'AGY_CLI_BUILD_COMPLETE_CONFIRMED'].includes(details.receiver_status)) ||
+          ['AGY_CLI_PLAN_READY_CONFIRMED', 'AGY_CLI_BUILD_COMPLETE_CONFIRMED', 'AGY_CLI_DIRECT_AGENT_CONFIRMED'].includes(details.receiver_status)) ||
         (!agyTerminal && details.claim_status === 'WAKE_CONFIRMED' &&
           details.receiver_status === 'UIA_WAKE_CONFIRMED' && details.send_state === 'CONFIRMED') ||
         (!agyTerminal && details.claim_status === 'VALIDATED_NO_SEND' && details.send_state === 'NOT_SENT')) &&
