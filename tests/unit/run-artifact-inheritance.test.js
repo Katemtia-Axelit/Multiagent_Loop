@@ -151,6 +151,8 @@ function seedAgyFailedSource(root, repo, sourceToken, sourceTaskId, { truncated 
     events_sha256: eventsSha
   }, null, 2) + '\n');
   const journalSha = shaFile(journalPath);
+  const planRel = `state/agy-cli/${sourceToken}.public-plan.md`;
+  fs.writeFileSync(path.join(root, planRel), '# Public source plan\nComplete part2 only.\n');
 
   return {
     schema_version: 1,
@@ -164,7 +166,8 @@ function seedAgyFailedSource(root, repo, sourceToken, sourceTaskId, { truncated 
     source_delivery_policy: 'NO_RETRY_PRESERVE_UNKNOWN',
     source_evidence: [
       { kind: 'journal', rel_path: journalRel, sha256: journalSha },
-      { kind: 'events', rel_path: eventsRel, sha256: eventsSha }
+      { kind: 'events', rel_path: eventsRel, sha256: eventsSha },
+      { kind: 'plan', rel_path: planRel, sha256: shaFile(path.join(root, planRel)) }
     ],
     preexisting_user_dirty: [
       { path: 'user-dirty.txt', sha256: shaFile(path.join(repo, 'user-dirty.txt')) }
@@ -287,6 +290,7 @@ test('cross-session new Run inherits verified AGY FAILED_UNKNOWN_NO_RETRY artifa
     assert.equal(envelope.prompt.includes('ITEM-2'), true);
     assert.equal(envelope.prompt.includes(inheritance.source_evidence[0].rel_path), true);
     assert.equal(envelope.prompt.includes(inheritance.source_evidence[0].sha256), true);
+    assert.equal(envelope.prompt.includes('> Complete part2 only.'), true);
 
     process.env.CONTROLLER_LOOP_WS_MAIN = repo;
     process.env.CONTROLLER_LOOP_TOOL_AGY = stub;

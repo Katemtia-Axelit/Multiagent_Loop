@@ -268,7 +268,7 @@ function contract(m,body){
   }):null;
  if(inheritanceSpec)assert(inheritanceSpec.ok,inheritanceSpec.issues[0]||'INHERITANCE_CONTRACT_INVALID');
  const inheritanceSection=inheritanceSpec
-  ?runInheritance.renderInheritancePromptSection(inheritanceSpec.normalized):null;
+  ?runInheritance.renderInheritancePromptSection(inheritanceSpec.normalized,null,{root:ROOT}):null;
  const prompt='TASK_TOKEN: '+m.task_token+'\nTASK_ID: '+m.task_id+'\n'+
   (m.mode==='Plan'?'PLAN_TOKEN: '+m.plan_token+'\n':'')+'\n'+planDirective+agentDirective+
   (m.build_scope_policy?'在 Plan 内输出唯一 build-scope-proposal-v1 围栏 JSON，字段 schema_version:1、files（每项 path、intent:ADD|MODIFY|DELETE、owner、reason）、interfaces（行为与依赖说明数组）、invariants（验收不变量数组）。逐项列出精确路径。仅为提议，不授予写权。\n':'')+
@@ -3589,7 +3589,7 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
   // later requirements; buildAgyArgs rejects an oversized command before intent.
   const boundedPlanText=rawPlanText;
   const inheritanceSection=inheritanceCheck
-   ?runInheritance.renderInheritancePromptSection(e.run_artifact_inheritance,inheritanceCheck):null;
+   ?runInheritance.renderInheritancePromptSection(e.run_artifact_inheritance,inheritanceCheck,{root}):null;
   const buildPrompt=[
    'TASK_TOKEN: '+m.task_token,
    'TASK_ID: '+m.task_id,

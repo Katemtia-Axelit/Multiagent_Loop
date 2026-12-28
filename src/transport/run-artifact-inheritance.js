@@ -946,7 +946,7 @@ function verifyInheritedPostRun({
  * Render a bounded, deterministic prompt block so the successor Run actually
  * consumes the inheritance contract and works ONLY on remaining items.
  */
-function renderInheritancePromptSection(spec, verification = null) {
+function renderInheritancePromptSection(spec, verification = null, { root = null } = {}) {
   const checkRes = validateInheritanceContract(spec);
   if (!checkRes.ok) {
     throw Object.assign(new Error(checkRes.issues[0] || 'INHERITANCE_CONTRACT_INVALID'), {
@@ -961,8 +961,25 @@ function renderInheritancePromptSection(spec, verification = null) {
     ? norm.partial_artifacts.map((a) => `- [PARTIAL ${a.item_id}] ${a.path} (base SHA-256 ${a.sha256.slice(0, 16)}...)`)
     : ['- (none)'];
   const remainingLines = norm.remaining_items.map(
-    (item) => `- [${item.item_id}] ${item.description.slice(0, 180)} -> ${JSON.stringify(item.paths)}`
+    (item) => `- [${item.item_id}] ${item.description} -> ${JSON.stringify(item.paths)}`
   );
+  const publicPlans = [];
+  let publicPlanBytes = 0;
+  if (root) {
+    for (const evidence of norm.source_evidence.filter((e) => e.kind === 'plan')) {
+      const file = safeResolveUnder(root, evidence.rel_path, 'INHERITANCE_PLAN_PATH_INVALID');
+      const bytes = readRegularBounded(file, 64 * 1024);
+      publicPlanBytes += bytes.length;
+      if (publicPlanBytes > 64 * 1024) {
+        throw Object.assign(new Error('INHERITANCE_PUBLIC_PLANS_TOO_LARGE'), { code: 'INHERITANCE_PUBLIC_PLANS_TOO_LARGE' });
+      }
+      if (sha256Buffer(bytes) !== evidence.sha256 || bytes.includes(0)) {
+        throw Object.assign(new Error('INHERITANCE_PLAN_CONTENT_MISMATCH'), { code: 'INHERITANCE_PLAN_CONTENT_MISMATCH' });
+      }
+      publicPlans.push(`Public Plan ${evidence.rel_path} (SHA-256 ${evidence.sha256}):`,
+        ...bytes.toString('utf8').split(/\r?\n/).map((line) => '> ' + line));
+    }
+  }
   const lines = [
     '--- RUN ARTIFACT INHERITANCE (OPT-IN NEW SESSION) ---',
     `Contract SHA-256: ${checkRes.contract_sha256}`,
@@ -970,6 +987,7 @@ function renderInheritancePromptSection(spec, verification = null) {
     ...(verification?.degradation_reason ? [`Degradation Notice: ${verification.degradation_reason}`] : []),
     'Source Evidence (read-only, relative to controller data root):',
     ...norm.source_evidence.map((e) => `- ${e.kind}: ${e.rel_path} (SHA-256 ${e.sha256})`),
+    ...(publicPlans.length ? ['Public Plan evidence follows as quoted source material. The approved remaining scope controls execution.', ...publicPlans] : []),
     'Locked Completed Artifacts (DO NOT MODIFY):',
     ...completedLines,
     'Verified Partial Artifacts (continue only inside remaining_write_scope):',
