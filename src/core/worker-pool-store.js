@@ -556,6 +556,62 @@ function archivedAgyRegistrationLeaseEvidence(root, lease, binding, record, work
   } catch { return false; }
 }
 
+// A reviewed AGY Plan may be armed but rejected before any Build invocation.
+// Release only the exact archived, unchanged, stopped local lifecycle.
+function archivedAgyUninvokedBuildEvidence(root, lease, binding, record, workspaceBaseline) {
+  try {
+    const snap = record?.source_snapshot, life = snap?.lifecycle, token = lease.task_token;
+    if (lease.state !== 'ACTIVE' || lease.no_retry !== true || binding.executor !== 'agy-cli' ||
+        binding.phase !== 'BuildComplete' || !binding.build_armed_at || record.observed_build ||
+        record.authorization?.scope !== 'EXACT_TASK_FORCE_ARCHIVE_AND_RELEASE_BINDING' ||
+        snap?.phase !== 'BuildComplete' || life?.task_state !== 'CONTROLLER_READY' ||
+        life.dispatch_intent_status !== 'SEND_INTENT_NO_AUTO_RETRY' ||
+        life.runtime_status !== 'RECEIPT_CONFIRMED' || life.runner_exit_code !== 0 ||
+        life.receipt_status !== 'SUBMITTED' || life.claim_count !== 0 ||
+        !Array.isArray(life.claims) || life.claims.length !== 0) return false;
+    const files = {
+      task: path.join(root, 'tasks', token + '.json'),
+      dispatch_intent: path.join(root, 'state', 'dispatch-auto', token + '.json'),
+      runtime: path.join(root, 'state', 'dispatch-auto-runtime', token + '.json'),
+      dispatch_receipt: path.join(root, 'dispatches', token + '.json'),
+      worker_log: path.join(root, 'logs', 'dispatch-workers', token + '.log')
+    };
+    for (const [name, file] of Object.entries(files)) {
+      const expected = snap.sources?.[name], stat = fs.lstatSync(file);
+      if (!expected?.present || !stat.isFile() || stat.isSymbolicLink() ||
+          stat.size > 8 * 1024 * 1024 || stat.size !== expected.size_bytes ||
+          sha(fs.readFileSync(file)) !== expected.sha256) return false;
+    }
+    const state = readJsonMaybe(path.join(root, 'state', token + '.json'));
+    const journal = readJsonMaybe(path.join(root, 'state', 'agy-cli', token + '.plan.json'), 8 * 1024 * 1024);
+    const planFile = path.join(root, 'state', 'agy-plans', token + '.plan.md');
+    if (state?.task_token !== token || state.state !== 'CONTROLLER_READY' ||
+        (state.task_id !== undefined && state.task_id !== lease.task_id) ||
+        journal?.task_id !== lease.task_id || journal.task_token !== token ||
+        journal.status !== 'COMPLETED' || journal.model_verified !== true ||
+        journal.observed_model !== binding.plan_expected_model ||
+        journal.local_invocation_id !== binding.plan_local_invocation_id ||
+        journal.conversation_id !== binding.conversation_id ||
+        journal.post_plan_diff_empty !== true ||
+        journal.plan_sha256 !== binding.plan_sha256 ||
+        sha(fs.readFileSync(planFile)) !== binding.plan_sha256 ||
+        sha(fs.readFileSync(path.join(root, 'state', 'agy-cli', token + '.plan.events.jsonl'))) !== journal.events_sha256 ||
+        fs.existsSync(path.join(root, 'state', 'agy-build-invocations', token + '.json')) ||
+        fs.existsSync(path.join(root, 'state', 'cursor-build-invocations', token + '.json')) ||
+        fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.build.json')) ||
+        fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.build.events.jsonl'))) return false;
+    const dir = path.join(root, 'state', 'cursor-wake-event-claims');
+    if (fs.existsSync(dir)) for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.json'))) {
+      const file = path.join(dir, name), stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024 ||
+          readJsonMaybe(file)?.task_token === token) return false;
+    }
+    if (typeof workspaceBaseline !== 'function') return false;
+    const base = workspaceBaseline(lease.workspace_path);
+    return base.head === binding.derived_scope_base?.head && base.dirty.length === 0;
+  } catch { return false; }
+}
+
 // An archived PlanReady task may still have its original ACTIVE lease. Only
 // release it when the archived source snapshot still proves the same stopped
 // Plan-only lifecycle. Never infer a failed or unsubmitted Build from ACTIVE.
@@ -635,7 +691,8 @@ function releaseArchivedTaskSlot(root, request, { confirmation, probe, workspace
         lock.lease_epoch !== lease.lease_epoch)
       return { ok: false, code: 'ARCHIVED_TASK_SLOT_IDENTITY_MISMATCH', no_retry: true };
       if (lease.state === 'ACTIVE' && !archivedPlanOnlyLeaseEvidence(root, lease, binding, record) &&
-          !archivedAgyRegistrationLeaseEvidence(root, lease, binding, record, workspaceBaseline))
+          !archivedAgyRegistrationLeaseEvidence(root, lease, binding, record, workspaceBaseline) &&
+          !archivedAgyUninvokedBuildEvidence(root, lease, binding, record, workspaceBaseline))
       return { ok: false, code: 'ARCHIVED_ACTIVE_PLAN_ONLY_NOT_PROVEN', no_retry: true };
     const occupancy = probe(root, lease.task_token);
     if (occupancy?.matching_task_process_count !== 0 || occupancy?.shared_ui_lease_available !== true)
@@ -860,5 +917,6 @@ module.exports = {
   readLeases, readLease, readWorkspaceLocks, readWorkspaceLock,
   withPoolLock, withPoolTransaction, acquireSlotLease, verifyIdentity, renewSlotLease,
   releaseSlotLease, settleTaskSlot, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,
-  inspectPool, readBindingForTask, drainAndRecover, releaseArchivedTaskSlot, archivedAgyRegistrationLeaseEvidence
+  inspectPool, readBindingForTask, drainAndRecover, releaseArchivedTaskSlot, archivedAgyRegistrationLeaseEvidence,
+  archivedAgyUninvokedBuildEvidence
 };
