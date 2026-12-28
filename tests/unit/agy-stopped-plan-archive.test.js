@@ -94,6 +94,36 @@ test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
   assert.equal(permissionProof([...permissionEvents,{type:'visible_stream_projection'}]),null);
   assert.equal(permissionProof(permissionEvents.map(x=>x.type==='result'?{...x,response_chars:12}:x)),null);
   assert.equal(permissionProof(permissionEvents,{...permissionJournal,no_retry:false}),null);
+  // A bounded public projection can be archived as partial evidence only.
+  const ambiguousResult={type:'result',conversation_id:conv,status:'SUCCESS',is_error:false,
+   response_chars:20000,visible_response_sanitized:'Public plan prefix',visible_response_truncated:true,
+   response_sha256:'A'.repeat(64)};
+  const ambiguousJournal={...original,plan_token:planToken,error_code:'AGY_EXIT_0',
+   failure_category:'UNKNOWN_OUTCOME',visible_response_truncated:true};
+  const ambiguousProof=(result=ambiguousResult,j=ambiguousJournal)=>{
+   put(events,[{type:'init',conversation_id:conv,model:'gemini-helium-high'},result]
+    .map(x=>JSON.stringify(x)).join('\n')+'\n',true);
+   put(journal,{...j,events_sha256:hash(events)});return proof();
+  };
+  assert.equal(ambiguousProof()?.kind,'STOPPED_AGY_PLAN_AMBIGUOUS_VISIBLE_UNKNOWN');
+  assert.equal(ambiguousProof({...ambiguousResult,response_sha256:'BAD'}),null);
+  assert.equal(ambiguousProof(ambiguousResult,{...ambiguousJournal,plan_token:'OTHER'}),null);
+  assert.equal(ambiguousProof({...ambiguousResult,conversation_id:'other'}),null);
+  // An exact pre-init eligibility error has no observed model or conversation.
+  const eligibility='Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF';
+  const preinit={...original,plan_token:planToken,exit_code:1,error_code:'AGY_EXIT_1',
+   failure_category:'UNKNOWN_OUTCOME',step_count:0,model_verified:false,observed_model:null,
+   conversation_id:null,sanitized_error:'error: '+eligibility};
+  const preinitResult={type:'result',status:'ERROR',is_error:true,response_chars:0,
+   conversation_id:null,error_message:eligibility};
+  const preinitProof=(result=preinitResult,j=preinit)=>{
+   put(events,JSON.stringify(result)+'\n',true);put(journal,{...j,events_sha256:hash(events)});return proof();
+  };
+  assert.equal(preinitProof()?.kind,'STOPPED_AGY_PREINIT_ELIGIBILITY_FAILURE_UNKNOWN');
+  assert.equal(preinitProof({...preinitResult,error_message:'unknown error'}),null);
+  assert.equal(preinitProof({...preinitResult,response_chars:1}),null);
+  assert.equal(preinitProof(preinitResult,{...preinit,step_count:1}),null);
+  assert.equal(preinitProof(preinitResult,{...preinit,model_verified:true}),null);
   assert.ok(withResponse('No valid plan.'));
   put(path.join(root,'state','agy-plans',token+'.plan.md'),'existing plan',true);
   assert.equal(proof(),null);
