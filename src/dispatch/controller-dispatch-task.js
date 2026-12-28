@@ -1893,9 +1893,8 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
   const j=readMaybe(journalFile),eventsFile=path.join(dir,m.task_token+'.plan.events.jsonl');
   if(j?.executor!=='agy-cli'||j.task_id!==m.task_id||j.task_token!==m.task_token||
    j.workspace!==e.workspace||j.status!=='FAILED_UNKNOWN_NO_RETRY'||j.no_retry!==true||
-   j.submission_state!=='UNKNOWN'||j.model_verified!==true||j.observed_model!==j.requested_model||
+   j.submission_state!=='UNKNOWN'||
    j.requested_model!==agyContract.resolveAgyProfile(e.phase_model_profiles?.plan||e.model_profile).model||
-   !UUID.test(j.conversation_id||'')||
    j.events_file!==eventsFile||shaFile(eventsFile)!==j.events_sha256||
    fs.existsSync(path.join(dir,m.task_token+'.build.json'))||
    fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json'))||
@@ -1904,12 +1903,37 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
    fs.existsSync(path.join(root,'collections',m.task_token+'.plan.json')))return null;
   const events=fs.readFileSync(eventsFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
   const init=events.filter(x=>x.type==='init'),results=events.filter(x=>x.type==='result');
+  // Eligibility can fail before the CLI emits init. This proves only a stopped
+  // local process, never that the remote request was not delivered.
+  const preInitEligibilityFailure=j.model_verified===false&&j.observed_model==null&&j.conversation_id==null&&
+   j.exit_code===1&&j.error_code==='AGY_EXIT_1'&&j.failure_category==='UNKNOWN_OUTCOME'&&j.step_count===0&&
+   events.length===1&&results.length===1&&results[0].status==='ERROR'&&results[0].is_error===true&&
+   results[0].response_chars===0&&results[0].conversation_id==null&&
+   typeof results[0].error_message==='string'&&
+   /^Eligibility check failed: Get "https:\/\/www\.googleapis\.com\/oauth2\/v2\/userinfo": EOF$/.test(results[0].error_message)&&
+   typeof j.sanitized_error==='string'&&j.sanitized_error.includes(results[0].error_message);
+  if(preInitEligibilityFailure){
+   const base=derivedScope.baseline(e.workspace);
+   if(base.head!==j.baseline_head||base.dirty.length!==0)return null;
+   return {kind:'STOPPED_AGY_PREINIT_ELIGIBILITY_FAILURE_UNKNOWN',conversation_id:null,
+    journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,baseline_head:base.head,
+    delivery_outcome:'UNKNOWN',no_retry:true};
+  }
+  if(j.model_verified!==true||j.observed_model!==j.requested_model||!UUID.test(j.conversation_id||''))return null;
     if(init.length!==1||results.length!==1||init[0].conversation_id!==j.conversation_id||
    init[0].model!==j.observed_model||results[0].conversation_id!==j.conversation_id||
    events.some(x=>x.conversation_id&&x.conversation_id!==j.conversation_id))return null;
     const result=results[0];
     const tokenMismatch=j.error_code==='AGY_RESPONSE_TOKEN_MISMATCH'&&j.exit_code===0&&
      result.status==='SUCCESS'&&result.is_error===false;
+    // A bounded visible projection is evidence of partial work, not a valid
+    // Plan. Archive only the stopped invocation, retaining its original hash.
+    const ambiguousVisible=j.error_code==='AGY_EXIT_0'&&j.failure_category==='UNKNOWN_OUTCOME'&&
+     j.exit_code===0&&j.visible_response_truncated===true&&result.status==='SUCCESS'&&
+     result.is_error===false&&result.visible_response_truncated===true&&
+     Number.isSafeInteger(result.response_chars)&&typeof result.visible_response_sanitized==='string'&&
+     result.visible_response_sanitized.length>0&&result.response_chars>result.visible_response_sanitized.length&&
+     /^[A-F0-9]{64}$/.test(result.response_sha256||'')&&safePlanToken(j.plan_token)&&j.plan_token===m.plan_token;
     // Headless CLI can exit zero after explicitly auto-denying a command.
     // This is stopped, unsuccessful work, eligible only for UNKNOWN archival.
     // Require the CLI diagnostic and matching tool failure, with no result or
@@ -1923,7 +1947,7 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
     const terminalFailure=Number.isInteger(j.exit_code)&&j.exit_code>0&&
      result.status==='ERROR'&&result.is_error===true&&typeof result.error_message==='string'&&
      Number.isSafeInteger(j.step_count)&&j.step_count>=0;
-    if(!tokenMismatch&&!headlessPermissionDenied){
+    if(!tokenMismatch&&!headlessPermissionDenied&&!ambiguousVisible){
      if(!terminalFailure)return null;
      const classified=agyContract.classifyAgyFailure({exitCode:j.exit_code,
       errors:[{error_code:result.status,sanitized_message:result.error_message}],
@@ -1943,13 +1967,14 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
      const bounded=typeof visible==='string'&&visible.length>0&&result.visible_response_truncated===true&&
       result.response_chars>visible.length&&/^[A-F0-9]{64}$/.test(result.response_sha256||'');
      if(!Number.isSafeInteger(result.response_chars)||result.response_chars<1||
-      (!full&&!(tokenMismatch&&bounded))||
+      (!full&&!((tokenMismatch||ambiguousVisible)&&bounded))||
       !safePlanToken(j.plan_token)||visible.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+j.plan_token||
       fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')))return null;
     }
   const baseline=derivedScope.baseline(e.workspace);
   if(baseline.head!==j.baseline_head||baseline.dirty.length!==0)return null;
-    return {kind:headlessPermissionDenied?'STOPPED_AGY_PLAN_PERMISSION_DENIED_UNKNOWN':
+    return {kind:ambiguousVisible?'STOPPED_AGY_PLAN_AMBIGUOUS_VISIBLE_UNKNOWN':
+     headlessPermissionDenied?'STOPPED_AGY_PLAN_PERMISSION_DENIED_UNKNOWN':
      result.response_chars===0?'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN':'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN',conversation_id:j.conversation_id,
    journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,baseline_head:baseline.head,
    delivery_outcome:'UNKNOWN',no_retry:true};
