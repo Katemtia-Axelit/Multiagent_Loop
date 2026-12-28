@@ -21,9 +21,11 @@ const crypto = require('node:crypto');
 
 const { checkBoundedFile, MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const agyContract = require('../core/agy-cli-contract.js');
+const agyPublicRecovery = require('../core/agy-public-plan-recovery.js');
 const poolContract = require('../core/worker-resource-pool.js');
 const poolStore = require('../core/worker-pool-store.js');
 const bindingStore = require('../core/cursor-wake-binding-store.js');
+const { createAgyPidAliveProbe } = require('../core/runtime-maintenance-transaction.js');
 
 const SCHEMA_VERSION = 1;
 const SHA256_RE = /^[A-F0-9]{64}$/;
@@ -53,6 +55,7 @@ const EVIDENCE_KINDS = Object.freeze([
   'collection',
   'review',
   'plan',
+  'partial_response',
   'runtime',
   'archive',
   'settlement'
@@ -276,7 +279,8 @@ function validateInheritanceContract(spec, {
   currentWorkspace = null,
   mutation = null,
   writeScope = null,
-  buildAllowedWriteFiles = null
+  buildAllowedWriteFiles = null,
+  hasDerivedScopePolicy = false
 } = {}) {
   const issues = [];
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
@@ -321,8 +325,13 @@ function validateInheritanceContract(spec, {
       if (!SHA256_RE.test(ev.sha256 || '')) issues.push('INHERITANCE_EVIDENCE_SHA256_INVALID');
       const relNorm = String(ev.rel_path || '').toLowerCase();
       if (seenRel.has(relNorm)) issues.push('INHERITANCE_EVIDENCE_DUPLICATE');
-      seenRel.add(relNorm);
+    seenRel.add(relNorm);
       evidence.push({ kind: ev.kind, rel_path: ev.rel_path, sha256: ev.sha256 });
+    }
+    const hasPlanEv = evidence.some((ev) => ev.kind === 'plan');
+    const hasPartialEv = evidence.some((ev) => ev.kind === 'partial_response');
+    if (hasPlanEv && hasPartialEv) {
+      issues.push('INHERITANCE_PARTIAL_AND_PLAN_CONFLICT');
     }
   }
 
@@ -417,9 +426,13 @@ function validateInheritanceContract(spec, {
 
   const effectiveScope = mutation === 'ALLOW' && Array.isArray(writeScope)
     ? writeScope
-    : Array.isArray(buildAllowedWriteFiles) && buildAllowedWriteFiles.length > 0
-      ? buildAllowedWriteFiles
-      : null;
+    : mutation === 'READ_ONLY'
+      ? (Array.isArray(buildAllowedWriteFiles)
+        ? buildAllowedWriteFiles
+        : (hasDerivedScopePolicy ? null : (Array.isArray(writeScope) ? writeScope : [])))
+      : Array.isArray(buildAllowedWriteFiles) && buildAllowedWriteFiles.length > 0
+        ? buildAllowedWriteFiles
+        : null;
   if (effectiveScope) {
     const effectiveSet = new Set(effectiveScope.map((p) => String(p).toLowerCase()));
     for (const rel of remainingWriteScope) {
@@ -489,7 +502,10 @@ function detectSourceActiveWriter({
   sourceTaskToken,
   workspace,
   currentTaskToken = null,
-  activeWriterProbe = null
+  activeWriterProbe = null,
+  pidAliveProbe = null,
+  requireSuccessorOwnership = false,
+  requireStoppedSource = false
 }) {
   if (typeof activeWriterProbe === 'function') {
     const probe = activeWriterProbe({ root, sourceTaskToken, workspace, currentTaskToken });
@@ -503,7 +519,8 @@ function detectSourceActiveWriter({
   }
 
   const targetNorm = poolContract.normalizeWorkspace(workspace);
-  if (fs.existsSync(poolStore.configPath(root))) {
+  const poolConfigured = fs.existsSync(poolStore.configPath(root));
+  if (poolConfigured) {
     const leases = poolStore.readLeases(root);
     const sourceLease = leases.find((l) => l.task_token === sourceTaskToken);
     if (sourceLease) {
@@ -539,6 +556,24 @@ function detectSourceActiveWriter({
         detail: `workspace lock held by ${conflictLock.task_token}`
       };
     }
+    if (requireSuccessorOwnership) {
+      const ownLeases = leases.filter((l) =>
+        l.task_token === currentTaskToken &&
+        poolContract.normalizeWorkspace(l.workspace_path) === targetNorm &&
+        ['RESERVED', 'ACTIVE'].includes(l.state)
+      );
+      const ownLocks = locks.filter((lock) =>
+        lock.task_token === currentTaskToken &&
+        poolContract.normalizeWorkspace(lock.workspace_path) === targetNorm
+      );
+      if (ownLeases.length !== 1 || ownLocks.length !== 1) {
+        return {
+          ok: false,
+          code: 'INHERITANCE_SUCCESSOR_WRITE_OWNERSHIP_REQUIRED',
+          detail: `expected exclusive successor lease/lock for ${currentTaskToken || 'UNKNOWN'}`
+        };
+      }
+    }
   }
 
   const runtime = readJsonSafe(path.join(root, 'state', 'dispatch-auto-runtime', sourceTaskToken + '.json'));
@@ -550,14 +585,41 @@ function detectSourceActiveWriter({
     };
   }
 
+  const aliveFn = typeof pidAliveProbe === 'function' ? pidAliveProbe : createAgyPidAliveProbe();
+  if (runtime && Number.isInteger(runtime.runner_pid) && runtime.runner_pid > 0) {
+    const endMs = Date.parse(runtime.runner_exited_at || runtime.failed_at || runtime.started_at || '');
+    if (Number.isFinite(endMs) && aliveFn(runtime.runner_pid, runtime, endMs) !== false) {
+      return {
+        ok: false,
+        code: 'INHERITANCE_SOURCE_WRITER_ALIVE',
+        detail: `source runtime PID ${runtime.runner_pid} is still alive or unverified`
+      };
+    }
+  }
+
+  let hasStoppedAgyJournal = false;
   for (const suffix of ['.plan.json', '.agent.json', '.build.json']) {
     const journal = readJsonSafe(path.join(root, 'state', 'agy-cli', sourceTaskToken + suffix));
-    if (journal && journal.status === 'SPAWNING_NO_RETRY') {
+    if (!journal) continue;
+    if (journal.status === 'SPAWNING_NO_RETRY') {
       return {
         ok: false,
         code: 'INHERITANCE_SOURCE_EXECUTION_IN_FLIGHT',
         detail: `source AGY journal ${suffix} is still SPAWNING_NO_RETRY`
       };
+    }
+    if (Number.isInteger(journal.runner_pid) && journal.runner_pid > 0) {
+      const endMs = Date.parse(journal.finished_at || journal.failed_at || journal.started_at || '');
+      if (Number.isFinite(endMs) && aliveFn(journal.runner_pid, journal, endMs) !== false) {
+        return {
+          ok: false,
+          code: 'INHERITANCE_SOURCE_WRITER_ALIVE',
+          detail: `source AGY journal ${suffix} PID ${journal.runner_pid} is still alive or unverified`
+        };
+      }
+    }
+    if (['FAILED_UNKNOWN_NO_RETRY', 'FAILED_NOT_SUBMITTED'].includes(journal.status) && journal.no_retry === true) {
+      hasStoppedAgyJournal = true;
     }
   }
 
@@ -569,22 +631,58 @@ function detectSourceActiveWriter({
       detail: 'source AGY build invocation is still BUILD_EXEC_INTENT_NO_RETRY'
     };
   }
+  const cursorBuild = readJsonSafe(path.join(root, 'state', 'cursor-build-invocations', sourceTaskToken + '.json'));
+  if (cursorBuild && cursorBuild.status === 'BUILD_CLICK_INTENT_NO_RETRY') {
+    return {
+      ok: false,
+      code: 'INHERITANCE_SOURCE_BUILD_IN_FLIGHT',
+      detail: 'source Cursor build invocation is still BUILD_CLICK_INTENT_NO_RETRY'
+    };
+  }
 
   const sourceBinding = bindingStore.scopedBinding(root, sourceTaskToken);
   if (sourceBinding && sourceBinding.state === 'ARMED') {
-    // Allow an ARMED Plan binding ONLY if an immutable failed/stopped runtime or
-    // AGY failed journal proves execution stopped without an active writer.
-    const stoppedJournal = ['.plan.json', '.build.json'].some((suffix) => {
-      const j = readJsonSafe(path.join(root, 'state', 'agy-cli', sourceTaskToken + suffix));
-      return j && ['FAILED_UNKNOWN_NO_RETRY', 'FAILED_NOT_SUBMITTED'].includes(j.status);
-    });
+    const stoppedBuild = agyBuild && agyBuild.status === 'BUILD_EXEC_UNCERTAIN_NO_RETRY';
     const stoppedRuntime = runtime && !ACTIVE_RUNTIME_STATUSES.has(String(runtime.status || ''));
-    if (!stoppedJournal && !stoppedRuntime) {
+    if (!hasStoppedAgyJournal && !stoppedBuild && !stoppedRuntime) {
       return {
         ok: false,
         code: 'INHERITANCE_SOURCE_BINDING_STILL_ARMED',
         detail: 'source binding is ARMED with no terminal/stopped evidence'
       };
+    }
+  }
+
+  if (requireStoppedSource && !hasStoppedAgyJournal &&
+      !(runtime && ['DECISION_REQUIRED', 'SPAWN_FAILED_NO_RETRY', 'CHILD_EXITED_WITHOUT_RECEIPT'].includes(String(runtime.status || '')))) {
+    return {
+      ok: false,
+      code: 'INHERITANCE_SOURCE_NOT_PROVEN_STOPPED',
+      detail: 'source task lacks stopped terminal/journal evidence'
+    };
+  }
+
+  const bindingsDir = path.join(root, 'state', 'cursor-wake-bindings');
+  if (fs.existsSync(bindingsDir)) {
+    for (const fileName of fs.readdirSync(bindingsDir).filter((n) => n.endsWith('.json'))) {
+      const other = readJsonSafe(path.join(bindingsDir, fileName));
+      const b = other?.record_kind === 'BINDING_SNAPSHOT' ? other.binding : other;
+      if (!b || b.task_token === currentTaskToken || b.task_token === sourceTaskToken) continue;
+      if (normalizeWorkspace(b.expected_workspace) !== targetNorm) continue;
+      if (b.state === 'ARMED') {
+        const otherRuntime = readJsonSafe(path.join(root, 'state', 'dispatch-auto-runtime', b.task_token + '.json'));
+        const otherStopped = ['.plan.json', '.build.json'].some((suffix) => {
+          const j = readJsonSafe(path.join(root, 'state', 'agy-cli', b.task_token + suffix));
+          return j && ['FAILED_UNKNOWN_NO_RETRY', 'FAILED_NOT_SUBMITTED'].includes(j.status);
+        }) || (otherRuntime && !ACTIVE_RUNTIME_STATUSES.has(String(otherRuntime.status || '')));
+        if (!otherStopped) {
+          return {
+            ok: false,
+            code: 'INHERITANCE_WORKSPACE_OTHER_ACTIVE_BINDING',
+            detail: `other ARMED binding held by ${b.task_token}`
+          };
+        }
+      }
     }
   }
 
@@ -610,6 +708,60 @@ function inspectEvidenceRecord(kind, rawText, expectedSourceToken, spec) {
       }
     }
     return { truncated, ambiguous, stepCount };
+  }
+  if (kind === 'partial_response') {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw Object.assign(new Error('INHERITANCE_PARTIAL_RESPONSE_INVALID_JSON'), {
+        code: 'INHERITANCE_PARTIAL_RESPONSE_INVALID_JSON'
+      });
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+        parsed.schema_version !== 1 ||
+        parsed.kind !== agyPublicRecovery.PARTIAL_HANDOFF_KIND ||
+        parsed.unverified_partial_context !== true ||
+        parsed.reconstructed !== false ||
+        parsed.original_status !== 'FAILED_UNKNOWN_NO_RETRY' ||
+        parsed.original_submission_state !== 'UNKNOWN' ||
+        parsed.no_retry !== true ||
+        parsed.task_token !== expectedSourceToken ||
+        parsed.source_task_token !== expectedSourceToken ||
+        parsed.task_id !== spec.source_task_id ||
+        parsed.source_task_id !== spec.source_task_id ||
+        spec.source_executor !== 'agy-cli' ||
+        normalizeWorkspace(parsed.workspace) !== normalizeWorkspace(spec.source_workspace) ||
+        !agyContract.isValidUuid(parsed.conversation_id) ||
+        !agyContract.isValidLocalInvocationId(parsed.local_invocation_id) ||
+        parsed.model_verified !== true ||
+        !parsed.requested_model || parsed.requested_model !== parsed.observed_model ||
+        !SHA256_RE.test(parsed.journal_sha256 || '') ||
+        !SHA256_RE.test(parsed.events_sha256 || '')) {
+      throw Object.assign(new Error('INHERITANCE_PARTIAL_RESPONSE_IDENTITY_INVALID'), {
+        code: 'INHERITANCE_PARTIAL_RESPONSE_IDENTITY_INVALID'
+      });
+    }
+    if (parsed.classification !== agyPublicRecovery.PARTIAL_HANDOFF_CLASSIFICATIONS.BOUNDED_PARTIAL_VISIBLE ||
+        parsed.usable_text !== true) {
+      throw Object.assign(new Error('INHERITANCE_PARTIAL_RESPONSE_NOT_USABLE'), {
+        code: 'INHERITANCE_PARTIAL_RESPONSE_NOT_USABLE'
+      });
+    }
+    if (typeof parsed.excerpt_text !== 'string' || !parsed.excerpt_text.trim() ||
+        !Number.isInteger(parsed.excerpt_chars) ||
+        parsed.excerpt_chars !== parsed.excerpt_text.length ||
+        parsed.excerpt_chars > agyPublicRecovery.MAX_PARTIAL_EXCERPT_CHARS ||
+        sha256Buffer(Buffer.from(parsed.excerpt_text, 'utf8')) !== parsed.excerpt_sha256) {
+      throw Object.assign(new Error('INHERITANCE_PARTIAL_RESPONSE_EXCERPT_INVALID'), {
+        code: 'INHERITANCE_PARTIAL_RESPONSE_EXCERPT_INVALID'
+      });
+    }
+    const secretScan = agyContract.scanSecretPatterns(parsed.excerpt_text);
+    if (!secretScan.ok) {
+      throw Object.assign(new Error(secretScan.code), { code: secretScan.code });
+    }
+    return parsed;
   }
   if (!['journal', 'receipt', 'collection', 'review', 'runtime', 'archive', 'settlement'].includes(kind)) {
     return null;
@@ -686,6 +838,50 @@ function verifyWorkspaceEntries(workspace, entries, safeFileFn, mismatchCode) {
   return { ok: true, verified };
 }
 
+function modelProfileForAgyModel(modelId) {
+  const map = {
+    'gemini-4-neon-high': { model: 'Gemini 4 Neon', reasoning: 'High', context: 'default', fast: false },
+    'gemini-4-neon-low': { model: 'Gemini 4 Neon', reasoning: 'Low', context: 'default', fast: false },
+    'gemini-helium-high': { model: 'Gemini Helium', reasoning: 'High', context: 'default', fast: false },
+    'gemini-helium-medium': { model: 'Gemini Helium', reasoning: 'Medium', context: 'default', fast: false },
+    'gemini-4-hydrogen-high': { model: 'Gemini Hydrogen', reasoning: 'High', context: 'default', fast: false },
+    'claude-opus-5-5-medium': { model: 'Claude Opus 5.5', reasoning: 'Medium', context: 'default', fast: false },
+    'claude-sonnet-5-5-medium': { model: 'Claude Sonnet 5.5', reasoning: 'Medium', context: 'default', fast: false }
+  };
+  return map[modelId] || null;
+}
+
+function buildSourceTaskForPartialRevalidation(root, norm, partialManifest) {
+  const sourceTaskPath = path.join(root, 'tasks', norm.source_task_token + '.json');
+  const storedTask = readJsonSafe(sourceTaskPath);
+  if (storedTask) {
+    if (storedTask.task_token !== norm.source_task_token ||
+        storedTask.task_id !== norm.source_task_id ||
+        storedTask.executor !== 'agy-cli' ||
+        storedTask.mode !== 'Plan' ||
+        normalizeWorkspace(storedTask.workspace) !== normalizeWorkspace(norm.source_workspace)) {
+      throw Object.assign(new Error('INHERITANCE_SOURCE_TASK_IDENTITY_MISMATCH'), {
+        code: 'INHERITANCE_SOURCE_TASK_IDENTITY_MISMATCH'
+      });
+    }
+    return storedTask;
+  }
+  const modelProfile = modelProfileForAgyModel(partialManifest.requested_model);
+  if (!modelProfile) {
+    throw Object.assign(new Error('INHERITANCE_SOURCE_MODEL_PROFILE_UNSUPPORTED'), {
+      code: 'INHERITANCE_SOURCE_MODEL_PROFILE_UNSUPPORTED'
+    });
+  }
+  return {
+    task_id: norm.source_task_id,
+    task_token: norm.source_task_token,
+    executor: 'agy-cli',
+    mode: 'Plan',
+    workspace: norm.source_workspace,
+    model_profile: modelProfile
+  };
+}
+
 /**
  * Full disk-grounded verification of an opt-in inheritance contract before
  * prepare/preflight/send/build.
@@ -696,9 +892,11 @@ function verifyInheritanceOnDisk({
   workspace,
   currentTaskToken = null,
   activeWriterProbe = null,
+  pidAliveProbe = null,
   baselineFn = null,
   safeFileFn = null,
   checkWriter = true,
+  requireSuccessorOwnership = false,
   verifyPartialBaseline = true,
   taskContractContext = {}
 }) {
@@ -718,6 +916,7 @@ function verifyInheritanceOnDisk({
     };
   }
   const norm = contractCheck.normalized;
+  const hasPartialResponseEvidence = norm.source_evidence.some((ev) => ev.kind === 'partial_response');
 
   if (checkWriter) {
     const writer = detectSourceActiveWriter({
@@ -725,7 +924,10 @@ function verifyInheritanceOnDisk({
       sourceTaskToken: norm.source_task_token,
       workspace,
       currentTaskToken,
-      activeWriterProbe
+      activeWriterProbe,
+      pidAliveProbe,
+      requireSuccessorOwnership,
+      requireStoppedSource: hasPartialResponseEvidence
     });
     if (!writer.ok) {
       return {
@@ -745,7 +947,9 @@ function verifyInheritanceOnDisk({
   let hasEventsOrCollection = false;
   let journalIndicatesEmptyUnknown = false;
   let journalEventsSha = null;
+  let journalEvidenceSha = null;
   const eventHashes = [];
+  const partialResponses = [];
 
   for (const ev of norm.source_evidence) {
     let abs;
@@ -799,8 +1003,12 @@ function verifyInheritanceOnDisk({
       };
     }
     if (ev.kind === 'journal' || ev.kind === 'receipt') hasJournalOrReceipt = true;
+    if (ev.kind === 'journal') journalEvidenceSha = actualSha;
     if (ev.kind === 'events') eventHashes.push(actualSha);
     if (ev.kind === 'collection') hasEventsOrCollection = true;
+    if (ev.kind === 'partial_response') {
+      partialResponses.push({ ev, parsedMeta, actualSha });
+    }
     if (ev.kind === 'journal' && parsedMeta) {
       journalEventsSha = parsedMeta.events_sha256 || null;
       if (parsedMeta.events_truncated === true || parsedMeta.visible_response_truncated === true) {
@@ -823,6 +1031,57 @@ function verifyInheritanceOnDisk({
         degradation_reason: null, contract_sha256: contractCheck.contract_sha256 };
     }
     hasEventsOrCollection = true;
+  }
+
+  for (const { parsedMeta } of partialResponses) {
+    if (journalEvidenceSha && parsedMeta.journal_sha256 !== journalEvidenceSha) {
+      return { ok: false, status: INHERITANCE_STATUS.REJECTED,
+        code: 'INHERITANCE_PARTIAL_RESPONSE_JOURNAL_SHA_MISMATCH',
+        degradation_reason: null, contract_sha256: contractCheck.contract_sha256 };
+    }
+    if (eventHashes.length && !eventHashes.includes(parsedMeta.events_sha256)) {
+      return { ok: false, status: INHERITANCE_STATUS.REJECTED,
+        code: 'INHERITANCE_PARTIAL_RESPONSE_EVENTS_SHA_MISMATCH',
+        degradation_reason: null, contract_sha256: contractCheck.contract_sha256 };
+    }
+    if (parsedMeta.excerpt_file) {
+      try {
+        const excerptAbs = safeResolveUnder(root, parsedMeta.excerpt_file, 'INHERITANCE_PARTIAL_EXCERPT_PATH_INVALID');
+        const excerptBytes = readRegularBounded(excerptAbs, agyPublicRecovery.MAX_PARTIAL_EXCERPT_CHARS * 4);
+        if (sha256Buffer(excerptBytes) !== parsedMeta.excerpt_sha256 ||
+            excerptBytes.toString('utf8') !== parsedMeta.excerpt_text) {
+          return { ok: false, status: INHERITANCE_STATUS.REJECTED,
+            code: 'INHERITANCE_PARTIAL_EXCERPT_HASH_MISMATCH',
+            degradation_reason: null, contract_sha256: contractCheck.contract_sha256 };
+        }
+      } catch (error) {
+        return { ok: false, status: INHERITANCE_STATUS.REJECTED,
+          code: error.code || 'INHERITANCE_PARTIAL_EXCERPT_INVALID',
+          degradation_reason: null, contract_sha256: contractCheck.contract_sha256 };
+      }
+    }
+    let liveClassified;
+    try {
+      const sourceTask = buildSourceTaskForPartialRevalidation(root, norm, parsedMeta);
+      liveClassified = agyPublicRecovery.classifyAgyPublicOutput(root, norm.source_task_token, sourceTask);
+    } catch (error) {
+      return { ok: false, status: INHERITANCE_STATUS.REJECTED,
+        code: error.code || error.message || 'INHERITANCE_PARTIAL_SOURCE_REVALIDATION_FAILED',
+        degradation_reason: null, contract_sha256: contractCheck.contract_sha256 };
+    }
+    if (liveClassified.classification !== agyPublicRecovery.PARTIAL_HANDOFF_CLASSIFICATIONS.BOUNDED_PARTIAL_VISIBLE ||
+        liveClassified.journal_sha256 !== parsedMeta.journal_sha256 ||
+        liveClassified.events_sha256 !== parsedMeta.events_sha256 ||
+        liveClassified.conversation_id !== parsedMeta.conversation_id ||
+        liveClassified.local_invocation_id !== parsedMeta.local_invocation_id ||
+        liveClassified.requested_model !== parsedMeta.requested_model ||
+        liveClassified.observed_model !== parsedMeta.observed_model ||
+        liveClassified.excerpt_sha256 !== parsedMeta.excerpt_sha256 ||
+        liveClassified.excerpt_text !== parsedMeta.excerpt_text) {
+      return { ok: false, status: INHERITANCE_STATUS.REJECTED,
+        code: 'INHERITANCE_PARTIAL_SOURCE_REVALIDATION_MISMATCH',
+        degradation_reason: null, contract_sha256: contractCheck.contract_sha256 };
+    }
   }
 
   if (typeof baselineFn === 'function') {
@@ -909,7 +1168,9 @@ function verifyInheritanceOnDisk({
   // Evaluate evidence sufficiency for honest degradation without fabricating PASS.
   let degradationReason = null;
   const hasVerifiedArtifacts = norm.completed_artifacts.length > 0 || norm.partial_artifacts.length > 0;
-  if (!hasJournalOrReceipt || !hasEventsOrCollection) {
+  if (partialResponses.length > 0) {
+    degradationReason = 'SOURCE_PARTIAL_UNVERIFIED_CONTEXT_ONLY';
+  } else if (!hasJournalOrReceipt || !hasEventsOrCollection) {
     degradationReason = !hasVerifiedArtifacts
       ? 'SOURCE_EVIDENCE_INCOMPLETE_NO_VERIFIED_WORKSPACE_ARTIFACTS'
       : 'SOURCE_EVIDENCE_PARTIAL_MISSING_COMPANION_RECORD';
@@ -1063,6 +1324,7 @@ function renderInheritancePromptSection(spec, verification = null, {
     (item) => `- [${item.item_id}] ${item.description} -> ${JSON.stringify(item.paths)}`
   );
   const publicPlans = [];
+  const partialResponses = [];
   let publicPlanBytes = 0;
   let omittedAlreadySupplied = false;
   if (root) {
@@ -1103,6 +1365,25 @@ function renderInheritancePromptSection(spec, verification = null, {
           ...planText.split(/\r?\n/).map((line) => '> ' + line));
       }
     }
+    for (const evidence of norm.source_evidence.filter((e) => e.kind === 'partial_response')) {
+      const file = safeResolveUnder(root, evidence.rel_path, 'INHERITANCE_PARTIAL_PATH_INVALID');
+      const bytes = readRegularBounded(file, 256 * 1024);
+      if (sha256Buffer(bytes) !== evidence.sha256 || bytes.includes(0)) {
+        throw Object.assign(new Error('INHERITANCE_PARTIAL_RESPONSE_HASH_MISMATCH'), {
+          code: 'INHERITANCE_PARTIAL_RESPONSE_HASH_MISMATCH'
+        });
+      }
+      const parsed = inspectEvidenceRecord('partial_response', bytes.toString('utf8'), norm.source_task_token, norm);
+      partialResponses.push(
+        '--- UNVERIFIED PARTIAL RESPONSE FROM STOPPED UNKNOWN RUN ---',
+        'WARNING: This excerpt is UNVERIFIED partial output from a stopped FAILED_UNKNOWN_NO_RETRY run (submission_state=UNKNOWN, no_retry=true). It is NOT a valid Plan or Build completion. Omitted or truncated text is NOT reconstructed.',
+        `Source Identity: task_token=${parsed.source_task_token} task_id=${parsed.source_task_id} conversation_id=${parsed.conversation_id} local_invocation_id=${parsed.local_invocation_id} model=${parsed.observed_model}`,
+        `Immutable Digests: journal_sha256=${parsed.journal_sha256} events_sha256=${parsed.events_sha256} response_sha256=${parsed.response_sha256 || 'NONE'} excerpt_sha256=${parsed.excerpt_sha256} excerpt_chars=${parsed.excerpt_chars} response_chars=${parsed.response_chars} truncated=${parsed.truncated}`,
+        `Reason Codes: ${JSON.stringify(parsed.reason_codes)}`,
+        ...parsed.excerpt_text.split(/\r?\n/).map((line) => '> ' + line),
+        '--- END UNVERIFIED PARTIAL RESPONSE ---'
+      );
+    }
   }
   const lines = [
     '--- RUN ARTIFACT INHERITANCE (OPT-IN NEW SESSION) ---',
@@ -1119,6 +1400,7 @@ function renderInheritancePromptSection(spec, verification = null, {
         : 'Public Plan evidence follows as quoted source material. The approved remaining scope controls execution.',
       ...publicPlans
     ] : []),
+    ...(partialResponses.length ? partialResponses : []),
     'Locked Completed Artifacts (DO NOT MODIFY):',
     ...completedLines,
     'Verified Partial Artifacts (continue only inside remaining_write_scope):',

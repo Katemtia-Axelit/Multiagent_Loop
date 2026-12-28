@@ -3,6 +3,7 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const cp=require('node:child_process'),crypto=require('node:crypto');
 const {stoppedAgyPlanEvidence}=require('../../src/dispatch/controller-dispatch-task.js');
+const {retainAgyPartialHandoff,PARTIAL_HANDOFF_CLASSIFICATIONS}=require('../../src/core/agy-public-plan-recovery.js');
 
 test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'agy-stopped-archive-'));
@@ -14,7 +15,7 @@ test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
    conv='0f986b84-323e-47bf-8980-c2d4f94328a8';
   const put=(file,value,raw=false)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,raw?value:JSON.stringify(value));};
   const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').toUpperCase();
-  const envelope=path.join(root,'envelopes',token+'.json');put(envelope,{});const envelopeHash=hash(envelope);
+  const envelope=path.join(root,'envelopes',token+'.json');put(envelope,{task_token:token,task_id:id,executor:'agy-cli',mode:'Plan',workspace});const envelopeHash=hash(envelope);
   const dir=path.join(root,'state','agy-cli'),events=path.join(dir,token+'.plan.events.jsonl');
   put(events,[{type:'init',conversation_id:conv,model:'gemini-helium-high'},
    {type:'result',conversation_id:conv,status:'SUCCESS',is_error:false,response_chars:0}].map(x=>JSON.stringify(x)).join('\n')+'\n',true);
@@ -141,5 +142,67 @@ test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
   assert.equal(proof(),null);
   fs.unlinkSync(path.join(root,'state','agy-plans',token+'.plan.md'));
   put(path.join(workspace,'unexpected.txt'),'changed',true);assert.equal(proof(),null);
+  fs.unlinkSync(path.join(workspace,'unexpected.txt'));
+
+  // 0036 shape: tool error with zero visible response archives ONLY as empty UNKNOWN
+  // and retains metadata-only NO_USABLE_OUTPUT without promoting to a Plan.
+  const emptyToolEvents=[
+   {type:'init',conversation_id:conv,model:'gemini-helium-high'},
+   {type:'step_update',conversation_id:conv,step_index:2,step_type:'tool',tool_name:'read_file',state:'ERROR',is_error:true},
+   {type:'result',conversation_id:conv,status:'SUCCESS',is_error:false,response_chars:0},
+   {type:'visible_diagnostic_summary',conversation_id:conv,
+    stream_anomaly:{stream_ambiguous:true,reason_codes:['AGY_VISIBLE_STREAM_AMBIGUOUS','TOOL_STEP_ERROR_WITH_STREAM_DELTAS']}}
+  ];
+  put(events,emptyToolEvents.map(x=>JSON.stringify(x)).join('\n')+'\n',true);
+  const emptyEventsSha=hash(events);
+  put(journal,{...original,plan_token:planToken,error_code:'AGY_EXIT_0',failure_category:'UNKNOWN_OUTCOME',
+   local_invocation_id:'agy_inv_0f986b84-323e-47bf-8980-c2d4f94328a8',
+   sanitized_error:'AGY_VISIBLE_STREAM_AMBIGUOUS Visible response stream could not be bound uniquely to the terminal result',
+   events_truncated:false,visible_response_truncated:false,events_sha256:emptyEventsSha});
+  const emptyArchive=proof();
+  assert.equal(emptyArchive,null); // Generic empty ambiguity does not prove archive eligibility.
+  const emptyHandoff=retainAgyPartialHandoff(root,token,{...m,executor:'agy-cli',mode:'Plan',workspace,
+   model_profile:e.model_profile},emptyEventsSha);
+  assert.equal(emptyHandoff.classification,PARTIAL_HANDOFF_CLASSIFICATIONS.NO_USABLE_OUTPUT);
+  assert.equal(emptyHandoff.excerpt_file,null);
+  assert.equal(fs.existsSync(path.join(root,'state','agy-plans',token+'.plan.md')),false);
+  assert.equal(proof(),null); // Retention does not grant archive eligibility.
+
+  // 1955 shape: truncated token mismatch without valid footer remains STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN
+  // even after partial handoff sidecar retention (no promotion to valid Plan).
+  const token1955='DOT_TEST_AGY_ARCHIVE_1955_20261229',plan1955='DOT_TEST_AGY_PLAN_1955_20261229';
+  const env1955=path.join(root,'envelopes',token1955+'.json');
+  put(env1955,{task_id:'DOT-TEST-AGY-1955',task_token:token1955,executor:'agy-cli',mode:'Plan',workspace});
+  const env1955Sha=hash(env1955);
+  const events1955=path.join(dir,token1955+'.plan.events.jsonl');
+  const journal1955=path.join(dir,token1955+'.plan.json');
+  const prefix1955='Partial visible finding without footer';
+  put(events1955,[
+   {type:'init',conversation_id:conv,model:'gemini-helium-high'},
+   {type:'result',conversation_id:conv,status:'SUCCESS',is_error:false,
+    visible_response_truncated:true,visible_response_sanitized:prefix1955,
+    response_chars:12000,response_sha256:'A'.repeat(64)}
+  ].map(x=>JSON.stringify(x)).join('\n')+'\n',true);
+  const events1955Sha=hash(events1955);
+  put(journal1955,{executor:'agy-cli',task_id:'DOT-TEST-AGY-1955',task_token:token1955,plan_token:plan1955,
+   workspace,status:'FAILED_UNKNOWN_NO_RETRY',no_retry:true,submission_state:'UNKNOWN',
+   error_code:'AGY_RESPONSE_TOKEN_MISMATCH',exit_code:0,model_verified:true,
+   requested_model:'gemini-helium-high',observed_model:'gemini-helium-high',
+   conversation_id:conv,local_invocation_id:'agy_inv_0f986b84-323e-47bf-8980-c2d4f94328a8',
+   visible_response_truncated:true,events_truncated:false,
+   events_file:events1955,events_sha256:events1955Sha,baseline_head:head});
+  const retained1955=retainAgyPartialHandoff(root,token1955,{task_id:'DOT-TEST-AGY-1955',task_token:token1955,
+   plan_token:plan1955,executor:'agy-cli',mode:'Plan',workspace,model_profile:e.model_profile},events1955Sha);
+  assert.equal(retained1955.classification,PARTIAL_HANDOFF_CLASSIFICATIONS.BOUNDED_PARTIAL_VISIBLE);
+  assert.equal(fs.existsSync(path.join(root,'state','agy-plans',token1955+'.plan.md')),false);
+  const archive1955=stoppedAgyPlanEvidence(root,
+   {task_id:'DOT-TEST-AGY-1955',task_token:token1955,plan_token:plan1955},
+   e,binding,{task_token:token1955,state:'NEEDS_CONTROLLER_DECISION'},
+   {task_token:token1955,task_id:'DOT-TEST-AGY-1955',state:'NEEDS_CONTROLLER_DECISION',runner_exit_code:2,
+    runner_exited_at:'2026-12-29T00:00:00Z',no_retry:true,envelope_sha256:env1955Sha},
+   null,{task_token:token1955,task_id:'DOT-TEST-AGY-1955',status:'SEND_INTENT_NO_AUTO_RETRY',envelope_sha256:env1955Sha});
+  assert.equal(archive1955?.kind,'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN');
+  assert.equal(archive1955?.no_retry,true);
+  assert.equal(archive1955?.delivery_outcome,'UNKNOWN');
  }finally{fs.rmSync(temp,{recursive:true,force:true});}
 });

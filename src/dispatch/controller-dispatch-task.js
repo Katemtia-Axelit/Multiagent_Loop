@@ -27,7 +27,14 @@ const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=r
 const { DATA_ROOT: ROOT, CODE_ROOT, TRACE_ROOT, PROJECTS_ROOT } = require('../core/paths.js');
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
-const {readEffectiveAgyPlan,readEffectiveAgyDispatch,recoverAgyPublicPlan}=require('../core/agy-public-plan-recovery.js');
+const {
+ readEffectiveAgyPlan,
+ readEffectiveAgyDispatch,
+ recoverAgyPublicPlan,
+ classifyAgyPublicOutput,
+ retainAgyPartialHandoff,
+ PARTIAL_HANDOFF_CLASSIFICATIONS
+}=require('../core/agy-public-plan-recovery.js');
 const runInheritance=require('../transport/run-artifact-inheritance.js');
 const firstHook=require('../core/first-hook-profile.js');
 const {reviewedPlan,reviewedRevisionForBinding,reviewedPlanForStoppedArchive}=require('../core/reviewed-plan-evidence.js');
@@ -70,7 +77,7 @@ function canonicalWorkspacePath(value){
  return path.resolve(normalized).toLowerCase();
 }
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build','recover-pre-click-build',
- 'review-agy-plan-supplement',
+ 'review-agy-plan-supplement','inspect-agy-partial-handoff','retain-agy-partial-handoff',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
  'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','inspect-stopped-direct-agent','release-stopped-direct-agent','settle-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
@@ -220,7 +227,8 @@ function parseManifest(raw,token){
    currentWorkspace:m.workspace===undefined?WORKSPACE:m.workspace,
    mutation:m.mutation,
    writeScope:m.allowed_write_files,
-   buildAllowedWriteFiles:m.build_allowed_write_files
+   buildAllowedWriteFiles:m.build_allowed_write_files,
+   hasDerivedScopePolicy:Boolean(m.build_scope_policy)
   });
   assert(checkRes.ok,checkRes.issues[0]||'INHERITANCE_CONTRACT_INVALID');
  }
@@ -283,7 +291,8 @@ function contract(m,body,{root=ROOT}={}){
    currentWorkspace:m.workspace===undefined?WORKSPACE:m.workspace,
    mutation:m.mutation,
    writeScope:scope,
-   buildAllowedWriteFiles:m.build_allowed_write_files
+   buildAllowedWriteFiles:m.build_allowed_write_files,
+   hasDerivedScopePolicy:Boolean(m.build_scope_policy)
   }):null;
  if(inheritanceSpec)assert(inheritanceSpec.ok,inheritanceSpec.issues[0]||'INHERITANCE_CONTRACT_INVALID');
  const inheritanceSection=inheritanceSpec
@@ -418,19 +427,21 @@ function ensureEnvelope(e){
  fs.writeFileSync(f,canonical,{encoding:'utf8',flag:'wx'});
  return {file:f,created:true};
 }
-function verifyTaskInheritance(root,e,{requireSnapshot=true}={}){
+function verifyTaskInheritance(root,e,{requireSnapshot=true,requireSuccessorOwnership=false}={}){
  if(!e?.run_artifact_inheritance)return null;
  const verification=runInheritance.verifyInheritanceOnDisk({
   root,
   spec:e.run_artifact_inheritance,
   workspace:e.workspace,
   currentTaskToken:e.task_token,
+  requireSuccessorOwnership:requireSuccessorOwnership&&poolEnabled(root),
   baselineFn:derivedScope.baseline,
   safeFileFn:derivedScope.safeFile,
   taskContractContext:{
    mutation:e.mutation,
    writeScope:e.write_scope,
-   buildAllowedWriteFiles:e.phase_write_profiles?.build?.write_scope
+   buildAllowedWriteFiles:e.phase_write_profiles?.build?.write_scope,
+   hasDerivedScopePolicy:Boolean(e.derived_build_scope)
   }
  });
  assert(verification.ok,verification.code||'INHERITANCE_VERIFICATION_FAILED');
@@ -439,6 +450,36 @@ function verifyTaskInheritance(root,e,{requireSnapshot=true}={}){
   verification.snapshot_sha256=snapshot.sha256;
  }
  return verification;
+}
+function inspectAgyPartialHandoff(m,e,{root=ROOT}={}){
+ const classified=classifyAgyPublicOutput(root,m.task_token,{...m,workspace:e.workspace});
+ return {stage:'AGY_PARTIAL_HANDOFF_INSPECTED_READ_ONLY',no_retry:true,...classified};
+}
+function retainAgyPartialHandoffRecord(m,e,eventsSha256,{root=ROOT,
+ occupancyProbe=probeOperatorArchiveOccupancy,pidAliveProbe=null,now=()=>new Date()}={}){
+ assert(TOKEN.test(m?.task_token||'')&&/^[A-F0-9]{64}$/.test(eventsSha256||''),
+  'AGY_PARTIAL_HANDOFF_ARGS_INVALID');
+ const occupancy=occupancyProbe(root,m.task_token);
+ assert(occupancy?.matching_task_process_count===0&&occupancy?.shared_ui_lease_available===true,
+  'AGY_PARTIAL_HANDOFF_ACTIVE_WRITER');
+ const journal=readMaybe(path.join(root,'state','agy-cli',m.task_token+'.plan.json'));
+ if(Number.isInteger(journal?.runner_pid)&&journal.runner_pid>0){
+  const aliveFn=pidAliveProbe||require('../core/runtime-maintenance-transaction.js').createAgyPidAliveProbe();
+  const endMs=Date.parse(journal.finished_at||journal.failed_at||journal.started_at||'');
+  assert(Number.isFinite(endMs)&&aliveFn(journal.runner_pid,journal,endMs)===false,
+   'AGY_PARTIAL_HANDOFF_WRITER_ALIVE_OR_UNVERIFIED');
+ }
+ const writerCheck=runInheritance.detectSourceActiveWriter({
+  root,sourceTaskToken:m.task_token,workspace:e.workspace,pidAliveProbe
+ });
+ assert(writerCheck.ok,writerCheck.code||'AGY_PARTIAL_HANDOFF_ACTIVE_WRITER');
+ const record=retainAgyPartialHandoff(root,m.task_token,{...m,workspace:e.workspace},eventsSha256,{now});
+ const stage=record.classification===PARTIAL_HANDOFF_CLASSIFICATIONS.BOUNDED_PARTIAL_VISIBLE
+  ?'AGY_PARTIAL_HANDOFF_RETAINED_NO_RETRY'
+  :'AGY_PARTIAL_HANDOFF_NO_USABLE_OUTPUT_RECORDED';
+ return {stage,record,manifest_rel:record.manifest_rel,excerpt_file:record.excerpt_file,
+  classification:record.classification,original_status:record.original_status,
+  original_submission_state:record.original_submission_state,no_retry:true};
 }
 function inheritedBaseOptions(e){
  if(!e?.run_artifact_inheritance)return {};
@@ -1435,7 +1476,7 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
     const base=derivedScope.baseline(path.resolve(e.workspace));
     assert(base&&/^[0-9a-f]{40}$/i.test(base.head||''),'AGY_DIRECT_AGENT_BASELINE_REQUIRED');
    }
-   const inheritanceCheck=verifyTaskInheritance(root,e);
+   const inheritanceCheck=verifyTaskInheritance(root,e,{requireSuccessorOwnership:true});
    // Persist intent BEFORE the official primary runner can alter the GUI.
    const intent=path.join(root,'state','dispatch-auto',m.task_token+'.json');
    fs.mkdirSync(path.dirname(intent),{recursive:true});
@@ -4300,7 +4341,7 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
     derivedScope.verifyBase(normalizedWorkspace,base,approvedFiles,null,inheritedBaseOptions(e));
    }
   }
-  const inheritanceCheck=verifyTaskInheritance(root,e);
+  const inheritanceCheck=verifyTaskInheritance(root,e,{requireSuccessorOwnership:true});
   const buildSpec=agyContract.resolveAgyProfile(buildProfile(m));
   const localInvocationId=agyContract.newLocalInvocationId();
   const intentFile=path.join(root,'state','agy-build-invocations',m.task_token+'.json');
@@ -4823,6 +4864,18 @@ async function main(argv){
     local_invocation_id:journal.local_invocation_id,plan_sha256:journal.plan_sha256,no_retry:true};
   });
  }
+ if(action==='inspect-agy-partial-handoff'){
+  assert(TOKEN.test(token||'')&&argv.length===2,'USAGE: inspect-agy-partial-handoff TOKEN');
+  const {m,e}=load(token);
+  return {ok:true,token,...inspectAgyPartialHandoff(m,e)};
+ }
+ if(action==='retain-agy-partial-handoff'){
+  assert(TOKEN.test(token||'')&&argv.length===4&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
+   argv[3]==='CONTROLLER_CONFIRMED','USAGE: retain-agy-partial-handoff TOKEN EVENTS_SHA CONTROLLER_CONFIRMED');
+  const {m,e}=load(token);
+  return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:retain-agy-partial-handoff',()=>
+   ({ok:true,token,...retainAgyPartialHandoffRecord(m,e,argv[2])}));
+ }
  if(action==='recover-agy-visible-plan'){
   assert(TOKEN.test(token||'')&&argv.length===4&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
    argv[3]==='CONTROLLER_CONFIRMED','USAGE: recover-agy-visible-plan TOKEN RESPONSE_SHA CONTROLLER_CONFIRMED');
@@ -5089,7 +5142,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={stoppedAgyTruncatedBuildEvidence,recoverAgyBuildToolError,recoverAgyBuildEditToolError,explicitAgyBuildFilesAtHead,closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={inspectAgyPartialHandoff,retainAgyPartialHandoffRecord,stoppedAgyTruncatedBuildEvidence,recoverAgyBuildToolError,recoverAgyBuildEditToolError,explicitAgyBuildFilesAtHead,closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,prepareAgyPlanBinding,selectExecutorForNewTask,selectPoolResource,assertPoolLease,poolIdentityFromManifest,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
