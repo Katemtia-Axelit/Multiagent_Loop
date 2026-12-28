@@ -365,10 +365,11 @@ function freshRegisteredWindowIdentity(workspace, token, view, rootDir = root, a
         !e.prompt?.startsWith('TASK_TOKEN: ' + token + '\nTASK_ID: ' + e.task_id + '\n')) return null;
     const registry = require('../core/workspace-registry.js');
     const pool = require('../core/worker-pool-store.js');
+    const { supportsExecutor } = require('../core/worker-resource-pool.js');
     const workspaceId = registry.workspaceIdFor(workspace);
     const resources = pool.readConfig(rootDir).resources.filter(r =>
       r.workspace_id === workspaceId && norm(r.workspace_path) === norm(workspace) &&
-      (r.executor || 'cursor') === 'cursor' && (!e.worker_id || e.worker_id === r.worker_id));
+      supportsExecutor(r, 'cursor') && (!e.worker_id || e.worker_id === r.worker_id));
     if (!workspaceId || resources.length !== 1 || (resources[0].status || 'REGISTERED') !== 'REGISTERED') return null;
     const resource = resources[0];
     const leases = pool.readLeases(rootDir).filter(l =>
