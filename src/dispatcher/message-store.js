@@ -1260,7 +1260,7 @@ function sendAgyControllerContinuation(messageId, options = {}) {
         latest.record.final_body_sha256 !== current.final_body_sha256) {
       return { ok: false, code: 'MESSAGE_STATE_CHANGED_NO_SEND', message_id: messageId, no_retry: true };
     }
-    writeRecord(filePath, {
+    const intentRecord = {
       ...latest.record,
       delivery_state: 'SEND_INTENT',
       no_retry: true,
@@ -1268,7 +1268,9 @@ function sendAgyControllerContinuation(messageId, options = {}) {
       send_adapter: 'AGY_CLI_CONTROLLER_CONTINUATION',
       recipient_received: false,
       recipient_processed: false
-    });
+    };
+    delete intentRecord.identity_bound;
+    writeRecord(filePath, intentRecord);
   } catch (error) {
     return {
       ok: false,
@@ -1333,6 +1335,7 @@ function sendAgyControllerContinuation(messageId, options = {}) {
       recipient_processed: false,
       no_retry: true
     };
+    delete updated.identity_bound;
     writeRecord(filePath, updated);
     return {
       ok: confirmed,
@@ -1411,14 +1414,16 @@ function recordAgyControllerContinuationReadback(messageId, sessionId, responseI
       return { ok: false, code: 'AGY_CONTINUATION_READBACK_STATE_CHANGED_NO_WRITE', no_retry: true };
     }
     const levels = { ...(latest.record.receipt_levels || receiptLevels()), L3_EXACT_READBACK: true };
-    writeRecord(filePath, {
+    const toWrite = {
       ...latest.record,
       delivery_state: 'NATIVE_RECIPIENT_READBACK_CONFIRMED',
       receipt_levels: levels,
       recipient_received: true,
       recipient_processed: false,
       recipient_receipts: [receipt]
-    });
+    };
+    delete toWrite.identity_bound;
+    writeRecord(filePath, toWrite);
     return {
       ok: true,
       code: 'NATIVE_RECIPIENT_READBACK_CONFIRMED',
@@ -1470,7 +1475,7 @@ function recordAgyControllerContinuationProcessed(messageId, responseId, process
         latest.record.identity_sha256 !== current.identity_sha256) {
       return { ok: false, code: 'AGY_CONTINUATION_PROCESS_STATE_CHANGED_NO_WRITE', no_retry: true };
     }
-    writeRecord(filePath, {
+    const toWrite = {
       ...latest.record,
       delivery_state: 'NATIVE_INGRESS_PROCESSED',
       recipient_received: true,
@@ -1480,7 +1485,9 @@ function recordAgyControllerContinuationProcessed(messageId, responseId, process
         processed_at: (options.now || isoNow)(),
         evidence: 'recipient_turn_started_work'
       }
-    });
+    };
+    delete toWrite.identity_bound;
+    writeRecord(filePath, toWrite);
     return { ok: true, code: 'NATIVE_INGRESS_PROCESSED', message_id: messageId,
       recipient_received: true, recipient_processed: true };
   } catch (error) {

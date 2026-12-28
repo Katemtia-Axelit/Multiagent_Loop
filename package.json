@@ -24,7 +24,11 @@
     "test:all": "node --test \"tests/unit/*.test.js\" \"tests/integration/*.test.js\"",
     "migrate:dry": "node tools/migration/migrate-from-controller-loop.cjs --dry-run",
     "migrate": "node tools/migration/migrate-from-controller-loop.cjs",
-    "viz:gui": "electron src/viz/gui/main.js"
+    "viz:gui": "electron src/viz/gui/main.js",
+    "dev-proxy:status": "node src/dev-env/mihomo-dev-cli.js status",
+    "dev-proxy:probe": "node src/dev-env/mihomo-dev-cli.js probe",
+    "dev-proxy:heal": "node src/dev-env/mihomo-dev-cli.js heal",
+    "dev-proxy:run": "node src/dev-env/mihomo-dev-cli.js run --"
   },
   "devDependencies": {
     "electron": "^45.5.0"

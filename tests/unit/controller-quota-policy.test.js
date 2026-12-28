@@ -696,3 +696,59 @@ test('durable handover and return persist atomically with CAS, UNKNOWN preservat
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('EVALUATE_ORDINARY_WORKER_DISPATCH enforces Gemini-only execution, denies Claude as consultation-only, and scopes 5h checks to requested model', () => {
+  const obs = [
+    { source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'gemini', window: 'weekly', observed_at: OBS_AT, remaining_pct: 65, exhausted: false },
+    { source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'gemini', window: '5h', observed_at: OBS_AT, remaining_pct: 80, exhausted: false },
+    { source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'claude-third-party', window: 'weekly', observed_at: OBS_AT, remaining_pct: 90, exhausted: false },
+    { source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'claude-third-party', window: '5h', observed_at: OBS_AT, remaining_pct: 90, exhausted: false }
+  ];
+
+  const geminiAllowed = evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    requestedModel: 'gemini-4-hydrogen-high',
+    observations: obs,
+    agyQuotaStatus: {
+      schema_version: 2,
+      executor: 'agy-cli',
+      status: 'EXHAUSTED',
+      failure_category: 'QUOTA_EXHAUSTED',
+      overage_policy: 'DENY_PAID_OVERAGE',
+      scope: 'PROVIDER_GROUP',
+      model_group: 'claude-third-party',
+      model: 'claude-opus-5-5-medium',
+      groups: [{
+        status: 'EXHAUSTED',
+        failure_category: 'QUOTA_EXHAUSTED',
+        overage_policy: 'DENY_PAID_OVERAGE',
+        scope: 'PROVIDER_GROUP',
+        model_group: 'claude-third-party',
+        model: 'claude-opus-5-5-medium',
+        expires_at: '2026-12-28T16:00:00.000Z'
+      }]
+    },
+    now: NOW
+  });
+  assert.equal(geminiAllowed.allow, true);
+  assert.equal(geminiAllowed.requested_model, 'gemini-4-hydrogen-high');
+
+  const claudeDenied = evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    requestedModel: 'claude-opus-5-5-medium',
+    observations: obs,
+    now: NOW
+  });
+  assert.equal(claudeDenied.allow, false);
+  assert.equal(claudeDenied.code, 'AGY_CLAUDE_CONSULTATION_ONLY_NO_EXECUTION');
+  assert.equal(claudeDenied.no_retry, true);
+
+  const unsupportedDenied = evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    requestedModel: 'unknown-model',
+    observations: obs,
+    now: NOW
+  });
+  assert.equal(unsupportedDenied.allow, false);
+  assert.equal(unsupportedDenied.code, 'AGY_MODEL_GROUP_UNSUPPORTED');
+});

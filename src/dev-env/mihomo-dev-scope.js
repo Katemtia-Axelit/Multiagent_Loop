@@ -1613,6 +1613,14 @@ async function recoverDevelopmentProxy(options = {}) {
   }
 
   const mode = scopeDetails.group_type === 'selector' ? 'SELECTOR_RECOVERY' : 'NATIVE_FALLBACK_ONLY';
+  if (apply) {
+    const prior = readJsonEvents(path.join(dataRoot, RECOVERY_RELATIVE_PATH), 'RECOVERY_RECORD_UNREADABLE');
+    if (!prior.ok) return { ok: false, code: prior.code, state: 'BLOCKED', mode, mutated: false, verified: false };
+    const lastHealthy = prior.events.findLastIndex(event => event?.state === 'HEALTHY');
+    if (prior.events.slice(lastHealthy + 1).some(event => ['UNKNOWN', 'PENDING'].includes(event?.mutation_state)))
+      return { ok: false, code: 'SCOPED_SWITCH_OUTCOME_UNKNOWN', state: 'BLOCKED', mode,
+        mutated: null, mutation_state: 'UNKNOWN', no_retry: true, verified: false };
+  }
   const probeResult = await probeDevelopmentEgress({
     ...options, dataRoot, services: requestedServices, forceFresh: true
   });
@@ -1621,14 +1629,6 @@ async function recoverDevelopmentProxy(options = {}) {
       ok: false, code: probeResult.code, state: 'BLOCKED', mode,
       fault_attribution: 'UNKNOWN', observed_at: now(), mutated: false, verified: false
     };
-  }
-  if (apply) {
-    const prior = readJsonEvents(path.join(dataRoot, RECOVERY_RELATIVE_PATH), 'RECOVERY_RECORD_UNREADABLE');
-    if (!prior.ok) return { ok: false, code: prior.code, state: 'BLOCKED', mode, mutated: false, verified: false };
-    const lastHealthy = prior.events.findLastIndex(event => event?.state === 'HEALTHY');
-    if (prior.events.slice(lastHealthy + 1).some(event => ['UNKNOWN', 'PENDING'].includes(event?.mutation_state)))
-      return { ok: false, code: 'SCOPED_SWITCH_OUTCOME_UNKNOWN', state: 'BLOCKED', mode,
-        mutated: null, mutation_state: 'UNKNOWN', no_retry: true, verified: false };
   }
   const serviceResults = probeResult.event?.services || null;
   if (probeResult.event?.state === 'REACHABLE') {
