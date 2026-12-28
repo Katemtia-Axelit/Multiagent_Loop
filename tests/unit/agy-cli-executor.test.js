@@ -139,7 +139,7 @@ if (mode === 'plan') {
   const planText = [
     'TASK_ID: ' + taskId,
     'TASK_TOKEN: ' + token,
-    ...(process.env.FAKE_AGY_SUPPLEMENT || process.env.FAKE_AGY_LONG_PLAN ? ['x'.repeat(6500), 'PLAN_END_SENTINEL'] : []),
+    ...(process.env.FAKE_AGY_SUPPLEMENT || process.env.FAKE_AGY_LONG_PLAN ? ['x'.repeat(9000), 'PLAN_END_SENTINEL'] : []),
     '\`\`\`build-scope-proposal-v1',
     JSON.stringify(proposal, null, 2),
     '\`\`\`',

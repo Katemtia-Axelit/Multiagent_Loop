@@ -271,7 +271,7 @@ test('cross-session new Run inherits verified AGY FAILED_UNKNOWN_NO_RETRY artifa
     );
 
     assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Cross-Run Inheritance Synthetic Test'], env).status, 0);
-    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, succToken, succTaskId, 'Complete remaining item'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, succToken, succTaskId, 'Complete only remaining item using verified cross-run artifacts'], env).status, 0);
 
     const prep = runNode('src/dispatch/controller-dispatch-task.js', ['prepare', succToken], env);
     assert.equal(prep.status, 0, prep.stdout + prep.stderr);
@@ -374,6 +374,14 @@ test('inheritance rejects bad hashes, conflicting active/unknown writers, same-t
     assert.equal(badEvCheck.ok, false);
     assert.equal(badEvCheck.code, 'INHERITANCE_SOURCE_EVIDENCE_HASH_MISMATCH');
 
+    const wrongSource = runInheritance.verifyInheritanceOnDisk({
+      root, spec: { ...valid, source_task_id: 'DOT-OTHER-SOURCE-20261228' },
+      workspace: repo, currentTaskToken: succToken,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(wrongSource.ok, false);
+    assert.equal(wrongSource.code, 'INHERITANCE_SOURCE_EVIDENCE_IDENTITY_MISMATCH');
+
     // 3. Bad artifact hash fails closed.
     const badArt = {
       ...valid,
@@ -454,7 +462,7 @@ test('inheritance rejects bad hashes, conflicting active/unknown writers, same-t
     fs.writeFileSync(path.join(root, 'dispatch-prompts', tamperToken + '.md'),
       'Complete ITEM-2 in src/part2.js only. '.repeat(5));
     assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Tamper Check Batch'], env).status, 0);
-    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, tamperToken, tamperTaskId, 'Tamper check'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, tamperToken, tamperTaskId, 'Verify locked completed artifact tamper causes FAILED_UNKNOWN_NO_RETRY'], env).status, 0);
     assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['prepare', tamperToken], env).status, 0);
 
     process.env.CONTROLLER_LOOP_WS_MAIN = repo;
@@ -566,7 +574,7 @@ test('Cursor historical disconnect/quota failure uses the same inheritance contr
     fs.writeFileSync(path.join(root, 'dispatch-prompts', legacyToken + '.md'),
       'Legacy task prompt without run_artifact_inheritance field. '.repeat(4));
     assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Legacy No Inheritance Test'], env).status, 0);
-    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, legacyToken, legacyTaskId, 'Legacy check'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, legacyToken, legacyTaskId, 'Confirm legacy manifest without run_artifact_inheritance stays valid'], env).status, 0);
     const legacyPrep = runNode('src/dispatch/controller-dispatch-task.js', ['prepare', legacyToken], env);
     assert.equal(legacyPrep.status, 0, legacyPrep.stdout + legacyPrep.stderr);
     assert.equal(legacyPrep.json.inheritance_verification, undefined);

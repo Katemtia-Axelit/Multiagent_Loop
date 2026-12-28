@@ -833,7 +833,9 @@ function verifyAgyEventStream(eventsFile, expectedJournal, {
   if (inits.length !== 1 || results.length !== 1) return false;
   if (inits[0].conversation_id !== expectedJournal.conversation_id) return false;
   if (inits[0].model !== expectedJournal.observed_model) return false;
-  if (results[0].conversation_id !== expectedJournal.conversation_id) return false;
+  // Some CLI versions omit the repeated conversation ID on result. The unique
+  // init and journal/event hashes bind it; an explicit conflicting ID still fails.
+  if (results[0].conversation_id && results[0].conversation_id !== expectedJournal.conversation_id) return false;
   if (results[0].is_error !== false || !/^success$/i.test(results[0].status || '')) return false;
   if (requireResponseSha && results[0].response_sha256 !== expectedJournal.response_sha256) return false;
   if (requireNoTruncation && results[0].visible_response_truncated === true) return false;
@@ -841,15 +843,28 @@ function verifyAgyEventStream(eventsFile, expectedJournal, {
   return true;
 }
 
-function collectInheritanceEvidence(token, task) {
+function collectInheritanceEvidence(token, task, executionEvidence = null) {
   if (!task?.run_artifact_inheritance) return null;
   const spec = task.run_artifact_inheritance;
+  if (executionEvidence) {
+    const contract = runInheritance.validateInheritanceContract(spec);
+    if (!contract.ok || executionEvidence.task_token !== token ||
+        executionEvidence.inheritance_contract_sha256 !== contract.contract_sha256 ||
+        executionEvidence.source_task_token !== spec.source_task_token) {
+      throw Object.assign(new Error('INHERITANCE_EXECUTION_BINDING_MISMATCH'), {
+        code: 'INHERITANCE_EXECUTION_BINDING_MISMATCH'
+      });
+    }
+  }
   const preCheck = runInheritance.verifyInheritanceOnDisk({
     root: ROOT,
     spec,
     workspace: task.workspace,
     currentTaskToken: token,
     checkWriter: false,
+    // The verified execution may have updated partial files. Their baseline
+    // hashes were checked before submission and bound to the execution record.
+    verifyPartialBaseline: !executionEvidence,
     baselineFn: derivedScope.baseline,
     safeFileFn: derivedScope.safeFile,
     taskContractContext: {
@@ -905,10 +920,15 @@ function collectAgyPlan(token) {
       !journal || journal.status !== 'COMPLETED' || journal.submission_state !== 'SUBMITTED' ||
       journal.task_token !== token || journal.task_id !== task.task_id ||
       journal.model_verified !== true || !journal.conversation_id || !journal.local_invocation_id ||
-      journal.events_truncated === true || journal.visible_response_truncated === true ||
+      // A bounded event projection may be truncated while the separately
+      // written Plan is complete. Require its exact full-response hash.
+      journal.events_truncated === true ||
+      (journal.visible_response_truncated === true && journal.plan_sha256 !== journal.response_sha256) ||
       !journal.plan_file || !fs.existsSync(journal.plan_file) || sha256File(journal.plan_file) !== journal.plan_sha256 ||
       !journal.events_file || !fs.existsSync(journal.events_file) || sha256File(journal.events_file) !== journal.events_sha256 ||
-      !verifyAgyEventStream(journal.events_file, journal, { requireResponseSha: true, requireNoTruncation: true })) {
+      !verifyAgyEventStream(journal.events_file, journal, {
+        requireResponseSha: true, requireNoTruncation: journal.visible_response_truncated !== true
+      })) {
     return fail('AGY_PLAN_EVIDENCE_INVALID', 'AGY Plan evidence could not be verified', { task_token: token });
   }
   let inheritanceEvidence = null;
@@ -1805,7 +1825,7 @@ function collectAgyBuild(token) {
   }
   let inheritanceEvidence = null;
   try {
-    inheritanceEvidence = collectInheritanceEvidence(token, task);
+    inheritanceEvidence = collectInheritanceEvidence(token, task, inv);
   } catch (error) {
     return fail(error.code || error.message || 'INHERITANCE_EVIDENCE_INVALID',
       'Inherited artifact constraints could not be verified', { task_token: token });
@@ -1961,7 +1981,7 @@ function collectAgyDirectAgent(token) {
   }
   let inheritanceEvidence = null;
   try {
-    inheritanceEvidence = collectInheritanceEvidence(token, task);
+    inheritanceEvidence = collectInheritanceEvidence(token, task, journal);
   } catch (error) {
     return fail(error.code || error.message || 'INHERITANCE_EVIDENCE_INVALID',
       'Inherited artifact constraints could not be verified', { task_token: token });

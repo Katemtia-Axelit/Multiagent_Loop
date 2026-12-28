@@ -540,6 +540,21 @@ function inspectEvidenceRecord(kind, rawText, expectedSourceToken, spec) {
     return null;
   }
   const parsed = JSON.parse(rawText);
+  if (['journal', 'receipt'].includes(kind) &&
+      (!parsed || parsed.task_token !== expectedSourceToken || parsed.task_id !== spec.source_task_id ||
+       (parsed.workspace && normalizeWorkspace(parsed.workspace) !== normalizeWorkspace(spec.source_workspace)) ||
+       (parsed.executor && parsed.executor !== spec.source_executor))) {
+    throw Object.assign(new Error('INHERITANCE_SOURCE_EVIDENCE_IDENTITY_MISMATCH'), {
+      code: 'INHERITANCE_SOURCE_EVIDENCE_IDENTITY_MISMATCH'
+    });
+  }
+  if (kind === 'collection' &&
+      (parsed?.task_token !== expectedSourceToken || parsed?.executor !== spec.source_executor ||
+       !parsed?.identity?.workspace || normalizeWorkspace(parsed.identity.workspace) !== normalizeWorkspace(spec.source_workspace))) {
+    throw Object.assign(new Error('INHERITANCE_SOURCE_EVIDENCE_IDENTITY_MISMATCH'), {
+      code: 'INHERITANCE_SOURCE_EVIDENCE_IDENTITY_MISMATCH'
+    });
+  }
   if (parsed && typeof parsed === 'object' && parsed.task_token && parsed.task_token !== expectedSourceToken) {
     throw Object.assign(new Error('INHERITANCE_SOURCE_EVIDENCE_TOKEN_MISMATCH'), {
       code: 'INHERITANCE_SOURCE_EVIDENCE_TOKEN_MISMATCH'
@@ -609,6 +624,7 @@ function verifyInheritanceOnDisk({
   baselineFn = null,
   safeFileFn = null,
   checkWriter = true,
+  verifyPartialBaseline = true,
   taskContractContext = {}
 }) {
   const contractCheck = validateInheritanceContract(spec, {
@@ -653,6 +669,8 @@ function verifyInheritanceOnDisk({
   let hasJournalOrReceipt = false;
   let hasEventsOrCollection = false;
   let journalIndicatesEmptyUnknown = false;
+  let journalEventsSha = null;
+  const eventHashes = [];
 
   for (const ev of norm.source_evidence) {
     let abs;
@@ -706,8 +724,10 @@ function verifyInheritanceOnDisk({
       };
     }
     if (ev.kind === 'journal' || ev.kind === 'receipt') hasJournalOrReceipt = true;
-    if (ev.kind === 'events' || ev.kind === 'collection') hasEventsOrCollection = true;
+    if (ev.kind === 'events') eventHashes.push(actualSha);
+    if (ev.kind === 'collection') hasEventsOrCollection = true;
     if (ev.kind === 'journal' && parsedMeta) {
+      journalEventsSha = parsedMeta.events_sha256 || null;
       if (parsedMeta.events_truncated === true || parsedMeta.visible_response_truncated === true) {
         streamTruncatedOrAmbiguous = true;
       }
@@ -720,6 +740,14 @@ function verifyInheritanceOnDisk({
       streamTruncatedOrAmbiguous = true;
     }
     evidenceSnapshot.push({ ...ev, bytes: buf.length, actual_sha256: actualSha });
+  }
+  if (journalEventsSha && eventHashes.length) {
+    if (!eventHashes.includes(journalEventsSha)) {
+      return { ok: false, status: INHERITANCE_STATUS.REJECTED,
+        code: 'INHERITANCE_SOURCE_EVENTS_JOURNAL_MISMATCH',
+        degradation_reason: null, contract_sha256: contractCheck.contract_sha256 };
+    }
+    hasEventsOrCollection = true;
   }
 
   if (typeof baselineFn === 'function') {
@@ -769,12 +797,12 @@ function verifyInheritanceOnDisk({
     };
   }
 
-  const partialCheck = verifyWorkspaceEntries(
+  const partialCheck = verifyPartialBaseline ? verifyWorkspaceEntries(
     workspace,
     norm.partial_artifacts,
     safeFileFn,
     'INHERITANCE_PARTIAL_ARTIFACT_HASH_MISMATCH'
-  );
+  ) : { ok: true, verified: [] };
   if (!partialCheck.ok) {
     return {
       ok: false,
