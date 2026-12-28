@@ -473,7 +473,16 @@ function noReuseAgy(root, token, e, { allowMatchingDispatchIntent = false, envel
   for (const rel of ['dispatches', 'collections', 'reviews', 'state/cursor-focus-free']) {
     check(!fs.existsSync(path.join(root, rel, token + '.json')), 'TOKEN_PREVIOUSLY_USED_NO_RETRY:' + rel);
   }
-  check(!fs.existsSync(path.join(root, 'state', 'agy-cli', token + '.plan.json')), 'TOKEN_PREVIOUSLY_USED_NO_RETRY:state/agy-cli');
+  for (const rel of [
+    'state/agy-cli/' + token + '.plan.json',
+    'state/agy-cli/' + token + '.agent.json',
+    'state/agy-cli/' + token + '.plan.events.jsonl',
+    'state/agy-cli/' + token + '.agent.events.jsonl',
+    'state/agy-cli/' + token + '.build.events.jsonl',
+    'state/agy-build-invocations/' + token + '.json'
+  ]) {
+    check(!fs.existsSync(path.join(root, rel)), 'TOKEN_PREVIOUSLY_USED_NO_RETRY:' + rel);
+  }
   const intentFile = path.join(root, 'state', 'dispatch-auto', token + '.json');
   if (fs.existsSync(intentFile)) {
     const intent = readJsonMaybe(intentFile);
@@ -529,23 +538,38 @@ function markPoolSlotUnknownIfLeased(root, e, reasonCode) {
   }, { reason_code: reasonCode });
 }
 
-function agyWakeOptions(root, e, { workerId = null } = {}) {
+function findPoolLeaseForTask(root, e, workerId = null) {
+  if (!fs.existsSync(poolStore.configPath(root))) return null;
+  if (workerId) {
+    const byWorker = poolStore.readLease(root, workerId);
+    if (byWorker) return byWorker;
+  }
+  return poolStore.readLeases(root).find((l) => l.task_token === e.task_token) || null;
+}
+
+function explicitAgentFiles(workspace, writeScope) {
+  return (writeScope || []).map((p) => ({
+    path: p,
+    intent: fs.existsSync(path.join(workspace, p)) ? 'MODIFY' : 'ADD'
+  }));
+}
+
+function agyWakeOptions(root, e, { workerId = null, phase = null } = {}) {
   const binding = bindingStore.scopedBinding(root, e.task_token);
-  const lease = fs.existsSync(poolStore.configPath(root))
-    ? poolStore.readLeases(root).find(l => l.task_token === e.task_token) : null;
-  const effectiveWorkerId = workerId || lease?.worker_id || process.env.CONTROLLER_LOOP_WORKER_ID || null;
-  const targetThreadId = binding?.codex_thread_id || lease?.controller_id ||
-    (fs.existsSync(path.join(root, 'dispatch-plans', e.task_token + '.json'))
-      ? (() => { try { return JSON.parse(fs.readFileSync(path.join(root, 'dispatch-plans', e.task_token + '.json'), 'utf8')).codex_thread_id || null; } catch { return null; } })()
-      : null);
-  const targetThreadTitle = binding?.codex_thread_title || null;
+  const lease = findPoolLeaseForTask(root, e, workerId);
+  const effectiveWorkerId = workerId || e.worker_id || lease?.worker_id || process.env.CONTROLLER_LOOP_WORKER_ID || null;
+  const manifest = readJsonMaybe(path.join(root, 'dispatch-plans', e.task_token + '.json'));
+  const targetThreadId = binding?.codex_thread_id || lease?.controller_id || manifest?.codex_thread_id || null;
+  const targetThreadTitle = binding?.codex_thread_title ||
+    (targetThreadId && manifest?.codex_thread_id === targetThreadId ? (manifest.codex_thread_title || null) : null) ||
+    null;
   const targetThreadSource = binding?.codex_wake_target_source ||
     (binding?.codex_thread_id ? 'REGISTERED_TASK_BINDING'
       : targetThreadId && lease?.controller_id === targetThreadId ? 'POOL_LEASE_CONTROLLER'
         : targetThreadId ? 'MANIFEST_OVERRIDE' : null);
   return {
     dataRoot: root,
-    phase: 'PlanReady',
+    phase: phase || 'PlanReady',
     taskToken: e.task_token,
     workerId: effectiveWorkerId,
     targetThreadId,
@@ -587,17 +611,21 @@ function emitAgyTerminalWake(root, e, eventType, options = {}) {
   }
 }
 
-function buildAgyReceipt(e, journal, digest, journalPath, { root = DEFAULT_ROOT, workerId = process.env.CONTROLLER_LOOP_WORKER_ID || null } = {}) {
+function buildAgyReceipt(e, journal, digest, journalPath, { root = DEFAULT_ROOT, workerId = null } = {}) {
   check(journal?.status === 'COMPLETED' && journal.submission_state === 'SUBMITTED', 'AGY_RECEIPT_PROOF_MISSING');
   check(journal.task_token === e.task_token && journal.task_id === e.task_id, 'AGY_RECEIPT_IDENTITY_MISMATCH');
   check(agyContract.isValidUuid(journal.conversation_id), 'AGY_RECEIPT_CONVERSATION_INVALID');
   check(agyContract.isValidLocalInvocationId(journal.local_invocation_id), 'AGY_RECEIPT_INVOCATION_ID_INVALID');
 
+  const isDirectAgent = e.mode === 'Agent';
+  const effectiveWorkerId = workerId || e.worker_id || process.env.CONTROLLER_LOOP_WORKER_ID ||
+    (isDirectAgent ? findPoolLeaseForTask(root, e)?.worker_id : null) || null;
   let poolIdentity = null;
-  if (workerId && fs.existsSync(poolStore.configPath(root))) {
-    const lease = poolStore.readLease(root, workerId);
+  if (effectiveWorkerId && fs.existsSync(poolStore.configPath(root))) {
+    const lease = poolStore.readLease(root, effectiveWorkerId);
     check(
       lease && lease.task_token === e.task_token && lease.task_id === e.task_id &&
+      (lease.executor || 'cursor') === agyContract.EXECUTOR_ID &&
       poolContract.normalizeWorkspace(lease.workspace_path) === poolContract.normalizeWorkspace(e.workspace),
       'POOL_RECEIPT_IDENTITY_MISMATCH'
     );
@@ -637,7 +665,13 @@ function buildAgyReceipt(e, journal, digest, journalPath, { root = DEFAULT_ROOT,
     no_retry: true,
     ...(poolIdentity ? { pool_identity: poolIdentity } : {}),
     model_profile: e.model_profile || null,
-    phase_model_profiles: e.phase_model_profiles || { plan: e.model_profile || null, build: e.model_profile || null },
+    ...(isDirectAgent ? {
+      execution_kind: 'DIRECT_AGENT',
+      approved_write_scope_sha256: journal.approved_write_scope_sha256,
+      scope_diff_verdict: journal.scope_diff_verdict
+    } : {
+      phase_model_profiles: e.phase_model_profiles || { plan: e.model_profile || null, build: e.model_profile || null }
+    }),
     updated_at: new Date().toISOString()
   };
 }
@@ -655,6 +689,23 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
   const { e, digest } = readEnvelope(root, token);
   gateBatch(e);
   noReuseAgy(root, token, e, { allowMatchingDispatchIntent: true, envelopeSha256: digest });
+
+  const isDirectAgent = e.mode === 'Agent';
+  if (isDirectAgent) {
+    check(e.mutation === 'ALLOW', 'AGY_DIRECT_AGENT_REQUIRES_ALLOW_MUTATION');
+    check(Array.isArray(e.write_scope) && e.write_scope.length > 0, 'AGY_DIRECT_AGENT_WRITE_SCOPE_INVALID');
+    if (fs.existsSync(poolStore.configPath(root))) {
+      const lease = findPoolLeaseForTask(root, e, e.worker_id || process.env.CONTROLLER_LOOP_WORKER_ID || null);
+      check(
+        lease && ['RESERVED', 'ACTIVE'].includes(lease.state) &&
+        lease.task_token === token && lease.task_id === e.task_id &&
+        (lease.executor || 'cursor') === agyContract.EXECUTOR_ID &&
+        poolContract.normalizeWorkspace(lease.workspace_path) === poolContract.normalizeWorkspace(e.workspace) &&
+        (!e.worker_id || lease.worker_id === e.worker_id),
+        'AGY_DIRECT_AGENT_POOL_LEASE_INVALID'
+      );
+    }
+  }
 
   const planSpec = agyContract.resolveAgyProfile(e.phase_model_profiles?.plan || e.model_profile);
   const buildSpec = agyContract.resolveAgyProfile(e.phase_model_profiles?.build || e.model_profile);
@@ -683,21 +734,42 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     const manifest = readJsonMaybe(path.join(root, 'dispatch-plans', token + '.json')) || {};
     const planToken = e.mode === 'Plan' ? manifest.plan_token || null : null;
     const cliPrompt = e.mode === 'Plan' ? buildAgyPlanCliPrompt(e.prompt, token, planToken) : e.prompt;
+    const beforeBase = safeBaseline(e.workspace);
+    if (isDirectAgent) {
+      check(
+        beforeBase && /^[0-9a-f]{40}$/i.test(beforeBase.head || '') && Array.isArray(beforeBase.dirty),
+        'AGY_DIRECT_AGENT_BASELINE_REQUIRED'
+      );
+    }
+    const approvedFiles = isDirectAgent ? explicitAgentFiles(e.workspace, e.write_scope) : [];
+    const approvedScopeSha256 = isDirectAgent ? sha256(JSON.stringify(e.write_scope)) : null;
+    const lease = isDirectAgent ? findPoolLeaseForTask(root, e, e.worker_id || process.env.CONTROLLER_LOOP_WORKER_ID || null) : null;
 
     const taskFile = path.join(root, 'tasks', token + '.json');
     writeOnce(taskFile, e);
     invokeController(root, ['register', taskFile]);
 
-    const beforeBase = safeBaseline(e.workspace);
+    const phase = isDirectAgent ? 'agent' : 'plan';
     const localInvocationId = agyContract.newLocalInvocationId();
-    const journalPath = path.join(root, 'state', 'agy-cli', token + '.plan.json');
+    const journalPath = path.join(root, 'state', 'agy-cli', `${token}.${phase}.json`);
     const initialJournal = {
       schema_version: 1,
       executor: agyContract.EXECUTOR_ID,
-      phase: 'plan',
+      phase,
+      mode: e.mode,
       task_id: e.task_id,
       task_token: token,
-      plan_token: planToken,
+      ...(isDirectAgent ? {
+        execution_kind: 'DIRECT_AGENT',
+        mutation: e.mutation,
+        approved_write_scope: e.write_scope,
+        approved_write_scope_sha256: approvedScopeSha256,
+        baseline: beforeBase,
+        baseline_sha256: sha256(JSON.stringify(beforeBase)),
+        ...(lease ? { worker_id: lease.worker_id, pool_identity_sha256: lease.identity_sha256 } : {})
+      } : {
+        plan_token: planToken
+      }),
       workspace: path.resolve(e.workspace),
       local_invocation_id: localInvocationId,
       provider_generation_id: null,
@@ -718,15 +790,21 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       started_at: new Date().toISOString()
     };
     writeOnce(journalPath, initialJournal);
-    return { e, digest, planSpec, planToken, cliPrompt, beforeBase, localInvocationId, journalPath, initialJournal };
+    return {
+      e, digest, phase, planSpec, planToken, cliPrompt, beforeBase,
+      approvedFiles, approvedScopeSha256, localInvocationId, journalPath, initialJournal
+    };
   });
 
-  const { planToken, cliPrompt, beforeBase, localInvocationId, journalPath, initialJournal } = prepared;
+  const {
+    phase, planToken, cliPrompt, beforeBase, approvedFiles,
+    localInvocationId, journalPath, initialJournal
+  } = prepared;
 
   const runResult = await agyDriver.executeAgyRun({
     root,
     taskToken: token,
-    phase: 'plan',
+    phase,
     workspace: e.workspace,
     model: planSpec.model,
     effort: planSpec.effort,
@@ -740,8 +818,27 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
   });
 
   const afterBase = safeBaseline(e.workspace);
-  const workspaceChanged = Boolean(beforeBase && afterBase && !baselinesEqual(beforeBase, afterBase));
   const reduced = runResult.reduced;
+
+  let scopeDiffVerdict = null;
+  let workspaceChanged = false;
+  if (isDirectAgent) {
+    try {
+      scopeDiffVerdict = derivedScope.inspectBuildDiff(e.workspace, beforeBase, approvedFiles);
+      workspaceChanged = scopeDiffVerdict.changed_paths.length > 0 || scopeDiffVerdict.status !== 'WITHIN_FROZEN_SCOPE';
+    } catch (err) {
+      scopeDiffVerdict = {
+        status: 'SCOPE_UNVERIFIED',
+        error: String(err?.message || err).slice(0, 120),
+        changed_paths: [],
+        violations: [],
+        intent_violations: []
+      };
+      workspaceChanged = true;
+    }
+  } else {
+    workspaceChanged = Boolean(beforeBase && afterBase && !baselinesEqual(beforeBase, afterBase));
+  }
 
   if (e.mode === 'Plan' && workspaceChanged) {
     const failedJournal = {
@@ -771,27 +868,65 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       submission_state: 'UNKNOWN', no_retry: true, terminal_wake: wake };
   }
 
-  const succeeded =
-    !runResult.spawn_error &&
-    !runResult.timed_out &&
-    runResult.exit_code === 0 &&
-    !reduced.result_is_error &&
-    agyContract.isValidUuid(reduced.conversation_id) &&
-    reduced.model_verified === true &&
-    typeof reduced.visible_response === 'string' &&
-    reduced.terminal_token_present &&
-    (e.mode !== 'Plan' || reduced.plan_token_last_line === true);
+  const hasPermissionAutoDenied = isDirectAgent && (
+    /headless mode cannot prompt/i.test(runResult.stderr || '') ||
+    reduced.errors.some((err) => /headless mode cannot prompt|auto-denied|permission/i.test(err.sanitized_message || ''))
+  );
+  const hasToolStepError = isDirectAgent && reduced.step_updates.some((s) => s.is_error === true);
+  const streamTruncated = isDirectAgent && (runResult.events_truncated === true || reduced.visible_response_truncated === true);
+  const scopeWithin = isDirectAgent && scopeDiffVerdict?.status === 'WITHIN_FROZEN_SCOPE';
+
+  const succeeded = isDirectAgent
+    ? (
+      !runResult.spawn_error &&
+      !runResult.timed_out &&
+      !runResult.signal &&
+      runResult.exit_code === 0 &&
+      !reduced.result_is_error &&
+      /^success$/i.test(reduced.result_status || '') &&
+      agyContract.isValidUuid(reduced.conversation_id) &&
+      !reduced.conversation_mismatch &&
+      reduced.model_verified === true &&
+      !streamTruncated &&
+      !hasPermissionAutoDenied &&
+      !hasToolStepError &&
+      typeof reduced.visible_response === 'string' &&
+      reduced.visible_response.length > 0 &&
+      reduced.terminal_last_line_token === true &&
+      scopeWithin
+    )
+    : (
+      !runResult.spawn_error &&
+      !runResult.timed_out &&
+      runResult.exit_code === 0 &&
+      !reduced.result_is_error &&
+      agyContract.isValidUuid(reduced.conversation_id) &&
+      reduced.model_verified === true &&
+      typeof reduced.visible_response === 'string' &&
+      reduced.terminal_token_present &&
+      (e.mode !== 'Plan' || reduced.plan_token_last_line === true)
+    );
 
   if (!succeeded) {
     let failure;
-    if (!runResult.spawn_error && !runResult.timed_out && runResult.exit_code === 0 && !reduced.result_is_error) {
-      const code = !agyContract.isValidUuid(reduced.conversation_id)
+    if (!runResult.spawn_error && !runResult.timed_out && !runResult.signal &&
+        runResult.exit_code === 0 && !reduced.result_is_error &&
+        (!isDirectAgent || /^success$/i.test(reduced.result_status || ''))) {
+      const code = !agyContract.isValidUuid(reduced.conversation_id) || reduced.conversation_mismatch
         ? 'AGY_CONVERSATION_ID_MISSING'
         : !reduced.observed_model
           ? 'AGY_MODEL_OBSERVATION_MISSING'
           : !reduced.model_verified
             ? 'AGY_MODEL_BINDING_MISMATCH'
-            : 'AGY_RESPONSE_TOKEN_MISMATCH';
+            : hasPermissionAutoDenied
+              ? 'AGY_DIRECT_AGENT_PERMISSION_DENIED'
+              : hasToolStepError
+                ? 'AGY_DIRECT_AGENT_TOOL_ERROR'
+                : streamTruncated
+                  ? 'AGY_DIRECT_AGENT_STREAM_TRUNCATED'
+                  : (isDirectAgent && !scopeWithin)
+                    ? 'AGY_DIRECT_AGENT_SCOPE_VIOLATION'
+                    : 'AGY_RESPONSE_TOKEN_MISMATCH';
       failure = {
         failure_category: code.includes('MODEL') ? 'MODEL_ERROR' : 'UNKNOWN_OUTCOME',
         error_code: code,
@@ -838,9 +973,12 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       usage: reduced.usage,
       events_file: runResult.events_file,
       events_sha256: runResult.events_sha256,
+      events_truncated: runResult.events_truncated === true,
+      visible_response_truncated: reduced.visible_response_truncated === true,
       step_count: reduced.step_count,
       exit_code: runResult.exit_code,
-      ...(failure.error_code === 'AGY_RESPONSE_TOKEN_MISMATCH'
+      ...(isDirectAgent ? { scope_diff_verdict: scopeDiffVerdict } : {}),
+      ...(!isDirectAgent && failure.error_code === 'AGY_RESPONSE_TOKEN_MISMATCH'
         ? { protocol_verdict: agyContract.planTerminalProtocolVerdict(reduced, {
           model: planSpec.model, phase: 'plan', planToken, taskToken: token
         }) }
@@ -849,8 +987,9 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     };
     writeAtomic(journalPath, failedJournal);
 
+    const wakePhase = isDirectAgent ? 'BuildComplete' : 'PlanReady';
     const wake = failure.submission_state === 'UNKNOWN'
-      ? emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: 'PlanReady' }) : null;
+      ? emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: wakePhase }) : null;
 
     if (failure.submission_state === 'UNKNOWN') {
       markPoolSlotUnknownIfLeased(root, e, failure.error_code);
@@ -871,6 +1010,8 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     return {
       ok: false,
       stage: 'SUBMISSION',
+      phase,
+      ...(isDirectAgent ? { execution_kind: 'DIRECT_AGENT', scope_diff_verdict: scopeDiffVerdict } : {}),
       code: failure.error_code,
       failure_category: failure.failure_category,
       submission_state: failure.submission_state,
@@ -894,6 +1035,10 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     planSha256 = sha256File(planFile);
   }
 
+  const sanitizedDirectVisible = isDirectAgent
+    ? agyContract.sanitizeVisibleResponse(reduced.visible_response, agyContract.MAX_VISIBLE_STREAM_CHARS).text
+    : null;
+
   const completedJournal = {
     ...initialJournal,
     status: 'COMPLETED',
@@ -907,13 +1052,21 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     result_status: reduced.result_status,
     response_sha256: reduced.response_sha256,
     response_chars: reduced.response_chars,
+    events_truncated: runResult.events_truncated === true,
+    visible_response_truncated: reduced.visible_response_truncated === true,
+    ...(isDirectAgent ? {
+      visible_response: sanitizedDirectVisible,
+      scope_diff_verdict: scopeDiffVerdict,
+      post_baseline_verified: true
+    } : {
+      plan_file: planFile,
+      plan_sha256: planSha256,
+      post_plan_diff_empty: true
+    }),
     step_count: reduced.step_count,
     step_updates: reduced.step_updates,
     events_file: runResult.events_file,
     events_sha256: runResult.events_sha256,
-    plan_file: planFile,
-    plan_sha256: planSha256,
-    post_plan_diff_empty: e.mode === 'Plan' ? true : null,
     completed_at: new Date().toISOString()
   };
   writeAtomic(journalPath, completedJournal);
@@ -941,16 +1094,32 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
   invokeController(root, ['mark', token, 'DISPATCHED', JSON.stringify({
     receipt: receiptPath,
     executor: agyContract.EXECUTOR_ID,
+    ...(isDirectAgent ? { execution_kind: 'DIRECT_AGENT' } : {}),
     local_invocation_id: localInvocationId,
     conversation_id: reduced.conversation_id,
     no_retry: true
   })]);
 
-  const wake = emitAgyTerminalWake(root, e, 'runner-phase-terminal', { phase: 'PlanReady' });
+  const wake = emitAgyTerminalWake(root, e, 'runner-phase-terminal', {
+    phase: isDirectAgent ? 'BuildComplete' : 'PlanReady'
+  });
 
   return {
     ok: true,
     code: 'AGY_DISPATCH_CONFIRMED',
+    phase,
+    ...(isDirectAgent ? {
+      execution_kind: 'DIRECT_AGENT',
+      requested_model: planSpec.model,
+      observed_model: reduced.observed_model,
+      model_verified: true,
+      usage_observed: reduced.usage_observed,
+      usage: reduced.usage,
+      scope_diff_verdict: scopeDiffVerdict,
+      events_file: runResult.events_file,
+      events_sha256: runResult.events_sha256,
+      journal_file: journalPath
+    } : {}),
     task_token: token,
     receipt: receiptPath,
     local_invocation_id: localInvocationId,

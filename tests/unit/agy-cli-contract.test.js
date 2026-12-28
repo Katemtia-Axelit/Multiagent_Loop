@@ -784,3 +784,81 @@ test('reviewed Build accepts a full long Plan and refuses an oversized Windows c
   assert.throws(() => c.buildAgyArgs({ ...args, prompt: 'a'.repeat(24001) }),
     /AGY_PROMPT_EXCEEDS_BOUND/);
 });
+test('direct Agent phase builds accept-edits new-session args and enforces ALLOW + safe write_scope', () => {
+  const agentArgs = c.buildAgyArgs({
+    phase: 'agent',
+    model: 'gemini-helium-high',
+    effort: 'high',
+    prompt: 'TASK_TOKEN: ' + TASK_TOKEN + '\nApply bounded edit.\nTASK_TOKEN: ' + TASK_TOKEN
+  });
+  assert.equal(agentArgs.mode, 'accept-edits');
+  assert.equal(agentArgs.stdin_payload, null);
+  assert.deepEqual(agentArgs.args.slice(0, 8), [
+    '--mode', 'accept-edits',
+    '--model', 'gemini-helium-high',
+    '--effort', 'high',
+    '--output-format', 'stream-json'
+  ]);
+  assert.equal(agentArgs.args.includes('--conversation'), false);
+
+  assert.throws(() => c.buildAgyArgs({
+    phase: 'agent',
+    model: 'gemini-helium-high',
+    effort: 'high',
+    conversationId: CONV_ID,
+    prompt: 'Agent must start new conversation.'
+  }), /AGY_AGENT_MUST_START_NEW_CONVERSATION/);
+
+  const validManifest = { executor: 'agy-cli', mode: 'Agent' };
+  const validEnvelope = {
+    executor: 'agy-cli',
+    mode: 'Agent',
+    mutation: 'ALLOW',
+    write_scope: ['src/app.js'],
+    model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+    prompt: 'TASK_TOKEN: ' + TASK_TOKEN + '\nUpdate src/app.js.\nTASK_TOKEN: ' + TASK_TOKEN
+  };
+  assert.equal(c.isAgyDirectAgent(validEnvelope), true);
+  assert.deepEqual(c.validateAgyTaskContract(validManifest, validEnvelope), []);
+
+  assert.ok(c.validateAgyTaskContract(validManifest, {
+    ...validEnvelope, mutation: 'READ_ONLY'
+  }).includes('AGY_DIRECT_AGENT_REQUIRES_ALLOW_MUTATION'));
+  assert.ok(c.validateAgyTaskContract({ ...validManifest, plan_token: PLAN_TOKEN }, validEnvelope)
+    .includes('AGY_DIRECT_AGENT_PLAN_TOKEN_FORBIDDEN'));
+
+  for (const badScope of [
+    [],
+    ['../outside.js'],
+    ['C:\\abs\\file.js'],
+    ['/abs/file.js'],
+    ['src/notes/secret.md'],
+    ['data/state.json'],
+    ['config/config.json'],
+    ['src/app.js', 'src/App.js']
+  ]) {
+    assert.ok(
+      c.validateAgyTaskContract(validManifest, { ...validEnvelope, write_scope: badScope })
+        .includes('AGY_DIRECT_AGENT_WRITE_SCOPE_INVALID'),
+      'expected invalid scope rejection for ' + JSON.stringify(badScope)
+    );
+  }
+
+  const initEv = c.parseStreamJsonLine(JSON.stringify({
+    event: 'init',
+    conversation_id: CONV_ID,
+    init: { model: 'gemini-helium-high' }
+  }));
+  const resEv = c.parseStreamJsonLine(JSON.stringify({
+    event: 'result',
+    result: { conversation_id: CONV_ID, status: 'SUCCESS', response: 'Applied edit.\nTASK_TOKEN: ' + TASK_TOKEN }
+  }));
+  const reduced = c.reduceStreamEvents([initEv, resEv], {
+    requestedModel: 'gemini-helium-high',
+    taskToken: TASK_TOKEN,
+    phase: 'agent'
+  });
+  assert.equal(reduced.plan_token_last_line, null);
+  assert.equal(reduced.terminal_last_line_token, true);
+  assert.equal(reduced.model_verified, true);
+});

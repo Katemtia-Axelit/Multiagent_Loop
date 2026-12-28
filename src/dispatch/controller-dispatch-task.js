@@ -172,6 +172,8 @@ function parseManifest(raw,token){
  assert(m.mutation==='ALLOW'||m.mutation==='READ_ONLY','INVALID_MUTATION');
  assert(m.mode===undefined||['Agent','Ask','Plan','Debug'].includes(m.mode),'UNSUPPORTED_CURSOR_MODE');
  assert((m.mode===undefined||m.mode==='Agent')||m.mutation==='READ_ONLY','NATIVE_MODE_REQUIRES_READ_ONLY');
+ if(m.executor==='agy-cli'&&(m.mode||'Agent')==='Agent')
+  assert(m.plan_token===undefined,'AGY_DIRECT_AGENT_PLAN_TOKEN_FORBIDDEN');
  assert(Array.isArray(m.allowed_write_files)&&m.allowed_write_files.length<=MAX_WRITE_SCOPE_FILES,
   'WRITE_FILE_LIST_INVALID');
  const hasBuildMutation=m.build_mutation!==undefined;
@@ -207,6 +209,7 @@ function contract(m,body){
  const footer='TASK_TOKEN: '+m.task_token;
  const profiles=phaseProfiles(m);
  const isAgyPlan=m.executor==='agy-cli'&&m.mode==='Plan';
+ const isAgyDirectAgent=m.executor==='agy-cli'&&(m.mode||'Agent')==='Agent';
  const planDirective=isAgyPlan?[
   'AGY Plan 响应为只读，不得修改工作区文件。',
   '最终可见响应必须包含本任务 TASK_ID: '+m.task_id+' 与 TASK_TOKEN: '+m.task_token+'。',
@@ -219,6 +222,12 @@ function contract(m,body){
   '最后一行之外不得改写、拆分或重复该 PLAN_TOKEN。',
   '本次 Plan 使用 '+JSON.stringify(profiles.plan)+'；后续 Build 由 Runner 切换并核验 '+
    JSON.stringify(profiles.build)+'，不要自行替换模型。'
+ ].join('\n')+'\n':'';
+ const agentDirective=isAgyDirectAgent?[
+  'AGY 直接 Agent（accept-edits 新会话）硬约束：仅允许修改已授权写范围内的文件：'+JSON.stringify(scope)+'，须保留工作区已有其他修改。',
+  'HEADLESS EXECUTION CONSTRAINT: Do NOT call run_command or any shell tool in this headless context. Use only file reading/editing tools and defer all command/test execution to the Controller. If any tool call is denied or unavailable, stop immediately and emit a visible final response reporting actual changes and limitations.',
+  'CRITICAL OUTPUT REQUIREMENT: The final line of your response MUST be plain unformatted text (no markdown, no backticks, no quotes, no bullets, no trailing punctuation, and no lines after it) matching this exact line:',
+  'TASK_TOKEN: '+m.task_token
  ].join('\n')+'\n':'';
  const phasePermissionNotice=m.build_scope_policy
   ?'Plan 只读。仅在以下已授权模块内探索，禁止路径为 '+JSON.stringify(m.build_scope_policy.forbidden_paths)+
@@ -238,7 +247,7 @@ function contract(m,body){
      '未完成事项与风险；最后一行严格写原始 TASK_TOKEN。'])
  ].join('\n');
  const prompt='TASK_TOKEN: '+m.task_token+'\nTASK_ID: '+m.task_id+'\n'+
-  (m.mode==='Plan'?'PLAN_TOKEN: '+m.plan_token+'\n':'')+'\n'+planDirective+
+  (m.mode==='Plan'?'PLAN_TOKEN: '+m.plan_token+'\n':'')+'\n'+planDirective+agentDirective+
   (m.build_scope_policy?'在 Plan 内输出唯一 build-scope-proposal-v1 围栏 JSON，字段 schema_version:1、files（每项 path、intent:ADD|MODIFY|DELETE、owner、reason）、interfaces（行为与依赖说明数组）、invariants（验收不变量数组）。逐项列出精确路径。仅为提议，不授予写权。\n':'')+
   protectedNotice+'\n\n'+body.trim()+'\n\n'+footer;
  const e={
@@ -568,6 +577,72 @@ function reviewedDirectAgentEvidence(root,m,e,lease){
    review_sha256:shaFile(file('reviews')),review_decision:review.decision,
    batch_resolution:memberships[0].row.resolution,transcript_sha256:transcript.sha256,
    conversation_id:response.conversation_id,generation_id:response.generation_id,occupancy};
+ }catch{return null}
+}
+function reviewedAgyDirectAgentEvidence(root,m,e,lease){
+ try{
+  if(e.mode!=='Agent'||e.executor!=='agy-cli'||e.mutation!=='ALLOW'||
+   readTaskBinding(root,m.task_token)||lease.task_token!==m.task_token||lease.task_id!==m.task_id||
+   (lease.executor||'cursor')!=='agy-cli'||
+   canonicalWorkspacePath(lease.workspace_path)!==canonicalWorkspacePath(e.workspace))return null;
+  const token=m.task_token,file=(dir)=>path.join(root,dir,token+'.json');
+  const state=readMaybe(file('state')),runtime=readMaybe(file('state/dispatch-auto-runtime')),
+   dispatch=readMaybe(file('dispatches')),collection=readMaybe(file('collections')),review=readMaybe(file('reviews'));
+  const journalFile=path.join(root,'state','agy-cli',token+'.agent.json'),journal=readMaybe(journalFile);
+  if(state?.task_token!==token||state.state!=='CONTROLLER_READY'||state.collection_commit?.status!=='COMMITTED'||
+   state.collection_commit.task_id!==m.task_id||state.collection_sha256!==shaFile(file('collections'))||
+   state.collection_commit.collection_sha256!==state.collection_sha256||!['ACCEPTED','NEEDS_FOLLOWUP'].includes(review?.decision)||
+   review.task_token!==token||review.task_id!==m.task_id||review.collection_sha256!==state.collection_sha256||
+   (runtime&&!(runtime.task_token===token&&runtime.task_id===m.task_id&&runtime.status==='RECEIPT_CONFIRMED'&&
+    runtime.runner_exit_code===0&&Boolean(runtime.runner_exited_at)))||
+   dispatch?.status!=='SUBMITTED'||dispatch.executor!=='agy-cli'||dispatch.task_token!==token||
+   dispatch.task_id!==m.task_id||dispatch.requested_mode!=='Agent'||dispatch.verified_mode!=='Agent'||
+   dispatch.no_retry!==true||dispatch.envelope_sha256!==shaFile(file('envelopes'))||
+   dispatch.pool_identity?.identity_sha256!==lease.identity_sha256||
+   dispatch.pool_identity?.worker_id!==lease.worker_id||
+   canonicalWorkspacePath(dispatch.workspace)!==canonicalWorkspacePath(e.workspace))return null;
+  const expectedModel=agyContract.resolveAgyProfile(e.model_profile).model;
+  const scopeSha=sha(JSON.stringify(e.write_scope));
+  if(journal?.executor!=='agy-cli'||journal.phase!=='agent'||journal.mode!=='Agent'||
+   journal.status!=='COMPLETED'||journal.submission_state!=='SUBMITTED'||journal.no_retry!==true||
+   journal.task_token!==token||journal.task_id!==m.task_id||
+   journal.model_verified!==true||journal.observed_model!==expectedModel||journal.requested_model!==expectedModel||
+   !UUID.test(journal.conversation_id||'')||!agyContract.isValidLocalInvocationId(journal.local_invocation_id)||
+   journal.events_truncated===true||journal.visible_response_truncated===true||
+   !journal.events_file||!fs.existsSync(journal.events_file)||shaFile(journal.events_file)!==journal.events_sha256||
+   journal.approved_write_scope_sha256!==scopeSha||
+   journal.scope_diff_verdict?.status!=='WITHIN_FROZEN_SCOPE')return null;
+  const response=collection?.response_evidence;
+  if(collection?.executor!=='agy-cli'||collection.task_token!==token||collection.envelope?.task_id!==m.task_id||
+   collection.envelope.mode!=='Agent'||
+   collection.identity?.conversation_id!==journal.conversation_id||
+   collection.identity?.local_invocation_id!==journal.local_invocation_id||
+   response?.conversation_id!==journal.conversation_id||
+   (response?.generation_id??null)!==(journal.provider_generation_id??null)||
+   response?.observed_model!==expectedModel||response?.model_verified!==true||
+   collection.approved_build_scope_sha256!==scopeSha||
+   collection.scope_diff_verdict?.status!=='WITHIN_FROZEN_SCOPE'||
+   collection.tools_evidence?.events_sha256!==journal.events_sha256||
+   response.token_present!==true||typeof response.final_response_text!=='string'||
+   !directAgentTokenTail(response.final_response_text,token)||
+   response.final_response_text.trimEnd().split(/\r?\n/).at(-1)!=='TASK_TOKEN: '+token||
+   sha(response.final_response_text)!==response.final_response_sha256)return null;
+  const memberships=findCanonicalMembership(root,token);
+  if(memberships.length!==1||memberships[0].ledger.status!=='CLOSED'||
+   memberships[0].row.task_id!==m.task_id||
+   !directAgentReviewDisposition(review.decision,memberships[0].row.resolution))return null;
+  const ledger=memberships[0].ledger;
+  if(memberships[0].row.resolution==='NEEDS_FOLLOWUP'){
+   if(!closedDirectAgentBatchMatches(root,ledger))return null;
+  }
+  const occupancy=probeOperatorArchiveOccupancy(root,token);
+  if(occupancy.matching_task_process_count!==0||occupancy.shared_ui_lease_available!==true)return null;
+  return {kind:'REVIEWED_TERMINAL_AGY_DIRECT_AGENT',collection_sha256:state.collection_sha256,
+   review_sha256:shaFile(file('reviews')),review_decision:review.decision,
+   batch_resolution:memberships[0].row.resolution,events_sha256:journal.events_sha256,
+   journal_sha256:shaFile(journalFile),conversation_id:journal.conversation_id,
+   local_invocation_id:journal.local_invocation_id,
+   provider_generation_id:journal.provider_generation_id??null,occupancy};
  }catch{return null}
 }
 function bindingRotationTargetSha(root,prior,targetToken){
@@ -903,6 +978,10 @@ function selectExecutorForNewTask(root,m,e){
  const taskUnused=!['dispatches','collections','reviews','state/cursor-focus-free','state/dispatch-auto']
   .some(d=>fs.existsSync(path.join(root,d,m.task_token+'.json')))&&
   !fs.existsSync(path.join(root,'state','agy-cli',m.task_token+'.plan.json'))&&
+  !fs.existsSync(path.join(root,'state','agy-cli',m.task_token+'.agent.json'))&&
+  !fs.existsSync(path.join(root,'state','agy-cli',m.task_token+'.plan.events.jsonl'))&&
+  !fs.existsSync(path.join(root,'state','agy-cli',m.task_token+'.agent.events.jsonl'))&&
+  !fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json'))&&
   !fs.existsSync(path.join(root,'tasks',m.task_token+'.json'));
  const leases=poolEnabled(root)?poolStore.readLeases(root):[];
  const targetNorm=poolContract.normalizeWorkspace(e.workspace);
@@ -949,6 +1028,11 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
    if(e.mode==='Plan'){
     if(isAgy)prepareAgyPlanBinding(m,e,{root});
     else prepareBindingFn(m,e,{root});
+   }else if(isAgy&&e.mode==='Agent'){
+    // Direct Agent does not create a Plan binding; verify the workspace git
+    // baseline before recording the durable send intent.
+    const base=derivedScope.baseline(path.resolve(e.workspace));
+    assert(base&&/^[0-9a-f]{40}$/i.test(base.head||''),'AGY_DIRECT_AGENT_BASELINE_REQUIRED');
    }
    // Persist intent BEFORE the official primary runner can alter the GUI.
    const intent=path.join(root,'state','dispatch-auto',m.task_token+'.json');
@@ -956,6 +1040,7 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
    fs.writeFileSync(intent,JSON.stringify({
     schema_version:1,task_token:m.task_token,task_id:m.task_id,
     ...(isAgy?{executor:'agy-cli'}:{}),
+    ...(isAgy&&e.mode==='Agent'?{execution_kind:'DIRECT_AGENT',allowed_write_scope_sha256:sha(JSON.stringify(e.write_scope))}:{}),
     envelope_sha256:ready.sha256,requested_mode:e.mode,
     requested_model_profile:planProfile(m),requested_plan_model_profile:planProfile(m),
     requested_build_model_profile:buildProfile(m),
@@ -3939,8 +4024,10 @@ async function main(argv){
   if(e.mode==='Agent'&&!readTaskBinding(ROOT,token)){
    const resource=selectPoolResource(ROOT,e);
    assert(resource,'POOL_RESOURCE_NOT_REGISTERED');
-   const result=poolStore.releaseSlotLease(ROOT,poolIdentityFromManifest(ROOT,e,resource),{
-    verifyDirectAgent:lease=>reviewedDirectAgentEvidence(ROOT,m,e,lease)});
+   const verifyDirectAgent=e.executor==='agy-cli'
+    ?lease=>reviewedAgyDirectAgentEvidence(ROOT,m,e,lease)
+    :lease=>reviewedDirectAgentEvidence(ROOT,m,e,lease);
+   const result=poolStore.releaseSlotLease(ROOT,poolIdentityFromManifest(ROOT,e,resource),{verifyDirectAgent});
    assert(result.ok,result.code);
    return {ok:true,token,...result};
   }
@@ -3975,7 +4062,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,prepareAgyPlanBinding,selectExecutorForNewTask,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,

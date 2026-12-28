@@ -7,6 +7,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { probe: probePlanArtifact } = require('../core/plan-artifact-proof.js');
 const phasePaths = require('../core/phase-result-paths.js');
+const agyContract = require('../core/agy-cli-contract.js');
 
 const HOME = os.homedir();
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
@@ -1810,10 +1811,189 @@ function collectAgyBuild(token) {
   });
 }
 
+function collectAgyDirectAgent(token) {
+  sanitizeToken(token);
+  const taskFile = taskPath(token);
+  const dispatchFile = dispatchPath(token);
+  const journalFile = path.join(STATE_DIR, 'agy-cli', sanitizeToken(token) + '.agent.json');
+  const task = readJsonMaybe(taskFile);
+  const dispatch = readJsonMaybe(dispatchFile);
+  const journal = readJsonMaybe(journalFile);
+  const expectedModel = (() => {
+    try { return agyContract.resolveAgyProfile(task?.model_profile).model; } catch { return null; }
+  })();
+  const scopeSha = Array.isArray(task?.write_scope)
+    ? crypto.createHash('sha256').update(JSON.stringify(task.write_scope)).digest('hex').toUpperCase()
+    : null;
+  const validBase = Boolean(
+    task && task.executor === 'agy-cli' && task.mode === 'Agent' && task.mutation === 'ALLOW' &&
+    Array.isArray(task.write_scope) && task.write_scope.length > 0 &&
+    dispatch && dispatch.status === 'SUBMITTED' && dispatch.executor === 'agy-cli' &&
+    dispatch.task_token === token && dispatch.task_id === task.task_id &&
+    dispatch.requested_mode === 'Agent' && dispatch.verified_mode === 'Agent' &&
+    dispatch.no_retry === true && dispatch.envelope_sha256 === sha256File(taskFile) &&
+    journal && journal.executor === 'agy-cli' && journal.phase === 'agent' && journal.mode === 'Agent' &&
+    journal.status === 'COMPLETED' && journal.submission_state === 'SUBMITTED' && journal.no_retry === true &&
+    journal.task_token === token && journal.task_id === task.task_id &&
+    sameWorkspacePath(journal.workspace, task.workspace) &&
+    agyContract.isValidUuid(journal.conversation_id) && dispatch.conversation_id === journal.conversation_id &&
+    agyContract.isValidLocalInvocationId(journal.local_invocation_id) &&
+    dispatch.local_invocation_id === journal.local_invocation_id &&
+    expectedModel && journal.model_verified === true &&
+    journal.observed_model === expectedModel && journal.requested_model === expectedModel &&
+    journal.events_truncated !== true && journal.visible_response_truncated !== true &&
+    typeof journal.visible_response === 'string' && journal.visible_response.length > 0 &&
+    journal.visible_response.trimEnd().split(/\r?\n/).at(-1) === 'TASK_TOKEN: ' + token &&
+    crypto.createHash('sha256').update(journal.visible_response, 'utf8').digest('hex').toUpperCase() === journal.response_sha256 &&
+    scopeSha && journal.approved_write_scope_sha256 === scopeSha &&
+    journal.scope_diff_verdict?.status === 'WITHIN_FROZEN_SCOPE' &&
+    journal.events_file && fs.existsSync(journal.events_file) && sha256File(journal.events_file) === journal.events_sha256
+  );
+  if (!validBase) {
+    return fail('AGY_DIRECT_AGENT_EVIDENCE_INVALID', 'AGY Direct Agent evidence could not be verified', { task_token: token });
+  }
+  // Cross-check the persisted sanitized event stream to ensure unique init/result and no tool errors.
+  const events = parseJsonl(journal.events_file);
+  const inits = events.filter((ev) => ev.type === 'init');
+  const results = events.filter((ev) => ev.type === 'result');
+  const hasStepError = events.some((ev) => ev.type === 'step_update' && ev.is_error === true);
+  const hasMismatchConv = events.some((ev) => ev.conversation_id && ev.conversation_id !== journal.conversation_id);
+  const streamValid =
+    inits.length === 1 && results.length === 1 &&
+    inits[0].conversation_id === journal.conversation_id &&
+    inits[0].model === journal.observed_model &&
+    results[0].conversation_id === journal.conversation_id &&
+    results[0].is_error === false &&
+    /^success$/i.test(results[0].status || '') &&
+    results[0].response_sha256 === journal.response_sha256 &&
+    results[0].visible_response_truncated !== true &&
+    !hasStepError && !hasMismatchConv;
+  if (!streamValid) {
+    return fail('AGY_DIRECT_AGENT_STREAM_INVALID', 'AGY Direct Agent event stream failed verification', { task_token: token });
+  }
+  const match = {
+    path: journal.events_file,
+    sha256: journal.events_sha256,
+    conversation_id: journal.conversation_id,
+    generation_id: journal.provider_generation_id ?? null,
+    local_invocation_id: journal.local_invocation_id,
+    workspace: task.workspace,
+    final_response_time: journal.completed_at
+  };
+  let result;
+  try {
+    result = withLedgerMutationLock(ROOT, { operation: 'COLLECT_AGY_AGENT_COMMIT', task_token: token }, () => {
+      const membership = collectorMembershipLocked(token, task);
+      let prior = readStateIfExists(token);
+      const output = collectionPath(token);
+      if (prior?.state === 'CONTROLLER_READY' && fs.existsSync(output)) {
+        const existing = readJsonMaybe(output);
+        if (!existing || existing.task_token !== token) {
+          return { kind: 'FAIL', code: 'READY_STATE_COLLECTION_INVALID_NO_OVERWRITE' };
+        }
+        const digest = sha256File(output);
+        if (prior.collection_commit?.status === 'COMMITTED' &&
+            (prior.collection_commit.collection_sha256 !== digest || prior.collection_sha256 !== digest)) {
+          return { kind: 'FAIL', code: 'COLLECTION_COMMIT_MISMATCH' };
+        }
+        return { kind: 'READY', collection: existing, collection_path: output, collection_sha256: digest, state: prior, idempotent: true };
+      }
+      if (membership.ledger.status !== 'OPEN' || membership.row.resolution) {
+        return { kind: 'FAIL', code: 'LATE_HANDOFF_AFTER_TERMINAL_RESOLUTION' };
+      }
+      if (!['READY', 'DISPATCHED', 'RUNNING'].includes(prior?.state)) {
+        return { kind: 'FAIL', code: 'STATE_NOT_ELIGIBLE_FOR_COLLECTION', state: prior?.state || null };
+      }
+      if (prior.state !== 'RUNNING') {
+        prior = writeStateUnlocked(token, 'RUNNING', {
+          operation: 'collect',
+          executor: 'agy-cli',
+          execution_kind: 'DIRECT_AGENT',
+          local_invocation_id: journal.local_invocation_id
+        });
+      }
+      const collection = {
+        schema_version: 1,
+        executor: 'agy-cli',
+        phase: 'AgentComplete',
+        execution_kind: 'DIRECT_AGENT',
+        task_token: token,
+        collected_at: nowIso(),
+        identity: {
+          workspace: task.workspace,
+          conversation_id: journal.conversation_id,
+          generation_id: journal.provider_generation_id ?? null,
+          provider_generation_id: journal.provider_generation_id ?? null,
+          local_invocation_id: journal.local_invocation_id
+        },
+        response_evidence: {
+          timestamp: journal.completed_at,
+          conversation_id: journal.conversation_id,
+          generation_id: journal.provider_generation_id ?? null,
+          requested_model: journal.requested_model,
+          observed_model: journal.observed_model,
+          model: journal.observed_model,
+          model_verified: true,
+          final_response_text: journal.visible_response,
+          final_response_sha256: journal.response_sha256,
+          final_response_chars: journal.response_chars,
+          token_present: true,
+          token_last_line_verified: true
+        },
+        usage_evidence: {
+          usage_observed: journal.usage_observed === true,
+          usage: journal.usage_observed ? journal.usage : null
+        },
+        tools_evidence: {
+          events_path: journal.events_file,
+          events_sha256: journal.events_sha256,
+          step_count: journal.step_count || 0,
+          steps: journal.step_updates || []
+        },
+        agent_journal: {
+          path: journalFile,
+          sha256: sha256File(journalFile)
+        },
+        approved_build_scope_sha256: journal.approved_write_scope_sha256,
+        scope_diff_verdict: journal.scope_diff_verdict,
+        dispatch: { path: dispatchFile, ...dispatch },
+        envelope: {
+          path: taskFile, task_id: task.task_id, mode: task.mode, workspace: task.workspace,
+          mutation: task.mutation, write_scope: task.write_scope,
+          subagent_policy: task.subagent_policy, executor: 'agy-cli'
+        },
+        review_required: true
+      };
+      const committed = commitCollectionLocked(token, membership, match, collection);
+      return { kind: 'READY', ...committed, idempotent: false };
+    });
+  } catch (error) {
+    return fail(error.code || error.message || 'AGY_DIRECT_AGENT_COLLECTION_FAILED', 'AGY Direct Agent Collection refused', { task_token: token });
+  }
+  if (result.kind === 'FAIL') {
+    return fail(result.code || 'AGY_DIRECT_AGENT_COLLECTION_FAILED', 'AGY Direct Agent Collection refused', { task_token: token, state: result.state || null });
+  }
+  const event = ensureReadyEvent(token, result.collection_path, result.collection);
+  return ok({
+    code: result.idempotent ? 'CONTROLLER_READY_ALREADY_COLLECTED' : 'CONTROLLER_READY',
+    executor: 'agy-cli',
+    execution_kind: 'DIRECT_AGENT',
+    idempotent: !!result.idempotent,
+    task_token: token,
+    collection: result.collection_path,
+    collection_sha256: result.collection_sha256,
+    state: result.state,
+    event: event.path,
+    event_status: event.skipped || 'ENSURED',
+    evidence: result.collection
+  });
+}
+
 function collect(token,options={}){
  sanitizeToken(token);
  const env = readJsonMaybe(taskPath(token));
  if (env?.executor === 'agy-cli' && agyBuildPhase(token)) return collectAgyBuild(token);
+ if (env?.executor === 'agy-cli' && env?.mode === 'Agent') return collectAgyDirectAgent(token);
  const matches = findHandoffMatches(token);
   let result;
   try {
@@ -2006,8 +2186,12 @@ function reviewTaskLocked(token, decision, noteText) {
       collection.derived_scope_verdict?.status !== 'WITHIN_FROZEN_SCOPE') {
     return fail('DERIVED_BUILD_SCOPE_NOT_VERIFIED', 'Build changes require scope review', { task_token: token });
   }
-  if (decision === 'ACCEPTED' && collection.approved_build_scope_sha256 &&
-      collection.scope_diff_verdict?.status !== 'WITHIN_FROZEN_SCOPE') {
+  if (decision === 'ACCEPTED' &&
+      ((collection.approved_build_scope_sha256 &&
+        collection.scope_diff_verdict?.status !== 'WITHIN_FROZEN_SCOPE') ||
+       (collection.executor === 'agy-cli' && collection.envelope?.mode === 'Agent' &&
+        (!collection.approved_build_scope_sha256 ||
+         collection.scope_diff_verdict?.status !== 'WITHIN_FROZEN_SCOPE')))) {
     return fail('AGY_BUILD_SCOPE_NOT_VERIFIED', 'Build changes exceeded approved scope or modified preexisting dirty files', { task_token: token });
   }
   const marker = state.collection_commit || null;
