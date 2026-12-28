@@ -1381,3 +1381,137 @@ test('queueAgyContinuation rejects contradictory wake_target without writing SEN
     }).code, 'AGY_CONTINUATION_IDENTITY_INVALID_NO_SEND');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('legitimate infra AGY terminal and failure events route to authorized INFRA target while unknown or conflicting identities fail closed', () => {
+  const { messageRoute, INFRA, LEARNING } = require('../../src/core/dispatcher-notification-route.js');
+  const infraThread = '01a2785c-625d-79a1-b728-68899efd09e7';
+  const dynamicBoundThread = '33333333-4444-4555-8666-777777778888';
+  const learningThread = '01a2a25e-3161-7a01-8e1e-49986b27bed8';
+  const convId = '78fd4745-df10-4597-9ec6-b49e5490259d';
+  const invId = 'agy_inv_59c9f96c-de54-4e40-a5c7-e40f7954c306';
+  const wsHash = 'D'.repeat(64);
+
+  const makeInfraDetails = (overrides = {}) => ({
+    schema_version: 1,
+    event_type: 'runner-phase-terminal',
+    executor: 'agy-cli',
+    task_id: 'DOT-INFRA-86-1546-HANDOFF-BOUND-20261228',
+    task_token: 'DOT_INFRA_86_1546_HANDOFF_BOUND_20261228',
+    project_id: 'Multiagent_Loop',
+    phase: 'PlanReady',
+    conversation_id: convId,
+    local_invocation_id: invId,
+    target_thread_id: infraThread,
+    target_thread_source: 'REGISTERED_TASK_BINDING',
+    workspace_sha256: wsHash,
+    send_state: 'CONFIRMED',
+    receiver_status: 'AGY_CLI_PLAN_READY_CONFIRMED',
+    claim_id: null,
+    no_retry: true,
+    wake_target: {
+      mismatch: false,
+      select_or_click_wrong_thread: false,
+      expected_thread_id: infraThread,
+      conversation_id: convId,
+      local_invocation_id: invId,
+      wake_send_state: 'CONFIRMED'
+    },
+    ...overrides
+  });
+
+  const makeInfraRecord = (details, overrides = {}) => ({
+    schema_version: 1,
+    message_id: '86868686-1546-4546-8546-154615461546',
+    kind: 'system_event',
+    source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+    target: { role: 'dot', id: 'main-controller' },
+    project_id: 'Multiagent_Loop',
+    task_id: details.task_id,
+    original_body: JSON.stringify(details),
+    ...overrides
+  });
+
+  // Positive: registered infra #86 PlanReady terminal event with registered infra controller
+  const details86 = makeInfraDetails();
+  const rec86 = makeInfraRecord(details86);
+  const route86 = messageRoute(rec86, INFRA, 125, { details: details86 });
+  assert.equal(route86.repo, INFRA);
+  assert.equal(route86.issue, 86);
+  assert.equal(route86.marker, 'DOT-INFRA-86-DISPATCHER-20261222');
+  assert.equal(route86.title_marker, 'DOT-INFRA-86-DISPATCHER-20261222');
+  assert.equal(route86.target_thread_id, infraThread);
+  assert.equal(route86.project_id, 'Multiagent_Loop');
+  assert.equal(route86.task_id, details86.task_id);
+  assert.equal(route86.conversation_id, convId);
+  assert.equal(route86.workspace_sha256, wsHash);
+  assert.equal(messageRoute(rec86, LEARNING, 136, { details: details86 }), null);
+
+  // A claimed source does not register an arbitrary controller.
+  const boundDetails = makeInfraDetails({
+    target_thread_id: dynamicBoundThread,
+    target_thread_source: 'POOL_LEASE_CONTROLLER',
+    phase: 'DirectAgent',
+    receiver_status: 'AGY_CLI_DIRECT_AGENT_CONFIRMED',
+    wake_target: {
+      mismatch: false,
+      select_or_click_wrong_thread: false,
+      expected_thread_id: dynamicBoundThread,
+      conversation_id: convId,
+      local_invocation_id: invId,
+      wake_send_state: 'CONFIRMED'
+    }
+  });
+  assert.equal(messageRoute(makeInfraRecord(boundDetails), INFRA, 125, { details: boundDetails }), null);
+
+  // Positive: registered infra #84 runner-wake-failure with null conversation_id
+  const details84 = makeInfraDetails({
+    event_type: 'runner-wake-failure',
+    task_id: 'DOT-INFRA-84-CU-AGY-FAIL-20261228',
+    task_token: 'DOT_INFRA_84_CU_AGY_FAIL_20261228',
+    phase: 'BuildComplete',
+    conversation_id: null,
+    send_state: 'UNKNOWN',
+    receiver_status: 'AGY_CLI_UNKNOWN_NO_RETRY',
+    wake_target: {
+      mismatch: false,
+      select_or_click_wrong_thread: false,
+      expected_thread_id: infraThread,
+      conversation_id: null,
+      local_invocation_id: invId,
+      wake_send_state: 'UNKNOWN'
+    }
+  });
+  const route84 = messageRoute(makeInfraRecord(details84), INFRA, 103, { details: details84 });
+  assert.equal(route84.issue, 84);
+  assert.equal(route84.marker, 'DOT-INFRA-84-CU-POLICY-20261222');
+  assert.equal(route84.conversation_id, null);
+
+  // Negative: prefix alone / unknown task, unknown controller without registered binding, learning controller,
+  // wrong project, missing/contradictory terminal evidence must fail closed
+  const negatives = [
+    [makeInfraRecord(makeInfraDetails({ task_id: 'DOT-INFRA-999-UNREGISTERED-20261228',
+      task_token: 'DOT_INFRA_999_UNREGISTERED_20261228' })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ task_id: 'DOT-INFRA-86', task_token: 'DOT_INFRA_86_SHORT' })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ target_thread_id: dynamicBoundThread, target_thread_source: null,
+      wake_target: undefined })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ target_thread_id: dynamicBoundThread, target_thread_source: 'MANIFEST_OVERRIDE',
+      wake_target: { mismatch: false, select_or_click_wrong_thread: false,
+        expected_thread_id: dynamicBoundThread, conversation_id: convId, local_invocation_id: invId } })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ target_thread_id: learningThread,
+      wake_target: { mismatch: false, select_or_click_wrong_thread: false,
+        expected_thread_id: learningThread, conversation_id: convId, local_invocation_id: invId } })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ task_id: 'DOT-LEARN-1510-M02-AGY-WAKE-20261228',
+      task_token: 'DOT_LEARN_1510_M02_AGY_WAKE_20261228' })), INFRA, 125],
+    [makeInfraRecord(details86, { project_id: 'unregistered-project' }), INFRA, 125],
+    [makeInfraRecord(details86, { body: JSON.stringify({ ...details86, project_id: 'super-automation-learning-tool' }) }), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ no_retry: false })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ conversation_id: null })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ receiver_status: 'AGY_CLI_BUILD_COMPLETE_CONFIRMED' })), INFRA, 125],
+    [makeInfraRecord(makeInfraDetails({ wake_target: { mismatch: true, select_or_click_wrong_thread: false,
+      expected_thread_id: infraThread, conversation_id: convId, local_invocation_id: invId } })), INFRA, 125],
+    [makeInfraRecord(details86, { source: { role: 'runner', id: 'unregistered-runner' } }), INFRA, 125]
+  ];
+  for (const [rec, repo, num] of negatives) {
+    assert.equal(messageRoute(rec, repo, num), null, JSON.stringify(rec.task_id));
+  }
+});

@@ -688,3 +688,305 @@ test('1435 18,059-char public Plan inheritance preserves SHA-256, full plan boun
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('18059 and 14231 char public sources pass initial Plan/Agent contract & buildAgyArgs, avoid duplication in same-conversation Build, and fail before intent on oversize or unverified delivery', async () => {
+  const agyContract = require('../../src/core/agy-cli-contract.js');
+  const dispatchTask = require('../../src/dispatch/controller-dispatch-task.js');
+
+  const makeLongPlanText = (targetLength, label, taskId, taskToken, planToken) => {
+    const head = `# ${label} Full Public Plan\nTASK_ID: ${taskId}\nTASK_TOKEN: ${taskToken}\n`;
+    const mid = '## Middle Architectural Requirement\n- Preserve completed src/part1.js and finish src/part2.js.\n';
+    const tail = `\n## Tail Boundary Requirement\n- Must finish ITEM-2 in src/part2.js.\nPLAN_TOKEN: ${planToken}\n`;
+    const padLen = targetLength - (head.length + mid.length + tail.length);
+    assert.ok(padLen > 0);
+    const line = 'Synthetic public plan requirement line for length-grounded inheritance validation.\n';
+    const reps = Math.floor(padLen / line.length);
+    const rem = padLen - reps * line.length;
+    const half = Math.floor(reps / 2);
+    const text = head + line.repeat(half) + mid + line.repeat(reps - half) + 'z'.repeat(rem) + tail;
+    assert.equal(text.length, targetLength);
+    return text;
+  };
+
+  for (const [label, planChars] of [['PR297', 18059], ['1546', 14231]]) {
+    const base = fs.mkdtempSync(path.join(realTmpDir(), `inherit-${label.toLowerCase()}-`));
+    const root = path.join(base, 'data-root');
+    fs.mkdirSync(root, { recursive: true });
+    const repo = makeRepo(base, `ws-${label.toLowerCase()}`);
+    const previousWorkspace = process.env.CONTROLLER_LOOP_WS_MULTIAGENT_LOOP;
+    process.env.CONTROLLER_LOOP_WS_MULTIAGENT_LOOP = repo;
+    const stub = path.join(base, 'fake-agy-build.js');
+    fs.writeFileSync(stub, `'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const prompt = args[args.length - 1] || '';
+if (process.env.CAPTURE_BUILD_PROMPT_PATH) {
+  fs.writeFileSync(process.env.CAPTURE_BUILD_PROMPT_PATH, prompt, 'utf8');
+}
+const conv = args[args.indexOf('--conversation') + 1];
+const model = args[args.indexOf('--model') + 1];
+const token = (prompt.match(/TASK_TOKEN:\\s*([A-Z0-9_]+)/) || [])[1] || '';
+fs.writeFileSync(path.join(process.cwd(), 'src', 'part2.js'), 'exports.two = 2;\\n');
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: conv, init: { model } }) + '\\n');
+process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: conv, status: 'SUCCESS', response: 'Build complete.\\nTASK_TOKEN: ' + token } }) + '\\n');
+`, 'utf8');
+
+    const srcToken = `DOT_INFRA_86_${label}_SRC_20261228`;
+    const srcTaskId = `DOT-INFRA-86-${label}-SRC-20261228`;
+    const succToken = `DOT_INFRA_86_${label}_SUCC_20261228`;
+    const succTaskId = `DOT-INFRA-86-${label}-SUCC-20261228`;
+    const succPlanToken = `DOT_INFRA_86_${label}_PLAN_20261228`;
+    const batchId = `BATCH_INFRA_${label}_20261228`;
+
+    try {
+      const baseSpec = seedAgyFailedSource(root, repo, srcToken, srcTaskId, { truncated: true });
+      const srcPlanRel = `state/agy-cli/${srcToken}.public-plan.md`;
+      const srcPlanPath = path.join(root, srcPlanRel);
+      const srcPlanText = makeLongPlanText(planChars, label, srcTaskId, srcToken, `${srcToken}_PLAN`);
+      fs.writeFileSync(srcPlanPath, srcPlanText, 'utf8');
+      const srcPlanSha = shaFile(srcPlanPath);
+
+      const inheritance = {
+        ...baseSpec,
+        source_evidence: baseSpec.source_evidence.map((ev) =>
+          ev.kind === 'plan' ? { ...ev, sha256: srcPlanSha } : ev
+        )
+      };
+
+      const verified = runInheritance.verifyInheritanceOnDisk({
+        root, spec: inheritance, workspace: repo, currentTaskToken: succToken,
+        baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+      });
+      assert.equal(verified.ok, true);
+      const snapshot = runInheritance.persistInheritanceSnapshot({
+        root, spec: inheritance, workspace: repo, taskToken: succToken
+      });
+      verified.snapshot_sha256 = snapshot.sha256;
+
+      // 1. Direct contract() & buildAgyArgs for Plan phase preserve full 18059 / 14231 source
+      const manifest = {
+        schema_version: 1,
+        executor: 'agy-cli',
+        task_token: succToken,
+        task_id: succTaskId,
+        plan_token: succPlanToken,
+        batch_id: batchId,
+        batch_title: `Real length ${label} inheritance verification`,
+        create_batch_if_missing: true,
+        purpose: `Verify ${planChars} char public plan inheritance through Plan and same-conversation Build`,
+        mode: 'Plan',
+        mutation: 'READ_ONLY',
+        allowed_write_files: [],
+        build_mutation: 'ALLOW',
+        build_allowed_write_files: ['src/part2.js'],
+        plan_model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+        build_model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+        deliverables: ['src/part2.js'],
+        max_tool_calls: 10,
+        max_debug_cycles: 1,
+        workspace: repo,
+        codex_thread_id: '01a2785c-625d-79a1-b728-68899efd09e7',
+        codex_thread_title: 'Multiagent Loop',
+        run_artifact_inheritance: inheritance
+      };
+
+      const savedOffline = process.env.CONTROLLER_LOOP_WAKE_OFFLINE;
+      let envelope;
+      process.env.CONTROLLER_LOOP_WAKE_OFFLINE = '1';
+      try {
+        envelope = dispatchTask.contract(
+          manifest,
+          'Produce and execute the continuation plan using the inherited verified public plan and remaining items only. '.repeat(2),
+          { root }
+        );
+      } finally {
+        if (savedOffline === undefined) delete process.env.CONTROLLER_LOOP_WAKE_OFFLINE; else process.env.CONTROLLER_LOOP_WAKE_OFFLINE = savedOffline;
+      }
+
+      // Negative: a secret inside the long inherited public plan fails closed during contract construction
+      const leakyPlanText = srcPlanText.replace('## Middle Architectural Requirement', '## Middle Architectural Requirement\nBearer secretLeakInsideLongPlan12345');
+      const leakyPlanRel = `state/agy-cli/${srcToken}.leaky-plan.md`;
+      fs.writeFileSync(path.join(root, leakyPlanRel), leakyPlanText, 'utf8');
+      const leakySha = shaFile(path.join(root, leakyPlanRel));
+      const leakyManifest = {
+        ...manifest,
+        run_artifact_inheritance: {
+          ...inheritance,
+          source_evidence: inheritance.source_evidence.map((ev) =>
+            ev.kind === 'plan' ? { ...ev, rel_path: leakyPlanRel, sha256: leakySha } : ev
+          )
+        }
+      };
+      assert.throws(
+        () => dispatchTask.contract(
+          leakyManifest,
+          'Produce and execute the continuation plan using the inherited verified public plan and remaining items only. '.repeat(2),
+          { root }
+        ),
+        /AGY_PROMPT_SECRET_REJECTED_NO_SEND/
+      );
+
+      assert.equal(envelope.prompt.includes(`> # ${label} Full Public Plan`), true);
+      assert.equal(envelope.prompt.includes('> ## Middle Architectural Requirement'), true);
+      assert.equal(envelope.prompt.includes('> ## Tail Boundary Requirement'), true);
+      assert.equal(envelope.prompt.includes(srcPlanSha), true);
+      assert.equal(envelope.prompt.includes('Remaining Write Scope ONLY: ["src/part2.js"]'), true);
+      assert.equal(envelope.prompt.includes('- [ITEM-2] Finish exports.two = 2 in src/part2.js -> ["src/part2.js"]'), true);
+      assert.deepEqual(agyContract.validateAgyTaskContract(manifest, envelope), []);
+
+      const planCliPrompt = envelope.prompt.slice(0, -(`\nTASK_TOKEN: ${succToken}`).length) + `\nPLAN_TOKEN: ${succPlanToken}`;
+      const planArgs = agyContract.buildAgyArgs({
+        phase: 'plan',
+        model: 'gemini-helium-high',
+        effort: 'high',
+        prompt: planCliPrompt
+      });
+      assert.equal(planArgs.args.at(-1), planCliPrompt);
+      assert.ok(planArgs.prompt_chars > 9500 && planArgs.prompt_chars <= agyContract.MAX_INHERITED_PROMPT_CHARS);
+
+      // 2. Same-conversation Build retains full reviewed Plan, constraints, and remaining items WITHOUT duplicating source plan
+      const convId = '33333333-4444-4555-8666-777777778888';
+      const planInvId = 'agy_inv_33333333-4444-4555-8666-777777778888';
+      const reviewedPlanFile = path.join(root, 'state', 'agy-plans', `${succToken}.plan.md`);
+      fs.mkdirSync(path.dirname(reviewedPlanFile), { recursive: true });
+      const reviewedPlanText = makeLongPlanText(planChars, `${label}-REVIEWED`, succTaskId, succToken, succPlanToken);
+      fs.writeFileSync(reviewedPlanFile, reviewedPlanText, 'utf8');
+      const reviewedPlanSha = shaFile(reviewedPlanFile);
+
+      const planJournalPath = path.join(root, 'state', 'agy-cli', `${succToken}.plan.json`);
+      fs.writeFileSync(planJournalPath, JSON.stringify({
+        schema_version: 1,
+        executor: 'agy-cli',
+        phase: 'plan',
+        mode: 'Plan',
+        task_id: succTaskId,
+        task_token: succToken,
+        status: 'COMPLETED',
+        submission_state: 'SUBMITTED',
+        no_retry: true,
+        conversation_id: convId,
+        local_invocation_id: planInvId,
+        canonical_prompt_sha256: agyContract.sha256(envelope.prompt),
+        inheritance_contract_sha256: verified.contract_sha256,
+        inheritance_snapshot_sha256: snapshot.sha256,
+        source_task_token: srcToken,
+        plan_token: succPlanToken,
+        plan_file: reviewedPlanFile,
+        plan_sha256: reviewedPlanSha,
+        workspace: repo
+      }, null, 2));
+
+      const reviewFile = path.join(root, 'reviews', `${succToken}.json`);
+      fs.mkdirSync(path.dirname(reviewFile), { recursive: true });
+      fs.writeFileSync(reviewFile, JSON.stringify({
+        schema_version: 1,
+        task_id: succTaskId,
+        task_token: succToken,
+        decision: 'ACCEPTED'
+      }, null, 2));
+      const reviewSha = shaFile(reviewFile);
+
+      bindingStore.writeTaskBinding(root, {
+        schema_version: 1,
+        state: 'ARMED',
+        no_retry: true,
+        executor: 'agy-cli',
+        task_id: succTaskId,
+        task_token: succToken,
+        phase: 'BuildComplete',
+        plan_token: succPlanToken,
+        expected_workspace: repo,
+        expected_model: 'gemini-4-hydrogen-high',
+        codex_thread_id: '01a2785c-625d-79a1-b728-68899efd09e7',
+        codex_thread_title: 'Multiagent Loop',
+        plans_directory: path.dirname(reviewedPlanFile),
+        conversation_id: convId,
+        plan_local_invocation_id: planInvId,
+        plan_provider_generation_id: null,
+        build_plan_file: reviewedPlanFile,
+        build_plan_sha256: reviewedPlanSha,
+        plan_review_sha256: reviewSha
+      });
+
+      const partialPath = path.join(repo, 'src', 'part2.js');
+      const partialBeforeBuild = fs.readFileSync(partialPath);
+      const captureFile = path.join(base, 'captured-build-prompt.txt');
+      process.env.CAPTURE_BUILD_PROMPT_PATH = captureFile;
+      process.env.CONTROLLER_LOOP_WAKE_OFFLINE = '1';
+      try {
+        const buildOut = await dispatchTask.invokeBuildOnce(manifest, envelope, {
+          root,
+          workspace: repo,
+          agyExe: stub
+        });
+        assert.equal(buildOut.stage, 'AGY_BUILD_COMPLETED_NO_RETRY');
+      } finally {
+        delete process.env.CAPTURE_BUILD_PROMPT_PATH;
+        if (savedOffline === undefined) delete process.env.CONTROLLER_LOOP_WAKE_OFFLINE; else process.env.CONTROLLER_LOOP_WAKE_OFFLINE = savedOffline;
+      }
+
+      const capturedBuildPrompt = fs.readFileSync(captureFile, 'utf8');
+      assert.ok(capturedBuildPrompt.length <= agyContract.MAX_BUILD_PROMPT_CHARS);
+      assert.equal(capturedBuildPrompt.includes(`# ${label}-REVIEWED Full Public Plan`), true);
+      assert.equal(capturedBuildPrompt.includes('## Tail Boundary Requirement'), true);
+      assert.equal(capturedBuildPrompt.includes('already delivered in full in same-conversation Plan turn'), true);
+      assert.equal(capturedBuildPrompt.includes(`plan_local_invocation_id=${planInvId}`), true);
+      assert.equal(capturedBuildPrompt.includes(`canonical_prompt_sha256=${agyContract.sha256(envelope.prompt)}`), true);
+      assert.equal(capturedBuildPrompt.includes(`> # ${label} Full Public Plan`), false);
+      assert.equal(capturedBuildPrompt.includes('Remaining Write Scope ONLY: ["src/part2.js"]'), true);
+      assert.equal(capturedBuildPrompt.includes('- [ITEM-2] Finish exports.two = 2 in src/part2.js -> ["src/part2.js"]'), true);
+
+      // Restore the original partial fixture so independent negative checks reach their intended guard.
+      fs.writeFileSync(partialPath, partialBeforeBuild);
+
+      // 3. Negative: unverified same-conversation Plan delivery or oversize reviewed Plan fails BEFORE intent exists
+      const intentFile = path.join(root, 'state', 'agy-build-invocations', `${succToken}.json`);
+      fs.unlinkSync(intentFile);
+      const eventsFile = path.join(root, 'state', 'agy-cli', `${succToken}.build.events.jsonl`);
+      if (fs.existsSync(eventsFile)) fs.unlinkSync(eventsFile);
+
+      const tamperedPlanJournal = JSON.parse(fs.readFileSync(planJournalPath, 'utf8'));
+      fs.writeFileSync(planJournalPath, JSON.stringify({
+        ...tamperedPlanJournal,
+        canonical_prompt_sha256: 'F'.repeat(64)
+      }, null, 2));
+      process.env.CONTROLLER_LOOP_WAKE_OFFLINE = '1';
+      try {
+        await assert.rejects(
+          () => dispatchTask.invokeBuildOnce(manifest, envelope, { root, workspace: repo, agyExe: stub }),
+          /AGY_BUILD_INHERITED_PLAN_DELIVERY_UNVERIFIED_NO_RETRY/
+        );
+      } finally {
+        if (savedOffline === undefined) delete process.env.CONTROLLER_LOOP_WAKE_OFFLINE; else process.env.CONTROLLER_LOOP_WAKE_OFFLINE = savedOffline;
+      }
+      assert.equal(fs.existsSync(intentFile), false);
+
+      // Restore verified journal, then make reviewedPlanText (~23,200 chars: under 24000 alone, over 24000 with Build wrapper + inheritance section) -> must fail BEFORE intentFile
+      fs.writeFileSync(planJournalPath, JSON.stringify(tamperedPlanJournal, null, 2));
+      const oversizedPlan = reviewedPlanText + '\n' + 'x'.repeat(23200 - reviewedPlanText.length);
+      assert.ok(oversizedPlan.length < agyContract.MAX_BUILD_PROMPT_CHARS);
+      fs.writeFileSync(reviewedPlanFile, oversizedPlan, 'utf8');
+      const oversizedSha = shaFile(reviewedPlanFile);
+      const existingBinding = bindingStore.readTaskBinding(root, succToken);
+      bindingStore.writeTaskBinding(root, {
+        ...existingBinding,
+        build_plan_sha256: oversizedSha
+      }, { expectedTaskSha256: bindingStore.bindingDigest(existingBinding) });
+
+      process.env.CONTROLLER_LOOP_WAKE_OFFLINE = '1';
+      try {
+        await assert.rejects(
+          () => dispatchTask.invokeBuildOnce(manifest, envelope, { root, workspace: repo, agyExe: stub }),
+          /AGY_PROMPT_EXCEEDS_BOUND/
+        );
+      } finally {
+        if (savedOffline === undefined) delete process.env.CONTROLLER_LOOP_WAKE_OFFLINE; else process.env.CONTROLLER_LOOP_WAKE_OFFLINE = savedOffline;
+      }
+      assert.equal(fs.existsSync(intentFile), false);
+    } finally {
+      if (previousWorkspace === undefined) delete process.env.CONTROLLER_LOOP_WS_MULTIAGENT_LOOP; else process.env.CONTROLLER_LOOP_WS_MULTIAGENT_LOOP = previousWorkspace;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  }
+});

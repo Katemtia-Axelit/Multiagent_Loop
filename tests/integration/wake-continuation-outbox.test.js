@@ -406,3 +406,147 @@ test('sanitized AGY 1510 runner-wake-failure never routes to INFRA PR125 and que
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('legitimate infra DOT-INFRA-86 AGY PlanReady terminal routes through outbox once offline and rejects tampered project/controller', () => {
+  const { escalateRunnerPhaseTerminal } = require('../../src/dispatcher/wake-failure-escalation.js');
+  const bindingStore = require('../../src/core/cursor-wake-binding-store.js');
+  const poolStore = require('../../src/core/worker-pool-store.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wake-agy-infra-86-outbox-'));
+  const previousWorkspace = process.env.CONTROLLER_LOOP_WS_MULTIAGENT_LOOP;
+  try {
+    const infraThread = '01a2785c-625d-79a1-b728-68899efd09e7';
+    const token = 'DOT_INFRA_86_1546_AGY_TERM_20261228';
+    const taskId = 'DOT-INFRA-86-1546-AGY-TERM-20261228';
+    const planToken = 'DOT_INFRA_86_1546_AGY_PLAN_20261228';
+    const convId = '78fd4745-df10-4597-9ec6-b49e5490259d';
+    const invId = 'agy_inv_59c9f96c-de54-4e40-a5c7-e40f7954c306';
+    const ws = path.join(root, 'Multiagent_Loop');
+    fs.mkdirSync(ws, { recursive: true });
+
+    process.env.CONTROLLER_LOOP_WS_MULTIAGENT_LOOP = ws;
+
+    const planDir = path.join(root, 'state', 'agy-plans');
+    fs.mkdirSync(planDir, { recursive: true });
+    const planFile = path.join(planDir, token + '.plan.md');
+    fs.writeFileSync(planFile, `# Infra Plan\nTASK_ID: ${taskId}\nTASK_TOKEN: ${token}\nPLAN_TOKEN: ${planToken}\n`);
+    const planSha = crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex').toUpperCase();
+
+    poolStore.writeConfig(root, {
+      schema_version: 1,
+      capacity: 1,
+      resources: [{
+        worker_id: 'agy-infra-1',
+        project_id: 'Multiagent_Loop',
+        workspace_id: 'multiagent-loop',
+        workspace_path: ws,
+        controller_id: infraThread,
+        executor: 'agy-cli',
+        status: 'REGISTERED'
+      }]
+    });
+    assert.equal(poolStore.acquireSlotLease(root, {
+      worker_id: 'agy-infra-1',
+      project_id: 'Multiagent_Loop',
+      workspace_id: 'multiagent-loop',
+      workspace_path: ws,
+      controller_id: infraThread,
+      executor: 'agy-cli',
+      task_id: taskId,
+      task_token: token,
+      owner: 'infra-outbox-test'
+    }).ok, true);
+
+    bindingStore.writeTaskBinding(root, {
+      schema_version: 1,
+      state: 'ARMED',
+      no_retry: true,
+      executor: 'agy-cli',
+      task_id: taskId,
+      task_token: token,
+      phase: 'PlanReady',
+      plan_token: planToken,
+      project_id: 'Multiagent_Loop',
+      expected_model: 'gemini-helium-high',
+      expected_workspace: ws,
+      codex_thread_id: infraThread,
+      codex_wake_target_source: 'REGISTERED_TASK_BINDING',
+      codex_thread_title: 'Multiagent Loop',
+      plans_directory: planDir,
+      conversation_id: convId,
+      task_started_utc: '2026-12-28T08:00:00.000Z'
+    });
+
+    fs.mkdirSync(path.join(root, 'state', 'agy-cli'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'state', 'agy-cli', token + '.plan.json'), JSON.stringify({
+      schema_version: 1,
+      executor: 'agy-cli',
+      phase: 'plan',
+      mode: 'Plan',
+      task_id: taskId,
+      task_token: token,
+      project_id: 'Multiagent_Loop',
+      status: 'COMPLETED',
+      submission_state: 'SUBMITTED',
+      no_retry: true,
+      conversation_id: convId,
+      local_invocation_id: invId,
+      provider_generation_id: null,
+      requested_model: 'gemini-helium-high',
+      observed_model: 'gemini-helium-high',
+      model_verified: true,
+      plan_token: planToken,
+      plan_file: planFile,
+      plan_sha256: planSha,
+      workspace: ws
+    }, null, 2));
+
+    let posts = 0;
+    let postedBody = null;
+    const result = escalateRunnerPhaseTerminal(null, null, {
+      dataRoot: root,
+      taskToken: token,
+      workerId: 'agy-infra-1',
+      targetThreadId: infraThread,
+      targetThreadSource: 'REGISTERED_TASK_BINDING',
+      targetThreadTitle: 'Multiagent Loop',
+      agyTerminalWake: { phase: 'PlanReady', eventType: 'runner-phase-terminal' },
+      verifyTarget: () => ({ ok: true }),
+      postComment: (repo, pr, body) => {
+        posts++;
+        postedBody = body;
+        assert.equal(repo, INFRA);
+        assert.equal(pr, 125);
+        return { ok: true, comment_id: 1546,
+          url: `https://github.com/${INFRA}/pull/125#issuecomment-1546` };
+      }
+    });
+    assert.equal(result.ok, true, String(result.code));
+    assert.equal(result.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+    assert.equal(result.target_repo, INFRA);
+    assert.equal(result.target_pr, 125);
+    assert.equal(result.recipient_received, false);
+    assert.equal(posts, 1);
+    assert.match(postedBody, /^\[DOT-WAKE\] #86 DOT-INFRA-86-DISPATCHER-20261222 SYSTEM_EVENT/);
+    assert.match(postedBody, /project_id: Multiagent_Loop/);
+    assert.match(postedBody, new RegExp(`local_invocation_id: ${invId}`));
+
+    // Duplicate escalation fails closed without reposting
+    const duplicate = escalateRunnerPhaseTerminal(null, null, {
+      dataRoot: root,
+      taskToken: token,
+      workerId: 'agy-infra-1',
+      targetThreadId: infraThread,
+      targetThreadSource: 'REGISTERED_TASK_BINDING',
+      targetThreadTitle: 'Multiagent Loop',
+      agyTerminalWake: { phase: 'PlanReady', eventType: 'runner-phase-terminal' },
+      verifyTarget: () => ({ ok: true }),
+      postComment: () => { posts++; return { ok: true, comment_id: 2, url: 'invalid' }; }
+    });
+    assert.equal(duplicate.ok, false);
+    assert.equal(duplicate.code, 'AGY_WAKE_DUPLICATE_NO_SEND');
+    assert.equal(posts, 1);
+  } finally {
+    if (previousWorkspace === undefined) delete process.env.CONTROLLER_LOOP_WS_MULTIAGENT_LOOP; else process.env.CONTROLLER_LOOP_WS_MULTIAGENT_LOOP = previousWorkspace;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

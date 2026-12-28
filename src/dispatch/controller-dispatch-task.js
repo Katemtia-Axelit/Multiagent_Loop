@@ -209,7 +209,7 @@ function parseManifest(raw,token){
  phaseProfiles(m);
  return m;
 }
-function contract(m,body){
+function contract(m,body,{root=ROOT}={}){
  assert(typeof body==='string'&&body.trim().length>=160,'PROMPT_BODY_TOO_SHORT');
  assert(!body.includes('TASK_TOKEN: '+m.task_token),'BODY_MUST_NOT_CONTAIN_TASK_TOKEN_MARKER');
  if((m.mode||'Agent')==='Plan')
@@ -268,7 +268,7 @@ function contract(m,body){
   }):null;
  if(inheritanceSpec)assert(inheritanceSpec.ok,inheritanceSpec.issues[0]||'INHERITANCE_CONTRACT_INVALID');
  const inheritanceSection=inheritanceSpec
-  ?runInheritance.renderInheritancePromptSection(inheritanceSpec.normalized,null,{root:ROOT,taskToken:m.task_token}):null;
+  ?runInheritance.renderInheritancePromptSection(inheritanceSpec.normalized,null,{root,taskToken:m.task_token}):null;
  const prompt='TASK_TOKEN: '+m.task_token+'\nTASK_ID: '+m.task_id+'\n'+
   (m.mode==='Plan'?'PLAN_TOKEN: '+m.plan_token+'\n':'')+'\n'+planDirective+agentDirective+
   (m.build_scope_policy?'在 Plan 内输出唯一 build-scope-proposal-v1 围栏 JSON，字段 schema_version:1、files（每项 path、intent:ADD|MODIFY|DELETE、owner、reason）、interfaces（行为与依赖说明数组）、invariants（验收不变量数组）。逐项列出精确路径。仅为提议，不授予写权。\n':'')+
@@ -3536,6 +3536,34 @@ function armBuildWakeBinding(m,e,options={}){
  return runtimeQuiescence.withAdmission(options.root||ROOT,'controller-dispatch-task:arm-build',
   ()=>armBuildWakeBindingUnlocked(m,e,options));
 }
+function verifySameConversationPlanInheritanceDelivery(root,m,e,binding,inheritanceCheck){
+ if(!inheritanceCheck)return null;
+ const planEvidences=(e.run_artifact_inheritance?.source_evidence||[]).filter(ev=>ev.kind==='plan');
+ if(!planEvidences.length)return null;
+ const planJournal=readMaybe(path.join(root,'state','agy-cli',m.task_token+'.plan.json'));
+ assert(planJournal&&planJournal.executor==='agy-cli'&&planJournal.phase==='plan'&&
+  planJournal.status==='COMPLETED'&&planJournal.submission_state==='SUBMITTED'&&
+  planJournal.task_token===m.task_token&&planJournal.task_id===m.task_id&&
+  planJournal.conversation_id===binding.conversation_id&&
+  planJournal.local_invocation_id===binding.plan_local_invocation_id&&
+  planJournal.canonical_prompt_sha256===sha(e.prompt)&&
+  planJournal.inheritance_contract_sha256===inheritanceCheck.contract_sha256&&
+  planJournal.inheritance_snapshot_sha256===inheritanceCheck.snapshot_sha256&&
+  planJournal.source_task_token===e.run_artifact_inheritance.source_task_token,
+  'AGY_BUILD_INHERITED_PLAN_DELIVERY_UNVERIFIED_NO_RETRY');
+ assert(typeof e.prompt==='string'&&
+  e.prompt.includes('--- RUN ARTIFACT INHERITANCE (OPT-IN NEW SESSION) ---')&&
+  e.prompt.includes('Contract SHA-256: '+inheritanceCheck.contract_sha256)&&
+  planEvidences.every(ev=>e.prompt.includes(`Public Plan ${ev.rel_path} (SHA-256 ${ev.sha256}):`)),
+  'AGY_BUILD_INHERITED_PLAN_DELIVERY_UNVERIFIED_NO_RETRY');
+ return {
+  conversationId:binding.conversation_id,
+  planLocalInvocationId:binding.plan_local_invocation_id,
+  canonicalPromptSha256:planJournal.canonical_prompt_sha256,
+  contractSha256:inheritanceCheck.contract_sha256,
+  suppliedPlanSha256s:planEvidences.map(ev=>ev.sha256)
+ };
+}
 async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
  agyExe=null,promptDelivery=agyContract.DEFAULT_PROMPT_DELIVERY}={}){
  assert(e.mode==='Plan','BUILD_MODE_REQUIRED');
@@ -3608,8 +3636,11 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
   // The reviewed artifact is the complete contract. Never silently omit its
   // later requirements; buildAgyArgs rejects an oversized command before intent.
   const boundedPlanText=rawPlanText;
+  const sameConversationDelivery=verifySameConversationPlanInheritanceDelivery(root,m,e,binding,inheritanceCheck);
   const inheritanceSection=inheritanceCheck
-   ?runInheritance.renderInheritancePromptSection(e.run_artifact_inheritance,inheritanceCheck,{root,taskToken:m.task_token}):null;
+   ?runInheritance.renderInheritancePromptSection(e.run_artifact_inheritance,inheritanceCheck,{
+    root,taskToken:m.task_token,sameConversationDelivery
+   }):null;
   const buildPrompt=[
    'TASK_TOKEN: '+m.task_token,
    'TASK_ID: '+m.task_id,

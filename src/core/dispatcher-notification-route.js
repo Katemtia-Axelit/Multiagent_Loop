@@ -5,6 +5,33 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const INFRA = 'Katemtia-Axelit/Multiagent_Loop';
 const LEARNING = 'Katemtia-Axelit/super-automation-learning-tool';
 const INFRA_PROJECT_ID = 'Multiagent_Loop';
+const INFRA_CONTROLLER_IDS = Object.freeze(['01a2785c-625d-79a1-b728-68899efd09e7']);
+const REGISTERED_TARGET_THREAD_SOURCES = Object.freeze([
+  'REGISTERED_TASK_BINDING',
+  'POOL_LEASE_CONTROLLER',
+  'MANIFEST_OVERRIDE',
+  'INHERITED_BINDING'
+]);
+const INFRA_ROUTE_REGISTRY = Object.freeze([
+  Object.freeze({
+    project_id: INFRA_PROJECT_ID,
+    repo: INFRA,
+    issue: 84,
+    marker: 'DOT-INFRA-84-CU-POLICY-20261222',
+    title_marker: 'DOT-INFRA-84-CU-POLICY-20261222',
+    task_id_pattern: /^DOT[-_]INFRA[-_]84[-_][A-Z0-9][A-Z0-9_-]{3,100}$/i,
+    fallback_prs: Object.freeze([])
+  }),
+  Object.freeze({
+    project_id: INFRA_PROJECT_ID,
+    repo: INFRA,
+    issue: 86,
+    marker: 'DOT-INFRA-86-DISPATCHER-20261222',
+    title_marker: 'DOT-INFRA-86-DISPATCHER-20261222',
+    task_id_pattern: /^DOT[-_]INFRA[-_]86[-_][A-Z0-9][A-Z0-9_-]{3,100}$/i,
+    fallback_prs: Object.freeze([125])
+  })
+]);
 const LEARNING_ROUTE_REGISTRY = Object.freeze([Object.freeze({
   project_id: 'super-automation-learning-tool',
   repo: LEARNING,
@@ -135,22 +162,30 @@ function preflightTaskHandoffRoute(record, options = {}) {
     { ok: false, code: result?.code || 'TASK_HANDOFF_ROUTE_TARGET_NOT_VERIFIED_NO_SEND', route,
       target_repo: route.repo, target_issue: number, diagnostic: result?.diagnostic || null };
 }
-function agyOriginalControllerRoute(record, details = null) {
+function agyTerminalEventDetails(record, details = null) {
   if (!record || typeof record !== 'object' || record.kind !== 'system_event') return null;
   if (record.source?.role !== 'runner' || record.source.id !== 'cursor-hook-wake-consumer') return null;
-  if (record.target?.role !== 'sub_controller' || !UUID.test(record.target?.id || '')) return null;
   let parsed = null;
   if (details && typeof details === 'string') { try { parsed = JSON.parse(details); } catch {} }
   else if (details && typeof details === 'object') parsed = details;
   if (!parsed) { try { parsed = JSON.parse(record.original_body || '{}'); } catch {} }
-  if (!parsed || typeof parsed !== 'object' || parsed.schema_version !== 1) return null;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.schema_version !== 1) return null;
   if (parsed.executor !== 'agy-cli' || parsed.no_retry !== true) return null;
+  if (parsed.claim_id !== undefined && parsed.claim_id !== null) return null;
   if (!['runner-phase-terminal', 'runner-wake-failure'].includes(parsed.event_type)) return null;
   if (!['PlanReady', 'BuildComplete', 'DirectAgent'].includes(parsed.phase)) return null;
+  let bodyProbe = null;
+  if (typeof record.body === 'string') { try { bodyProbe = JSON.parse(record.body); } catch {} }
+  if (bodyProbe && typeof bodyProbe === 'object' && !Array.isArray(bodyProbe)) {
+    if (bodyProbe.executor !== undefined && bodyProbe.executor !== 'agy-cli') return null;
+    if (bodyProbe.project_id !== undefined && bodyProbe.project_id !== parsed.project_id) return null;
+    if (bodyProbe.task_id !== undefined && bodyProbe.task_id !== parsed.task_id) return null;
+  }
   const taskId = parsed.task_id;
   const taskToken = parsed.task_token;
   const projectId = parsed.project_id;
   const threadId = parsed.target_thread_id;
+  const threadSource = parsed.target_thread_source ?? null;
   const conversationId = parsed.conversation_id ?? null;
   const localInvocationId = parsed.local_invocation_id;
   const workspaceSha256 = parsed.workspace_sha256;
@@ -161,10 +196,23 @@ function agyOriginalControllerRoute(record, details = null) {
   if (typeof projectId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/.test(projectId) ||
       !REGISTERED_PROJECTS.includes(projectId) ||
       record.project_id !== projectId) return null;
-  if (!UUID.test(threadId || '') || threadId !== record.target.id) return null;
+  if (!UUID.test(threadId || '')) return null;
+  if (threadSource !== null && !REGISTERED_TARGET_THREAD_SOURCES.includes(threadSource)) return null;
   if (!/^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
       .test(localInvocationId || '')) return null;
   if (typeof workspaceSha256 !== 'string' || !/^[A-F0-9]{64}$/.test(workspaceSha256)) return null;
+  if (parsed.observed_event_message_id !== undefined && record.message_id !== undefined &&
+      parsed.observed_event_message_id !== record.message_id) return null;
+  if (parsed.wake_target !== undefined) {
+    const wt = parsed.wake_target;
+    if (!wt || typeof wt !== 'object' || Array.isArray(wt) ||
+        wt.mismatch === true || wt.select_or_click_wrong_thread === true ||
+        wt.expected_thread_id !== threadId ||
+        (wt.conversation_id ?? null) !== conversationId ||
+        wt.local_invocation_id !== localInvocationId ||
+        (wt.wake_send_state !== undefined && parsed.send_state !== undefined &&
+          wt.wake_send_state !== parsed.send_state)) return null;
+  }
   if (parsed.event_type === 'runner-phase-terminal') {
     if (!UUID.test(conversationId || '')) return null;
     if (parsed.send_state !== undefined && parsed.send_state !== 'CONFIRMED') return null;
@@ -182,6 +230,25 @@ function agyOriginalControllerRoute(record, details = null) {
       if (parsed.receiver_status !== expectedStatus) return null;
     }
   }
+  return {
+    parsed,
+    taskId,
+    taskToken,
+    projectId,
+    threadId,
+    threadSource,
+    conversationId,
+    localInvocationId,
+    workspaceSha256
+  };
+}
+
+function agyOriginalControllerRoute(record, details = null) {
+  if (!record || typeof record !== 'object' || record.target?.role !== 'sub_controller') return null;
+  const validated = agyTerminalEventDetails(record, details);
+  if (!validated || validated.threadId !== record.target.id) return null;
+  const { parsed, taskId, taskToken, projectId, threadId, threadSource,
+    conversationId, localInvocationId, workspaceSha256 } = validated;
   const learningRule = LEARNING_ROUTE_REGISTRY.find(rule =>
     rule.task_id_pattern.test(taskId) || rule.project_id === projectId ||
     /^DOT[-_]LEARN[-_]/i.test(taskId));
@@ -195,7 +262,7 @@ function agyOriginalControllerRoute(record, details = null) {
   return {
     route_kind: 'CODEX_QUEUE_ORIGINAL_CONTROLLER',
     target_thread_id: threadId,
-    target_thread_source: parsed.target_thread_source || null,
+    target_thread_source: threadSource,
     project_id: projectId,
     task_id: taskId,
     task_token: taskToken,
@@ -221,6 +288,14 @@ function messageRoute(record, repo, number, options = {}) {
       if (!record.registered_target && !agyDetails?.registered_target) return null;
       const registered = registeredOriginalControllerRoute(record, options.details);
       if (!registered) return null;
+      const validated = agyTerminalEventDetails(record, options.details);
+      if (agyDetails?.schema_version === 1 && (!validated ||
+          validated.projectId !== registered.project_id ||
+          validated.taskId !== registered.task_id ||
+          validated.taskToken !== registered.task_token ||
+          validated.threadId !== registered.target_thread_id ||
+          validated.conversationId !== registered.conversation_id ||
+          validated.workspaceSha256 !== registered.workspace_sha256)) return null;
       const isLearningReg = /^DOT[-_]LEARN[-_]/i.test(registered.task_id) ||
         LEARNING_ROUTE_REGISTRY.some(r => r.project_id === registered.project_id ||
           r.task_id_pattern.test(registered.task_id));
@@ -237,34 +312,38 @@ function messageRoute(record, repo, number, options = {}) {
         task_token: registered.task_token, conversation_id: registered.conversation_id,
         workspace_sha256: registered.workspace_sha256 };
     }
-    if (repo === INFRA) return null;
-    const rule = LEARNING_ROUTE_REGISTRY.find(r => r.repo === repo && r.task_id_pattern.test(record.task_id || ''));
+    if (record.target?.role !== 'dot' || record.target.id !== 'main-controller') return null;
+    const validated = agyTerminalEventDetails(record, options.details);
+    if (!validated) return null;
+    const { taskId, taskToken, projectId, threadId, threadSource, conversationId, workspaceSha256 } = validated;
+    if (repo === INFRA) {
+      if (projectId !== INFRA_PROJECT_ID || /^DOT[-_]LEARN[-_]/i.test(taskId) ||
+          LEARNING_CONTROLLER_IDS.includes(threadId)) return null;
+      const controllerRegistered = INFRA_CONTROLLER_IDS.includes(threadId);
+      if (!controllerRegistered) return null;
+      const infraRule = INFRA_ROUTE_REGISTRY.find(r => r.repo === repo &&
+        r.project_id === projectId && r.task_id_pattern.test(taskId));
+      if (!infraRule) return null;
+      if (number !== undefined && (!Number.isSafeInteger(number) || number < 1)) return null;
+      return { repo: infraRule.repo, issue: infraRule.issue,
+        marker: infraRule.marker, title_marker: infraRule.title_marker,
+        fallback_prs: infraRule.fallback_prs,
+        target_thread_id: threadId, target_thread_source: threadSource,
+        project_id: INFRA_PROJECT_ID, task_id: taskId, task_token: taskToken,
+        conversation_id: conversationId, workspace_sha256: workspaceSha256 };
+    }
+    const rule = LEARNING_ROUTE_REGISTRY.find(r => r.repo === repo && r.task_id_pattern.test(taskId));
     if (!rule) return null;
-    const match = rule.task_id_pattern.exec(record.task_id);
-    const convOk = agyDetails?.event_type === 'runner-wake-failure'
-      ? (agyDetails.conversation_id === null || UUID.test(agyDetails.conversation_id || ''))
-      : UUID.test(agyDetails?.conversation_id || '');
+    const match = rule.task_id_pattern.exec(taskId);
     if (number !== rule.fallback_prs[0] ||
-        record.source?.role !== 'runner' || record.source.id !== 'cursor-hook-wake-consumer' ||
-        record.target?.role !== 'dot' || record.target.id !== 'main-controller' ||
-        record.project_id !== rule.project_id || agyDetails?.project_id !== rule.project_id ||
-        (bodyProbe?.project_id && bodyProbe.project_id !== rule.project_id) ||
-        agyDetails?.schema_version !== 1 || agyDetails?.executor !== 'agy-cli' ||
-        agyDetails?.no_retry !== true ||
-        !['runner-phase-terminal', 'runner-wake-failure'].includes(agyDetails?.event_type) ||
-        !['PlanReady', 'BuildComplete', 'DirectAgent'].includes(agyDetails?.phase) ||
-        !/^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-          .test(agyDetails?.local_invocation_id || '') ||
-        agyDetails.task_id !== record.task_id ||
-        agyDetails.task_token?.replace(/_/g, '-') !== record.task_id ||
-        !rule.source_ids.includes(agyDetails.target_thread_id) ||
-        !convOk ||
-        !/^[A-F0-9]{64}$/.test(agyDetails.workspace_sha256 || '')) return null;
+        projectId !== rule.project_id ||
+        !rule.source_ids.includes(threadId)) return null;
     return { repo: rule.repo, issue: rule.fallback_prs[0],
       marker: 'DOT-LEARN-' + match[1], title_marker: 'DOT-LEARN-' + match[1],
-      target_thread_id: agyDetails.target_thread_id, project_id: rule.project_id,
-      task_id: record.task_id, task_token: agyDetails.task_token,
-      conversation_id: agyDetails.conversation_id ?? null, workspace_sha256: agyDetails.workspace_sha256 };
+      target_thread_id: threadId, target_thread_source: threadSource,
+      project_id: rule.project_id,
+      task_id: taskId, task_token: taskToken,
+      conversation_id: conversationId, workspace_sha256: workspaceSha256 };
   }
   const registered = registeredOriginalControllerRoute(record, options.details);
   if (registered) {
@@ -315,5 +394,5 @@ function messageRoute(record, repo, number, options = {}) {
   }
   return null;
 }
-module.exports = { INFRA, LEARNING, LEARNING_ROUTE_REGISTRY, targetAllowed, messageRoute,
+module.exports = { INFRA, LEARNING, INFRA_ROUTE_REGISTRY, LEARNING_ROUTE_REGISTRY, targetAllowed, messageRoute,
   registeredOriginalControllerRoute, agyOriginalControllerRoute, taskHandoffRoute, preflightTaskHandoffRoute };
