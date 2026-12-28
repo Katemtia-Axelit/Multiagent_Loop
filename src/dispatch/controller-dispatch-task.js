@@ -2119,7 +2119,16 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
     const terminalFailure=Number.isInteger(j.exit_code)&&j.exit_code>0&&
      result.status==='ERROR'&&result.is_error===true&&typeof result.error_message==='string'&&
      Number.isSafeInteger(j.step_count)&&j.step_count>=0;
-    if(!tokenMismatch&&!headlessPermissionDenied&&!ambiguousVisible){
+    // A complete public response can contain the correct footer while the driver
+    // still reports an ambiguous stream. Archive only the stopped invocation;
+    // this evidence cannot promote the response to a formal Plan.
+    const ambiguousComplete=j.error_code==='AGY_EXIT_0'&&j.failure_category==='UNKNOWN_OUTCOME'&&
+     j.exit_code===0&&result.status==='SUCCESS'&&result.is_error===false&&
+     typeof j.sanitized_error==='string'&&j.sanitized_error.startsWith('AGY_VISIBLE_STREAM_AMBIGUOUS ')&&
+     j.visible_response_truncated===false&&result.visible_response_truncated===false&&
+     typeof result.visible_response_sanitized==='string'&&result.visible_response_sanitized.length===result.response_chars&&
+     sha(result.visible_response_sanitized)===result.response_sha256&&safePlanToken(j.plan_token)&&j.plan_token===m.plan_token;
+    if(!tokenMismatch&&!headlessPermissionDenied&&!ambiguousVisible&&!ambiguousComplete){
      if(!terminalFailure)return null;
      const classified=agyContract.classifyAgyFailure({exitCode:j.exit_code,
       errors:[{error_code:result.status,sanitized_message:result.error_message}],
@@ -2140,12 +2149,12 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
       result.response_chars>visible.length&&/^[A-F0-9]{64}$/.test(result.response_sha256||'');
      if(!Number.isSafeInteger(result.response_chars)||result.response_chars<1||
       (!full&&!((tokenMismatch||ambiguousVisible)&&bounded))||
-      !safePlanToken(j.plan_token)||visible.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+j.plan_token||
+      !safePlanToken(j.plan_token)||(!ambiguousComplete&&visible.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+j.plan_token)||
       fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')))return null;
     }
   const baseline=derivedScope.baseline(e.workspace);
   if(baseline.head!==j.baseline_head||baseline.dirty.length!==0)return null;
-    return {kind:ambiguousVisible?'STOPPED_AGY_PLAN_AMBIGUOUS_VISIBLE_UNKNOWN':
+    return {kind:(ambiguousVisible||ambiguousComplete)?'STOPPED_AGY_PLAN_AMBIGUOUS_VISIBLE_UNKNOWN':
      headlessPermissionDenied?'STOPPED_AGY_PLAN_PERMISSION_DENIED_UNKNOWN':
      result.response_chars===0?'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN':'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN',conversation_id:j.conversation_id,
    journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,baseline_head:baseline.head,
