@@ -24,6 +24,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const LOCAL_INVOCATION_ID = /^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN = /^[A-Z0-9_]{12,110}$/;
 const MAX_PROMPT_CHARS = 9500;
+// Full reviewed Plans may exceed the planning prompt bound. Keep the build
+// bound below Windows' command-line limit even with worst-case quote escaping.
+const MAX_BUILD_PROMPT_CHARS = 15500;
 const MAX_EVENT_LINE_BYTES = 512 * 1024;
 const MAX_EVENTS_FILE_BYTES = 4 * 1024 * 1024;
 
@@ -506,11 +509,11 @@ function resolveAgyProfile(profile) {
   throw new Error('AGY_MODEL_PROFILE_UNSUPPORTED');
 }
 
-function scanPromptSecrets(prompt) {
+function scanPromptSecrets(prompt, maxChars = MAX_PROMPT_CHARS) {
   if (typeof prompt !== 'string' || !prompt.trim()) {
     return { ok: false, code: 'AGY_PROMPT_EMPTY' };
   }
-  if (prompt.length > MAX_PROMPT_CHARS) {
+  if (prompt.length > maxChars) {
     return { ok: false, code: 'AGY_PROMPT_EXCEEDS_BOUND' };
   }
   for (const pattern of SECRET_PATTERNS) {
@@ -549,7 +552,7 @@ function buildAgyArgs({
   if (!PROMPT_DELIVERY_MODES.includes(promptDelivery)) {
     throw new Error('AGY_PROMPT_DELIVERY_INVALID');
   }
-  const secretCheck = scanPromptSecrets(prompt);
+  const secretCheck = scanPromptSecrets(prompt, phase === 'build' ? MAX_BUILD_PROMPT_CHARS : MAX_PROMPT_CHARS);
   if (!secretCheck.ok) throw new Error(secretCheck.code);
 
   const args = [
