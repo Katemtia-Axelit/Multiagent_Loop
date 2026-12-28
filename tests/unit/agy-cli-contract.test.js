@@ -781,7 +781,7 @@ test('reviewed Build accepts a full long Plan and refuses an oversized Windows c
   assert.equal(c.buildAgyArgs({ ...args, prompt: full }).args.at(-1), full);
   assert.throws(() => c.buildAgyArgs({ ...args, prompt: '"'.repeat(20000) }),
     /AGY_BUILD_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND/);
-  assert.throws(() => c.buildAgyArgs({ ...args, prompt: 'a'.repeat(24001) }),
+  assert.throws(() => c.buildAgyArgs({ ...args, prompt: 'a'.repeat(c.MAX_BUILD_PROMPT_CHARS + 1) }),
     /AGY_PROMPT_EXCEEDS_BOUND/);
 });
 test('direct Agent phase builds accept-edits new-session args and enforces ALLOW + safe write_scope', () => {
