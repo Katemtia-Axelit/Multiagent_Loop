@@ -30,6 +30,7 @@ const cp = require('node:child_process');
 const { CODE_ROOT, DATA_ROOT } = require('./paths.js');
 const runtimeServices = require('./runtime-services.js');
 const serviceAttestation = require('./runtime-service-attestation.js');
+const observerOwnership = require('./runtime-observer-ownership.js');
 const runtimeEquivalence = require('./runtime-equivalence.js');
 const runtimeRecords = require('./runtime-records.js');
 const runtimePathScope = require('./runtime-path-scope.js');
@@ -83,31 +84,73 @@ function processes() {
 
 function allServicesFromRepo(entries, inventoryComplete) {
   return inventoryComplete && entries.every((entry) =>
-    entry.probe_status === 'IDENTIFIED_RUNNING' && entry.from_repo);
+    entry.probe_status === 'IDENTIFIED_RUNNING' && entry.from_repo === true &&
+    entry.from_other_root !== true && entry.matching_processes === 1);
+}
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchServiceEntrypoint(commandLine, service, codeRoot, dataRoot) {
+  const command = normalizePathForMatch(commandLine || '');
+  if (!command.trim()) return { matched: false, scope: 'NONE', from_repo: false };
+  const repoEntry = normalizePathForMatch(path.join(codeRoot, service.source));
+  const legacyEntry = normalizePathForMatch(path.join(dataRoot, service.legacy));
+  const sourceSuffix = normalizePathForMatch(service.source);
+  const legacySuffix = normalizePathForMatch(service.legacy);
+  const exactMatch = (needle) => new RegExp(`(?:^|[\\s"'])${escapeRegex(needle)}(?=$|[\\s"'])`).test(command);
+  const suffixMatch = (suffix) => new RegExp(`(?:^|[\\s"'/])${escapeRegex(suffix)}(?=$|[\\s"'])`).test(command);
+  if (exactMatch(repoEntry)) return { matched: true, scope: 'REPO', from_repo: true };
+  if (exactMatch(legacyEntry)) return { matched: true, scope: 'LEGACY', from_repo: false };
+  if (suffixMatch(sourceSuffix) || suffixMatch(legacySuffix)) {
+    return { matched: true, scope: 'OTHER_ROOT', from_repo: false };
+  }
+  return { matched: false, scope: 'NONE', from_repo: false };
 }
 
 function classifyServiceProcesses(service, inventory, codeRoot, dataRoot) {
   const repoEntry = path.join(codeRoot, service.source);
-  const legacyEntry = path.join(dataRoot, service.legacy);
-  const needles = [repoEntry, legacyEntry].map(normalizePathForMatch);
-  const matches = inventory.processes.filter((proc) => {
-    const command = normalizePathForMatch(proc.command_line || '');
-    return needles.some((needle) => command.includes(needle));
-  });
-  const proc = matches[0] || null;
+  const rows = Array.isArray(inventory?.processes) ? inventory.processes : [];
+  const hasBlankCommand = rows.some((proc) => typeof proc?.command_line !== 'string' || !proc.command_line.trim());
+  const inventoryComplete = inventory?.complete === true && !hasBlankCommand;
+  const matches = [];
+  for (const proc of rows) {
+    const match = matchServiceEntrypoint(proc?.command_line || '', service, codeRoot, dataRoot);
+    if (match.matched) matches.push({ proc, match });
+  }
+  const primary = matches[0] || null;
+  const proc = primary ? primary.proc : null;
+  const fromRepo = matches.length === 1 && primary.match.scope === 'REPO';
+  const fromOtherRoot = matches.some((item) => item.match.scope === 'OTHER_ROOT');
+  const matchScope = matches.length > 1 ? 'MULTIPLE'
+    : primary ? primary.match.scope
+    : inventoryComplete ? 'NONE' : 'UNKNOWN';
+  const probeStatus = matches.length > 1 ? 'MULTIPLE_MATCHES'
+    : proc ? 'IDENTIFIED_RUNNING'
+    : inventoryComplete ? 'PROVEN_ABSENT' : 'UNKNOWN';
   const absoluteService = { ...service, absolute_source: repoEntry };
   const version = proc ? serviceAttestation.observe(dataRoot, absoluteService, proc) :
     { status: 'NOT_RUNNING', instance_id: null, source_sha256: null, current_source_sha256: null };
+  const cooperativeStopSupported = observerOwnership.IDS.has(service.id);
+  const observer = !cooperativeStopSupported
+    ? { status: 'EXCLUDED_RELAY_NO_COOPERATIVE_STOP' }
+    : proc
+      ? observerOwnership.observe(dataRoot, service.id, proc)
+      : { status: 'NOT_RUNNING' };
   return {
     id: service.id,
     pid: proc ? proc.pid : null,
     running: matches.length > 0,
-    from_repo: proc ? normalizePathForMatch(proc.command_line).includes(normalizePathForMatch(repoEntry)) : null,
-    probe_status: matches.length > 1 ? 'MULTIPLE_MATCHES' : proc ? 'IDENTIFIED_RUNNING' :
-      inventory.complete ? 'PROVEN_ABSENT' : 'UNKNOWN',
+    from_repo: proc ? fromRepo : null,
+    from_other_root: proc ? fromOtherRoot : false,
+    match_scope: matchScope,
+    probe_status: probeStatus,
     matching_processes: matches.length,
     started_at: proc?.started_at || null,
-    runtime_version: version
+    runtime_version: version,
+    cooperative_stop_supported: cooperativeStopSupported,
+    observer_ownership: observer
   };
 }
 
@@ -151,12 +194,8 @@ function findProcess(service, inventory = enumerateNodeProcesses(), codeRoot = C
   const classified = classifyServiceProcesses(service, inventory, codeRoot, dataRoot);
   if (classified.probe_status === 'PROVEN_ABSENT') return null;
   if (classified.probe_status === 'UNKNOWN') return { ...classified, command_line: null };
-  const repoEntry = normalizePathForMatch(path.join(codeRoot, service.source));
-  const legacyEntry = normalizePathForMatch(path.join(dataRoot, service.legacy));
-  const proc = inventory.processes.find((entry) => {
-    const command = normalizePathForMatch(entry.command_line || '');
-    return command.includes(repoEntry) || command.includes(legacyEntry);
-  });
+  const rows = Array.isArray(inventory?.processes) ? inventory.processes : [];
+  const proc = rows.find((entry) => matchServiceEntrypoint(entry?.command_line || '', service, codeRoot, dataRoot).matched);
   return { ...classified, command_line: proc?.command_line || null };
 }
 
@@ -267,4 +306,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { main, precheck, snapshot, processes, findProcess, enumerateNodeProcesses, classifyServiceProcesses, allServicesFromRepo };
+module.exports = { main, precheck, snapshot, processes, findProcess, enumerateNodeProcesses, classifyServiceProcesses, allServicesFromRepo, matchServiceEntrypoint };

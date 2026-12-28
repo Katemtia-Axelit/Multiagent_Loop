@@ -93,7 +93,9 @@ if (!$DryRun) {
         }
         try { $admission = ($admissionOutput -join "`n") | ConvertFrom-Json }
         catch { throw 'RUNTIME_FIRST_START_ADMISSION_INVALID' }
-        if ($admission.ok -ne $true -or $admission.mode -ne 'SCOPED_FIRST_START_ADMISSION') {
+        if ($admission.ok -ne $true -or $admission.mode -ne 'SCOPED_FIRST_START_ADMISSION' -or
+            ($null -ne $admission.archived_child_exit_unproven -and $admission.archived_child_exit_unproven -ne 0) -or
+            ($admission.cutover_performed -eq $true)) {
             $admissionOutput | ForEach-Object { Write-Output $_ }
             throw 'RUNTIME_FIRST_START_ADMISSION_BLOCKED'
         }
@@ -151,6 +153,14 @@ foreach ($svc in $registry) {
         } else {
             if ($partialRecovery) {
                 throw 'RUNTIME_LEGACY_GRACEFUL_STOP_PATH_UNAVAILABLE'
+            }
+            if ($svc.id -eq 'visible-tab-relay') {
+                throw 'RUNTIME_RELAY_EXCLUDED_FROM_COOPERATIVE_STOP'
+            }
+            $legacyPath = if ($svc.legacy) { (Join-Path $dataRoot $svc.legacy) -replace '/', '\' } else { '' }
+            $normalizedCmd = ([string]$proc.CommandLine) -replace '/', '\'
+            if ($legacyPath -and ($normalizedCmd -notlike ('*' + $legacyPath + '*'))) {
+                throw 'RUNTIME_OTHER_ROOT_SERVICE_PRESENT_NO_STOP'
             }
             $needsStop = $true
         }

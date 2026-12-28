@@ -617,3 +617,89 @@ test('first-start-admission rejects unknown dispatch-auto-runtime status and ret
   assert.ok(res.errors.includes('UNMATCHED_SEND_INTENTS_PRESENT'));
  }
 });
+
+test('first-start-admission blocks other-root processes, preserves read-only counters, and integrates verified child exits separately',t=>{
+ const root=fixture(t);
+ const sha=b=>crypto.createHash('sha256').update(b).digest('hex').toUpperCase();
+ const put=(rel,val)=>{
+  const f=path.join(root,rel);fs.mkdirSync(path.dirname(f),{recursive:true});
+  const bytes=Buffer.from(typeof val==='string'?val:JSON.stringify(val));
+  fs.writeFileSync(f,bytes);return {present:true,size_bytes:bytes.length,sha256:sha(bytes)};
+ };
+ const absentProbe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(s=>({id:s.id,probe_status:'PROVEN_ABSENT'}))});
+ const otherRootProbe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map((s,i)=>i===0
+   ?{id:s.id,probe_status:'IDENTIFIED_RUNNING',from_repo:false,from_other_root:true,match_scope:'OTHER_ROOT',pid:6161}
+   :{id:s.id,probe_status:'PROVEN_ABSENT'})});
+
+ const blockedOther=quiescence.inspectFirstStart(root,{
+  processes:otherRootProbe(),activeTasks:null
+ });
+ assert.equal(blockedOther.ok,false);
+ assert.equal(blockedOther.read_only,true);
+ assert.equal(blockedOther.cutover_performed,false);
+ assert.deepEqual(blockedOther.side_effects,[]);
+ assert.ok(blockedOther.errors.includes('ACTIVE_TASK_SCAN_NOT_PROVIDED'));
+ assert.ok(blockedOther.errors.some(e=>e.startsWith('SERVICE_PROCESS_PRESENT:')));
+
+ const token='TOKEN_CHILD_EXIT_1415';
+ const taskId='DOT-CHILD-1415';
+ const sources={
+  task:put('tasks/'+token+'.json',{task_token:token,task_id:taskId}),
+  dispatch_intent:put('state/dispatch-auto/'+token+'.json',{task_token:token,task_id:taskId,status:'SEND_INTENT_NO_AUTO_RETRY'}),
+  runtime:put('state/dispatch-auto-runtime/'+token+'.json',{task_token:token,task_id:taskId,status:'CHILD_EXITED_WITHOUT_RECEIPT',no_retry:true,runner_pid:9101}),
+  dispatch_receipt:{present:false}
+ };
+ const archive={schema_version:1,kind:'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY',task_token:token,task_id:taskId,
+  workspace:'ws',delivery_outcome:'UNKNOWN',no_retry:true,archived_at:'2026-12-28T00:00:00.000Z',
+  authorization:{source:'USER_DIRECT',confirmation:'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY'},
+  operator_observation:{status:'USER_CONFIRMED_STOPPED'},
+  source_snapshot:{conversation_bound:false,generation_bound:false,occupancy:{matching_task_process_count:0},sources}};
+ put('state/cursor-wake-binding-archives/'+token+'.json',archive);
+
+ const verified=quiescence.inspectFirstStart(root,{
+  processes:absentProbe(),activeTasks:{count:0,by_state:{},tasks:[],errors:[]},
+  inventory:()=>({complete:true,matches:0}),signalAbsent:()=>true,taskProcessAbsent:()=>true
+ });
+ assert.equal(verified.ok,true);
+ assert.equal(verified.archived_stopped_send_records,0);
+ assert.equal(verified.archived_child_exit_records,1);
+ assert.equal(verified.archived_child_exit_unproven,0);
+ assert.equal(fs.existsSync(path.join(root,'events')),false);
+
+ const unarchivedToken='TOKEN_UNARCHIVED_0439';
+ put('state/dispatch-auto/'+unarchivedToken+'.json',{task_token:unarchivedToken,task_id:'DOT-0439',status:'SEND_INTENT_NO_AUTO_RETRY'});
+ put('state/dispatch-auto-runtime/'+unarchivedToken+'.json',{task_token:unarchivedToken,task_id:'DOT-0439',status:'CHILD_EXITED_WITHOUT_RECEIPT',no_retry:true,runner_pid:9102});
+ const unarchived=quiescence.inspectFirstStart(root,{
+  processes:absentProbe(),activeTasks:{count:0,by_state:{},tasks:[],errors:[]},
+  inventory:()=>({complete:true,matches:0}),signalAbsent:()=>true,taskProcessAbsent:()=>true
+ });
+ assert.equal(unarchived.ok,false);
+ assert.ok(unarchived.errors.includes('ARCHIVED_CHILD_EXITS_NOT_PROVEN'));
+ assert.ok(unarchived.errors.includes('UNMATCHED_SEND_INTENTS_PRESENT'));
+ assert.equal(fs.existsSync(path.join(root,'events')),false);
+});
+
+test('first-start-admission CLI fails closed on probe error and migration-plan exposes per-item supplemental blockers without notifications',t=>{
+ const root=fixture(t);
+ const failAdmission=cli.main(['first-start-admission'],root,()=>{throw Error('PROBE_DOWN');});
+ assert.equal(failAdmission.ok,false);
+ assert.equal(failAdmission.read_only,true);
+ assert.equal(failAdmission.cutover_performed,false);
+ assert.ok(failAdmission.errors.includes('PROCESS_INVENTORY_INCOMPLETE'));
+
+ fs.mkdirSync(path.join(root,'state'),{recursive:true});
+ const unprovable='DOT_HIST_UNPROVABLE_0333';
+ fs.writeFileSync(path.join(root,'state',unprovable+'.json'),JSON.stringify({
+  task_id:'DOT-HIST-0333',task_token:unprovable,state:'NEEDS_CONTROLLER_DECISION'
+ }));
+ const serviceProbe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(s=>({id:s.id,probe_status:'PROVEN_ABSENT'}))});
+ const plan=cli.main(['migration-plan'],root,serviceProbe,()=>({status:'COMPLETE',process_count:0,root_count:0,
+  descendant_process_count:0,known_hook_process_count:0,relevant_process_count:0}));
+ assert.equal(plan.ready_to_migrate,false);
+ assert.equal(plan.evidence.relay_cooperative_stop_excluded,true);
+ assert.ok(plan.blockers.includes('SUPPLEMENTAL_TASK_EVIDENCE_BLOCKED:DOT_HIST_UNPROVABLE_0333:ASSERTED_STATUS_NOT_STOP_PROOF'));
+ assert.equal(fs.existsSync(path.join(root,'events')),false);
+});

@@ -53,7 +53,7 @@ test('service process classification requires complete inventory before proving 
   ] }, codeRoot, dataRoot);
   assert.equal(duplicate.probe_status, 'MULTIPLE_MATCHES');
   assert.equal(duplicate.matching_processes, 2);
-  const repo = { probe_status: 'IDENTIFIED_RUNNING', from_repo: true };
+  const repo = { probe_status: 'IDENTIFIED_RUNNING', from_repo: true, matching_processes: 1 };
   assert.equal(cutoverCli.allServicesFromRepo([repo], false), false);
   assert.equal(cutoverCli.allServicesFromRepo([repo], true), true);
 });
@@ -912,4 +912,128 @@ test('start cutover refuses to start or stop while an observer stop fence is act
   assert.strictEqual(result.status, 1);
   assert.match(result.stdout + result.stderr, /RUNTIME_OBSERVER_REPLACEMENT_IN_PROGRESS_NO_START/);
   assert.strictEqual(fs.existsSync(marker), false);
+});
+
+test('exact legacy entrypoint suffixes under other live roots are never reported absent and fail closed on unknown or multiple roots', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cutover-other-root-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const service = runtimeServices.byId('controller-activity-watchdog');
+  const relay = runtimeServices.byId('visible-tab-relay');
+  const codeRoot = path.join(root, 'candidate');
+  const dataRoot = path.join(root, 'data');
+
+  const otherRepo = cutoverCli.classifyServiceProcesses(service, {
+    complete: true,
+    processes: [{ pid: 7001, command_line: 'node D:\\old-checkout\\src\\watchers\\controller-activity-watchdog.js serve' }]
+  }, codeRoot, dataRoot);
+  assert.equal(otherRepo.probe_status, 'IDENTIFIED_RUNNING');
+  assert.equal(otherRepo.from_repo, false);
+  assert.equal(otherRepo.from_other_root, true);
+  assert.equal(otherRepo.match_scope, 'OTHER_ROOT');
+  assert.equal(otherRepo.cooperative_stop_supported, true);
+  assert.equal(cutoverCli.allServicesFromRepo([otherRepo], true), false);
+
+  const otherLegacy = cutoverCli.classifyServiceProcesses(service, {
+    complete: true,
+    processes: [{ pid: 7002, command_line: 'node "E:\\another-runtime\\controller-activity-watchdog.js" serve' }]
+  }, codeRoot, dataRoot);
+  assert.equal(otherLegacy.probe_status, 'IDENTIFIED_RUNNING');
+  assert.equal(otherLegacy.from_repo, false);
+  assert.equal(otherLegacy.from_other_root, true);
+  assert.equal(otherLegacy.match_scope, 'OTHER_ROOT');
+
+  const multi = cutoverCli.classifyServiceProcesses(service, {
+    complete: true,
+    processes: [
+      { pid: 7003, command_line: `node ${path.join(codeRoot, service.source)} serve` },
+      { pid: 7004, command_line: 'node E:\\other-root\\controller-activity-watchdog.js serve' }
+    ]
+  }, codeRoot, dataRoot);
+  assert.equal(multi.probe_status, 'MULTIPLE_MATCHES');
+  assert.equal(multi.matching_processes, 2);
+  assert.equal(multi.from_repo, false);
+  assert.equal(cutoverCli.allServicesFromRepo([multi], true), false);
+
+  const nonMatching = cutoverCli.classifyServiceProcesses(service, {
+    complete: true,
+    processes: [
+      { pid: 7005, command_line: 'node D:\\other\\my-controller-activity-watchdog.js' },
+      { pid: 7006, command_line: 'node D:\\other\\controller-activity-watchdog.js.bak' }
+    ]
+  }, codeRoot, dataRoot);
+  assert.equal(nonMatching.probe_status, 'PROVEN_ABSENT');
+
+  const blankCmd = cutoverCli.classifyServiceProcesses(service, {
+    complete: true,
+    processes: [{ pid: 7007, command_line: '' }]
+  }, codeRoot, dataRoot);
+  assert.equal(blankCmd.probe_status, 'UNKNOWN');
+
+  const relayRow = cutoverCli.classifyServiceProcesses(relay, {
+    complete: true,
+    processes: [{ pid: 7008, command_line: `node ${path.join(codeRoot, relay.source)}` }]
+  }, codeRoot, dataRoot);
+  assert.equal(relayRow.cooperative_stop_supported, false);
+  assert.equal(relayRow.observer_ownership.status, 'EXCLUDED_RELAY_NO_COOPERATIVE_STOP');
+});
+
+test('identity-bound observer evidence binds live owner PID and start time', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cutover-observer-id-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const service = runtimeServices.byId('controller-activity-watchdog');
+  const ownerDir = path.join(root, 'state', 'runtime-observer-ownership');
+  fs.mkdirSync(ownerDir, { recursive: true });
+  const instanceId = '11111111-1111-4111-8111-111111111111';
+  const startedAt = '2026-12-28T10:00:00.000Z';
+  fs.writeFileSync(path.join(ownerDir, 'controller-activity-watchdog.owner.json'), JSON.stringify({
+    schema_version: 1, service_id: 'controller-activity-watchdog', instance_id: instanceId,
+    pid: 8888, started_at: startedAt, code_root: CODE_ROOT, capture_installed: true
+  }));
+  const matched = cutoverCli.classifyServiceProcesses(service, {
+    complete: true,
+    processes: [{ pid: 8888, started_at: startedAt, command_line: `node ${path.join(CODE_ROOT, service.source)} serve` }]
+  }, CODE_ROOT, root);
+  assert.equal(matched.observer_ownership.status, 'LOADED_MODULES_UNKNOWN');
+  const mismatch = cutoverCli.classifyServiceProcesses(service, {
+    complete: true,
+    processes: [{ pid: 9999, started_at: startedAt, command_line: `node ${path.join(CODE_ROOT, service.source)} serve` }]
+  }, CODE_ROOT, root);
+  assert.equal(mismatch.observer_ownership.status, 'OWNER_IDENTITY_UNVERIFIED');
+});
+
+test('start cutover refuses to stop an other-root process or the relay service', { skip: process.platform !== 'win32' }, (t) => {
+  const maintId = '11111111-1111-4111-8111-111111111111';
+  for (const scenario of [
+    { targetId: 'controller-activity-watchdog', cmd: 'node D:\\foreign-root\\controller-activity-watchdog.js', expected: /RUNTIME_OTHER_ROOT_SERVICE_PRESENT_NO_STOP/ },
+    { targetId: 'visible-tab-relay', cmd: 'node C:\\runtime\\visible-tab-relay.js', expected: /RUNTIME_RELAY_EXCLUDED_FROM_COOPERATIVE_STOP/ }
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cutover-no-stop-other-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const script = path.join(root, 'start-multiagent-runtime.ps1');
+    const common = path.join(root, 'multiagent-runtime-common.ps1');
+    const stopMarker = path.join(root, 'stop-called.txt');
+    fs.copyFileSync(path.join(CODE_ROOT, 'scripts', 'start-multiagent-runtime.ps1'), script);
+    fs.mkdirSync(path.join(root, 'src', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'core', 'runtime-quiescence-cli.js'),
+      `process.stdout.write(JSON.stringify({ok:true,ready_to_migrate:true,maintenance_id:'${maintId}'}));\n`);
+    fs.writeFileSync(common, [
+      'function Get-MultiagentCodeRoot { return $PSScriptRoot }',
+      'function Get-MultiagentDataRoot { return (Join-Path $PSScriptRoot "data") }',
+      'function Get-MultiagentServiceRegistry { return @(' +
+        "[pscustomobject]@{ id='visible-tab-relay'; source='src\\relay\\visible-tab-relay.js'; legacy='visible-tab-relay.js'; pid_file='v.pid'; args=@() }," +
+        "[pscustomobject]@{ id='controller-activity-watchdog'; source='src\\watchers\\controller-activity-watchdog.js'; legacy='controller-activity-watchdog.js'; pid_file='w.pid'; args=@() }," +
+        "[pscustomobject]@{ id='late-handoff-reconciler'; source='src\\watchers\\late-handoff-reconciler.js'; legacy='late-handoff-reconciler.js'; pid_file='l.pid'; args=@() }," +
+        "[pscustomobject]@{ id='long-running-watch'; source='src\\watchers\\long-running-watch.js'; legacy='long-running-watch.js'; pid_file='r.pid'; args=@() }" +
+      ') }',
+      `function Get-MultiagentServiceProcess { param($Service,$DataRoot); if ($Service.id -eq '${scenario.targetId}') { return [pscustomobject]@{ ProcessId=5151; CommandLine='${scenario.cmd}' } }; return $null }`,
+      `function Stop-MultiagentService { Set-Content -LiteralPath '${stopMarker.replace(/'/g, "''")}' -Value 'called'; return [pscustomobject]@{ ok=$true } }`,
+      "function Start-MultiagentService { param($Service,$EntryPoint,$DataRoot,$Arguments); if ($Service.id -eq '" + scenario.targetId + "') { throw 'SHOULD_NOT_START' }; return [pscustomobject]@{ ok=$true; code='STARTED'; service=$Service.id; pid=6001 } }"
+    ].join('\n'));
+    const result = spawnSync('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-File', script, '-MaintenanceId', maintId
+    ], { encoding: 'utf8' });
+    assert.strictEqual(result.status, 1);
+    assert.match(result.stdout + result.stderr, scenario.expected);
+    assert.strictEqual(fs.existsSync(stopMarker), false);
+  }
 });

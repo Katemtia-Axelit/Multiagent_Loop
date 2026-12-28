@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'), assert=require('node:assert/strict');
 const fs=require('node:fs'), path=require('node:path'), os=require('node:os'), crypto=require('node:crypto');
-const {inspectArchivedStoppedSends,verifyArchivedCompatibilityPointer}=require('../../src/core/archived-stopped-send.js');
+const {inspectArchivedStoppedSends,inspectArchivedChildExits,verifyArchivedCompatibilityPointer}=require('../../src/core/archived-stopped-send.js');
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex').toUpperCase();
 function fixture(t) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'archived-send-'));
@@ -66,4 +66,54 @@ test('a compatibility pointer must match its scoped binding and exact archive',t
   f.put('state/cursor-wake-binding.json',binding);
   f.put('state/cursor-wake-binding-archives/'+f.token+'.json',{...archive,no_retry:false});
   assert.equal(verifyArchivedCompatibilityPointer(f.root),false);
+});
+test('CHILD_EXITED_WITHOUT_RECEIPT is verified separately from RUNNER_RUNNING and rejects missing archive, tamper, or live binding/process',t=>{
+  const f=fixture(t);
+  const token='CHILD_EXIT_TOKEN_1415', taskId='DOT-CHILD-1415';
+  const sources={
+    task:f.put('tasks/'+token+'.json',{task_token:token,task_id:taskId}),
+    dispatch_intent:f.put('state/dispatch-auto/'+token+'.json',{task_token:token,task_id:taskId,status:'SEND_INTENT_NO_AUTO_RETRY'}),
+    runtime:f.put('state/dispatch-auto-runtime/'+token+'.json',{task_token:token,task_id:taskId,status:'CHILD_EXITED_WITHOUT_RECEIPT',no_retry:true,runner_pid:777,supervisor_pid:888}),
+    worker_log:f.put('logs/dispatch-workers/'+token+'.log',''),
+    dispatch_receipt:{present:false}
+  };
+  const archive={schema_version:1,kind:'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY',task_token:token,task_id:taskId,
+    workspace:'ws',delivery_outcome:'UNKNOWN',no_retry:true,archived_at:'2026-12-28T00:00:00.000Z',
+    authorization:{source:'USER_DIRECT',confirmation:'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY'},
+    operator_observation:{status:'USER_CONFIRMED_STOPPED'},
+    source_snapshot:{conversation_bound:false,generation_bound:false,occupancy:{matching_task_process_count:0},sources}};
+  const archivePath='state/cursor-wake-binding-archives/'+token+'.json';
+  f.put(archivePath,archive);
+  const runtimeBefore=fs.readFileSync(path.join(f.root,'state/dispatch-auto-runtime/'+token+'.json'),'utf8');
+
+  // Existing RUNNER_RUNNING accounting remains unchanged.
+  assert.deepEqual(inspectArchivedStoppedSends(f.root,f.checks),{proven:1,unproven:0});
+  const ok=inspectArchivedChildExits(f.root,f.checks);
+  assert.equal(ok.proven,1);
+  assert.equal(ok.unproven,0);
+  assert.equal(ok.items[0].status,'PROVEN');
+  assert.equal(fs.readFileSync(path.join(f.root,'state/dispatch-auto-runtime/'+token+'.json'),'utf8'),runtimeBefore);
+  assert.equal(fs.existsSync(path.join(f.root,'events')),false);
+
+  // Live process or task process fails closed.
+  assert.equal(inspectArchivedChildExits(f.root,{...f.checks,signalAbsent:()=>false}).items[0].reason,'PROCESS_LIVE_OR_UNKNOWN');
+  assert.equal(inspectArchivedChildExits(f.root,{...f.checks,taskProcessAbsent:()=>false}).items[0].reason,'TASK_PROCESS_PRESENT');
+
+  // Live binding fails closed.
+  f.put('state/cursor-wake-binding.json',{state:'ARMED',task_id:taskId,task_token:token,expected_workspace:'ws',phase:'PlanReady',no_retry:true});
+  assert.equal(inspectArchivedChildExits(f.root,f.checks).items[0].reason,'LIVE_BINDING_PRESENT');
+  fs.rmSync(path.join(f.root,'state/cursor-wake-binding.json'));
+
+  // Hash tamper fails closed.
+  f.put('logs/dispatch-workers/'+token+'.log','tampered');
+  assert.equal(inspectArchivedChildExits(f.root,f.checks).items[0].reason,'HASH_MISMATCH');
+
+  // Missing archive (0439-style) stays blocked.
+  const missingToken='CHILD_EXIT_MISSING_0439';
+  f.put('state/dispatch-auto/'+missingToken+'.json',{task_token:missingToken,task_id:'DOT-0439',status:'SEND_INTENT_NO_AUTO_RETRY'});
+  f.put('state/dispatch-auto-runtime/'+missingToken+'.json',{task_token:missingToken,task_id:'DOT-0439',status:'CHILD_EXITED_WITHOUT_RECEIPT',no_retry:true,runner_pid:999});
+  const missing=inspectArchivedChildExits(f.root,f.checks);
+  assert.equal(missing.unproven,2);
+  assert.equal(missing.items.find(x=>x.task_token===missingToken).reason,'MISSING_ARCHIVE');
+  assert.equal(fs.existsSync(path.join(f.root,'events')),false);
 });

@@ -103,6 +103,226 @@ function inspectArchivedStoppedSends(root, overrides={}) {
   }
   return {proven:provenCount,unproven};
 }
+
+function verifySourceHashes(root, token, archive) {
+  const snapshot = archive.source_snapshot;
+  const required = {
+    task: path.join(root, 'tasks', token + '.json'),
+    dispatch_intent: path.join(root, 'state', 'dispatch-auto', token + '.json'),
+    runtime: path.join(root, 'state', 'dispatch-auto-runtime', token + '.json')
+  };
+  const optional = {
+    worker_log: path.join(root, 'logs', 'dispatch-workers', token + '.log')
+  };
+  for (const [key, file] of Object.entries(required)) {
+    const expected = snapshot?.sources?.[key];
+    let bytes;
+    try { bytes = readFile(file); } catch { return { ok: false, reason: 'HASH_MISMATCH' }; }
+    if (expected?.present !== true || expected.size_bytes !== bytes.length ||
+        typeof expected.sha256 !== 'string' || expected.sha256.toUpperCase() !== sha(bytes)) {
+      return { ok: false, reason: 'HASH_MISMATCH' };
+    }
+  }
+  for (const [key, file] of Object.entries(optional)) {
+    const expected = snapshot?.sources?.[key];
+    if (!expected) continue;
+    if (expected.present === false) {
+      if (fs.existsSync(file)) return { ok: false, reason: 'HASH_MISMATCH' };
+      continue;
+    }
+    if (expected.present === true) {
+      let bytes;
+      try { bytes = readFile(file); } catch { return { ok: false, reason: 'HASH_MISMATCH' }; }
+      if (expected.size_bytes !== bytes.length || typeof expected.sha256 !== 'string' ||
+          expected.sha256.toUpperCase() !== sha(bytes)) {
+        return { ok: false, reason: 'HASH_MISMATCH' };
+      }
+    }
+  }
+  if (snapshot?.sources?.dispatch_receipt?.present === false &&
+      fs.existsSync(path.join(root, 'dispatches', token + '.json'))) {
+    return { ok: false, reason: 'DISPATCH_RECEIPT_PRESENT' };
+  }
+  if (snapshot?.sources?.dispatch_receipt?.present === true) {
+    return { ok: false, reason: 'DISPATCH_RECEIPT_PRESENT' };
+  }
+  return { ok: true, runtime_sha256: sha(readFile(required.runtime)) };
+}
+
+function hasLiveBindingForToken(root, token, archive) {
+  const store = require('./cursor-wake-binding-store.js');
+  try {
+    const scoped = store.readTaskBinding(root, token);
+    if (scoped) {
+      if (scoped.state === 'ARMED' || scoped.state !== 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY' ||
+          scoped.no_retry !== true || scoped.task_id !== archive.task_id ||
+          scoped.task_token !== token || scoped.expected_workspace !== archive.workspace ||
+          scoped.operator_archived_at !== archive.archived_at ||
+          scoped.operator_archive_sha256 !== store.bindingDigest(archive)) {
+        return true;
+      }
+    }
+  } catch {
+    return true;
+  }
+  try {
+    const pointer = store.readCompatibilityPointer(root);
+    if (pointer && pointer.task_token === token && pointer.state === 'ARMED') return true;
+  } catch {
+    return true;
+  }
+  try {
+    const pool = require('./worker-pool-store.js');
+    if (fs.existsSync(pool.configPath(root))) {
+      const leases = pool.readLeases(root);
+      if (leases.some((l) => l.task_token === token && ['ACTIVE', 'RESERVED'].includes(l.state))) return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function verifyDeadProcessPids(root, token, runtime, archive, checks) {
+  const stopped = archive.stopped_unbound_send_evidence;
+  if (stopped && ((stopped.runner_pid !== undefined && stopped.runner_pid !== runtime.runner_pid) ||
+      (stopped.supervisor_pid !== undefined && stopped.supervisor_pid !== runtime.supervisor_pid))) {
+    return { ok: false, reason: 'IDENTITY_MISMATCH' };
+  }
+  const rawPids = [
+    runtime.runner_pid,
+    runtime.supervisor_pid,
+    runtime.child_pid,
+    stopped?.runner_pid,
+    stopped?.supervisor_pid
+  ].filter((value) => value !== undefined && value !== null);
+  if (!rawPids.length) return { ok: false, reason: 'DEAD_PROCESS_EVIDENCE_MISSING' };
+  if (rawPids.some((pid) => !Number.isSafeInteger(pid) || pid < 1)) {
+    return { ok: false, reason: 'PROCESS_IDENTITY_INVALID' };
+  }
+  const uniquePids = [...new Set(rawPids)];
+  for (const pid of uniquePids) {
+    let inv;
+    try { inv = checks.inventory(pid); } catch { return { ok: false, reason: 'PROCESS_LIVE_OR_UNKNOWN' }; }
+    if (!inv || inv.complete !== true || inv.matches !== 0 || checks.signalAbsent(pid) !== true) {
+      return { ok: false, reason: 'PROCESS_LIVE_OR_UNKNOWN' };
+    }
+  }
+  let taskAbsent = false;
+  try { taskAbsent = checks.taskProcessAbsent(token) === true; } catch { taskAbsent = false; }
+  if (!taskAbsent) return { ok: false, reason: 'TASK_PROCESS_PRESENT' };
+  if (stopped) {
+    if (stopped.kind !== 'STOPPED_UNBOUND_SEND_UNKNOWN') return { ok: false, reason: 'QUARANTINE_MISMATCH' };
+    if (stopped.quarantine_receipt_sha256) {
+      const dir = path.join(root, 'state', 'runtime-admission-lock-evidence');
+      let matched = false;
+      try {
+        for (const name of fs.readdirSync(dir).filter((n) => /^[A-F0-9]{64}\.[0-9a-f-]+\.receipt\.json$/i.test(n))) {
+          const bytes = readFile(path.join(dir, name));
+          if (sha(bytes) !== stopped.quarantine_receipt_sha256.toUpperCase()) continue;
+          const receipt = JSON.parse(bytes.toString('utf8'));
+          const lockBytes = readFile(path.join(dir, name.replace(/\.receipt\.json$/, '.lock')));
+          const lock = JSON.parse(lockBytes.toString('utf8'));
+          if (receipt.code === 'DEAD_SEND_LEASE_QUARANTINED' && receipt.no_retry === true &&
+              receipt.task_settled === false && receipt.sha256 === stopped.quarantined_lock_sha256 &&
+              sha(lockBytes) === receipt.sha256 && lock.pid === (stopped.runner_pid ?? runtime.runner_pid) &&
+              lock.acquired_at === receipt.evidence?.acquired_at) {
+            matched = true;
+            break;
+          }
+        }
+      } catch { matched = false; }
+      if (!matched) return { ok: false, reason: 'QUARANTINE_MISMATCH' };
+    }
+  }
+  return { ok: true };
+}
+
+function verifyArchivedChildExit(root, token, runtime, overrides = {}) {
+  const recovery = require('./runtime-admission-recovery.js');
+  const checks = { inventory: recovery.inventory, signalAbsent: recovery.signalAbsent, taskProcessAbsent, ...overrides };
+  if (!/^[A-Z0-9_]{1,160}$/.test(token) || runtime?.task_token !== token ||
+      runtime?.status !== 'CHILD_EXITED_WITHOUT_RECEIPT' || runtime?.no_retry !== true ||
+      typeof runtime?.task_id !== 'string' || !runtime.task_id) {
+    return { ok: false, reason: 'IDENTITY_MISMATCH' };
+  }
+  const archiveFile = path.join(root, 'state', 'cursor-wake-binding-archives', token + '.json');
+  let archive;
+  let archiveBytes;
+  try {
+    archiveBytes = readFile(archiveFile);
+    archive = JSON.parse(archiveBytes.toString('utf8'));
+  } catch (error) {
+    return { ok: false, reason: error?.code === 'ENOENT' ? 'MISSING_ARCHIVE' : 'ARCHIVE_UNREADABLE' };
+  }
+  if (archive?.schema_version !== 1 || archive.kind !== 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' ||
+      archive.task_token !== token || archive.task_id !== runtime.task_id) {
+    return { ok: false, reason: 'IDENTITY_MISMATCH' };
+  }
+  if (archive.delivery_outcome !== 'UNKNOWN' || archive.no_retry !== true ||
+      archive.authorization?.source !== 'USER_DIRECT' ||
+      archive.authorization?.confirmation !== 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' ||
+      archive.operator_observation?.status !== 'USER_CONFIRMED_STOPPED' ||
+      typeof archive.archived_at !== 'string' || !Number.isFinite(Date.parse(archive.archived_at))) {
+    return { ok: false, reason: 'UNAUTHORIZED_ARCHIVE' };
+  }
+  if (archive.source_snapshot?.conversation_bound === true || archive.source_snapshot?.generation_bound === true ||
+      (archive.source_snapshot?.occupancy && archive.source_snapshot.occupancy.matching_task_process_count !== 0)) {
+    return { ok: false, reason: 'ARCHIVE_BOUND_OR_OCCUPIED' };
+  }
+  const hashCheck = verifySourceHashes(root, token, archive);
+  if (!hashCheck.ok) return hashCheck;
+  let intent;
+  try { intent = json(path.join(root, 'state', 'dispatch-auto', token + '.json')); }
+  catch { return { ok: false, reason: 'IDENTITY_MISMATCH' }; }
+  if (intent?.task_token !== token || intent.task_id !== runtime.task_id ||
+      intent.status !== 'SEND_INTENT_NO_AUTO_RETRY') {
+    return { ok: false, reason: 'IDENTITY_MISMATCH' };
+  }
+  if (hasLiveBindingForToken(root, token, archive)) {
+    return { ok: false, reason: 'LIVE_BINDING_PRESENT' };
+  }
+  const deadCheck = verifyDeadProcessPids(root, token, runtime, archive, checks);
+  if (!deadCheck.ok) return deadCheck;
+  return { ok: true, archive_sha256: sha(archiveBytes), runtime_sha256: hashCheck.runtime_sha256 };
+}
+
+function inspectArchivedChildExits(root, overrides = {}) {
+  const recovery = require('./runtime-admission-recovery.js');
+  const checks = { inventory: recovery.inventory, signalAbsent: recovery.signalAbsent, taskProcessAbsent, ...overrides };
+  const dir = path.join(root, 'state', 'dispatch-auto-runtime');
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort(); }
+  catch (error) {
+    return { proven: 0, unproven: error.code === 'ENOENT' ? 0 : 1, items: [], proven_tokens: new Set() };
+  }
+  let provenCount = 0;
+  let unproven = 0;
+  const items = [];
+  const provenTokens = new Set();
+  for (const name of names) {
+    const token = path.basename(name, '.json');
+    let runtime;
+    try { runtime = json(path.join(dir, name)); }
+    catch {
+      unproven++;
+      items.push({ task_token: token, task_id: null, status: 'BLOCKED', reason: 'RUNTIME_RECORD_UNREADABLE' });
+      continue;
+    }
+    if (runtime?.status !== 'CHILD_EXITED_WITHOUT_RECEIPT') continue;
+    const result = verifyArchivedChildExit(root, token, runtime, checks);
+    if (result.ok) {
+      provenCount++;
+      provenTokens.add(token);
+      items.push({ task_token: token, task_id: runtime.task_id, status: 'PROVEN', reason: null,
+        archive_sha256: result.archive_sha256, runtime_sha256: result.runtime_sha256 });
+    } else {
+      unproven++;
+      items.push({ task_token: token, task_id: runtime.task_id || null, status: 'BLOCKED', reason: result.reason });
+    }
+  }
+  return { proven: provenCount, unproven, items, proven_tokens: provenTokens };
+}
 function verifyArchivedCompatibilityPointer(root) {
   try {
     const store=require('./cursor-wake-binding-store.js');
@@ -119,4 +339,9 @@ function verifyArchivedCompatibilityPointer(root) {
       store.bindingDigest(original)===pointer.operator_archive_sha256;
   } catch { return false; }
 }
-module.exports={inspectArchivedStoppedSends,verifyArchivedCompatibilityPointer};
+function verifyArchivedStoppedRuntime(root, token, runtime, overrides = {}) {
+  const recovery = require('./runtime-admission-recovery.js');
+  const checks = { inventory: recovery.inventory, signalAbsent: recovery.signalAbsent, taskProcessAbsent, ...overrides };
+  return proven(root, token, runtime, checks);
+}
+module.exports={inspectArchivedStoppedSends,inspectArchivedChildExits,verifyArchivedChildExit,verifyArchivedStoppedRuntime,verifyArchivedCompatibilityPointer};

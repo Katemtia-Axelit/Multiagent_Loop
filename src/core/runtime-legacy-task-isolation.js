@@ -104,8 +104,377 @@ function isBoundForTransaction(root, transaction) {
   return false;
 }
 
+function readBoundedJsonSafe(file, maxBytes = 8 * 1024 * 1024) {
+  let stat;
+  try { stat = fs.lstatSync(file); }
+  catch (error) {
+    if (error.code === 'ENOENT') return { present: false, value: null, bytes: null };
+    throw Error('UNSAFE_OR_UNREADABLE_EVIDENCE');
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maxBytes) {
+    throw Error('UNSAFE_OR_UNREADABLE_EVIDENCE');
+  }
+  const bytes = fs.readFileSync(file);
+  try {
+    const value = JSON.parse(bytes.toString('utf8'));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('INVALID');
+    return { present: true, value, bytes, size_bytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase() };
+  } catch {
+    throw Error('UNSAFE_OR_UNREADABLE_EVIDENCE');
+  }
+}
+
+function collectTaskSourceHashes(root, token) {
+  const candidates = {
+    task_state: path.join(root, 'state', token + '.json'),
+    task: path.join(root, 'tasks', token + '.json'),
+    dispatch_intent: path.join(root, 'state', 'dispatch-auto', token + '.json'),
+    runtime: path.join(root, 'state', 'dispatch-auto-runtime', token + '.json'),
+    dispatch_receipt: path.join(root, 'dispatches', token + '.json'),
+    archive: path.join(root, 'state', 'cursor-wake-binding-archives', token + '.json')
+  };
+  const out = {};
+  for (const [key, file] of Object.entries(candidates)) {
+    let stat;
+    try { stat = fs.lstatSync(file); }
+    catch (error) {
+      if (error.code === 'ENOENT') { out[key] = { present: false }; continue; }
+      throw Error('UNSAFE_OR_UNREADABLE_EVIDENCE');
+    }
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 8 * 1024 * 1024) {
+      throw Error('UNSAFE_OR_UNREADABLE_EVIDENCE');
+    }
+    const bytes = fs.readFileSync(file);
+    out[key] = {
+      present: true,
+      size_bytes: bytes.length,
+      sha256: crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase()
+    };
+  }
+  return out;
+}
+
+function verifyArchiveSourcesMatchDisk(root, archive) {
+  const sources = archive?.source_snapshot?.sources;
+  if (!sources || typeof sources !== 'object') return false;
+  const pathMap = {
+    task: (t) => path.join(root, 'tasks', t + '.json'),
+    dispatch_intent: (t) => path.join(root, 'state', 'dispatch-auto', t + '.json'),
+    runtime: (t) => path.join(root, 'state', 'dispatch-auto-runtime', t + '.json'),
+    worker_log: (t) => path.join(root, 'logs', 'dispatch-workers', t + '.log'),
+    dispatch_receipt: (t) => path.join(root, 'dispatches', t + '.json')
+  };
+  for (const [key, expected] of Object.entries(sources)) {
+    if (!expected || typeof expected !== 'object' || !pathMap[key]) continue;
+    const file = pathMap[key](archive.task_token);
+    if (expected.present === false) {
+      if (fs.existsSync(file)) return false;
+      continue;
+    }
+    if (expected.present === true) {
+      let stat;
+      try { stat = fs.lstatSync(file); } catch { return false; }
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 8 * 1024 * 1024) return false;
+      const bytes = fs.readFileSync(file);
+      const actualSha = crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
+      if (expected.size_bytes !== bytes.length || String(expected.sha256 || '').toUpperCase() !== actualSha) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function hasActiveClaimForToken(root, token) {
+  const dir = path.join(root, 'state', 'cursor-wake-event-claims');
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); }
+  catch (error) { return error.code !== 'ENOENT'; }
+  for (const name of names) {
+    try {
+      const claim = readBoundedJsonSafe(path.join(dir, name), 128 * 1024).value;
+      if (claim?.task_token === token && claim.status === 'WAKE_RECEIVER_RUNNING_NO_RETRY') return true;
+    } catch { return true; }
+  }
+  return false;
+}
+
+function inspectSupplementalTaskEvidence(root, taskRow, options = {}) {
+  const token = typeof taskRow?.task_token === 'string' ? taskRow.task_token : '';
+  const rowTaskId = typeof taskRow?.task_id === 'string' && taskRow.task_id ? taskRow.task_id : null;
+  const observedState = typeof taskRow?.state === 'string' ? taskRow.state : null;
+  const base = { task_token: token, task_id: rowTaskId, observed_state: observedState,
+    provable: false, disposition: 'BLOCKED_UNPROVABLE', evidence_kind: null, archive_sha256: null, source_hashes: null };
+  if (!/^[A-Za-z0-9_.-]{6,160}$/.test(token)) {
+    return { ...base, reason_code: 'TASK_TOKEN_INVALID' };
+  }
+  if (APPROVED_TOKENS.has(token)) {
+    return { ...base, disposition: 'EXACT_TEN_MANAGED_SEPARATELY', reason_code: 'EXACT_TEN_MANAGED_SEPARATELY' };
+  }
+  let sourceHashes;
+  try { sourceHashes = collectTaskSourceHashes(root, token); }
+  catch { return { ...base, reason_code: 'UNSAFE_OR_UNREADABLE_EVIDENCE' }; }
+  let stateRec;
+  let intentRec;
+  let runtimeRec;
+  let archiveRec;
+  try {
+    stateRec = readBoundedJsonSafe(path.join(root, 'state', token + '.json'), 1024 * 1024);
+    intentRec = readBoundedJsonSafe(path.join(root, 'state', 'dispatch-auto', token + '.json'), 128 * 1024);
+    runtimeRec = readBoundedJsonSafe(path.join(root, 'state', 'dispatch-auto-runtime', token + '.json'));
+    archiveRec = readBoundedJsonSafe(path.join(root, 'state', 'cursor-wake-binding-archives', token + '.json'), 128 * 1024);
+  } catch {
+    return { ...base, source_hashes: sourceHashes, reason_code: 'UNSAFE_OR_UNREADABLE_EVIDENCE' };
+  }
+  const effectiveTaskId = rowTaskId || stateRec.value?.task_id || intentRec.value?.task_id || runtimeRec.value?.task_id || null;
+  const idChecks = [stateRec.value, intentRec.value, runtimeRec.value, archiveRec.value].filter(Boolean);
+  if (idChecks.some((doc) => (doc.task_token && doc.task_token !== token) ||
+      (effectiveTaskId && doc.task_id && doc.task_id !== effectiveTaskId))) {
+    return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'TASK_IDENTITY_MISMATCH' };
+  }
+  if (hasActiveClaimForToken(root, token)) {
+    return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'LIVE_RECEIVER_CLAIM_PRESENT' };
+  }
+  const store = require('./cursor-wake-binding-store.js');
+  const pool = require('./worker-pool-store.js');
+  try {
+    if (fs.existsSync(pool.configPath(root))) {
+      const leases = pool.readLeases(root);
+      if (leases.some((l) => l.task_token === token && ['ACTIVE', 'RESERVED'].includes(l.state))) {
+        return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'LIVE_POOL_LEASE_PRESENT' };
+      }
+    }
+  } catch {
+    return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'UNSAFE_OR_UNREADABLE_EVIDENCE' };
+  }
+  let scopedBinding = null;
+  try { scopedBinding = store.readTaskBinding(root, token); }
+  catch { return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'UNSAFE_OR_UNREADABLE_EVIDENCE' }; }
+  let compatPointer = null;
+  try { compatPointer = store.readCompatibilityPointer(root); } catch {}
+  if (compatPointer && compatPointer.task_token === token && compatPointer.state === 'ARMED' && !scopedBinding) {
+    scopedBinding = compatPointer;
+  }
+
+  const archivedSend = require('./archived-stopped-send.js');
+  const recovery = require('./runtime-admission-recovery.js');
+  const checks = { inventory: recovery.inventory, signalAbsent: recovery.signalAbsent, ...(options.archivedSendChecks || {}) };
+
+  if (runtimeRec.present) {
+    const rt = runtimeRec.value;
+    if (rt.status === 'CHILD_EXITED_WITHOUT_RECEIPT') {
+      const res = archivedSend.verifyArchivedChildExit(root, token, rt, options.archivedSendChecks || {});
+      if (res.ok) {
+        return { ...base, task_id: effectiveTaskId, provable: true, disposition: 'VERIFIED_STOPPED_OR_FENCED',
+          reason_code: null, evidence_kind: 'VERIFIED_ARCHIVED_CHILD_EXIT',
+          archive_sha256: res.archive_sha256, source_hashes: sourceHashes };
+      }
+      return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: res.reason };
+    }
+    if (['STARTING', 'RUNNER_STARTING', 'RUNNER_RUNNING', 'RECEIPT_RECONCILIATION_FAILED',
+        'DECIDED_NO_RETRY_SEND_UNCERTAIN'].includes(rt.status)) {
+      if (!archiveRec.present) {
+        return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'MISSING_ARCHIVE' };
+      }
+      const arch = archiveRec.value;
+      const singleOk = (() => {
+        try {
+          return archivedSend.verifyArchivedStoppedRuntime(root, token, rt, {
+            taskProcessAbsent: () => true, ...checks
+          }) === true;
+        } catch { return false; }
+      })();
+      const archOk = arch.schema_version === 1 && arch.kind === 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' &&
+        arch.task_token === token && (!effectiveTaskId || arch.task_id === effectiveTaskId) &&
+        arch.delivery_outcome === 'UNKNOWN' && arch.no_retry === true &&
+        arch.authorization?.source === 'USER_DIRECT' &&
+        arch.authorization?.confirmation === 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' &&
+        arch.operator_observation?.status === 'USER_CONFIRMED_STOPPED' &&
+        verifyArchiveSourcesMatchDisk(root, arch) && singleOk;
+      if (archOk) {
+        return { ...base, task_id: effectiveTaskId, provable: true, disposition: 'VERIFIED_STOPPED_OR_FENCED',
+          reason_code: null, evidence_kind: 'VERIFIED_ARCHIVED_STOPPED_SEND',
+          archive_sha256: archiveRec.sha256, source_hashes: sourceHashes };
+      }
+      return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'STOPPED_SEND_EVIDENCE_UNVERIFIED' };
+    }
+    if (rt.status === 'SPAWN_FAILED_NO_RETRY' && rt.no_retry === true && rt.supervisor_pid == null &&
+        typeof rt.failed_at === 'string' && rt.failed_at.length > 0 && scopedBinding?.state !== 'ARMED') {
+      return { ...base, task_id: effectiveTaskId, provable: true, disposition: 'VERIFIED_STOPPED_OR_FENCED',
+        reason_code: null, evidence_kind: 'VERIFIED_SPAWN_FAILURE_NO_RETRY', source_hashes: sourceHashes };
+    }
+  }
+
+  const isPidAlive = typeof options.isPidAlive === 'function' ? options.isPidAlive
+    : (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'ESRCH' ? false : null; } };
+  const agyFiles = [
+    path.join(root, 'state', 'agy-cli', token + '.plan.json'),
+    path.join(root, 'state', 'agy-cli', token + '.agent.json'),
+    path.join(root, 'state', 'agy-build-invocations', token + '.json')
+  ];
+  let agyPreSubmitCount = 0;
+  for (const agyFile of agyFiles) {
+    let agy;
+    try { agy = readBoundedJsonSafe(agyFile); }
+    catch { return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'UNSAFE_OR_UNREADABLE_EVIDENCE' }; }
+    if (!agy.present) continue;
+    const doc = agy.value;
+    if (doc.task_token !== token || (effectiveTaskId && doc.task_id !== effectiveTaskId)) {
+      return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'TASK_IDENTITY_MISMATCH' };
+    }
+    if (['SPAWNING_NO_RETRY', 'BUILD_EXEC_INTENT_NO_RETRY'].includes(doc.status)) {
+      return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'LIVE_OR_UNVERIFIED_PROCESS' };
+    }
+    const completed = Date.parse(doc.completed_at || '');
+    const started = Date.parse(doc.started_at || '');
+    if (doc.schema_version === 1 && doc.executor === 'agy-cli' && doc.status === 'FAILED_NOT_SUBMITTED' &&
+        doc.submission_state === 'NOT_SUBMITTED' && doc.no_retry === true &&
+        Number.isSafeInteger(doc.runner_pid) && doc.runner_pid > 0 && isPidAlive(doc.runner_pid, doc, completed) === false &&
+        Number.isFinite(started) && Number.isFinite(completed) && completed >= started &&
+        typeof doc.error_code === 'string' && doc.error_code.length > 0) {
+      agyPreSubmitCount++;
+    } else {
+      return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'ASSERTED_STATUS_NOT_STOP_PROOF' };
+    }
+  }
+  if (agyPreSubmitCount > 0 && scopedBinding?.state !== 'ARMED') {
+    return { ...base, task_id: effectiveTaskId, provable: true, disposition: 'VERIFIED_STOPPED_OR_FENCED',
+      reason_code: null, evidence_kind: 'VERIFIED_AGY_PRE_SUBMIT_FAILURE', source_hashes: sourceHashes };
+  }
+
+  if (archiveRec.present) {
+    const arch = archiveRec.value;
+    const archivedStateOk = scopedBinding?.state === 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY' &&
+      scopedBinding.no_retry === true && scopedBinding.task_token === token &&
+      (!effectiveTaskId || scopedBinding.task_id === effectiveTaskId) &&
+      scopedBinding.operator_archived_at === arch.archived_at &&
+      scopedBinding.operator_archive_sha256 === store.bindingDigest(arch);
+    const metaOk = arch.schema_version === 1 && arch.kind === 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' &&
+      arch.delivery_outcome === 'UNKNOWN' && arch.no_retry === true &&
+      arch.authorization?.source === 'USER_DIRECT' &&
+      arch.authorization?.confirmation === 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' &&
+      arch.operator_observation?.status === 'USER_CONFIRMED_STOPPED' &&
+      verifyArchiveSourcesMatchDisk(root, arch) && archivedStateOk;
+    if (!metaOk) {
+      return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'ARCHIVE_VERIFICATION_FAILED' };
+    }
+    if (arch.stopped_unbound_send_evidence) {
+      const pids = [arch.stopped_unbound_send_evidence.runner_pid, arch.stopped_unbound_send_evidence.supervisor_pid]
+        .filter((p) => p !== null && p !== undefined);
+      if (!pids.length || pids.some((p) => !Number.isSafeInteger(p) || p < 1)) {
+        return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'LIVE_OR_UNVERIFIED_PROCESS' };
+      }
+      for (const pid of [...new Set(pids)]) {
+        let inv;
+        try { inv = checks.inventory(pid); } catch { inv = null; }
+        if (!inv || inv.complete !== true || inv.matches !== 0 || checks.signalAbsent(pid) !== true) {
+          return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'LIVE_OR_UNVERIFIED_PROCESS' };
+        }
+      }
+      if (typeof checks.taskProcessAbsent === 'function' && checks.taskProcessAbsent(token) !== true) {
+        return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'LIVE_OR_UNVERIFIED_PROCESS' };
+      }
+    }
+    return { ...base, task_id: effectiveTaskId, provable: true, disposition: 'VERIFIED_STOPPED_OR_FENCED',
+      reason_code: null, evidence_kind: 'VERIFIED_OPERATOR_ARCHIVE',
+      archive_sha256: archiveRec.sha256, source_hashes: sourceHashes };
+  }
+
+  if (scopedBinding && (!effectiveTaskId || scopedBinding.task_id === effectiveTaskId)) {
+    const terminalEvidence = require('./cursor-terminal-evidence.js');
+    const sessionEnd = terminalEvidence.findSessionEndProof(root, scopedBinding);
+    const buildEnd = sessionEnd.status === 'SESSION_END_PROVEN' ? sessionEnd : terminalEvidence.findBuildCompleteResponseProof(root, scopedBinding);
+    const terminal = buildEnd.status === 'NO_STOP_PROOF' ? terminalEvidence.findReviewedBuildEndProof(root, scopedBinding) : buildEnd;
+    if (['SESSION_END_PROVEN', 'GENERATION_RESPONSE_END_PROVEN', 'REVIEWED_BUILD_RESPONSE_END_PROVEN'].includes(terminal.status)) {
+      return { ...base, task_id: effectiveTaskId, provable: true, disposition: 'VERIFIED_STOPPED_OR_FENCED',
+        reason_code: null, evidence_kind: 'VERIFIED_CURSOR_TERMINAL_PROOF',
+        proof_sha256: terminal.proof_sha256 || null, source_hashes: sourceHashes };
+    }
+    if (scopedBinding.state === 'ARMED') {
+      return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'LIVE_OR_ARMED_BINDING_PRESENT' };
+    }
+  }
+
+  if (intentRec.present && !archiveRec.present) {
+    return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'MISSING_ARCHIVE' };
+  }
+  return { ...base, task_id: effectiveTaskId, source_hashes: sourceHashes, reason_code: 'ASSERTED_STATUS_NOT_STOP_PROOF' };
+}
+
+function collectSupplementalEvidence(root, activeTasks, options = {}) {
+  const items = [];
+  const provableTokens = [];
+  const blocked = [];
+  const seen = new Set();
+  for (const row of (activeTasks?.tasks || [])) {
+    if (!row?.task_token || APPROVED_TOKENS.has(row.task_token) || seen.has(row.task_token)) continue;
+    seen.add(row.task_token);
+    const result = inspectSupplementalTaskEvidence(root, row, options);
+    items.push(result);
+    if (result.provable) provableTokens.push(row.task_token);
+    else blocked.push({ task_token: result.task_token, task_id: result.task_id,
+      state: result.observed_state, reason_code: result.reason_code, evidence_kind: result.evidence_kind });
+  }
+  return { inspected_count: items.length, provable_tokens: provableTokens, blocked, items };
+}
+
+function buildSupplementalProofRecord(transaction, evidence) {
+  const body = {
+    schema_version: 1,
+    kind: 'OPERATOR_SUPPLEMENTAL_TASK_PROOF',
+    maintenance_id: transaction.maintenance_id,
+    authorization_reference: transaction.authorization_reference,
+    task_token: evidence.task_token,
+    task_id: evidence.task_id,
+    delivery_outcome: 'UNKNOWN',
+    no_retry: true,
+    evidence_kind: evidence.evidence_kind,
+    archive_sha256: evidence.archive_sha256 || null,
+    proof_sha256_ref: evidence.proof_sha256 || null,
+    source_hashes: evidence.source_hashes
+  };
+  return { ...body, record_sha256: digest(JSON.stringify(body)) };
+}
+
+function verifySupplementalProofBinding(root, transaction, proofRecord, options = {}) {
+  if (!transaction || transaction.schema_version !== 1 ||
+      transaction.scope !== 'REGISTERED_RUNTIME_SERVICES_AND_EXISTING_DATA_ROOT' ||
+      !proofRecord || proofRecord.schema_version !== 1 ||
+      proofRecord.kind !== 'OPERATOR_SUPPLEMENTAL_TASK_PROOF' ||
+      proofRecord.maintenance_id !== transaction.maintenance_id ||
+      proofRecord.authorization_reference !== transaction.authorization_reference ||
+      proofRecord.delivery_outcome !== 'UNKNOWN' || proofRecord.no_retry !== true ||
+      APPROVED_TOKENS.has(proofRecord.task_token)) {
+    return { ok: false, reason_code: 'SUPPLEMENTAL_EVIDENCE_UNBOUND' };
+  }
+  const { record_sha256: actualSha, ...body } = proofRecord;
+  if (!/^[a-f0-9]{64}$/i.test(actualSha || '') || digest(JSON.stringify(body)) !== actualSha ||
+      transaction.supplemental_proof_digests?.[proofRecord.task_token] !== actualSha) {
+    return { ok: false, reason_code: 'SUPPLEMENTAL_PROOF_HASH_MISMATCH' };
+  }
+  const live = inspectSupplementalTaskEvidence(root, { task_token: proofRecord.task_token, task_id: proofRecord.task_id }, options);
+  if (!live.provable) return { ok: false, reason_code: live.reason_code || 'SUPPLEMENTAL_EVIDENCE_UNPROVABLE' };
+  if (live.evidence_kind !== proofRecord.evidence_kind ||
+      (live.archive_sha256 || null) !== (proofRecord.archive_sha256 || null) ||
+      (live.proof_sha256 || null) !== (proofRecord.proof_sha256_ref || null) ||
+      JSON.stringify(live.source_hashes) !== JSON.stringify(proofRecord.source_hashes)) {
+    return { ok: false, reason_code: 'SOURCE_HASH_MISMATCH' };
+  }
+  return { ok: true, proof: proofRecord, live };
+}
+
+function verifiedSupplementalTokensForTransaction(root, transaction, options = {}) {
+  const tokens = new Set();
+  const list = Array.isArray(transaction?.supplemental_task_proofs) ? transaction.supplemental_task_proofs : [];
+  for (const record of list) {
+    const verified = verifySupplementalProofBinding(root, transaction, record, options);
+    if (verified.ok) tokens.add(record.task_token);
+  }
+  return tokens;
+}
+
 function inheritPrior(root, { maintenanceId, authorizationReference, confirmation, transaction,
-  processProbe, cursorProcessProbe, activeTaskInspector, activeTaskProofInspector, recordManifest } = {}) {
+  processProbe, cursorProcessProbe, activeTaskInspector, activeTaskProofInspector, recordManifest, isPidAlive } = {}) {
   if (confirmation !== 'INHERIT_PRIOR_EXACT_TEN_SCOPE_NO_RECORD_CHANGES')
     throw Error('LEGACY_ISOLATION_INHERIT_CONFIRMATION_REQUIRED');
   if (!transaction || transaction.maintenance_id !== maintenanceId ||
@@ -116,11 +485,13 @@ function inheritPrior(root, { maintenanceId, authorizationReference, confirmatio
   if (prior.status !== 'VALID' || !isBound(root, prior.record) || !parent ||
       !isBoundForTransaction(root, parent))
     throw Error('PRIOR_LEGACY_ISOLATION_NOT_INHERITABLE');
-  const latch = quiescence.inspect(root);
+  const latch = quiescence.inspect(root, typeof isPidAlive === 'function' ? { isPidAlive } : {});
   if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId ||
       latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
       latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents ||
       latch.shared_ui_lease !== 'ABSENT') throw Error('MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN');
+  if ((latch.active_agy_executions || 0) > 0 || (latch.unreadable_agy_executions || 0) > 0)
+    throw Error('MAINTENANCE_AGY_EXECUTION_DRAIN_NOT_PROVEN');
   let processes;
   try { processes = processProbe(); } catch { throw Error('MAINTENANCE_SERVICE_INVENTORY_INCOMPLETE'); }
   const registered = require('./runtime-services.js').SERVICES.map((row) => row.id).sort();
@@ -183,7 +554,7 @@ function inheritPrior(root, { maintenanceId, authorizationReference, confirmatio
 }
 
 function apply(root, { maintenanceId, authorizationReference, transaction,
-  confirmation, processProbe, cursorProcessProbe, activeTaskInspector, recordManifest, now = () => new Date() } = {}) {
+  confirmation, processProbe, cursorProcessProbe, activeTaskInspector, recordManifest, isPidAlive, now = () => new Date() } = {}) {
   if (typeof maintenanceId !== 'string' || !maintenanceId) throw Error('RUNTIME_QUIESCENCE_ID_REQUIRED');
   if (typeof authorizationReference !== 'string' || !/^[A-Z0-9][A-Z0-9._:-]{2,95}$/i.test(authorizationReference)) {
     throw Error('MAINTENANCE_AUTHORIZATION_REFERENCE_REQUIRED');
@@ -202,11 +573,14 @@ function apply(root, { maintenanceId, authorizationReference, transaction,
     }
     if (isBound(root, prior.record)) return { ...prior.record, idempotent: true };
   }
-  const latch = quiescence.inspect(root);
+  const latch = quiescence.inspect(root, typeof isPidAlive === 'function' ? { isPidAlive } : {});
   if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId) throw Error('MAINTENANCE_LATCH_NOT_BOUND');
   if (latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
       latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents) {
     throw Error('MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN');
+  }
+  if ((latch.active_agy_executions || 0) > 0 || (latch.unreadable_agy_executions || 0) > 0) {
+    throw Error('MAINTENANCE_AGY_EXECUTION_DRAIN_NOT_PROVEN');
   }
   if (latch.shared_ui_lease !== 'ABSENT') throw Error('MAINTENANCE_SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
   let services;
@@ -282,4 +656,5 @@ function isTokenIsolated(root, token) {
 }
 
 module.exports = { FILE, SCOPE, APPROVED_RECORDS, filePath, read, isBound, isBoundForTransaction,
-  inheritPrior, apply, isTokenIsolated };
+  inheritPrior, apply, isTokenIsolated, inspectSupplementalTaskEvidence, collectSupplementalEvidence,
+  buildSupplementalProofRecord, verifySupplementalProofBinding, verifiedSupplementalTokensForTransaction };

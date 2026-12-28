@@ -89,7 +89,7 @@ function hasDurableDispatchEvidence(dataRoot, row) {
   return false;
 }
 
-function hasVerifiedUnknownArchive(dataRoot, taskId, token) {
+function hasVerifiedUnknownArchive(dataRoot, taskId, token, options = {}) {
   if (!token) return false;
   try {
     const archiveFile = path.join(dataRoot, 'state', 'cursor-wake-binding-archives', `${token}.json`);
@@ -101,7 +101,11 @@ function hasVerifiedUnknownArchive(dataRoot, taskId, token) {
     const archive = JSON.parse(fs.readFileSync(archiveFile, 'utf8'));
     const snapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
     const binding = snapshot?.binding;
-    return archive?.schema_version === 1 && archive.kind === 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' &&
+    if (archive?.authorization?.source !== undefined && archive.authorization.source !== 'USER_DIRECT') return false;
+    if (archive?.operator_observation !== undefined && archive.operator_observation?.status !== 'USER_CONFIRMED_STOPPED') return false;
+    if (options.requireStrictArchive && (archive?.authorization?.source !== 'USER_DIRECT' ||
+        archive?.operator_observation?.status !== 'USER_CONFIRMED_STOPPED')) return false;
+    const metaOk = archive?.schema_version === 1 && archive.kind === 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' &&
       typeof archive.task_id === 'string' && archive.task_id.length > 0 &&
       (!taskId || archive.task_id === taskId) && archive.task_id === snapshot?.task_id &&
       archive.task_token === token && archive.delivery_outcome === 'UNKNOWN' &&
@@ -115,6 +119,42 @@ function hasVerifiedUnknownArchive(dataRoot, taskId, token) {
       binding.task_id === archive.task_id && binding.task_token === token && binding.expected_workspace === archive.workspace &&
       binding.operator_archived_at === archive.archived_at &&
       binding.operator_archive_sha256 === bindingDigest(archive);
+    if (!metaOk) return false;
+    const sourceMap = {
+      task: path.join(dataRoot, 'tasks', `${token}.json`),
+      dispatch_intent: path.join(dataRoot, 'state', 'dispatch-auto', `${token}.json`),
+      runtime: path.join(dataRoot, 'state', 'dispatch-auto-runtime', `${token}.json`),
+      worker_log: path.join(dataRoot, 'logs', 'dispatch-workers', `${token}.log`),
+      dispatch_receipt: path.join(dataRoot, 'dispatches', `${token}.json`)
+    };
+    const crypto = require('node:crypto');
+    for (const [key, expected] of Object.entries(archive.source_snapshot?.sources || {})) {
+      if (!expected || typeof expected !== 'object' || !sourceMap[key]) continue;
+      if (expected.present === false) {
+        if (fs.existsSync(sourceMap[key])) return false;
+        continue;
+      }
+      if (expected.present === true) {
+        const st = fs.lstatSync(sourceMap[key]);
+        if (!st.isFile() || st.isSymbolicLink() || st.size > 8 * 1024 * 1024) return false;
+        const bytes = fs.readFileSync(sourceMap[key]);
+        const sha = crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
+        if (expected.size_bytes !== bytes.length || String(expected.sha256 || '').toUpperCase() !== sha) return false;
+      }
+    }
+    if (archive.stopped_unbound_send_evidence) {
+      const recovery = require('./runtime-admission-recovery.js');
+      const checks = { inventory: recovery.inventory, signalAbsent: recovery.signalAbsent, ...(options.archivedSendChecks || {}) };
+      const pids = [archive.stopped_unbound_send_evidence.runner_pid, archive.stopped_unbound_send_evidence.supervisor_pid]
+        .filter((p) => p !== undefined && p !== null);
+      if (!pids.length || pids.some((p) => !Number.isSafeInteger(p) || p < 1)) return false;
+      for (const pid of [...new Set(pids)]) {
+        const inv = checks.inventory(pid);
+        if (!inv || inv.complete !== true || inv.matches !== 0 || checks.signalAbsent(pid) !== true) return false;
+      }
+      if (typeof checks.taskProcessAbsent === 'function' && checks.taskProcessAbsent(token) !== true) return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -125,7 +165,7 @@ function isWithin(root, candidate) {
   return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
 }
 
-function inspectActiveTasks(dataRoot) {
+function inspectActiveTasks(dataRoot, options = {}) {
   const byState = {};
   const errors = [];
   const tasks = [];
@@ -138,6 +178,11 @@ function inspectActiveTasks(dataRoot) {
   if (isolation.status === 'VALID' && legacyTaskIsolation.isBound(dataRoot, isolation.record)) {
     for (const token of isolation.tokens) archivedTokens.add(token);
   } else if (isolation.status === 'VALID') errors.push('LEGACY_TASK_ISOLATION_TRANSACTION_UNBOUND');
+  if (options.transaction) {
+    for (const token of legacyTaskIsolation.verifiedSupplementalTokensForTransaction(dataRoot, options.transaction, options)) {
+      archivedTokens.add(token);
+    }
+  }
 
   // Per-task state records are the current lifecycle source. Batch ledgers
   // retain the state captured when a batch was written and can lag later
@@ -156,7 +201,7 @@ function inspectActiveTasks(dataRoot) {
       // lifecycle state record and intentionally has its own fixed filename.
       if (record?.state === 'ARMED' && record?.task_id && record?.expected_workspace) continue;
       if (name === 'cursor-wake-binding.json' && record?.state === 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY') {
-        if (hasVerifiedUnknownArchive(dataRoot, record.task_id, record.task_token)) archivedTokens.add(record.task_token);
+        if (hasVerifiedUnknownArchive(dataRoot, record.task_id, record.task_token, options)) archivedTokens.add(record.task_token);
         else errors.push('OPERATOR_BINDING_ARCHIVE_RECORD_INVALID');
         continue;
       }
@@ -203,7 +248,7 @@ function inspectActiveTasks(dataRoot) {
     try { token = rowToken(row); } catch { errors.push('TASK_TOKEN_IDENTITY_INVALID'); return; }
     if (!token) { errors.push('OPEN_TASK_TOKEN_MISSING'); return; }
     if (archivedTokens.has(token)) return;
-    if (hasVerifiedUnknownArchive(dataRoot, row.task_id, token)) {
+    if (hasVerifiedUnknownArchive(dataRoot, row.task_id, token, options)) {
       archivedTokens.add(token);
       return;
     }
@@ -263,7 +308,7 @@ function inspectActiveTasks(dataRoot) {
   }
 
   for (const [token, state] of stateByToken) {
-    if (archivedTokens.has(token) || hasVerifiedUnknownArchive(dataRoot, null, token)) continue;
+    if (archivedTokens.has(token) || hasVerifiedUnknownArchive(dataRoot, null, token, options)) continue;
     if (ACTIVE_TASK_STATES.has(state) && !seen.has(token)) add({ task_token: token, state });
   }
   return { count: Object.values(byState).reduce((sum, count) => sum + count, 0), by_state: byState,
