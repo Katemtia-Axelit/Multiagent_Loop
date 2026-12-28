@@ -18,7 +18,7 @@
  */
 
 const crypto = require('node:crypto');
-const { validateScope } = require('./scope-policy.js');
+const { validateScope, checkBoundedFile } = require('./scope-policy.js');
 
 const EXECUTOR_ID = 'agy-cli';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -1131,6 +1131,10 @@ function summarizeStreamAnomaly(parsedEvents, reduced, {
 }
 
 const READ_ONLY_RECOVERABLE_TOOL_NAMES = Object.freeze(new Set(['read_file']));
+const EDIT_RECOVERABLE_TOOL_NAMES = Object.freeze(new Set(['edit_file']));
+const ALLOWED_EDIT_RECOVERY_STREAM_TOOLS = Object.freeze(new Set(['read_file', 'edit_file']));
+const EDIT_RECOVERY_KIND = 'EDIT_TOOL_ERROR_RECOVERY';
+const EDIT_RECOVERY_STATUS = 'RECOVERED_INTERMEDIATE_EDIT_TOOL_ERROR_NO_RETRY';
 const RECOVERABLE_INTERMEDIATE_STREAM_REASONS = Object.freeze(new Set([
   'AGY_VISIBLE_STREAM_AMBIGUOUS',
   'TOOL_STEP_ERROR_WITH_STREAM_DELTAS'
@@ -1138,15 +1142,38 @@ const RECOVERABLE_INTERMEDIATE_STREAM_REASONS = Object.freeze(new Set([
 const FORBIDDEN_RECOVERY_ERROR_TEXT_RE = /\b(?:permission|auto-denied|headless\s+mode\s+cannot\s+prompt|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|UNAUTHENTICATED|AUTH_REQUIRED|ECONNREFUSED|ECONNRESET|ETIMEDOUT|MODEL_NOT_FOUND|MODEL_UNAVAILABLE)\b/i;
 const FORBIDDEN_VISIBLE_RESPONSE_MARKER_RE = /(?:headless\s+mode\s+cannot\s+prompt|was\s+auto-denied|\b(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|UNAUTHENTICATED|AUTH_REQUIRED)\b)/i;
 
+function isSafeEditTargetRelPath(value) {
+  return typeof value === 'string' && checkBoundedFile(value) === value;
+}
+
 /**
- * Pure predicate distinguishing a demonstrably intermediate, recovered
- * read-only tool error (`read_file`) on an otherwise intact terminal Build
- * stream from ambiguous, truncated, permission-denied, or unrecovered runs.
- * Exit code 0 alone is never sufficient; caller must still verify task,
- * session, model, frozen/approved write scope, real workspace artifacts, and
- * independent Controller review.
+ * Deterministic canonical representation for live artifact fingerprints:
+ * non-empty array of `{ path, sha256 }` sorted ascending by `path`, with
+ * validated bounded relative paths and 64-hex uppercase SHA-256 or `ABSENT`.
  */
-function classifyRecoveredIntermediateToolError(parsedEvents, reduced = null, {
+function canonicalizeArtifactFingerprints(fingerprints) {
+  if (!Array.isArray(fingerprints) || fingerprints.length === 0) return null;
+  const seen = new Set();
+  const normalized = [];
+  for (const item of fingerprints) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    if (!isSafeEditTargetRelPath(item.path)) return null;
+    if (typeof item.sha256 !== 'string' || !/^[A-F0-9]{64}$|^ABSENT$/.test(item.sha256)) return null;
+    const key = item.path.toLowerCase();
+    if (seen.has(key)) return null;
+    seen.add(key);
+    normalized.push({ path: item.path, sha256: item.sha256 });
+  }
+  normalized.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return normalized;
+}
+
+function artifactFingerprintsSha256(fingerprints) {
+  const canonical = canonicalizeArtifactFingerprints(fingerprints);
+  return canonical ? sha256(JSON.stringify(canonical)) : null;
+}
+
+function validateRecoverableBuildStreamBase(parsedEvents, reduced = null, {
   expectedConversationId = null,
   expectedModel = null,
   phase = 'build',
@@ -1287,7 +1314,6 @@ function classifyRecoveredIntermediateToolError(parsedEvents, reduced = null, {
     }
   }
 
-  const recoveredToolErrors = [];
   const errorEntries = stepUpdates.filter(({ ev }) => ev.is_error === true);
   if (errorEntries.length === 0) {
     addReject('NO_TOOL_STEP_ERROR_TO_RECOVER');
@@ -1316,6 +1342,22 @@ function classifyRecoveredIntermediateToolError(parsedEvents, reduced = null, {
       addReject('FINAL_RESPONSE_STEP_AMBIGUOUS');
     }
   }
+
+  return { rejected, addReject, stepUpdates, errorEntries, responseSha, responseChars };
+}
+
+/**
+ * Pure predicate distinguishing a demonstrably intermediate, recovered
+ * read-only tool error (`read_file`) on an otherwise intact terminal Build
+ * stream from ambiguous, truncated, permission-denied, or unrecovered runs.
+ * Exit code 0 alone is never sufficient; caller must still verify task,
+ * session, model, frozen/approved write scope, real workspace artifacts, and
+ * independent Controller review.
+ */
+function classifyRecoveredIntermediateToolError(parsedEvents, reduced = null, options = {}) {
+  const { rejected, addReject, stepUpdates, errorEntries, responseSha, responseChars } =
+    validateRecoverableBuildStreamBase(parsedEvents, reduced, options);
+  const recoveredToolErrors = [];
 
   for (const { ev, order } of stepUpdates) {
     if (ev.visible_delta_truncated === true) addReject('OVERSIZED_VISIBLE_DELTA');
@@ -1368,10 +1410,88 @@ function classifyRecoveredIntermediateToolError(parsedEvents, reduced = null, {
 }
 
 /**
- * Pure verification of a persisted Build intermediate-tool-error recovery
- * sidecar against its immutable invocation journal and envelope/binding.
+ * Pure predicate distinguishing an intermediate `edit_file` tool error that was
+ * followed by a strictly later successful `edit_file` on an otherwise intact,
+ * non-truncated, conflict-free Build stream with no unknown tools.
+ * Unknown edit targets remain `null` and are never inferred.
  */
-function verifyRecoveredAgyBuildSidecarShape(recovery, inv, binding, task) {
+function classifyRecoveredIntermediateEditToolError(parsedEvents, reduced = null, options = {}) {
+  const { rejected, addReject, stepUpdates, errorEntries, responseSha, responseChars } =
+    validateRecoverableBuildStreamBase(parsedEvents, reduced, options);
+  const recoveredToolErrors = [];
+
+  for (const { ev, order } of stepUpdates) {
+    if (ev.visible_delta_truncated === true) addReject('OVERSIZED_VISIBLE_DELTA');
+    const stepType = typeof ev.step_type === 'string' ? ev.step_type : '';
+    const toolName = typeof ev.tool_name === 'string' ? ev.tool_name : '';
+    if (/^(?:tool|tool_call)$/i.test(stepType)) {
+      if (!ALLOWED_EDIT_RECOVERY_STREAM_TOOLS.has(toolName)) {
+        addReject('UNKNOWN_OR_DISALLOWED_TOOL_PRESENT');
+      }
+      if (EDIT_RECOVERABLE_TOOL_NAMES.has(toolName) &&
+          ev.target_path_rel !== null && ev.target_path_rel !== undefined &&
+          !isSafeEditTargetRelPath(ev.target_path_rel)) {
+        addReject('EDIT_TARGET_PATH_INVALID');
+      }
+    }
+    if (ev.is_error !== true) continue;
+    if (!/^(?:tool|tool_call)$/i.test(stepType)) {
+      addReject('NON_TOOL_STEP_ERROR');
+      continue;
+    }
+    if (!EDIT_RECOVERABLE_TOOL_NAMES.has(toolName)) {
+      addReject('TOOL_ERROR_NOT_RECOVERABLE_EDIT_ALLOWLIST');
+      continue;
+    }
+    if (!Number.isInteger(ev.step_index) || ev.step_index < 0) {
+      addReject('TOOL_STEP_INDEX_INVALID');
+      continue;
+    }
+    if (typeof ev._visible_delta === 'string' && ev._visible_delta.length > 0) {
+      addReject('TOOL_STEP_WITH_VISIBLE_DELTA');
+      continue;
+    }
+    const targetPathRel = ev.target_path_rel ?? null;
+    if (targetPathRel !== null && !isSafeEditTargetRelPath(targetPathRel)) {
+      addReject('EDIT_TARGET_PATH_INVALID');
+      continue;
+    }
+    const laterEdit = stepUpdates.find((later) =>
+      later.order > order &&
+      /^(?:tool|tool_call)$/i.test(later.ev.step_type || '') &&
+      EDIT_RECOVERABLE_TOOL_NAMES.has(later.ev.tool_name || '') &&
+      later.ev.is_error !== true &&
+      /^(?:DONE|COMPLETED)$/i.test(later.ev.state || '') &&
+      Number.isInteger(later.ev.step_index) &&
+      later.ev.step_index > ev.step_index &&
+      (targetPathRel === null || later.ev.target_path_rel === targetPathRel)
+    );
+    if (!laterEdit) {
+      addReject('EDIT_ERROR_NOT_FOLLOWED_BY_SUCCESSFUL_EDIT');
+      continue;
+    }
+    recoveredToolErrors.push({
+      step_index: ev.step_index,
+      step_type: stepType,
+      tool_name: toolName,
+      state: ev.state ?? null,
+      target_path_rel: targetPathRel,
+      later_successful_edit_step_index: laterEdit.ev.step_index
+    });
+  }
+
+  const eligible = rejected.size === 0 && recoveredToolErrors.length === errorEntries.length && recoveredToolErrors.length > 0;
+  return {
+    eligible,
+    code: eligible ? 'RECOVERED_INTERMEDIATE_EDIT_TOOL_ERROR' : [...rejected].sort()[0] || 'RECOVERY_NOT_ELIGIBLE',
+    recovered_tool_errors: eligible ? recoveredToolErrors : [],
+    rejected_reasons: [...rejected].sort(),
+    response_sha256: eligible ? responseSha : null,
+    response_chars: eligible ? responseChars : 0
+  };
+}
+
+function verifyRecoveredAgyBuildSidecarBase(recovery, inv, binding, task, expectedStatus) {
   if (!recovery || typeof recovery !== 'object' || Array.isArray(recovery)) return false;
   if (!inv || typeof inv !== 'object' || !binding || typeof binding !== 'object' || !task || typeof task !== 'object') {
     return false;
@@ -1380,7 +1500,7 @@ function verifyRecoveredAgyBuildSidecarShape(recovery, inv, binding, task) {
   if (!TOKEN.test(token || '') || !task.task_id) return false;
   return (
     recovery.schema_version === 1 &&
-    recovery.status === 'RECOVERED_INTERMEDIATE_TOOL_ERROR_NO_RETRY' &&
+    recovery.status === expectedStatus &&
     recovery.no_retry === true &&
     recovery.review_required === true &&
     recovery.executor === EXECUTOR_ID &&
@@ -1416,10 +1536,66 @@ function verifyRecoveredAgyBuildSidecarShape(recovery, inv, binding, task) {
     Number.isSafeInteger(recovery.response_chars) &&
     recovery.response_chars > 0 &&
     recovery.events_sha256 === inv.events_sha256 &&
-    (!inv.response_sha256 || inv.response_sha256 === recovery.response_sha256) &&
+    (!inv.response_sha256 || inv.response_sha256 === recovery.response_sha256)
+  );
+}
+
+/**
+ * Pure verification of a persisted Build intermediate-tool-error recovery
+ * sidecar against its immutable invocation journal and envelope/binding.
+ */
+function verifyRecoveredAgyBuildSidecarShape(recovery, inv, binding, task) {
+  return (
+    verifyRecoveredAgyBuildSidecarBase(recovery, inv, binding, task, 'RECOVERED_INTERMEDIATE_TOOL_ERROR_NO_RETRY') &&
     Array.isArray(recovery.recovered_tool_errors) &&
     recovery.recovered_tool_errors.length > 0 &&
     recovery.recovered_tool_errors.every((e) => e && READ_ONLY_RECOVERABLE_TOOL_NAMES.has(e.tool_name))
+  );
+}
+
+/**
+ * Pure verification of an explicit Build edit-tool-error recovery sidecar
+ * against its immutable invocation journal, binding, task, and approved
+ * artifact fingerprints digest.
+ */
+function verifyRecoveredAgyBuildEditSidecarShape(recovery, inv, binding, task) {
+  if (!verifyRecoveredAgyBuildSidecarBase(recovery, inv, binding, task, EDIT_RECOVERY_STATUS)) {
+    return false;
+  }
+  const exitZeroProven = inv.exit_code === 0 || (inv.exit_code === undefined && inv.outcome === 'AGY_EXIT_0');
+  if (!exitZeroProven || (inv.exit_code !== undefined && inv.exit_code !== 0) || recovery.exit_code !== 0) {
+    return false;
+  }
+  if (recovery.recovery_kind !== EDIT_RECOVERY_KIND || recovery.active_writer_detected !== false) {
+    return false;
+  }
+  if (recovery.plan_token !== binding.plan_token ||
+      !/^[A-F0-9]{64}$/.test(recovery.binding_file_sha256 || '') ||
+      recovery.plan_sha256 !== binding.build_plan_sha256 ||
+      recovery.plan_review_sha256 !== binding.plan_review_sha256 ||
+      recovery.approved_write_scope_sha256 !== binding.approved_write_scope_sha256 ||
+      (recovery.frozen_build_scope_sha256 ?? null) !== (binding.frozen_build_scope_sha256 ?? null)) {
+    return false;
+  }
+  if (!Array.isArray(recovery.recovered_tool_errors) || recovery.recovered_tool_errors.length === 0) {
+    return false;
+  }
+  const errorsValid = recovery.recovered_tool_errors.every((e) =>
+    e &&
+    EDIT_RECOVERABLE_TOOL_NAMES.has(e.tool_name) &&
+    Number.isInteger(e.step_index) && e.step_index >= 0 &&
+    Number.isInteger(e.later_successful_edit_step_index) &&
+    e.later_successful_edit_step_index > e.step_index &&
+    (e.target_path_rel === null || isSafeEditTargetRelPath(e.target_path_rel))
+  );
+  if (!errorsValid) return false;
+  const canonical = canonicalizeArtifactFingerprints(recovery.artifact_fingerprints);
+  const digest = artifactFingerprintsSha256(recovery.artifact_fingerprints);
+  return (
+    Boolean(canonical && digest) &&
+    /^[A-F0-9]{64}$/.test(recovery.approved_artifact_fingerprints_sha256 || '') &&
+    digest === recovery.approved_artifact_fingerprints_sha256 &&
+    JSON.stringify(canonical) === JSON.stringify(recovery.artifact_fingerprints)
   );
 }
 
@@ -1732,9 +1908,18 @@ module.exports = {
   QUOTA_EVIDENCE_LIMIT,
   QUOTA_EVIDENCE_SCHEMA,
   READ_ONLY_RECOVERABLE_TOOL_NAMES,
+  EDIT_RECOVERABLE_TOOL_NAMES,
+  ALLOWED_EDIT_RECOVERY_STREAM_TOOLS,
+  EDIT_RECOVERY_KIND,
+  EDIT_RECOVERY_STATUS,
   RECOVERABLE_INTERMEDIATE_STREAM_REASONS,
+  isSafeEditTargetRelPath,
+  canonicalizeArtifactFingerprints,
+  artifactFingerprintsSha256,
   classifyRecoveredIntermediateToolError,
+  classifyRecoveredIntermediateEditToolError,
   verifyRecoveredAgyBuildSidecarShape,
+  verifyRecoveredAgyBuildEditSidecarShape,
   planTerminalProtocolVerdict,
   canFallbackNextTaskToCursor,
   isAgyDirectAgent,

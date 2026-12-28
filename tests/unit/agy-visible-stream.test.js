@@ -183,3 +183,155 @@ test('classifyRecoveredIntermediateToolError accepts 1921-like intermediate read
     expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken
   }).code, 'TERMINAL_TASK_TOKEN_MISMATCH');
 });
+
+test('classifyRecoveredIntermediateEditToolError and verifyRecoveredAgyBuildEditSidecarShape enforce edit recovery invariants', () => {
+  const hydrogen = 'gemini-4-hydrogen-high';
+  const buildToken = 'DOT_INFRA_EDIT_REC_TEST_20261228';
+  const buildFooter = 'TASK_TOKEN: ' + buildToken;
+  const body = 'Build verified after edit_file recovery.\n' + 'E'.repeat(1200) + '\n' + buildFooter;
+  const makeEvents = (errOverrides = {}, extraSteps = []) => [
+    { event: 'init', conversation_id: conv, init: { model: hydrogen } },
+    {
+      event: 'step_update',
+      step_update: {
+        conversation_id: conv, step_index: 1, step_type: 'tool_call',
+        tool_name: 'read_file', state: 'COMPLETED', path: 'src/app.js'
+      }
+    },
+    {
+      event: 'step_update',
+      step_update: {
+        conversation_id: conv, step_index: 2, step_type: 'tool_call',
+        tool_name: 'edit_file', state: 'ERROR', is_error: true, path: 'src/app.js',
+        ...errOverrides
+      }
+    },
+    ...extraSteps,
+    {
+      event: 'step_update',
+      step_update: {
+        conversation_id: conv, step_index: 4, step_type: 'tool_call',
+        tool_name: 'edit_file', state: 'COMPLETED', path: 'src/app.js'
+      }
+    },
+    step(5, 'ACTIVE', body.slice(0, 600)),
+    step(5, 'DONE', body.slice(600)),
+    { event: 'result', result: { conversation_id: conv, status: 'SUCCESS', response: body } }
+  ].map((e, i) => c.parseStreamJsonLine(JSON.stringify(e), { seq: i + 1 }));
+
+  // Positive 1: explicit safe target path followed by later successful edit on same path.
+  const explicitEvents = makeEvents();
+  const explicitReduced = c.reduceStreamEvents(explicitEvents, { requestedModel: hydrogen, taskToken: buildToken, phase: 'build' });
+  const okExplicit = c.classifyRecoveredIntermediateEditToolError(explicitEvents, explicitReduced, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken
+  });
+  assert.equal(okExplicit.eligible, true);
+  assert.equal(okExplicit.code, 'RECOVERED_INTERMEDIATE_EDIT_TOOL_ERROR');
+  assert.equal(okExplicit.recovered_tool_errors.length, 1);
+  assert.equal(okExplicit.recovered_tool_errors[0].tool_name, 'edit_file');
+  assert.equal(okExplicit.recovered_tool_errors[0].target_path_rel, 'src/app.js');
+  assert.equal(okExplicit.recovered_tool_errors[0].later_successful_edit_step_index, 4);
+
+  // Read-only classifier still rejects edit_file error.
+  assert.equal(c.classifyRecoveredIntermediateToolError(explicitEvents, explicitReduced, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken
+  }).code, 'TOOL_ERROR_NOT_RECOVERABLE_ALLOWLIST');
+
+  // Positive 2: unknown edit target stays null and is never inferred from the later edit step.
+  const nullTargetEvents = makeEvents({ path: undefined });
+  const okNullTarget = c.classifyRecoveredIntermediateEditToolError(nullTargetEvents, null, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken
+  });
+  assert.equal(okNullTarget.eligible, true);
+  assert.equal(okNullTarget.recovered_tool_errors[0].target_path_rel, null);
+  assert.equal(okNullTarget.recovered_tool_errors[0].later_successful_edit_step_index, 4);
+
+  // Negative cases: non-build phase, read_file error, unknown tool, no later edit, different target, escaping path, truncation, delta conflict.
+  assert.equal(c.classifyRecoveredIntermediateEditToolError(explicitEvents, null, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'plan', taskToken: buildToken
+  }).code, 'NON_BUILD_PHASE_UNSUPPORTED');
+
+  assert.equal(c.classifyRecoveredIntermediateEditToolError(makeEvents({ tool_name: 'read_file' }), null, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken
+  }).code, 'TOOL_ERROR_NOT_RECOVERABLE_EDIT_ALLOWLIST');
+
+  assert.equal(c.classifyRecoveredIntermediateEditToolError(makeEvents({}, [{
+    event: 'step_update',
+    step_update: { conversation_id: conv, step_index: 3, step_type: 'tool_call', tool_name: 'unknown_tool', state: 'COMPLETED' }
+  }]), null, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken
+  }).code, 'UNKNOWN_OR_DISALLOWED_TOOL_PRESENT');
+
+  const noLaterEditEvents = makeEvents().filter((ev) => !(ev.type === 'step_update' && ev.step_index === 4));
+  const activeOnlyEvents = makeEvents().map((ev) => ev.type === 'step_update' && ev.step_index === 4
+    ? { ...ev, state: 'ACTIVE' } : ev);
+  assert.equal(c.classifyRecoveredIntermediateEditToolError(activeOnlyEvents, null, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken
+  }).eligible, false);
+  assert.equal(c.classifyRecoveredIntermediateEditToolError(noLaterEditEvents, null, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken
+  }).code, 'EDIT_ERROR_NOT_FOLLOWED_BY_SUCCESSFUL_EDIT');
+
+  assert.equal(c.classifyRecoveredIntermediateEditToolError(makeEvents({ path: 'src/other.js' }), null, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken
+  }).code, 'EDIT_ERROR_NOT_FOLLOWED_BY_SUCCESSFUL_EDIT');
+
+  assert.equal(c.classifyRecoveredIntermediateEditToolError(makeEvents({ path: '../outside.js' }), null, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken
+  }).code, 'EDIT_TARGET_PATH_INVALID');
+
+  assert.equal(c.classifyRecoveredIntermediateEditToolError(explicitEvents, null, {
+    expectedConversationId: conv, expectedModel: hydrogen, phase: 'build', taskToken: buildToken, eventsTruncated: true
+  }).code, 'TRUNCATED_EVENTS_FILE');
+
+  // Fingerprint canonicalization & edit sidecar shape verification.
+  const fp = c.canonicalizeArtifactFingerprints([
+    { path: 'src/b.js', sha256: 'B'.repeat(64) },
+    { path: 'src/a.js', sha256: 'A'.repeat(64) }
+  ]);
+  assert.deepEqual(fp.map((x) => x.path), ['src/a.js', 'src/b.js']);
+  const fpSha = c.artifactFingerprintsSha256(fp);
+  assert.equal(fpSha, c.artifactFingerprintsSha256([fp[1], fp[0]]));
+  assert.equal(c.canonicalizeArtifactFingerprints([{ path: '../x.js', sha256: 'A'.repeat(64) }]), null);
+
+  const localInv = 'agy_inv_11111111-2222-4333-8444-555555555555';
+  const planInv = 'agy_inv_22222222-2222-4333-8444-555555555555';
+  const task = { task_token: buildToken, task_id: 'DOT-EDIT-01', plan_token: 'PLAN_EDIT_REC_TEST_20261228' };
+  const inv = {
+    executor: 'agy-cli', status: 'BUILD_EXEC_UNCERTAIN_NO_RETRY', submission_state: 'UNKNOWN',
+    no_retry: true, outcome: 'AGY_EXIT_0', task_token: buildToken, task_id: task.task_id,
+    conversation_id: conv, observed_conversation_id: conv,
+    local_invocation_id: localInv, plan_local_invocation_id: planInv,
+    events_sha256: 'C'.repeat(64), response_sha256: okNullTarget.response_sha256
+  };
+  const binding = {
+    executor: 'agy-cli', phase: 'BuildComplete', no_retry: true, state: 'ARMED',
+    task_token: buildToken, task_id: task.task_id, plan_token: task.plan_token,
+    conversation_id: conv, plan_local_invocation_id: planInv,
+    build_plan_sha256: 'D'.repeat(64), plan_review_sha256: 'E'.repeat(64),
+    approved_write_scope_sha256: 'F'.repeat(64)
+  };
+  const sidecar = {
+    schema_version: 1,
+    recovery_kind: c.EDIT_RECOVERY_KIND,
+    status: c.EDIT_RECOVERY_STATUS,
+    no_retry: true, review_required: true, active_writer_detected: false,
+    executor: 'agy-cli', phase: 'BuildComplete',
+    task_token: buildToken, task_id: task.task_id, plan_token: task.plan_token,
+    original_build_status: 'BUILD_EXEC_UNCERTAIN_NO_RETRY', original_submission_state: 'UNKNOWN', exit_code: 0,
+    conversation_id: conv, local_invocation_id: localInv, plan_local_invocation_id: planInv,
+    binding_state: 'ARMED', binding_file_sha256: '1'.repeat(64),
+    invocation_sha256: '2'.repeat(64), events_sha256: 'C'.repeat(64),
+    response_sha256: okNullTarget.response_sha256, response_chars: okNullTarget.response_chars,
+    plan_sha256: 'D'.repeat(64), plan_review_sha256: 'E'.repeat(64),
+    approved_write_scope_sha256: 'F'.repeat(64),
+    recovered_tool_errors: okNullTarget.recovered_tool_errors,
+    artifact_fingerprints: fp,
+    approved_artifact_fingerprints_sha256: fpSha
+  };
+  assert.equal(c.verifyRecoveredAgyBuildEditSidecarShape(sidecar, inv, binding, task), true);
+  assert.equal(c.verifyRecoveredAgyBuildSidecarShape(sidecar, inv, binding, task), false);
+  assert.equal(c.verifyRecoveredAgyBuildEditSidecarShape({ ...sidecar, active_writer_detected: true }, inv, binding, task), false);
+  assert.equal(c.verifyRecoveredAgyBuildEditSidecarShape(sidecar, { ...inv, exit_code: 1 }, binding, task), false);
+  assert.equal(c.verifyRecoveredAgyBuildEditSidecarShape({ ...sidecar, approved_artifact_fingerprints_sha256: '0'.repeat(64) }, inv, binding, task), false);
+});

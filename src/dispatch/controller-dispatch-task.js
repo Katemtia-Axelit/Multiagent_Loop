@@ -2585,6 +2585,197 @@ function recoverAgyBuildToolError(m,e,eventsSha256,{root=ROOT,now=()=>new Date()
   recovered_tool_errors:record.recovered_tool_errors,changed_paths:liveDiff.changed_paths,
   review_required:true,no_retry:true};
 }
+// Write-once recovery evidence for an AGY Build whose only stream anomaly was
+// an intermediate edit_file error followed by a later successful edit_file.
+// Requires controller-supplied approved artifact fingerprints SHA-256, exit 0,
+// no active writer, and live frozen-scope diff verification. Never infers
+// unknown edit targets, never mutates original evidence, and never replays.
+function recoverAgyBuildEditToolError(m,e,eventsSha256,approvedArtifactsSha256,{root=ROOT,
+ occupancyProbe=probeOperatorArchiveOccupancy,pidAliveProbe=null,now=()=>new Date()}={}){
+ assert(e.mode==='Plan'&&e.executor==='agy-cli'&&safePlanToken(m.plan_token)&&
+  m.plan_token!==m.task_token,'AGY_BUILD_EDIT_RECOVERY_MODE_INVALID');
+ assert(/^[A-F0-9]{64}$/.test(eventsSha256||''),'AGY_BUILD_EDIT_RECOVERY_EVENTS_SHA_INVALID');
+ assert(/^[A-F0-9]{64}$/.test(approvedArtifactsSha256||''),'AGY_BUILD_EDIT_RECOVERY_ARTIFACTS_SHA_REQUIRED');
+ const token=m.task_token,normalizedWorkspace=path.resolve(e.workspace);
+ assert(!fs.existsSync(path.join(root,'state','agy-build-recoveries',token+'.json')),
+  'AGY_BUILD_EDIT_RECOVERY_CONFLICTING_READONLY_SIDECAR');
+ const bindingFile=taskBindingPath(root,token),binding=readTaskBinding(root,token);
+ assert(binding&&binding.executor==='agy-cli'&&binding.no_retry===true&&
+  ['ARMED','OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'].includes(binding.state)&&
+  binding.phase==='BuildComplete'&&binding.task_id===m.task_id&&binding.task_token===token&&
+  binding.plan_token===m.plan_token&&agyContract.isValidUuid(binding.conversation_id)&&
+  agyContract.isValidLocalInvocationId(binding.plan_local_invocation_id)&&
+  canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(normalizedWorkspace),
+  'AGY_BUILD_EDIT_RECOVERY_BINDING_MISMATCH_NO_RETRY');
+ if(binding.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'){
+  assert(verifyOperatorArchive(root,binding,token)==='PRIOR_TASK_OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY',
+   'AGY_BUILD_EDIT_RECOVERY_ARCHIVE_MISMATCH_NO_RETRY');
+ }
+ const invFile=path.join(root,'state','agy-build-invocations',token+'.json');
+ const inv=readMaybe(invFile),buildSpec=agyContract.resolveAgyProfile(buildProfile(m));
+ const exitZeroProven=inv&&(inv.exit_code===undefined||inv.exit_code===0)&&
+  (inv.exit_code===0||inv.outcome==='AGY_EXIT_0');
+ assert(inv&&inv.schema_version===1&&inv.executor==='agy-cli'&&inv.no_retry===true&&
+  inv.status==='BUILD_EXEC_UNCERTAIN_NO_RETRY'&&inv.submission_state==='UNKNOWN'&&exitZeroProven&&
+  ['AGY_EXIT_0','AGY_VISIBLE_STREAM_AMBIGUOUS'].includes(inv.outcome)&&
+  (!inv.failure_category||inv.failure_category==='UNKNOWN_OUTCOME')&&
+  inv.task_id===m.task_id&&inv.task_token===token&&inv.plan_token===m.plan_token&&
+  canonicalWorkspacePath(inv.workspace)===canonicalWorkspacePath(normalizedWorkspace)&&
+  inv.conversation_id===binding.conversation_id&&inv.observed_conversation_id===binding.conversation_id&&
+  inv.plan_local_invocation_id===binding.plan_local_invocation_id&&
+  agyContract.isValidLocalInvocationId(inv.local_invocation_id)&&
+  inv.model_verified===true&&inv.requested_model===buildSpec.model&&inv.observed_model===buildSpec.model&&
+  inv.events_truncated===false&&(inv.events_dropped_count||0)===0&&inv.visible_response_truncated===false&&
+  inv.plan_sha256===binding.build_plan_sha256&&inv.plan_review_sha256===binding.plan_review_sha256&&
+  (inv.plan_supplement_sha256??null)===(binding.plan_supplement_sha256??null)&&
+  (inv.frozen_build_scope_sha256??null)===(binding.frozen_build_scope_sha256??null)&&
+  inv.approved_write_scope_sha256===binding.approved_write_scope_sha256,
+  'AGY_BUILD_EDIT_RECOVERY_INVOCATION_MISMATCH_NO_RETRY');
+ const occupancy=occupancyProbe(root,token);
+ assert(occupancy?.matching_task_process_count===0&&occupancy?.shared_ui_lease_available===true,
+  'AGY_BUILD_EDIT_RECOVERY_ACTIVE_WRITER');
+ const aliveFn=pidAliveProbe||require('../core/runtime-maintenance-transaction.js').createAgyPidAliveProbe();
+ const failedAtMs=Date.parse(inv.failed_at||'');
+ assert(Number.isInteger(inv.runner_pid)&&inv.runner_pid>0&&Number.isFinite(failedAtMs)&&
+  aliveFn(inv.runner_pid,inv,failedAtMs)===false,'AGY_BUILD_EDIT_RECOVERY_WRITER_ALIVE_OR_UNVERIFIED');
+ assert(typeof binding.build_plan_file==='string'&&fs.existsSync(binding.build_plan_file)&&
+  shaFile(binding.build_plan_file)===binding.build_plan_sha256,'BUILD_PLAN_ARTIFACT_CHANGED_NO_RETRY');
+ const bindingForScope=binding.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'?{...binding,state:'ARMED'}:binding;
+ const reviewFile=path.join(root,'reviews',token+'.json'),review=readMaybe(reviewFile);
+ const supplement=review?.decision==='NEEDS_FOLLOWUP'?agySupplement.readSupplement({root,m,e,binding:bindingForScope}):null;
+ assert(fs.existsSync(reviewFile)&&shaFile(reviewFile)===binding.plan_review_sha256&&
+  ((review?.decision==='ACCEPTED'&&!binding.plan_supplement_sha256)||
+   (!!supplement&&supplement.sha256===binding.plan_supplement_sha256)),
+  'AGY_BUILD_PLAN_REVIEW_CHANGED_NO_RETRY');
+ const eventsFile=path.join(root,'state','agy-cli',token+'.build.events.jsonl');
+ assert(inv.events_file&&path.resolve(inv.events_file)===path.resolve(eventsFile),'AGY_BUILD_EDIT_RECOVERY_EVENTS_PATH_MISMATCH');
+ const st=fs.lstatSync(eventsFile);
+ assert(st.isFile()&&!st.isSymbolicLink()&&st.size>0&&st.size<=8*1024*1024,'AGY_BUILD_EDIT_RECOVERY_EVENTS_UNSAFE');
+ assert(shaFile(eventsFile)===inv.events_sha256&&inv.events_sha256===eventsSha256,'AGY_BUILD_EDIT_RECOVERY_EVENTS_SHA_MISMATCH');
+ if(inv.stream_anomaly){
+  assert(inv.stream_anomaly.disk_projection_truncated!==true&&inv.stream_anomaly.events_truncated!==true&&
+   (inv.stream_anomaly.events_dropped_count||0)===0&&
+   (!Array.isArray(inv.stream_anomaly.reason_codes)||inv.stream_anomaly.reason_codes.every(r=>
+    agyContract.RECOVERABLE_INTERMEDIATE_STREAM_REASONS.has(r))),
+   'AGY_BUILD_EDIT_RECOVERY_ANOMALY_NOT_ELIGIBLE');
+ }
+ const rawLines=fs.readFileSync(eventsFile,'utf8').split(/\r?\n/).filter(l=>l.trim());
+ let parsedEvents;
+ try{parsedEvents=rawLines.map(l=>JSON.parse(l.replace(/^\uFEFF/,'')))}
+ catch{throw Error('AGY_BUILD_EDIT_RECOVERY_EVENTS_PARSE_FAILED')}
+ const classified=agyContract.classifyRecoveredIntermediateEditToolError(parsedEvents,null,{
+  expectedConversationId:binding.conversation_id,expectedModel:buildSpec.model,
+  phase:'build',taskToken:token,eventsTruncated:inv.events_truncated===true,
+  eventsDroppedCount:inv.events_dropped_count||0
+ });
+ assert(classified.eligible===true,'AGY_BUILD_EDIT_RECOVERY_STREAM_NOT_ELIGIBLE:'+classified.code);
+ assert((!inv.response_sha256||inv.response_sha256===classified.response_sha256)&&
+  (!inv.response_chars||inv.response_chars===classified.response_chars),'AGY_BUILD_EDIT_RECOVERY_RESPONSE_SHA_MISMATCH');
+ assert(inv.scope_diff_verdict?.status==='WITHIN_FROZEN_SCOPE'&&
+  !(inv.scope_diff_verdict.violations||[]).length&&!(inv.scope_diff_verdict.intent_violations||[]).length&&
+  Array.isArray(inv.scope_diff_verdict.changed_paths)&&inv.scope_diff_verdict.changed_paths.length>0,
+  'AGY_BUILD_EDIT_RECOVERY_SCOPE_INVALID');
+ let approvedFiles=[],base=null;
+ if(m.build_scope_policy){
+  const frozen=derivedScope.verifyFrozen(root,token,bindingForScope,m.build_scope_policy,{
+   conversation:binding.conversation_id,generation:binding.plan_provider_generation_id??null,
+   planFile:binding.build_plan_file,planSha:binding.build_plan_sha256});
+  assert(shaFile(derivedScope.frozenPath(root,token))===binding.frozen_build_scope_sha256,'DERIVED_SCOPE_ARMED_HASH_MISMATCH');
+  approvedFiles=frozen.proposal.files;
+  base=derivedScope.readBase(root,token,bindingForScope);
+  if(frozen.execution_base_head)base={...base,head:frozen.execution_base_head};
+ }else if(m.build_mutation==='ALLOW'){
+  base=binding.derived_scope_base?derivedScope.readBase(root,token,bindingForScope):null;
+  approvedFiles=explicitAgyBuildFilesAtHead(normalizedWorkspace,base,m.build_allowed_write_files||[]);
+ }else{
+  throw Error('AGY_BUILD_EDIT_RECOVERY_MUTATION_SCOPE_REQUIRED');
+ }
+ const approvedPathSet=new Set(approvedFiles.map(f=>f.path));
+ assert(approvedFiles.length>0&&sha(JSON.stringify(approvedFiles.map(f=>f.path)))===inv.approved_write_scope_sha256,
+  'AGY_BUILD_EDIT_RECOVERY_SCOPE_HASH_MISMATCH');
+ assert(base&&(!inv.base_head||base.head===inv.base_head),'AGY_BUILD_EDIT_RECOVERY_BASE_MISMATCH');
+ for(const err of classified.recovered_tool_errors){
+  if(err.target_path_rel!==null){
+   assert(approvedPathSet.has(err.target_path_rel),'AGY_BUILD_EDIT_RECOVERY_TARGET_OUTSIDE_SCOPE');
+  }
+ }
+ const lockedPaths=e.run_artifact_inheritance?[
+  ...(e.run_artifact_inheritance.completed_artifacts||[]).map(a=>a.path),
+  ...(e.run_artifact_inheritance.preexisting_user_dirty||[]).map(d=>d.path)
+ ]:undefined;
+ const liveDiff=derivedScope.inspectBuildDiff(normalizedWorkspace,base,approvedFiles,lockedPaths?{lockedPaths}:{});
+ assert(liveDiff.status==='WITHIN_FROZEN_SCOPE'&&!(liveDiff.violations||[]).length&&
+  !(liveDiff.intent_violations||[]).length&&Array.isArray(liveDiff.changed_paths)&&liveDiff.changed_paths.length>0,
+  'AGY_BUILD_EDIT_RECOVERY_LIVE_SCOPE_VIOLATION');
+ assert(JSON.stringify([...liveDiff.changed_paths].sort())===JSON.stringify([...inv.scope_diff_verdict.changed_paths].sort()),
+  'AGY_BUILD_EDIT_RECOVERY_ARTIFACTS_CHANGED');
+ const artifactPaths=new Set(liveDiff.changed_paths);
+ for(const rel of artifactPaths)derivedScope.safeFile(normalizedWorkspace,rel);
+ const fileByPath=new Map(approvedFiles.map(f=>[f.path,f]));
+ for(const rel of liveDiff.changed_paths){
+  const full=path.resolve(normalizedWorkspace,rel);
+  assert(canonicalWorkspacePath(full).startsWith(canonicalWorkspacePath(normalizedWorkspace)+path.sep)||
+   canonicalWorkspacePath(full)===canonicalWorkspacePath(normalizedWorkspace),'AGY_BUILD_EDIT_RECOVERY_ARTIFACT_PATH_ESCAPE');
+  if(fileByPath.get(rel)?.intent==='DELETE')assert(!fs.existsSync(full),'AGY_BUILD_EDIT_RECOVERY_DELETED_ARTIFACT_PRESENT');
+  else{
+   const ast=fs.lstatSync(full);
+   assert(ast.isFile()&&!ast.isSymbolicLink(),'AGY_BUILD_EDIT_RECOVERY_ARTIFACT_NOT_REGULAR');
+  }
+ }
+ const rawFingerprints=derivedScope.dirtySnapshot(normalizedWorkspace).filter(item=>artifactPaths.has(item.path));
+ const artifactFingerprints=agyContract.canonicalizeArtifactFingerprints(rawFingerprints);
+ const liveArtifactsSha=agyContract.artifactFingerprintsSha256(artifactFingerprints);
+ assert(artifactFingerprints&&artifactFingerprints.length===artifactPaths.size&&liveArtifactsSha,
+  'AGY_BUILD_EDIT_RECOVERY_ARTIFACT_FINGERPRINT_UNPROVEN');
+ assert(liveArtifactsSha===approvedArtifactsSha256,'AGY_BUILD_EDIT_RECOVERY_ARTIFACTS_SHA_MISMATCH');
+ if(e.run_artifact_inheritance){
+  const inh=runInheritance.verifyInheritedPostRun({root,spec:e.run_artifact_inheritance,workspace:e.workspace,safeFileFn:derivedScope.safeFile});
+  assert(inh?.ok===true,'AGY_BUILD_EDIT_RECOVERY_INHERITANCE_VIOLATED');
+ }
+ const recoveryFile=path.join(root,'state','agy-build-edit-recoveries',token+'.json');
+ fs.mkdirSync(path.dirname(recoveryFile),{recursive:true});
+ const record={
+  schema_version:1,recovery_kind:agyContract.EDIT_RECOVERY_KIND,status:agyContract.EDIT_RECOVERY_STATUS,
+  no_retry:true,review_required:true,active_writer_detected:false,
+  executor:'agy-cli',phase:'BuildComplete',task_id:m.task_id,task_token:token,plan_token:m.plan_token,
+  workspace:normalizedWorkspace,conversation_id:binding.conversation_id,
+  local_invocation_id:inv.local_invocation_id,plan_local_invocation_id:binding.plan_local_invocation_id,
+  requested_model:buildSpec.model,observed_model:inv.observed_model,
+  original_build_status:'BUILD_EXEC_UNCERTAIN_NO_RETRY',original_submission_state:'UNKNOWN',exit_code:0,
+  binding_state:binding.state,binding_sha256:bindingDigest(binding),
+  binding_file_sha256:shaFile(bindingFile),
+  previously_archived_unknown:binding.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY',
+  ...(binding.state==='OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'?{
+   operator_archive_sha256:binding.operator_archive_sha256,
+   operator_archived_at:binding.operator_archived_at,
+   lease_not_released_again:true
+  }:{}),
+  invocation_file:invFile,invocation_sha256:shaFile(invFile),
+  plan_file:binding.build_plan_file,plan_sha256:binding.build_plan_sha256,
+  plan_review_sha256:binding.plan_review_sha256,
+  events_file:eventsFile,events_sha256:eventsSha256,
+  response_sha256:classified.response_sha256,response_chars:classified.response_chars,
+  approved_write_scope_sha256:inv.approved_write_scope_sha256,
+  ...(binding.frozen_build_scope_sha256?{frozen_build_scope_sha256:binding.frozen_build_scope_sha256}:{}),
+  recovered_tool_errors:classified.recovered_tool_errors,
+  scope_diff_verdict:liveDiff,
+  artifact_fingerprints:artifactFingerprints,
+  approved_artifact_fingerprints_sha256:liveArtifactsSha,
+  recorded_at:now().toISOString()
+ };
+ let fd;
+ try{fd=fs.openSync(recoveryFile,'wx',0o600);fs.writeFileSync(fd,JSON.stringify(record,null,2)+'\n','utf8');fs.fsyncSync(fd)}
+ catch(error){if(error.code==='EEXIST')throw Error('AGY_BUILD_EDIT_RECOVERY_ALREADY_RECORDED_NO_OVERWRITE');throw error}
+ finally{if(fd!==undefined)fs.closeSync(fd)}
+ return {stage:'AGY_BUILD_EDIT_TOOL_ERROR_RECOVERY_RECORDED_NO_RETRY',
+  recovery_kind:agyContract.EDIT_RECOVERY_KIND,recovery_status:agyContract.EDIT_RECOVERY_STATUS,
+  recovery_file:recoveryFile,recovery_sha256:shaFile(recoveryFile),
+  original_build_status:'BUILD_EXEC_UNCERTAIN_NO_RETRY',original_submission_state:'UNKNOWN',
+  previously_archived_unknown:record.previously_archived_unknown,
+  recovered_tool_errors:record.recovered_tool_errors,changed_paths:liveDiff.changed_paths,
+  artifact_fingerprints:artifactFingerprints,approved_artifact_fingerprints_sha256:liveArtifactsSha,
+  review_required:true,no_retry:true};
+}
 function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmation,
  occupancyProbe=probeOperatorArchiveOccupancy,now=()=>new Date()}={}){
  assert(confirmation==='USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY','OPERATOR_ARCHIVE_CONFIRMATION_REQUIRED');
@@ -4571,6 +4762,14 @@ async function main(argv){
   return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:recover-agy-build-tool-error',()=>
    ({ok:true,token,...recoverAgyBuildToolError(m,e,argv[2])}));
  }
+ if(action==='recover-agy-build-edit-tool-error'){
+  assert(TOKEN.test(token||'')&&argv.length===5&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
+   /^[A-F0-9]{64}$/.test(argv[3]||'')&&argv[4]==='CONTROLLER_CONFIRMED',
+   'USAGE: recover-agy-build-edit-tool-error TOKEN EVENTS_SHA ARTIFACTS_SHA CONTROLLER_CONFIRMED');
+  const {m,e}=load(token);
+  return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:recover-agy-build-edit-tool-error',()=>
+   ({ok:true,token,...recoverAgyBuildEditToolError(m,e,argv[2],argv[3])}));
+ }
  if(action==='review-agy-plan-supplement'){
   assert(TOKEN.test(token||'')&&argv.length===8&&argv[7]==='CONTROLLER_CONFIRMED'&&
    [argv[2],argv[3],argv[4],argv[6]].every(x=>/^[A-F0-9]{64}$/.test(x||'')),
@@ -4814,7 +5013,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={stoppedAgyTruncatedBuildEvidence,recoverAgyBuildToolError,explicitAgyBuildFilesAtHead,closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={stoppedAgyTruncatedBuildEvidence,recoverAgyBuildToolError,recoverAgyBuildEditToolError,explicitAgyBuildFilesAtHead,closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,prepareAgyPlanBinding,selectExecutorForNewTask,selectPoolResource,assertPoolLease,poolIdentityFromManifest,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
