@@ -150,6 +150,143 @@ function resume(root,maintenanceId,{now=()=>new Date()}={}){
 function acquireMaintenanceControl(root,owner='maintenance-transaction'){
  return acquireLease(root,owner,controlLockPath(root));
 }
+const AGY_MAX_FILE_BYTES=8*1024*1024;
+const AGY_MAX_TOTAL_BYTES=64*1024*1024;
+const AGY_UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const AGY_INVOCATION_RE=/^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const AGY_CLI_ACTIVE_STATUSES=new Set(['SPAWNING_NO_RETRY']);
+const AGY_CLI_TERMINAL_STATUSES=new Set(['COMPLETED','FAILED_UNKNOWN_NO_RETRY','FAILED_NOT_SUBMITTED']);
+const AGY_BUILD_ACTIVE_STATUSES=new Set(['BUILD_EXEC_INTENT_NO_RETRY']);
+const AGY_BUILD_TERMINAL_STATUSES=new Set(['BUILD_EXEC_COMPLETED','BUILD_EXEC_UNCERTAIN_NO_RETRY']);
+const FIRST_START_TERMINAL_RUNTIME_STATUSES=new Set([...TERMINAL_DECISION_STATES,
+  'RECEIPT_CONFIRMED','SPAWN_FAILED_NO_RETRY','DECIDED_NO_RETRY_SEND_UNCERTAIN','DECISION_REQUIRED']);
+
+function defaultIsPidAlive(pid){
+ if(!Number.isSafeInteger(pid)||pid<1)return null;
+ try{process.kill(pid,0);return true}
+ catch(error){return error.code==='ESRCH'?false:null}
+}
+function isValidAgyQuotaRecord(value){
+ if(!value||typeof value!=='object'||Array.isArray(value))return false;
+ if(value.schema_version===2&&value.executor==='agy-cli'&&
+    ['NO_ACTIVE_EXHAUSTION','ACTIVE','EXHAUSTED'].includes(value.status))return true;
+ return value.status==='EXHAUSTED'&&value.failure_category==='QUOTA_EXHAUSTED'&&
+  value.overage_policy==='DENY_PAID_OVERAGE';
+}
+function verifyAgyRunnerPidAbsent(pid,record,terminalMs,isPidAlive){
+ if(pid===null)return true;
+ if(!Number.isSafeInteger(pid)||pid<1)return false;
+ return isPidAlive(pid,record,terminalMs)===false;
+}
+function inspectAgyExecutionRecords(root,{isPidAlive=defaultIsPidAlive,
+  maxBytes=AGY_MAX_FILE_BYTES,maxTotalBytes=AGY_MAX_TOTAL_BYTES}={}){
+ const summary={total_files:0,verified_terminal:0,active:0,quota_records:0,
+  unknown_status:0,missing_stop_proof:0,identity_mismatch:0,parse_error:0,
+  oversized:0,symlink_or_non_file:0,live_or_unverified_pid:0,dir_unreadable:0};
+ const checkPid=typeof isPidAlive==='function'?isPidAlive:defaultIsPidAlive;
+ let active=0,unreadable=0,totalBytes=0;
+ function readBoundedJson(file,limitBytes){
+  let stat;
+  try{stat=fs.lstatSync(file)}catch{unreadable++;summary.parse_error++;return null}
+  if(!stat.isFile()||stat.isSymbolicLink()){unreadable++;summary.symlink_or_non_file++;return null}
+  if(stat.size>limitBytes||totalBytes+stat.size>maxTotalBytes){unreadable++;summary.oversized++;return null}
+  totalBytes+=stat.size;
+  try{
+   const parsed=JSON.parse(fs.readFileSync(file,'utf8'));
+   if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)){unreadable++;summary.parse_error++;return null}
+   return parsed;
+  }catch{unreadable++;summary.parse_error++;return null}
+ }
+ function listDir(dir){
+  try{
+   const stat=fs.lstatSync(dir);
+   if(!stat.isDirectory()||stat.isSymbolicLink()){unreadable++;summary.dir_unreadable++;return null}
+   return fs.readdirSync(dir).filter(x=>x.endsWith('.json')).sort();
+  }catch(error){
+   if(error.code==='ENOENT')return [];
+   unreadable++;summary.dir_unreadable++;return null;
+  }
+ }
+ const cliDir=path.join(root,'state','agy-cli');
+ const cliNames=listDir(cliDir);
+ if(cliNames){
+  for(const name of cliNames){
+   summary.total_files++;
+   const file=path.join(cliDir,name);
+   if(name==='quota-status.json'){
+    const quota=readBoundedJson(file,128*1024);
+    if(!quota)continue;
+    if(isValidAgyQuotaRecord(quota))summary.quota_records++;
+    else{unreadable++;summary.identity_mismatch++}
+    continue;
+   }
+   const match=name.match(/^([A-Za-z0-9_.-]{6,160})\.(plan|agent)\.json$/);
+   const value=readBoundedJson(file,maxBytes);
+   if(!value)continue;
+   if(!match||value.schema_version!==1||value.executor!=='agy-cli'||value.phase!==match[2]||
+      value.task_token!==match[1]||typeof value.task_id!=='string'||!value.task_id||
+      typeof value.status!=='string'||!value.status){
+    unreadable++;summary.identity_mismatch++;continue;
+   }
+   if(value.no_retry!==true){unreadable++;summary.missing_stop_proof++;continue}
+   if(AGY_CLI_ACTIVE_STATUSES.has(value.status)){active++;summary.active++;continue}
+   if(!AGY_CLI_TERMINAL_STATUSES.has(value.status)){unreadable++;summary.unknown_status++;continue}
+   const completedMs=Date.parse(value.completed_at||'');
+   const startedOk=value.started_at===undefined||
+    (Number.isFinite(Date.parse(value.started_at))&&completedMs>=Date.parse(value.started_at));
+   const fieldsOk=value.status==='COMPLETED'
+    ?(value.submission_state==='SUBMITTED'&&value.model_verified===true&&
+      AGY_UUID_RE.test(value.conversation_id||'')&&AGY_INVOCATION_RE.test(value.local_invocation_id||''))
+    :value.status==='FAILED_UNKNOWN_NO_RETRY'
+     ?(value.submission_state==='UNKNOWN'&&typeof value.error_code==='string'&&value.error_code.length>0)
+     :(value.submission_state==='NOT_SUBMITTED'&&typeof value.error_code==='string'&&value.error_code.length>0);
+   if(!Number.isFinite(completedMs)||!startedOk||!fieldsOk){
+    unreadable++;summary.missing_stop_proof++;continue;
+   }
+   if(!verifyAgyRunnerPidAbsent(value.runner_pid,value,completedMs,checkPid)){
+    unreadable++;summary.live_or_unverified_pid++;continue;
+   }
+   summary.verified_terminal++;
+  }
+ }
+ const buildDir=path.join(root,'state','agy-build-invocations');
+ const buildNames=listDir(buildDir);
+ if(buildNames){
+  for(const name of buildNames){
+   summary.total_files++;
+   const file=path.join(buildDir,name);
+   const match=name.match(/^([A-Za-z0-9_.-]{6,160})\.json$/);
+   const value=readBoundedJson(file,maxBytes);
+   if(!value)continue;
+   if(!match||value.schema_version!==1||value.executor!=='agy-cli'||value.task_token!==match[1]||
+      typeof value.task_id!=='string'||!value.task_id||typeof value.status!=='string'||!value.status){
+    unreadable++;summary.identity_mismatch++;continue;
+   }
+   if(value.no_retry!==true){unreadable++;summary.missing_stop_proof++;continue}
+   if(AGY_BUILD_ACTIVE_STATUSES.has(value.status)){active++;summary.active++;continue}
+   if(!AGY_BUILD_TERMINAL_STATUSES.has(value.status)){unreadable++;summary.unknown_status++;continue}
+   const isCompleted=value.status==='BUILD_EXEC_COMPLETED';
+   const terminalRaw=isCompleted?value.completed_at:value.failed_at;
+   const terminalMs=Date.parse(terminalRaw||'');
+   const createdOk=value.created_at===undefined||
+    (Number.isFinite(Date.parse(value.created_at))&&terminalMs>=Date.parse(value.created_at));
+   const fieldsOk=isCompleted
+    ?(value.submission_state==='SUBMITTED'&&value.outcome==='AGY_BUILD_STREAM_COMPLETED'&&
+      value.model_verified===true&&AGY_UUID_RE.test(value.observed_conversation_id||'')&&
+      value.conversation_id===value.observed_conversation_id&&AGY_INVOCATION_RE.test(value.local_invocation_id||''))
+    :(typeof value.outcome==='string'&&value.outcome.length>0&&
+      typeof value.submission_state==='string'&&value.submission_state.length>0);
+   if(!Number.isFinite(terminalMs)||!createdOk||!fieldsOk){
+    unreadable++;summary.missing_stop_proof++;continue;
+   }
+   if(!verifyAgyRunnerPidAbsent(value.runner_pid,value,terminalMs,checkPid)){
+    unreadable++;summary.live_or_unverified_pid++;continue;
+   }
+   summary.verified_terminal++;
+  }
+ }
+ return {active,unreadable,summary};
+}
 function countMatchingJson(dir,predicate){
  let names;
  try{names=fs.readdirSync(dir).filter(x=>x.endsWith('.json'))}
@@ -210,16 +347,13 @@ function admissionLockState(root){
   return stat.isFile()&&!stat.isSymbolicLink()?'PRESENT_UNKNOWN_LIVE_OR_STALE':'UNKNOWN';
  }catch(error){return error.code==='ENOENT'?'ABSENT':'UNKNOWN'}
 }
-function inspect(root){
+function inspect(root,options={}){
  const state=readState(root);
  const send=countMatchingJson(path.join(root,'state','dispatch-auto-runtime'),
   value=>ACTIVE_SEND_STATES.has(String(value?.status||'')));
  const receivers=countMatchingJson(path.join(root,'state','cursor-wake-event-claims'),
   value=>value?.status===RUNNING_RECEIVER);
- const agyPlan=countMatchingJson(path.join(root,'state','agy-cli'),
-  value=>value?.status==='SPAWNING_NO_RETRY');
- const agyBuild=countMatchingJson(path.join(root,'state','agy-build-invocations'),
-  value=>value?.status==='BUILD_EXEC_INTENT_NO_RETRY');
+ const agy=inspectAgyExecutionRecords(root,options);
  const intents=scanIntents(root);
  const admissionLock=admissionLockState(root);
  const quiescing=state?.state==='DRAINING';
@@ -232,14 +366,14 @@ function inspect(root){
   send_intent_records:intents.count,unmatched_send_intents:intents.unresolved,
   unreadable_send_intents:intents.unknown,
   running_receiver_claims:receivers.count,unreadable_receiver_claims:receivers.unknown,
-  active_agy_executions:agyPlan.count+agyBuild.count,
-  unreadable_agy_executions:agyPlan.unknown+agyBuild.unknown,
+  active_agy_executions:agy.active,
+  unreadable_agy_executions:agy.unreadable,
+  agy_execution_summary:agy.summary,
   updated_entry_points_gate_installed:true,
   updated_source_admission_drained:quiescing&&admissionLock==='ABSENT'&&send.count===0&&send.unknown===0&&
    intents.unresolved===0&&intents.unknown===0&&
    receivers.count===0&&receivers.unknown===0&&
-   agyPlan.count===0&&agyPlan.unknown===0&&
-   agyBuild.count===0&&agyBuild.unknown===0,
+   agy.active===0&&agy.unreadable===0,
   legacy_services_gate_aware:false,
   shared_ui_lock_file:sharedUiLockFile(root),
   shared_ui_lease:probeSharedUiLease(root),
@@ -265,11 +399,17 @@ function scanFirstStartIntents(root,options={}){
    if(intent.task_token!==token||typeof intent.task_id!=='string'){unresolved++;continue}
    const runtimeFile=path.join(root,'state','dispatch-auto-runtime',token+'.json');
    let runtime=null;
-   try{runtime=JSON.parse(fs.readFileSync(runtimeFile,'utf8'))}
-   catch(error){if(error.code!=='ENOENT'){unresolved++;continue}}
+   try{
+    const runtimeStat=fs.lstatSync(runtimeFile);
+    if(!runtimeStat.isFile()||runtimeStat.isSymbolicLink()||runtimeStat.size>AGY_MAX_FILE_BYTES){unresolved++;continue}
+    runtime=JSON.parse(fs.readFileSync(runtimeFile,'utf8'));
+   }catch(error){if(error.code!=='ENOENT'){unresolved++;continue}}
    if(runtime){
     if(runtime.task_token!==token||runtime.task_id!==intent.task_id)unresolved++;
-    else if(!ACTIVE_SEND_STATES.has(String(runtime.status||'')))decisionSettled++;
+    else if(ACTIVE_SEND_STATES.has(String(runtime.status||'')))continue;
+    else if(runtime.no_retry===false||!runtime.status||
+            !FIRST_START_TERMINAL_RUNTIME_STATUSES.has(String(runtime.status)))unresolved++;
+    else decisionSettled++;
     continue;
    }
    const decision=resolveDecision(token,intent);
@@ -374,4 +514,4 @@ function inspectFirstStart(root,options={}){
   active_bindings_checked:activeBindings.filter((b)=>b&&b.state==='ARMED').length};
 }
 module.exports={statePath,lockPath,controlLockPath,readState,acquireAdmission,withAdmission,
- withAdmissionAsync,withSlotAdmission,acquireMaintenanceControl,writeAtomic,begin,resume,inspect,inspectFirstStart,probeSharedUiLease};
+ withAdmissionAsync,withSlotAdmission,acquireMaintenanceControl,writeAtomic,begin,resume,inspect,inspectFirstStart,inspectAgyExecutionRecords,probeSharedUiLease};

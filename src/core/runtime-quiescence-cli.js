@@ -12,8 +12,11 @@ const terminalEvidence = require('./cursor-terminal-evidence.js');
 const legacyTaskIsolation = require('./runtime-legacy-task-isolation.js');
 const cursorProcessInventory = require('./cursor-process-inventory.js');
 
-function migrationPlan(root, processProbe, cursorProcessProbe = require('./cursor-process-inventory.js').inspect) {
-  const status = quiescence.inspect(root);
+function migrationPlan(root, processProbe, cursorProcessProbe = require('./cursor-process-inventory.js').inspect,
+  inspectOptions = {}) {
+  const pidProbe = typeof inspectOptions.isPidAlive === 'function'
+    ? inspectOptions.isPidAlive : maintenanceTransaction.createAgyPidAliveProbe();
+  const status = quiescence.inspect(root, { isPidAlive: pidProbe });
   let processState;
   try { processState = processProbe(); }
   catch (error) {
@@ -79,6 +82,8 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
   if ((status.active_agy_executions || 0) > 0 || (status.unreadable_agy_executions || 0) > 0) {
     blockers.push('AGY_EXECUTION_DRAIN_NOT_PROVEN');
   }
+  const observerStopFences = maintenanceTransaction.listActiveObserverStopFences(root);
+  if (observerStopFences.length > 0) blockers.push('OBSERVER_STOP_FENCE_ACTIVE');
   if (activeTasks.count > 0) blockers.push('ACTIVE_TASKS_PRESENT');
   if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
   if (status.unreadable_send_intents > 0) blockers.push('LEGACY_INTENT_SCAN_NOT_CLEAR');
@@ -123,7 +128,9 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
           ? entry.probe_status : 'UNKNOWN' })),
       send_records: { active: status.active_send_records, unreadable: status.unreadable_send_records },
       receiver_claims: { running: status.running_receiver_claims, unreadable: status.unreadable_receiver_claims },
-      agy_executions: { active: status.active_agy_executions || 0, unreadable: status.unreadable_agy_executions || 0 },
+      agy_executions: { active: status.active_agy_executions || 0, unreadable: status.unreadable_agy_executions || 0,
+        summary: status.agy_execution_summary || null },
+      observer_stop_fence: { active: observerStopFences.length > 0, count: observerStopFences.length },
       active_tasks: activeTasks,
       active_task_session_end_evidence: activeTaskSessionEnds,
       late_event_fence: !lateEventFenceConfigured ? 'HOOK_REGISTRATION_UNVERIFIED' :
@@ -196,7 +203,7 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
     maintenanceId: args[0], processProbe
   });
   if (action === 'transaction-inspect' && args.length === 1) return maintenanceTransaction.inspect(root, {
-    maintenanceId: args[0], processProbe
+    maintenanceId: args[0], processProbe, cursorProcessProbe
   });
   if (action === 'transaction-start-preflight' && args.length === 1) return maintenanceTransaction.startPreflight(root, {
     maintenanceId: args[0], processProbe, cursorProcessProbe
@@ -227,7 +234,8 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
     try { processes = processProbe(); }
     catch (error) { processes = { probe_error_code: String(error.code || 'PROCESS_PROBE_FAILED').replace(/[^A-Z0-9_]/g, '').slice(0, 48) }; }
     const entries = processes.services;
-    return { ...quiescence.inspect(root), observed_at: new Date().toISOString(),
+    return { ...quiescence.inspect(root, { isPidAlive: maintenanceTransaction.createAgyPidAliveProbe() }),
+      observed_at: new Date().toISOString(),
       legacy_services: Array.isArray(entries) ? entries.map((entry) => ({
         id: entry.id, pid: Number.isInteger(entry.pid) ? entry.pid : null,
         running: entry.running === true, from_repo: entry.from_repo === true,
@@ -270,10 +278,7 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
           return Number(text);
         } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
       },
-      isPidAlive: (pid) => {
-        try { process.kill(pid, 0); return true; }
-        catch (error) { return error.code === 'ESRCH' ? false : null; }
-      }
+      isPidAlive: maintenanceTransaction.createAgyPidAliveProbe()
     });
   }
   if (action === 'begin' && args.length >= 1) return quiescence.begin(root, { reason: args.join(' ') });

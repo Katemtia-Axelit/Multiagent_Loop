@@ -6,6 +6,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const os=require('node:os');
 const cp=require('node:child_process');
+const crypto=require('node:crypto');
 
 const quiescence=require('../../src/core/runtime-quiescence.js');
 const cli=require('../../src/core/runtime-quiescence-cli.js');
@@ -419,4 +420,200 @@ test('the production CLI transaction entry operates against an isolated data roo
  assert.equal(result.ready_to_migrate,false);
  assert.ok(result.blockers.includes('CURSOR_GENERATION_WRITE_STOP_NOT_PROVEN'));
  assert.equal(fs.existsSync(maintenanceTransaction.transactionPath(root,maintenanceId)),true);
+});
+
+function makeLargeStepUpdates(targetBytes=180*1024){
+ const padding='x'.repeat(512);
+ const steps=[];
+ while(JSON.stringify(steps).length<targetBytes){
+  steps.push({type:'step_update',seq:steps.length+1,step_type:'tool_call',state:'done',note:padding});
+ }
+ return steps;
+}
+
+test('large (>128 KiB) verified terminal AGY records and quota status pass quiescence unchanged',t=>{
+ const root=fixture(t);
+ const cliDir=path.join(root,'state','agy-cli');
+ const buildDir=path.join(root,'state','agy-build-invocations');
+ fs.mkdirSync(cliDir,{recursive:true});
+ fs.mkdirSync(buildDir,{recursive:true});
+ const quotaFile=path.join(cliDir,'quota-status.json');
+ fs.writeFileSync(quotaFile,JSON.stringify({schema_version:2,executor:'agy-cli',status:'NO_ACTIVE_EXHAUSTION'}));
+ const steps=makeLargeStepUpdates();
+ const planFile=path.join(cliDir,'TOKEN_AGY_PLAN_LARGE_001.plan.json');
+ const planPayload=JSON.stringify({
+  schema_version:1,executor:'agy-cli',phase:'plan',mode:'Plan',
+  task_id:'DOT-AGY-PLAN-001',task_token:'TOKEN_AGY_PLAN_LARGE_001',no_retry:true,
+  status:'COMPLETED',submission_state:'SUBMITTED',model_verified:true,
+  conversation_id:'11111111-1111-4111-8111-111111111111',
+  local_invocation_id:'agy_inv_22222222-2222-4222-8222-222222222222',
+  runner_pid:999991,started_at:'2026-12-28T01:00:00.000Z',completed_at:'2026-12-28T01:05:00.000Z',
+  step_updates:steps
+ });
+ assert.ok(Buffer.byteLength(planPayload)>128*1024);
+ fs.writeFileSync(planFile,planPayload);
+ const agentFile=path.join(cliDir,'TOKEN_AGY_AGENT_LARGE_002.agent.json');
+ const agentPayload=JSON.stringify({
+  schema_version:1,executor:'agy-cli',phase:'agent',mode:'Agent',
+  task_id:'DOT-AGY-AGENT-002',task_token:'TOKEN_AGY_AGENT_LARGE_002',no_retry:true,
+  status:'FAILED_UNKNOWN_NO_RETRY',submission_state:'UNKNOWN',error_code:'AGY_EXIT_1',
+  runner_pid:null,started_at:'2026-12-28T02:00:00.000Z',completed_at:'2026-12-28T02:04:00.000Z',
+  step_updates:steps
+ });
+ assert.ok(Buffer.byteLength(agentPayload)>128*1024);
+ fs.writeFileSync(agentFile,agentPayload);
+ const buildFile=path.join(buildDir,'TOKEN_AGY_BUILD_LARGE_003.json');
+ const buildPayload=JSON.stringify({
+  schema_version:1,executor:'agy-cli',
+  task_id:'DOT-AGY-BUILD-003',task_token:'TOKEN_AGY_BUILD_LARGE_003',no_retry:true,
+  status:'BUILD_EXEC_COMPLETED',submission_state:'SUBMITTED',outcome:'AGY_BUILD_STREAM_COMPLETED',
+  model_verified:true,conversation_id:'33333333-3333-4333-8333-333333333333',
+  observed_conversation_id:'33333333-3333-4333-8333-333333333333',
+  local_invocation_id:'agy_inv_44444444-4444-4444-8444-444444444444',
+  runner_pid:999993,created_at:'2026-12-28T03:00:00.000Z',completed_at:'2026-12-28T03:05:00.000Z',
+  step_updates:steps
+ });
+ assert.ok(Buffer.byteLength(buildPayload)>128*1024);
+ fs.writeFileSync(buildFile,buildPayload);
+
+ quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ const status=quiescence.inspect(root,{isPidAlive:()=>false});
+ assert.equal(status.active_agy_executions,0);
+ assert.equal(status.unreadable_agy_executions,0);
+ assert.equal(status.updated_source_admission_drained,true);
+ assert.equal(status.agy_execution_summary.verified_terminal,3);
+ assert.equal(status.agy_execution_summary.quota_records,1);
+ assert.equal(fs.readFileSync(planFile,'utf8'),planPayload);
+ assert.equal(fs.readFileSync(agentFile,'utf8'),agentPayload);
+ assert.equal(fs.readFileSync(buildFile,'utf8'),buildPayload);
+});
+
+test('AGY record verification fails closed on active, unknown, missing-proof, oversized, or live-PID records',t=>{
+ const cases=[
+  {name:'active-spawn',dir:'agy-cli',file:'TOKEN_AGY_CASE_001.plan.json',
+   doc:{schema_version:1,executor:'agy-cli',phase:'plan',task_id:'TASK-1',task_token:'TOKEN_AGY_CASE_001',
+    no_retry:true,status:'SPAWNING_NO_RETRY',runner_pid:999991,started_at:'2026-12-28T00:00:00.000Z',
+    step_updates:makeLargeStepUpdates()},expectActive:1,expectUnreadable:0,summaryKey:'active'},
+  {name:'active-build',dir:'agy-build-invocations',file:'TOKEN_AGY_CASE_002.json',
+   doc:{schema_version:1,executor:'agy-cli',task_id:'TASK-2',task_token:'TOKEN_AGY_CASE_002',
+    no_retry:true,status:'BUILD_EXEC_INTENT_NO_RETRY',runner_pid:999992,created_at:'2026-12-28T00:00:00.000Z'},
+   expectActive:1,expectUnreadable:0,summaryKey:'active'},
+  {name:'unknown-status',dir:'agy-cli',file:'TOKEN_AGY_CASE_003.agent.json',
+   doc:{schema_version:1,executor:'agy-cli',phase:'agent',task_id:'TASK-3',task_token:'TOKEN_AGY_CASE_003',
+    no_retry:true,status:'CUSTOM_UNKNOWN_TERMINAL',runner_pid:null,completed_at:'2026-12-28T00:01:00.000Z',
+    step_updates:makeLargeStepUpdates()},expectActive:0,expectUnreadable:1,summaryKey:'unknown_status'},
+  {name:'missing-timestamp',dir:'agy-cli',file:'TOKEN_AGY_CASE_004.plan.json',
+   doc:{schema_version:1,executor:'agy-cli',phase:'plan',task_id:'TASK-4',task_token:'TOKEN_AGY_CASE_004',
+    no_retry:true,status:'COMPLETED',submission_state:'SUBMITTED',model_verified:true,
+    conversation_id:'11111111-1111-4111-8111-111111111111',
+    local_invocation_id:'agy_inv_22222222-2222-4222-8222-222222222222',runner_pid:null},
+   expectActive:0,expectUnreadable:1,summaryKey:'missing_stop_proof'},
+  {name:'retryable-flag',dir:'agy-cli',file:'TOKEN_AGY_CASE_005.plan.json',
+   doc:{schema_version:1,executor:'agy-cli',phase:'plan',task_id:'TASK-5',task_token:'TOKEN_AGY_CASE_005',
+    no_retry:false,status:'COMPLETED',runner_pid:null,completed_at:'2026-12-28T00:01:00.000Z'},
+   expectActive:0,expectUnreadable:1,summaryKey:'missing_stop_proof'},
+  {name:'token-mismatch',dir:'agy-build-invocations',file:'TOKEN_AGY_CASE_006.json',
+   doc:{schema_version:1,executor:'agy-cli',task_id:'TASK-6',task_token:'TOKEN_OTHER_999999',
+    no_retry:true,status:'BUILD_EXEC_UNCERTAIN_NO_RETRY',outcome:'ERR',submission_state:'UNKNOWN',
+    runner_pid:null,failed_at:'2026-12-28T00:01:00.000Z'},
+   expectActive:0,expectUnreadable:1,summaryKey:'identity_mismatch'},
+  {name:'live-pid',dir:'agy-cli',file:'TOKEN_AGY_CASE_007.agent.json',
+   doc:{schema_version:1,executor:'agy-cli',phase:'agent',task_id:'TASK-7',task_token:'TOKEN_AGY_CASE_007',
+    no_retry:true,status:'FAILED_NOT_SUBMITTED',submission_state:'NOT_SUBMITTED',error_code:'CLI_ERR',
+    runner_pid:424242,completed_at:'2026-12-28T00:01:00.000Z'},
+   isPidAlive:()=>true,expectActive:0,expectUnreadable:1,summaryKey:'live_or_unverified_pid'},
+  {name:'unverified-pid',dir:'agy-cli',file:'TOKEN_AGY_CASE_008.agent.json',
+   doc:{schema_version:1,executor:'agy-cli',phase:'agent',task_id:'TASK-8',task_token:'TOKEN_AGY_CASE_008',
+    no_retry:true,status:'FAILED_NOT_SUBMITTED',submission_state:'NOT_SUBMITTED',error_code:'CLI_ERR',
+    runner_pid:424242,completed_at:'2026-12-28T00:01:00.000Z'},
+   isPidAlive:()=>null,expectActive:0,expectUnreadable:1,summaryKey:'live_or_unverified_pid'},
+  {name:'corrupt-json',dir:'agy-cli',file:'TOKEN_AGY_CASE_009.plan.json',
+   raw:'{bad',expectActive:0,expectUnreadable:1,summaryKey:'parse_error'},
+  {name:'oversized',dir:'agy-cli',file:'TOKEN_AGY_CASE_010.plan.json',
+   raw:'{"a":"'+'z'.repeat(4096)+'"}',maxBytes:1024,expectActive:0,expectUnreadable:1,summaryKey:'oversized'}
+ ];
+ for(const c of cases){
+  const root=fixture(t);
+  const target=path.join(root,'state',c.dir,c.file);
+  fs.mkdirSync(path.dirname(target),{recursive:true});
+  fs.writeFileSync(target,c.raw!==undefined?c.raw:JSON.stringify(c.doc));
+  quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+  const status=quiescence.inspect(root,{
+   isPidAlive:c.isPidAlive||(()=>false),
+   ...(c.maxBytes?{maxBytes:c.maxBytes}:{})
+  });
+  assert.equal(status.active_agy_executions,c.expectActive,c.name);
+  assert.equal(status.unreadable_agy_executions,c.expectUnreadable,c.name);
+  assert.equal(status.updated_source_admission_drained,false,c.name);
+  assert.equal(status.agy_execution_summary[c.summaryKey],1,c.name);
+ }
+});
+
+test('maintenance transaction gates block on AGY executions and observer stop fences, and CLI forwards cursor probe',t=>{
+ const root=fixture(t);
+ const begun=quiescence.begin(root,{reason:'PLANNED_CUTOVER',operator:'test'});
+ const serviceProbe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(s=>({id:s.id,probe_status:'PROVEN_ABSENT'}))});
+ const cursorProbe=()=>({status:'COMPLETE',process_count:0,root_count:0,descendant_process_count:0,
+  known_hook_process_count:0,relevant_process_count:0});
+ maintenanceTransaction.prepare(root,{maintenanceId:begun.maintenance_id,
+  authorizationReference:'AGY_GATE_TEST',processProbe:serviceProbe});
+ const inspectedWithProbe=cli.main(['transaction-inspect',begun.maintenance_id],root,serviceProbe,cursorProbe);
+ assert.equal(inspectedWithProbe.cursor_process_tree.status,'COMPLETE');
+ assert.equal(inspectedWithProbe.agy_executions.active,0);
+ assert.equal(inspectedWithProbe.agy_executions.unreadable,0);
+
+ const agyFile=path.join(root,'state','agy-cli','TOKEN_AGY_GATE_BLOCK.plan.json');
+ fs.mkdirSync(path.dirname(agyFile),{recursive:true});
+ fs.writeFileSync(agyFile,JSON.stringify({
+  schema_version:1,executor:'agy-cli',phase:'plan',task_id:'TASK-GATE',task_token:'TOKEN_AGY_GATE_BLOCK',
+  no_retry:true,status:'SPAWNING_NO_RETRY',runner_pid:999991,started_at:'2026-12-28T00:00:00.000Z'
+ }));
+ assert.throws(()=>maintenanceTransaction.refreshTelemetrySnapshot(root,{
+  maintenanceId:begun.maintenance_id,confirmation:'REFRESH_KNOWN_RUNTIME_TELEMETRY',
+  processProbe:serviceProbe,cursorProcessProbe:cursorProbe
+ }),/MAINTENANCE_SEND_RECEIVER_DRAIN_NOT_PROVEN/);
+ assert.throws(()=>maintenanceTransaction.maintenanceGate(root,begun.maintenance_id,{
+  processProbe:serviceProbe,cursorProcessProbe:cursorProbe
+ }),/MAINTENANCE_AGY_EXECUTION_DRAIN_NOT_PROVEN/);
+ assert.throws(()=>maintenanceTransaction.reconcileObservedReviewEvents(root,{
+  maintenanceId:begun.maintenance_id,confirmation:'RECONCILE_STALE_REVIEW_EVENTS_NO_REDISPATCH',
+  processProbe:serviceProbe,cursorProcessProbe:cursorProbe
+ }),/MAINTENANCE_AGY_EXECUTION_DRAIN_NOT_PROVEN/);
+ const inspectedBlocked=maintenanceTransaction.inspect(root,{
+  maintenanceId:begun.maintenance_id,processProbe:serviceProbe,cursorProcessProbe:cursorProbe
+ });
+ assert.ok(inspectedBlocked.blockers.includes('AGY_EXECUTION_DRAIN_NOT_PROVEN'));
+
+ const fence=path.join(root,'state','runtime-observer-ownership','controller-activity-watchdog.stop.json');
+ fs.mkdirSync(path.dirname(fence),{recursive:true});
+ fs.writeFileSync(fence,JSON.stringify({schema_version:1,action:'STOP_AFTER_CYCLE'}));
+ const inspectedFenced=maintenanceTransaction.inspect(root,{
+  maintenanceId:begun.maintenance_id,processProbe:serviceProbe,cursorProcessProbe:cursorProbe
+ });
+ assert.ok(inspectedFenced.blockers.includes('OBSERVER_STOP_FENCE_ACTIVE'));
+ assert.equal(inspectedFenced.observer_stop_fence.active,true);
+ assert.throws(()=>maintenanceTransaction.ensureRuntimePreflight(root,{
+  maintenanceId:begun.maintenance_id,processProbe:serviceProbe
+ }),/OBSERVER_STOP_FENCE_ACTIVE/);
+});
+
+test('first-start-admission rejects unknown dispatch-auto-runtime status and retryable runtime records',t=>{
+ const serviceProbe=()=>({process_inventory_status:'COMPLETE',services:
+  require('../../src/core/runtime-services.js').SERVICES.map(s=>({id:s.id,probe_status:'PROVEN_ABSENT'}))});
+ for(const runtimeDoc of [
+  {task_id:'DOT-FS-1',task_token:'TOKEN_FS_TEST_001',status:'UNRECOGNIZED_STATUS',no_retry:true},
+  {task_id:'DOT-FS-2',task_token:'TOKEN_FS_TEST_001',status:'RECEIPT_CONFIRMED',no_retry:false}
+ ]){
+  const root=fixture(t);
+  fs.mkdirSync(path.join(root,'state','dispatch-auto'),{recursive:true});
+  fs.mkdirSync(path.join(root,'state','dispatch-auto-runtime'),{recursive:true});
+  fs.writeFileSync(path.join(root,'state','dispatch-auto','TOKEN_FS_TEST_001.json'),JSON.stringify({
+   task_id:runtimeDoc.task_id,task_token:runtimeDoc.task_token,status:'SEND_INTENT_NO_AUTO_RETRY'
+  }));
+  fs.writeFileSync(path.join(root,'state','dispatch-auto-runtime','TOKEN_FS_TEST_001.json'),JSON.stringify(runtimeDoc));
+  const res=cli.main(['first-start-admission'],root,serviceProbe);
+  assert.equal(res.ok,false);
+  assert.ok(res.errors.includes('UNMATCHED_SEND_INTENTS_PRESENT'));
+ }
 });
