@@ -65,7 +65,7 @@ function canonicalWorkspacePath(value){
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build','recover-pre-click-build',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
- 'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','settle-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
+ 'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','inspect-stopped-direct-agent','release-stopped-direct-agent','settle-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -3804,6 +3804,32 @@ async function main(argv){
   const packet=classifySlotContinuation(ROOT,token,{traceRoot:TRACE_ROOT,projectsRoot:PROJECTS_ROOT});
   return {ok:true,token,stage:'SLOT_CONTINUATION_READ_ONLY_REVIEW',no_retry:true,
    actions:[],wake_sent:false,claim_created:false,slot_released:false,...packet};
+ }
+ if(action==='inspect-stopped-direct-agent'||action==='release-stopped-direct-agent'){
+  const releasing=action==='release-stopped-direct-agent';
+  assert(TOKEN.test(token||'')&&(releasing
+   ?argv.length===3&&argv[2]==='USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY':argv.length===2),
+   'USAGE: inspect-stopped-direct-agent TOKEN | release-stopped-direct-agent TOKEN USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY');
+  const {m,e}=load(token),resource=selectPoolResource(ROOT,e);
+  assert(resource&&!readTaskBinding(ROOT,token),'STOPPED_DIRECT_AGENT_RESOURCE_OR_BINDING_INVALID');
+  const verify=lease=>{
+   const occupancy=probeOperatorArchiveOccupancy(ROOT,token);
+   assert(occupancy.matching_task_process_count===0&&occupancy.shared_ui_lease_available===true,
+    'STOPPED_DIRECT_AGENT_PROCESS_ACTIVE');
+   const proof=require('../core/stopped-direct-agent-evidence.js').proveStoppedDirectAgent({
+    root:ROOT,m,e,lease,expectedModel:knownHookModelId(e.model_profile),
+    findTaskTranscript:require('../core/cursor-task-transcript.js').findTaskTranscript});
+   return {...proof,occupancy};
+  };
+  if(!releasing){
+   const lease=poolStore.readLease(ROOT,resource.worker_id);
+   assert(lease,'STOPPED_DIRECT_AGENT_LEASE_MISSING');
+   return {ok:true,stage:'STOPPED_DIRECT_AGENT_REVIEW_REQUIRED_NO_SEND',proof:verify(lease),no_retry:true};
+  }
+  const result=poolStore.releaseSlotLease(ROOT,poolIdentityFromManifest(ROOT,e,resource),{
+   stoppedDirectAgent:true,verifyDirectAgent:verify});
+  assert(result.ok,result.code);
+  return {ok:true,token,...result,no_retry:true};
  }
  if(action==='release-archived-task-slot'){
   assert(TOKEN.test(token||'')&&argv.length===5&&TASK_ID.test(argv[2]||'')&&

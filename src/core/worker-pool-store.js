@@ -331,7 +331,10 @@ function renewSlotLease(root, request, { now = () => new Date() } = {}) {
   });
 }
 
-function releaseSlotLease(root, request, { now = () => new Date(), verifyDirectAgent = null } = {}) {
+function releaseSlotLease(root, request, { now = () => new Date(), verifyDirectAgent = null,
+  stoppedDirectAgent = false } = {}) {
+  if (stoppedDirectAgent && typeof verifyDirectAgent !== 'function')
+    throw Error('STOPPED_DIRECT_AGENT_PROOF_REQUIRED');
   return withPoolTransaction(root, { operation: 'RELEASE_SLOT_LEASE', task_token: request?.task_token, worker_id: request?.worker_id }, () => {
     const verified = verifyIdentity(root, request);
     if (!verified.ok) return verified;
@@ -349,7 +352,8 @@ function releaseSlotLease(root, request, { now = () => new Date(), verifyDirectA
       const dir = path.join(poolDir(root), 'recovery-evidence');
       fs.mkdirSync(dir, { recursive: true });
       receipt = path.join(dir, lease.worker_id + '.' + crypto.randomUUID() + '.receipt.json');
-      durableNew(receipt, { schema_version: 1, code: 'REVIEWED_DIRECT_AGENT_SLOT_RELEASED',
+      durableNew(receipt, { schema_version: 1, code: stoppedDirectAgent
+        ? 'STOPPED_DIRECT_AGENT_SLOT_RELEASED_UNKNOWN_NO_RETRY' : 'REVIEWED_DIRECT_AGENT_SLOT_RELEASED',
         task_id: lease.task_id, task_token: lease.task_token, worker_id: lease.worker_id,
         lease_epoch: lease.lease_epoch, lease_sha256: sha(fs.readFileSync(leasePath(root, lease.worker_id))),
         lock_sha256: sha(fs.readFileSync(workspaceLockPath(root, lease.workspace_path))),
@@ -357,7 +361,8 @@ function releaseSlotLease(root, request, { now = () => new Date(), verifyDirectA
     }
     fs.unlinkSync(leasePath(root, lease.worker_id));
     if (lock) fs.unlinkSync(workspaceLockPath(root, lease.workspace_path));
-    return { ok: true, code: receipt ? 'REVIEWED_DIRECT_AGENT_SLOT_RELEASED' : 'POOL_SLOT_RELEASED',
+    return { ok: true, code: receipt ? (stoppedDirectAgent
+      ? 'STOPPED_DIRECT_AGENT_SLOT_RELEASED_UNKNOWN_NO_RETRY' : 'REVIEWED_DIRECT_AGENT_SLOT_RELEASED') : 'POOL_SLOT_RELEASED',
       worker_id: lease.worker_id, released_at: now().toISOString(), ...(receipt ? { receipt } : {}) };
   });
 }
