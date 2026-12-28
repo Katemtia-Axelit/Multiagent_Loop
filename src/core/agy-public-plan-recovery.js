@@ -2,11 +2,114 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { isValidUuid, isValidLocalInvocationId, resolveAgyProfile } = require('./agy-cli-contract.js');
+const { isValidUuid, isValidLocalInvocationId, resolveAgyProfile, scanSecretPatterns } = require('./agy-cli-contract.js');
 const hash = data => crypto.createHash('sha256').update(data).digest('hex').toUpperCase();
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const check = (condition, code) => { if (!condition) throw Error(code); };
 const tokenPattern = /^[A-Z][A-Z0-9_]{2,150}$/;
+const SHA256_RE = /^[A-F0-9]{64}$/;
+const PARTIAL_HANDOFF_KIND = 'AGY_STOPPED_PARTIAL_HANDOFF';
+const PARTIAL_HANDOFF_CLASSIFICATIONS = Object.freeze({
+  COMPLETE_VERIFIED_PLAN: 'COMPLETE_VERIFIED_PLAN',
+  BOUNDED_PARTIAL_VISIBLE: 'BOUNDED_PARTIAL_VISIBLE',
+  NO_USABLE_OUTPUT: 'NO_USABLE_OUTPUT'
+});
+const MAX_PARTIAL_EXCERPT_CHARS = 6000;
+const MAX_EVIDENCE_FILE_BYTES = 4 * 1024 * 1024;
+const ACTIVE_RUNTIME_STATUSES = new Set([
+  'STARTING',
+  'RUNNER_STARTING',
+  'RUNNER_RUNNING',
+  'RECEIPT_RECONCILIATION_FAILED'
+]);
+
+function normalizeWorkspace(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const cursorDrivePath = value.trim().match(/^\/([a-z]):[\\/](.*)$/i);
+  const normalized = cursorDrivePath
+    ? cursorDrivePath[1] + ':\\' + cursorDrivePath[2].replace(/[\\/]+/g, '\\')
+    : value.trim();
+  return path.resolve(normalized).toLowerCase();
+}
+
+function readRegularBoundedFile(filePath, maxBytes, errorCode) {
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (error) {
+    if (error.code === 'ENOENT') throw Error(errorCode + '_MISSING');
+    throw error;
+  }
+  check(stat.isFile() && !stat.isSymbolicLink() && stat.size >= 0 && stat.size <= maxBytes, errorCode + '_UNSAFE');
+  return fs.readFileSync(filePath);
+}
+
+function readOptionalRegularJson(filePath, errorCode, maxBytes = 1024 * 1024) {
+  try {
+    fs.lstatSync(filePath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const bytes = readRegularBoundedFile(filePath, maxBytes, errorCode);
+  try {
+    return { parsed: JSON.parse(bytes.toString('utf8')), sha256: hash(bytes) };
+  } catch {
+    throw Error(errorCode + '_INVALID_JSON');
+  }
+}
+
+function partialHandoffPaths(root, token) {
+  check(tokenPattern.test(token), 'AGY_PARTIAL_HANDOFF_TOKEN_INVALID');
+  const dir = path.join(root, 'state', 'agy-partial-handoffs');
+  return {
+    manifestFile: path.join(dir, token + '.json'),
+    excerptFile: path.join(dir, token + '.partial.md'),
+    manifestRel: `state/agy-partial-handoffs/${token}.json`,
+    excerptRel: `state/agy-partial-handoffs/${token}.partial.md`
+  };
+}
+
+function assertSecretClean(text, code = 'AGY_PARTIAL_HANDOFF_SECRET_REJECTED') {
+  const scan = scanSecretPatterns(text);
+  check(scan.ok, code);
+}
+
+function assembleBoundedPartialExcerpt({ prefix, head, tail, responseChars, visibleTruncated, maxChars = MAX_PARTIAL_EXCERPT_CHARS }) {
+  const safeMax = Number.isInteger(maxChars) && maxChars >= 256 && maxChars <= MAX_PARTIAL_EXCERPT_CHARS
+    ? maxChars
+    : MAX_PARTIAL_EXCERPT_CHARS;
+  const gapMarker = '\n...[TRUNCATED_OMITTED_TEXT_NOT_RECONSTRUCTED]...\n';
+  const primary = typeof prefix === 'string' && prefix.length > 0
+    ? prefix
+    : (typeof head === 'string' && head.length > 0 ? head : '');
+  const trailing = typeof tail === 'string' && tail.length > 0 ? tail : '';
+  check(primary.length > 0 || trailing.length > 0, 'AGY_PARTIAL_HANDOFF_NO_VISIBLE_TEXT');
+  if (!trailing) {
+    if (primary.length <= safeMax) return { text: primary, truncated: Boolean(visibleTruncated || primary.length < responseChars) };
+    const headKeep = Math.max(128, safeMax - gapMarker.length);
+    return { text: primary.slice(0, headKeep) + gapMarker, truncated: true };
+  }
+  if (!primary) {
+    if (trailing.length <= safeMax) return { text: trailing, truncated: true };
+    const tailKeep = Math.max(128, safeMax - gapMarker.length);
+    return { text: gapMarker + trailing.slice(-tailKeep), truncated: true };
+  }
+  if (primary.endsWith(trailing) && primary.length >= responseChars && !visibleTruncated) {
+    if (primary.length <= safeMax) return { text: primary, truncated: false };
+  }
+  // Never fabricate or reconstruct unverified middle text between bounded segments.
+  const combinedDirect = primary.endsWith(trailing) ? primary : null;
+  if (combinedDirect && combinedDirect.length <= safeMax) {
+    return { text: combinedDirect, truncated: Boolean(visibleTruncated || combinedDirect.length < responseChars) };
+  }
+  const available = Math.max(256, safeMax - gapMarker.length);
+  const headBudget = Math.floor(available * 0.65);
+  const tailBudget = available - headBudget;
+  const boundedHead = primary.slice(0, headBudget);
+  const boundedTail = trailing.slice(-tailBudget);
+  return { text: boundedHead + gapMarker + boundedTail, truncated: true };
+}
 
 // Recover only the public result projection. The original journal and event
 // stream stay immutable. A matching full-response digest is mandatory.
@@ -20,7 +123,7 @@ function verifyPublicPlan(root, token, task, journal) {
     journal.exit_code === 0 && journal.model_verified === true &&
     typeof task.workspace === 'string' && path.resolve(journal.workspace) === path.resolve(task.workspace) &&
     isValidUuid(journal.conversation_id) && isValidLocalInvocationId(journal.local_invocation_id) &&
-    journal.requested_model === resolveAgyProfile(task.phase_model_profiles?.plan || task.model_profile).model &&
+    journal.requested_model === resolveAgyProfile(task.phase_model_profiles?.plan || task.plan_model_profile || task.model_profile).model &&
     journal.requested_model === journal.observed_model &&
     journal.visible_response_truncated === true && journal.events_truncated === false,
   'AGY_PUBLIC_PLAN_IDENTITY_INVALID');
@@ -132,4 +235,389 @@ function recoverAgyPublicPlan(root, token, task, binding, baseline, confirmedSha
   fs.writeFileSync(file, JSON.stringify(record, null, 2) + '\n', { flag: 'wx' });
   return record;
 }
-module.exports = { verifyPublicPlan, readEffectiveAgyPlan, readEffectiveAgyDispatch, recoverAgyPublicPlan };
+
+/**
+ * Read-only classification of a stopped `FAILED_UNKNOWN_NO_RETRY` AGY Plan
+ * invocation against immutable disk artifacts:
+ *   - COMPLETE_VERIFIED_PLAN: delegates to PR302 `verifyPublicPlan`
+ *   - BOUNDED_PARTIAL_VISIBLE: 1955-like non-ambiguous partial sanitized text
+ *   - NO_USABLE_OUTPUT: 0036-like empty (or empty ambiguous) stopped run
+ * Rejects identity/hash mismatches, unsafe paths, secret-bearing visible text,
+ * and ambiguous nonempty streams. Never reads private reasoning or mutates files.
+ */
+function classifyAgyPublicOutput(root, token, task, { maxExcerptChars = MAX_PARTIAL_EXCERPT_CHARS } = {}) {
+  check(tokenPattern.test(token) && task?.task_token === token &&
+    typeof task.task_id === 'string' && task.task_id.length > 0 &&
+    task.executor === 'agy-cli' && task.mode === 'Plan' &&
+    typeof task.workspace === 'string' && task.workspace.trim().length > 0,
+  'AGY_PARTIAL_HANDOFF_TASK_IDENTITY_INVALID');
+
+  const journalFile = path.join(root, 'state', 'agy-cli', token + '.plan.json');
+  const eventsFile = path.join(root, 'state', 'agy-cli', token + '.plan.events.jsonl');
+  const journalBytes = readRegularBoundedFile(journalFile, MAX_EVIDENCE_FILE_BYTES, 'AGY_PARTIAL_HANDOFF_JOURNAL');
+  const journalSha256 = hash(journalBytes);
+  let journal;
+  try {
+    journal = JSON.parse(journalBytes.toString('utf8'));
+  } catch {
+    throw Error('AGY_PARTIAL_HANDOFF_JOURNAL_INVALID_JSON');
+  }
+
+  const expectedModel = resolveAgyProfile(task.phase_model_profiles?.plan || task.plan_model_profile || task.model_profile).model;
+  check(journal && typeof journal === 'object' && !Array.isArray(journal) &&
+    (journal.executor === undefined || journal.executor === 'agy-cli') &&
+    (journal.phase === undefined || journal.phase === 'plan') &&
+    (journal.mode === undefined || journal.mode === 'Plan') &&
+    journal.task_token === token && journal.task_id === task.task_id &&
+    journal.status === 'FAILED_UNKNOWN_NO_RETRY' &&
+    journal.submission_state === 'UNKNOWN' && journal.no_retry === true &&
+    journal.model_verified === true &&
+    journal.requested_model === expectedModel && journal.observed_model === expectedModel &&
+    normalizeWorkspace(journal.workspace) === normalizeWorkspace(task.workspace) &&
+    isValidUuid(journal.conversation_id) && isValidLocalInvocationId(journal.local_invocation_id) &&
+    journal.events_truncated === false && (journal.events_dropped_count || 0) === 0 &&
+    typeof journal.events_file === 'string' &&
+    path.resolve(journal.events_file) === path.resolve(eventsFile) &&
+    SHA256_RE.test(journal.events_sha256 || ''),
+  'AGY_PARTIAL_HANDOFF_JOURNAL_IDENTITY_INVALID');
+
+  const storedTask = readOptionalRegularJson(path.join(root, 'tasks', token + '.json'), 'AGY_PARTIAL_HANDOFF_SOURCE_TASK');
+  if (storedTask) {
+    const t = storedTask.parsed;
+    check(t?.task_token === token && t.task_id === task.task_id &&
+      t.executor === 'agy-cli' && t.mode === 'Plan' &&
+      normalizeWorkspace(t.workspace) === normalizeWorkspace(task.workspace),
+    'AGY_PARTIAL_HANDOFF_SOURCE_TASK_MISMATCH');
+  }
+  const storedEnvelope = readOptionalRegularJson(path.join(root, 'envelopes', token + '.json'), 'AGY_PARTIAL_HANDOFF_SOURCE_ENVELOPE');
+  if (storedEnvelope) {
+    const env = storedEnvelope.parsed;
+    check(env?.task_token === token && env.task_id === task.task_id &&
+      env.executor === 'agy-cli' && env.mode === 'Plan' &&
+      normalizeWorkspace(env.workspace) === normalizeWorkspace(task.workspace) &&
+      (!journal.canonical_prompt_sha256 || (typeof env.prompt === 'string' && hash(env.prompt) === journal.canonical_prompt_sha256)),
+    'AGY_PARTIAL_HANDOFF_SOURCE_ENVELOPE_MISMATCH');
+  }
+  const storedRuntime = readOptionalRegularJson(
+    path.join(root, 'state', 'dispatch-auto-runtime', token + '.json'),
+    'AGY_PARTIAL_HANDOFF_SOURCE_RUNTIME'
+  );
+  if (storedRuntime) {
+    const rt = storedRuntime.parsed;
+    check(rt?.task_token === token && rt.task_id === task.task_id &&
+      rt.no_retry === true && !ACTIVE_RUNTIME_STATUSES.has(String(rt.status || '')),
+    'AGY_PARTIAL_HANDOFF_SOURCE_RUNTIME_ACTIVE_OR_MISMATCH');
+  }
+  check(!fs.existsSync(path.join(root, 'state', 'agy-build-invocations', token + '.json')) &&
+    !fs.existsSync(path.join(root, 'collections', token + '.json')),
+  'AGY_PARTIAL_HANDOFF_DOWNSTREAM_EXISTS');
+
+  const eventsBytes = readRegularBoundedFile(eventsFile, MAX_EVIDENCE_FILE_BYTES, 'AGY_PARTIAL_HANDOFF_EVENTS');
+  const eventsSha256 = hash(eventsBytes);
+  check(eventsSha256 === journal.events_sha256, 'AGY_PARTIAL_HANDOFF_EVENTS_CHANGED');
+  const rawLines = eventsBytes.toString('utf8').split(/\r?\n/).filter(l => l.trim().length > 0);
+  check(rawLines.length > 0, 'AGY_PARTIAL_HANDOFF_EVENTS_EMPTY');
+  let events;
+  try {
+    events = rawLines.map(line => JSON.parse(line.replace(/^\uFEFF/, '')));
+  } catch {
+    throw Error('AGY_PARTIAL_HANDOFF_EVENTS_PARSE_FAILED');
+  }
+  const inits = events.filter(e => e.type === 'init');
+  const results = events.filter(e => e.type === 'result');
+  const summaries = events.filter(e => e.type === 'visible_diagnostic_summary');
+  check(inits.length === 1 && results.length === 1 && summaries.length <= 1, 'AGY_PARTIAL_HANDOFF_EVENT_NOT_UNIQUE');
+  const init = inits[0], result = results[0], summary = summaries[0] || null;
+  check(init.conversation_id === journal.conversation_id && init.model === journal.observed_model &&
+    result.conversation_id === journal.conversation_id &&
+    (!summary || summary.conversation_id === journal.conversation_id) &&
+    !events.some(e => e.conversation_id && e.conversation_id !== journal.conversation_id),
+  'AGY_PARTIAL_HANDOFF_CONVERSATION_MISMATCH');
+  check(Number.isSafeInteger(result.response_chars) && result.response_chars >= 0, 'AGY_PARTIAL_HANDOFF_RESPONSE_CHARS_INVALID');
+  if (result.response_sha256 !== undefined && result.response_sha256 !== null) {
+    check(SHA256_RE.test(result.response_sha256), 'AGY_PARTIAL_HANDOFF_RESPONSE_SHA_INVALID');
+  }
+
+  const stepErrors = events
+    .filter(e => e.type === 'step_update' && e.is_error === true)
+    .map(e => ({
+      step_index: Number.isInteger(e.step_index) ? e.step_index : null,
+      step_type: typeof e.step_type === 'string' ? e.step_type : null,
+      tool_name: typeof e.tool_name === 'string' ? e.tool_name : null,
+      state: typeof e.state === 'string' ? e.state : null
+    }));
+  const toolErrorNames = [...new Set(stepErrors.map(s => s.tool_name).filter(Boolean))];
+  const summaryReasons = Array.isArray(summary?.stream_anomaly?.reason_codes)
+    ? summary.stream_anomaly.reason_codes.filter(r => typeof r === 'string' && r.trim())
+    : [];
+
+  // Reuse PR302 complete Plan verification first without duplicating or loosening it.
+  if (journal.error_code === 'AGY_RESPONSE_TOKEN_MISMATCH' && journal.exit_code === 0 &&
+      journal.visible_response_truncated === true && result.status === 'SUCCESS' &&
+      result.is_error === false && stepErrors.length === 0 &&
+      summaryReasons.length === 1 && summaryReasons[0] === 'TRUNCATED_DISK_PROJECTION') {
+    try {
+      const verified = verifyPublicPlan(root, token, task, journal);
+      return {
+        classification: PARTIAL_HANDOFF_CLASSIFICATIONS.COMPLETE_VERIFIED_PLAN,
+        usable_text: true,
+        verified,
+        task_id: task.task_id,
+        task_token: token,
+        workspace: path.resolve(task.workspace),
+        requested_model: journal.requested_model,
+        observed_model: journal.observed_model,
+        conversation_id: journal.conversation_id,
+        local_invocation_id: journal.local_invocation_id,
+        journal_file: journalFile,
+        journal_sha256: journalSha256,
+        events_file: eventsFile,
+        events_sha256: eventsSha256,
+        recommended_action: 'recover-agy-visible-plan'
+      };
+    } catch (error) {
+      if (!['AGY_PUBLIC_PLAN_HASH_OR_FOOTER_INVALID', 'AGY_PUBLIC_PLAN_PROJECTION_INVALID'].includes(error.message)) {
+        throw error;
+      }
+    }
+  }
+
+  const visibleSanitized = typeof result.visible_response_sanitized === 'string' ? result.visible_response_sanitized : '';
+  const excerptHead = typeof summary?.visible_excerpt?.head === 'string' ? summary.visible_excerpt.head : '';
+  const excerptTail = typeof summary?.visible_excerpt?.tail === 'string' ? summary.visible_excerpt.tail : '';
+  const reasonCodes = [...new Set([
+    ...summaryReasons,
+    ...(typeof journal.error_code === 'string' && journal.error_code ? [journal.error_code] : [])
+  ])].sort();
+
+  // Exact bound stopped 0036 empty (or empty ambiguous) public response -> metadata-only NO_USABLE_OUTPUT.
+  if (result.response_chars === 0) {
+    check(visibleSanitized.length === 0, 'AGY_PARTIAL_HANDOFF_CONTRADICTORY_EMPTY_RESPONSE');
+    return {
+      classification: PARTIAL_HANDOFF_CLASSIFICATIONS.NO_USABLE_OUTPUT,
+      usable_text: false,
+      unverified_partial_context: true,
+      reconstructed: false,
+      task_id: task.task_id,
+      task_token: token,
+      workspace: path.resolve(task.workspace),
+      requested_model: journal.requested_model,
+      observed_model: journal.observed_model,
+      conversation_id: journal.conversation_id,
+      local_invocation_id: journal.local_invocation_id,
+      journal_file: journalFile,
+      journal_sha256: journalSha256,
+      events_file: eventsFile,
+      events_sha256: eventsSha256,
+      response_chars: 0,
+      response_sha256: result.response_sha256 ?? null,
+      truncated: false,
+      excerpt_text: '',
+      excerpt_sha256: null,
+      excerpt_chars: 0,
+      tool_error_count: stepErrors.length,
+      tool_error_names: toolErrorNames,
+      error_code: journal.error_code || null,
+      failure_category: journal.failure_category || null,
+      reason_codes: reasonCodes,
+      original_status: 'FAILED_UNKNOWN_NO_RETRY',
+      original_submission_state: 'UNKNOWN',
+      no_retry: true
+    };
+  }
+
+  // Never consume an ambiguous nonempty stream.
+  const hasNonTruncationAnomaly = summaryReasons.some(r => r !== 'TRUNCATED_DISK_PROJECTION');
+  const streamAmbiguousFlag = summary?.stream_anomaly?.stream_ambiguous === true &&
+    (summaryReasons.length === 0 || hasNonTruncationAnomaly);
+  const sanitizedStreamAmbiguous = typeof journal.sanitized_error === 'string' &&
+    journal.sanitized_error.startsWith('AGY_VISIBLE_STREAM_AMBIGUOUS');
+  check(!hasNonTruncationAnomaly && !streamAmbiguousFlag && !sanitizedStreamAmbiguous &&
+    stepErrors.length === 0 && result.status === 'SUCCESS' && result.is_error === false &&
+    journal.exit_code === 0,
+  'AGY_PARTIAL_HANDOFF_AMBIGUOUS_NONEMPTY_STREAM');
+
+  check(visibleSanitized.length > 0 || excerptHead.length > 0 || excerptTail.length > 0,
+    'AGY_PARTIAL_HANDOFF_NO_VISIBLE_TEXT');
+  if (visibleSanitized && excerptHead) {
+    check(visibleSanitized.startsWith(excerptHead) || excerptHead.startsWith(visibleSanitized),
+      'AGY_PARTIAL_HANDOFF_PROJECTION_CONTRADICTION');
+  }
+  for (const candidate of [visibleSanitized, excerptHead, excerptTail]) {
+    if (candidate) assertSecretClean(candidate, 'AGY_PARTIAL_HANDOFF_SECRET_REJECTED');
+  }
+
+  const assembled = assembleBoundedPartialExcerpt({
+    prefix: visibleSanitized,
+    head: excerptHead,
+    tail: excerptTail,
+    responseChars: result.response_chars,
+    visibleTruncated: Boolean(journal.visible_response_truncated || result.visible_response_truncated),
+    maxChars: maxExcerptChars
+  });
+  assertSecretClean(assembled.text, 'AGY_PARTIAL_HANDOFF_SECRET_REJECTED');
+  const excerptSha256 = hash(assembled.text);
+
+  return {
+    classification: PARTIAL_HANDOFF_CLASSIFICATIONS.BOUNDED_PARTIAL_VISIBLE,
+    usable_text: true,
+    unverified_partial_context: true,
+    reconstructed: false,
+    task_id: task.task_id,
+    task_token: token,
+    workspace: path.resolve(task.workspace),
+    requested_model: journal.requested_model,
+    observed_model: journal.observed_model,
+    conversation_id: journal.conversation_id,
+    local_invocation_id: journal.local_invocation_id,
+    journal_file: journalFile,
+    journal_sha256: journalSha256,
+    events_file: eventsFile,
+    events_sha256: eventsSha256,
+    response_chars: result.response_chars,
+    response_sha256: result.response_sha256 ?? null,
+    truncated: assembled.truncated,
+    excerpt_text: assembled.text,
+    excerpt_sha256: excerptSha256,
+    excerpt_chars: assembled.text.length,
+    tool_error_count: 0,
+    tool_error_names: [],
+    error_code: journal.error_code || null,
+    failure_category: journal.failure_category || null,
+    reason_codes: [...new Set([...reasonCodes, 'UNVERIFIED_PARTIAL_CONTEXT'])].sort(),
+    original_status: 'FAILED_UNKNOWN_NO_RETRY',
+    original_submission_state: 'UNKNOWN',
+    no_retry: true
+  };
+}
+
+function retainAgyPartialHandoff(root, token, task, expectedEventsSha256, {
+  now = () => new Date(),
+  maxExcerptChars = MAX_PARTIAL_EXCERPT_CHARS
+} = {}) {
+  check(SHA256_RE.test(expectedEventsSha256 || ''), 'AGY_PARTIAL_HANDOFF_EVENTS_SHA_INVALID');
+  const classified = classifyAgyPublicOutput(root, token, task, { maxExcerptChars });
+  check(classified.events_sha256 === expectedEventsSha256, 'AGY_PARTIAL_HANDOFF_EVENTS_SHA_MISMATCH');
+  check(classified.classification !== PARTIAL_HANDOFF_CLASSIFICATIONS.COMPLETE_VERIFIED_PLAN,
+    'AGY_PARTIAL_HANDOFF_USE_PR302_RECOVERY');
+  check(!fs.existsSync(path.join(root, 'state', 'agy-plans', token + '.plan.md')) &&
+    !fs.existsSync(recoveryPath(root, token)),
+  'AGY_PARTIAL_HANDOFF_COMPLETE_RECOVERY_EXISTS');
+
+  const { manifestFile, excerptFile, manifestRel, excerptRel } = partialHandoffPaths(root, token);
+  check(!fs.existsSync(manifestFile) && !fs.existsSync(excerptFile), 'AGY_PARTIAL_HANDOFF_EXISTS_NO_OVERWRITE');
+  fs.mkdirSync(path.dirname(manifestFile), { recursive: true });
+
+  const isPartial = classified.classification === PARTIAL_HANDOFF_CLASSIFICATIONS.BOUNDED_PARTIAL_VISIBLE;
+  if (isPartial) {
+    const fdEx = fs.openSync(excerptFile, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fdEx, classified.excerpt_text, 'utf8');
+      fs.fsyncSync(fdEx);
+    } finally {
+      fs.closeSync(fdEx);
+    }
+  }
+
+  const record = {
+    schema_version: 1,
+    kind: PARTIAL_HANDOFF_KIND,
+    classification: classified.classification,
+    usable_text: classified.usable_text,
+    unverified_partial_context: true,
+    reconstructed: false,
+    original_status: 'FAILED_UNKNOWN_NO_RETRY',
+    original_submission_state: 'UNKNOWN',
+    no_retry: true,
+    source_task_id: classified.task_id,
+    source_task_token: classified.task_token,
+    task_id: classified.task_id,
+    task_token: classified.task_token,
+    workspace: classified.workspace,
+    requested_model: classified.requested_model,
+    observed_model: classified.observed_model,
+    model_verified: true,
+    conversation_id: classified.conversation_id,
+    local_invocation_id: classified.local_invocation_id,
+    journal_file: classified.journal_file,
+    journal_sha256: classified.journal_sha256,
+    events_file: classified.events_file,
+    events_sha256: classified.events_sha256,
+    response_chars: classified.response_chars,
+    response_sha256: classified.response_sha256,
+    truncated: classified.truncated,
+    excerpt_file: isPartial ? excerptRel : null,
+    excerpt_sha256: classified.excerpt_sha256,
+    excerpt_chars: classified.excerpt_chars,
+    excerpt_text: classified.excerpt_text,
+    tool_error_count: classified.tool_error_count,
+    tool_error_names: classified.tool_error_names,
+    error_code: classified.error_code,
+    failure_category: classified.failure_category,
+    reason_codes: classified.reason_codes,
+    manifest_rel: manifestRel,
+    reviewed_at: now().toISOString()
+  };
+
+  const fd = fs.openSync(manifestFile, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n', 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return record;
+}
+
+function readAgyPartialHandoff(root, token, task) {
+  const { manifestFile, excerptFile } = partialHandoffPaths(root, token);
+  const bytes = readRegularBoundedFile(manifestFile, MAX_EVIDENCE_FILE_BYTES, 'AGY_PARTIAL_HANDOFF_MANIFEST');
+  let record;
+  try {
+    record = JSON.parse(bytes.toString('utf8'));
+  } catch {
+    throw Error('AGY_PARTIAL_HANDOFF_MANIFEST_INVALID_JSON');
+  }
+  const live = classifyAgyPublicOutput(root, token, task);
+  check(record?.schema_version === 1 && record.kind === PARTIAL_HANDOFF_KIND &&
+    record.classification === live.classification &&
+    record.unverified_partial_context === true && record.reconstructed === false &&
+    record.original_status === 'FAILED_UNKNOWN_NO_RETRY' &&
+    record.original_submission_state === 'UNKNOWN' && record.no_retry === true &&
+    record.task_token === token && record.task_id === task.task_id &&
+    record.source_task_token === token && record.source_task_id === task.task_id &&
+    normalizeWorkspace(record.workspace) === normalizeWorkspace(task.workspace) &&
+    record.requested_model === live.requested_model && record.observed_model === live.observed_model &&
+    record.conversation_id === live.conversation_id && record.local_invocation_id === live.local_invocation_id &&
+    record.journal_sha256 === live.journal_sha256 && record.events_sha256 === live.events_sha256 &&
+    record.excerpt_sha256 === live.excerpt_sha256 && record.excerpt_chars === live.excerpt_chars &&
+    record.excerpt_text === live.excerpt_text,
+  'AGY_PARTIAL_HANDOFF_RECORD_CHANGED');
+
+  if (record.classification === PARTIAL_HANDOFF_CLASSIFICATIONS.BOUNDED_PARTIAL_VISIBLE) {
+    assertSecretClean(record.excerpt_text, 'AGY_PARTIAL_HANDOFF_SECRET_REJECTED');
+    if (record.excerpt_file) {
+      check(path.resolve(root, record.excerpt_file) === path.resolve(excerptFile), 'AGY_PARTIAL_HANDOFF_EXCERPT_PATH_INVALID');
+      const exBytes = readRegularBoundedFile(excerptFile, MAX_EVIDENCE_FILE_BYTES, 'AGY_PARTIAL_HANDOFF_EXCERPT');
+      check(hash(exBytes) === record.excerpt_sha256 && exBytes.toString('utf8') === record.excerpt_text,
+        'AGY_PARTIAL_HANDOFF_EXCERPT_CHANGED');
+    }
+  } else {
+    check(record.excerpt_file === null && record.excerpt_sha256 === null && record.excerpt_chars === 0 && record.excerpt_text === '',
+      'AGY_PARTIAL_HANDOFF_EMPTY_RECORD_INVALID');
+  }
+  return record;
+}
+
+module.exports = {
+  PARTIAL_HANDOFF_KIND,
+  PARTIAL_HANDOFF_CLASSIFICATIONS,
+  MAX_PARTIAL_EXCERPT_CHARS,
+  verifyPublicPlan,
+  readEffectiveAgyPlan,
+  readEffectiveAgyDispatch,
+  recoverAgyPublicPlan,
+  classifyAgyPublicOutput,
+  retainAgyPartialHandoff,
+  readAgyPartialHandoff
+};

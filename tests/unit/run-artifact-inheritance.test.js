@@ -1023,3 +1023,303 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id
     }
   }
 });
+
+test('retained 1955 public partial excerpt is consumed explicitly as unverified context in a new independent Run, with source revalidation, exclusive ownership, and 0036/scope/identity negative guards', () => {
+  const agyPublicRecovery = require('../../src/core/agy-public-plan-recovery.js');
+  const dispatchTask = require('../../src/dispatch/controller-dispatch-task.js');
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'inherit-partial-handoff-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeRepo(base, 'ws-partial');
+  const srcToken = 'DOT_INFRA_SRC_1955_20261229';
+  const srcTaskId = 'DOT-INFRA-SRC-1955-20261229';
+  const emptyToken = 'DOT_INFRA_SRC_0036_20261229';
+  const emptyTaskId = 'DOT-INFRA-SRC-0036-20261229';
+  const succToken = 'DOT_INFRA_SUCC_1955_20261229';
+  const succTaskId = 'DOT-INFRA-SUCC-1955-20261229';
+  const batchId = 'BATCH_PARTIAL_INHERIT_20261229';
+  const conv = '44444444-5555-4666-8777-888888888888';
+  const invId = 'agy_inv_44444444-5555-4666-8777-888888888888';
+
+  try {
+    const saved = { ws: process.env.CONTROLLER_LOOP_WS_MAIN, agy: process.env.CONTROLLER_LOOP_TOOL_AGY, rootEnv: process.env.CONTROLLER_LOOP_ROOT };
+    process.env.CONTROLLER_LOOP_ROOT = root;
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = path.join(base, 'unused-agy.js');
+
+    poolStore.writeConfig(root, {
+      schema_version: 1,
+      capacity: 1,
+      resources: [{
+        worker_id: 'agy-part-1',
+        project_id: 'proj-part',
+        workspace_id: 'main',
+        workspace_path: repo,
+        controller_id: 'e9f00000-0000-4000-8000-000000000093',
+        executor: 'agy-cli',
+        status: 'REGISTERED'
+      }]
+    });
+
+    // Seed stopped 1955 source Plan run (different model from successor to prove revalidation uses source identity, not successor identity).
+    fs.mkdirSync(path.join(root, 'state', 'agy-cli'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'tasks'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'state', 'dispatch-auto-runtime'), { recursive: true });
+    const srcTask = {
+      task_id: srcTaskId,
+      task_token: srcToken,
+      plan_token: 'DOT_INFRA_SRC_1955_PLAN_20261229',
+      executor: 'agy-cli',
+      mode: 'Plan',
+      workspace: repo,
+      model_profile: { model: 'Gemini Helium', reasoning: 'High', context: 'default', fast: false }
+    };
+    fs.writeFileSync(path.join(root, 'tasks', srcToken + '.json'), JSON.stringify(srcTask, null, 2));
+    fs.writeFileSync(path.join(root, 'state', 'dispatch-auto-runtime', srcToken + '.json'), JSON.stringify({
+      schema_version: 1, task_id: srcTaskId, task_token: srcToken,
+      status: 'DECISION_REQUIRED', runner_exit_code: 2, no_retry: true,
+      runner_exited_at: '2026-12-29T01:00:00Z'
+    }, null, 2));
+
+    const prefix = '## Source 1955 Partial Finding\n- Check src/part2.js exports only.\n';
+    const tail = '\n## Truncated Tail\n- Missing footer.';
+    const eventsRel = `state/agy-cli/${srcToken}.plan.events.jsonl`;
+    const journalRel = `state/agy-cli/${srcToken}.plan.json`;
+    const eventsPath = path.join(root, eventsRel);
+    const journalPath = path.join(root, journalRel);
+    const eventsRaw = [
+      { type: 'init', conversation_id: conv, model: 'gemini-helium-high' },
+      { type: 'result', conversation_id: conv, status: 'SUCCESS', is_error: false,
+        visible_response_truncated: true, visible_response_sanitized: prefix,
+        response_chars: 14000, response_sha256: 'A'.repeat(64) },
+      { type: 'visible_diagnostic_summary', conversation_id: conv,
+        stream_anomaly: { stream_ambiguous: true, reason_codes: ['TRUNCATED_DISK_PROJECTION'] },
+        visible_excerpt: { head: prefix, tail, truncated: true, original_chars: 14000 } }
+    ].map(x => JSON.stringify(x)).join('\n') + '\n';
+    fs.writeFileSync(eventsPath, eventsRaw);
+    const eventsSha = shaFile(eventsPath);
+    fs.writeFileSync(journalPath, JSON.stringify({
+      schema_version: 1, executor: 'agy-cli', phase: 'plan', mode: 'Plan',
+      task_id: srcTaskId, task_token: srcToken, plan_token: srcTask.plan_token,
+      status: 'FAILED_UNKNOWN_NO_RETRY', error_code: 'AGY_RESPONSE_TOKEN_MISMATCH',
+      submission_state: 'UNKNOWN', no_retry: true, exit_code: 0, model_verified: true,
+      requested_model: 'gemini-helium-high', observed_model: 'gemini-helium-high',
+      conversation_id: conv, local_invocation_id: invId, workspace: repo,
+      visible_response_truncated: true, events_truncated: false,
+      events_file: eventsPath, events_sha256: eventsSha
+    }, null, 2));
+    const journalSha = shaFile(journalPath);
+
+    const retained = agyPublicRecovery.retainAgyPartialHandoff(root, srcToken, srcTask, eventsSha);
+    assert.equal(retained.classification, agyPublicRecovery.PARTIAL_HANDOFF_CLASSIFICATIONS.BOUNDED_PARTIAL_VISIBLE);
+    const partialRel = retained.manifest_rel;
+    const partialSha = shaFile(path.join(root, partialRel));
+
+    const inheritanceSpec = {
+      schema_version: 1,
+      opt_in: true,
+      require_new_session: true,
+      source_task_token: srcToken,
+      source_task_id: srcTaskId,
+      source_executor: 'agy-cli',
+      source_outcome: 'FAILED_UNKNOWN_NO_RETRY',
+      source_workspace: repo,
+      source_delivery_policy: 'NO_RETRY_PRESERVE_UNKNOWN',
+      source_evidence: [
+        { kind: 'journal', rel_path: journalRel, sha256: journalSha },
+        { kind: 'events', rel_path: eventsRel, sha256: eventsSha },
+        { kind: 'partial_response', rel_path: partialRel, sha256: partialSha }
+      ],
+      preexisting_user_dirty: [
+        { path: 'user-dirty.txt', sha256: shaFile(path.join(repo, 'user-dirty.txt')) }
+      ],
+      completed_artifacts: [],
+      partial_artifacts: [],
+      remaining_items: [
+        { item_id: 'ITEM-2', description: 'Complete src/part2.js with unverified 1955 excerpt as context only', paths: ['src/part2.js'] }
+      ],
+      remaining_write_scope: ['src/part2.js'],
+      degradation_policy: 'EXPLICIT_DEGRADE_NO_FAKE_PASS'
+    };
+
+    // Successor uses a DIFFERENT model (Gemini Hydrogen) and fresh task token; source revalidation still succeeds against source task identity.
+    const succManifest = {
+      schema_version: 1,
+      executor: 'agy-cli',
+      task_token: succToken,
+      task_id: succTaskId,
+      batch_id: batchId,
+      batch_title: 'Partial Handoff Inheritance Test',
+      create_batch_if_missing: true,
+      purpose: 'Consume bounded partial excerpt in a new independent Run',
+      mode: 'Agent',
+      mutation: 'ALLOW',
+      allowed_write_files: ['src/part2.js'],
+      model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+      deliverables: ['src/part2.js'],
+      max_tool_calls: 8,
+      max_debug_cycles: 1,
+      workspace: repo,
+      run_artifact_inheritance: inheritanceSpec
+    };
+
+    const envelope = dispatchTask.contract(
+      succManifest,
+      'Complete ITEM-2 in src/part2.js while treating the retained 1955 partial response strictly as unverified context. '.repeat(2),
+      { root }
+    );
+    assert.equal(envelope.prompt.includes('--- UNVERIFIED PARTIAL RESPONSE FROM STOPPED UNKNOWN RUN ---'), true);
+    assert.equal(envelope.prompt.includes('NOT a valid Plan or Build completion'), true);
+    assert.equal(envelope.prompt.includes('> ## Source 1955 Partial Finding'), true);
+    assert.equal(envelope.prompt.includes('TRUNCATED_OMITTED_TEXT_NOT_RECONSTRUCTED'), true);
+    assert.equal(envelope.prompt.includes(`journal_sha256=${journalSha}`), true);
+
+    const verifiedDegraded = runInheritance.verifyInheritanceOnDisk({
+      root, spec: inheritanceSpec, workspace: repo, currentTaskToken: succToken,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile,
+      taskContractContext: { mutation: 'ALLOW', writeScope: ['src/part2.js'] }
+    });
+    assert.equal(verifiedDegraded.ok, true);
+    assert.equal(verifiedDegraded.status, 'DEGRADED_INSUFFICIENT_EVIDENCE');
+    assert.equal(verifiedDegraded.degradation_reason, 'SOURCE_PARTIAL_UNVERIFIED_CONTEXT_ONLY');
+
+    // Requiring exclusive successor write ownership rejects when successor has no pool lease/lock yet, and passes once acquired.
+    const missingOwnership = runInheritance.verifyInheritanceOnDisk({
+      root, spec: inheritanceSpec, workspace: repo, currentTaskToken: succToken,
+      requireSuccessorOwnership: true,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile,
+      taskContractContext: { mutation: 'ALLOW', writeScope: ['src/part2.js'] }
+    });
+    assert.equal(missingOwnership.ok, false);
+    assert.equal(missingOwnership.code, 'INHERITANCE_SUCCESSOR_WRITE_OWNERSHIP_REQUIRED');
+
+    assert.equal(poolStore.acquireSlotLease(root, {
+      worker_id: 'agy-part-1', project_id: 'proj-part', workspace_id: 'main',
+      workspace_path: repo, controller_id: 'e9f00000-0000-4000-8000-000000000093',
+      executor: 'agy-cli', task_id: succTaskId, task_token: succToken, owner: 'succ-run'
+    }).ok, true);
+    const ownedCheck = runInheritance.verifyInheritanceOnDisk({
+      root, spec: inheritanceSpec, workspace: repo, currentTaskToken: succToken,
+      requireSuccessorOwnership: true,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile,
+      taskContractContext: { mutation: 'ALLOW', writeScope: ['src/part2.js'] }
+    });
+    assert.equal(ownedCheck.ok, true);
+    assert.equal(ownedCheck.status, 'DEGRADED_INSUFFICIENT_EVIDENCE');
+
+    const snap = runInheritance.persistInheritanceSnapshot({ root, spec: inheritanceSpec, workspace: repo, taskToken: succToken });
+    assert.equal(runInheritance.verifyInheritanceSnapshot({ root, spec: inheritanceSpec, taskToken: succToken }).sha256, snap.sha256);
+
+    // Negative 1: FAIL_CLOSED_ON_INSUFFICIENT_EVIDENCE rejects partial unverified context.
+    const failClosed = runInheritance.verifyInheritanceOnDisk({
+      root,
+      spec: { ...inheritanceSpec, degradation_policy: 'FAIL_CLOSED_ON_INSUFFICIENT_EVIDENCE' },
+      workspace: repo, currentTaskToken: succToken,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(failClosed.ok, false);
+    assert.equal(failClosed.code, 'INHERITANCE_INSUFFICIENT_EVIDENCE_REJECTED');
+
+    // Negative 2: Scope expansion (including READ_ONLY successor with non-empty remaining_write_scope) fails closed.
+    const readOnlyExpanded = runInheritance.validateInheritanceContract(inheritanceSpec, {
+      currentTaskToken: succToken,
+      currentWorkspace: repo,
+      mutation: 'READ_ONLY',
+      writeScope: [],
+      hasDerivedScopePolicy: false
+    });
+    assert.equal(readOnlyExpanded.ok, false);
+    assert.ok(readOnlyExpanded.issues.includes('INHERITANCE_REMAINING_SCOPE_EXCEEDS_TASK_SCOPE'));
+
+    // Negative 3: Mixing kind='plan' and kind='partial_response' is forbidden.
+    const planRel = `state/agy-cli/${srcToken}.public-plan.md`;
+    fs.writeFileSync(path.join(root, planRel), '# fake\n');
+    const mixedCheck = runInheritance.validateInheritanceContract({
+      ...inheritanceSpec,
+      source_evidence: [...inheritanceSpec.source_evidence, { kind: 'plan', rel_path: planRel, sha256: shaFile(path.join(root, planRel)) }]
+    }, { currentTaskToken: succToken, currentWorkspace: repo });
+    assert.equal(mixedCheck.ok, false);
+    assert.ok(mixedCheck.issues.includes('INHERITANCE_PARTIAL_AND_PLAN_CONFLICT'));
+
+    // Negative 4: 0036 NO_USABLE_OUTPUT manifest cannot be consumed as partial_response.
+    const emptyEventsRel = `state/agy-cli/${emptyToken}.plan.events.jsonl`;
+    const emptyJournalRel = `state/agy-cli/${emptyToken}.plan.json`;
+    const emptyEventsPath = path.join(root, emptyEventsRel);
+    const emptyJournalPath = path.join(root, emptyJournalRel);
+    const emptyEventsRaw = [
+      { type: 'init', conversation_id: conv, model: 'gemini-helium-high' },
+      { type: 'step_update', conversation_id: conv, step_index: 1, step_type: 'tool', tool_name: 'read_file', state: 'ERROR', is_error: true },
+      { type: 'result', conversation_id: conv, status: 'SUCCESS', is_error: false, response_chars: 0 }
+    ].map(x => JSON.stringify(x)).join('\n') + '\n';
+    fs.writeFileSync(emptyEventsPath, emptyEventsRaw);
+    const emptyEventsSha = shaFile(emptyEventsPath);
+    const emptyTask = { ...srcTask, task_id: emptyTaskId, task_token: emptyToken, plan_token: 'DOT_INFRA_SRC_0036_PLAN_20261229' };
+    fs.writeFileSync(emptyJournalPath, JSON.stringify({
+      schema_version: 1, executor: 'agy-cli', phase: 'plan', mode: 'Plan',
+      task_id: emptyTaskId, task_token: emptyToken, plan_token: emptyTask.plan_token,
+      status: 'FAILED_UNKNOWN_NO_RETRY', error_code: 'AGY_EXIT_0', failure_category: 'UNKNOWN_OUTCOME',
+      submission_state: 'UNKNOWN', no_retry: true, exit_code: 0, model_verified: true,
+      requested_model: 'gemini-helium-high', observed_model: 'gemini-helium-high',
+      conversation_id: conv, local_invocation_id: invId, workspace: repo,
+      visible_response_truncated: false, events_truncated: false,
+      events_file: emptyEventsPath, events_sha256: emptyEventsSha
+    }, null, 2));
+    const emptyRetained = agyPublicRecovery.retainAgyPartialHandoff(root, emptyToken, emptyTask, emptyEventsSha);
+    assert.equal(emptyRetained.classification, agyPublicRecovery.PARTIAL_HANDOFF_CLASSIFICATIONS.NO_USABLE_OUTPUT);
+    const consumeEmpty = runInheritance.verifyInheritanceOnDisk({
+      root,
+      spec: {
+        ...inheritanceSpec,
+        source_task_token: emptyToken,
+        source_task_id: emptyTaskId,
+        source_evidence: [
+          { kind: 'journal', rel_path: emptyJournalRel, sha256: shaFile(emptyJournalPath) },
+          { kind: 'events', rel_path: emptyEventsRel, sha256: emptyEventsSha },
+          { kind: 'partial_response', rel_path: emptyRetained.manifest_rel, sha256: shaFile(path.join(root, emptyRetained.manifest_rel)) }
+        ]
+      },
+      workspace: repo,
+      currentTaskToken: succToken,
+      baselineFn: derivedScope.baseline,
+      safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(consumeEmpty.ok, false);
+    assert.equal(consumeEmpty.code, 'INHERITANCE_PARTIAL_RESPONSE_NOT_USABLE');
+
+    // Negative 5: Live source PID or tampered source task identity fails closed.
+    const liveSource = runInheritance.verifyInheritanceOnDisk({
+      root, spec: inheritanceSpec, workspace: repo, currentTaskToken: succToken,
+      pidAliveProbe: () => true,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+    });
+    // Source runtime had no runner_pid yet; set one to verify live-PID refusal.
+    fs.writeFileSync(path.join(root, 'state', 'dispatch-auto-runtime', srcToken + '.json'), JSON.stringify({
+      schema_version: 1, task_id: srcTaskId, task_token: srcToken,
+      status: 'DECISION_REQUIRED', runner_exit_code: 2, no_retry: true,
+      runner_pid: 424242, runner_exited_at: '2026-12-29T01:00:00Z'
+    }, null, 2));
+    assert.equal(liveSource.ok, true);
+    const livePidReject = runInheritance.verifyInheritanceOnDisk({
+      root, spec: inheritanceSpec, workspace: repo, currentTaskToken: succToken,
+      pidAliveProbe: () => true,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(livePidReject.ok, false);
+    assert.equal(livePidReject.code, 'INHERITANCE_SOURCE_WRITER_ALIVE');
+
+    fs.writeFileSync(path.join(root, 'tasks', srcToken + '.json'), JSON.stringify({ ...srcTask, task_id: 'WRONG-SOURCE-ID' }));
+    const wrongSourceTask = runInheritance.verifyInheritanceOnDisk({
+      root, spec: inheritanceSpec, workspace: repo, currentTaskToken: succToken,
+      pidAliveProbe: () => false,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(wrongSourceTask.ok, false);
+    assert.equal(wrongSourceTask.code, 'INHERITANCE_SOURCE_TASK_IDENTITY_MISMATCH');
+
+    if (saved.rootEnv === undefined) delete process.env.CONTROLLER_LOOP_ROOT; else process.env.CONTROLLER_LOOP_ROOT = saved.rootEnv;
+    if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+    if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

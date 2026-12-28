@@ -5,8 +5,19 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { verifyPublicPlan, recoverAgyPublicPlan, readEffectiveAgyPlan, readEffectiveAgyDispatch } =
-  require('../../src/core/agy-public-plan-recovery.js');
+const {
+  verifyPublicPlan,
+  recoverAgyPublicPlan,
+  readEffectiveAgyPlan,
+  readEffectiveAgyDispatch,
+  classifyAgyPublicOutput,
+  retainAgyPartialHandoff,
+  readAgyPartialHandoff,
+  PARTIAL_HANDOFF_CLASSIFICATIONS,
+  MAX_PARTIAL_EXCERPT_CHARS
+} = require('../../src/core/agy-public-plan-recovery.js');
+const { retainAgyPartialHandoffRecord, inspectAgyPartialHandoff } =
+  require('../../src/dispatch/controller-dispatch-task.js');
 const sha = s => crypto.createHash('sha256').update(s).digest('hex').toUpperCase();
 
 test('recover only an exact public response, preserving the original failed journal', t => {
@@ -68,4 +79,232 @@ test('recover only an exact public response, preserving the original failed jour
   assert.throws(() => readEffectiveAgyDispatch(root, token, task));
   fs.appendFileSync(eventsFile, '{}\n');
   assert.throws(() => readEffectiveAgyPlan(root, token, task));
+});
+
+test('1955 truncated token-mismatch retains bounded unverified partial excerpt and preserves UNKNOWN/no-retry without PR302 promotion', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-partial-1955-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const token = 'DOT_INFRA_1955_PARTIAL_20261229';
+  const conv = '22222222-3333-4444-8555-666666666666';
+  const invId = 'agy_inv_22222222-3333-4444-8555-666666666666';
+  const task = {
+    task_id: 'DOT-INFRA-1955-PARTIAL',
+    task_token: token,
+    plan_token: 'DOT_INFRA_1955_PLAN_20261229',
+    executor: 'agy-cli',
+    mode: 'Plan',
+    workspace: root,
+    model_profile: { model: 'Gemini Helium', reasoning: 'High', context: 'default', fast: false }
+  };
+  const prefix = '## Bounded Public Prefix\n' + 'Analyze module A and B. '.repeat(200);
+  const tail = '## Bounded Public Tail\nRemaining verification step without footer.';
+  const eventsFile = path.join(root, 'state', 'agy-cli', token + '.plan.events.jsonl');
+  const journalFile = path.join(root, 'state', 'agy-cli', token + '.plan.json');
+  fs.mkdirSync(path.dirname(eventsFile), { recursive: true });
+  const eventsRaw = [
+    { type: 'init', conversation_id: conv, model: 'gemini-helium-high', reasoning: 'SECRET_REASONING_NEVER_READ' },
+    { type: 'result', conversation_id: conv, status: 'SUCCESS', is_error: false,
+      visible_response_truncated: true, visible_response_sanitized: prefix,
+      response_chars: 18000, response_sha256: 'B'.repeat(64) },
+    { type: 'visible_diagnostic_summary', conversation_id: conv,
+      stream_anomaly: { stream_ambiguous: true, reason_codes: ['TRUNCATED_DISK_PROJECTION'] },
+      visible_excerpt: { head: prefix.slice(0, 4000), tail, truncated: true, original_chars: 18000 } }
+  ].map(x => JSON.stringify(x)).join('\n') + '\n';
+  fs.writeFileSync(eventsFile, eventsRaw);
+  const eventsSha = sha(eventsRaw);
+  const journal = {
+    executor: 'agy-cli', phase: 'plan', mode: 'Plan',
+    task_id: task.task_id, task_token: token, plan_token: task.plan_token,
+    status: 'FAILED_UNKNOWN_NO_RETRY', error_code: 'AGY_RESPONSE_TOKEN_MISMATCH',
+    submission_state: 'UNKNOWN', no_retry: true, exit_code: 0, model_verified: true,
+    requested_model: 'gemini-helium-high', observed_model: 'gemini-helium-high',
+    conversation_id: conv, local_invocation_id: invId, workspace: root,
+    visible_response_truncated: true, events_truncated: false,
+    events_file: eventsFile, events_sha256: eventsSha
+  };
+  const journalOrig = JSON.stringify(journal, null, 2) + '\n';
+  fs.writeFileSync(journalFile, journalOrig);
+
+  const inspected = inspectAgyPartialHandoff(task, { workspace: root }, { root });
+  assert.equal(inspected.classification, PARTIAL_HANDOFF_CLASSIFICATIONS.BOUNDED_PARTIAL_VISIBLE);
+  assert.equal(inspected.usable_text, true);
+  assert.equal(inspected.unverified_partial_context, true);
+  assert.equal(inspected.reconstructed, false);
+  assert.equal(inspected.original_status, 'FAILED_UNKNOWN_NO_RETRY');
+  assert.equal(inspected.original_submission_state, 'UNKNOWN');
+  assert.equal(inspected.no_retry, true);
+  assert.ok(inspected.excerpt_chars > 0 && inspected.excerpt_chars <= MAX_PARTIAL_EXCERPT_CHARS);
+  assert.equal(inspected.excerpt_text.includes('TRUNCATED_OMITTED_TEXT_NOT_RECONSTRUCTED'), true);
+  assert.equal(inspected.excerpt_text.includes('SECRET_REASONING_NEVER_READ'), false);
+
+  const retained = retainAgyPartialHandoffRecord(task, { workspace: root }, eventsSha, {
+    root,
+    occupancyProbe: () => ({ matching_task_process_count: 0, shared_ui_lease_available: true }),
+    pidAliveProbe: () => false
+  });
+  assert.equal(retained.stage, 'AGY_PARTIAL_HANDOFF_RETAINED_NO_RETRY');
+  assert.equal(retained.classification, PARTIAL_HANDOFF_CLASSIFICATIONS.BOUNDED_PARTIAL_VISIBLE);
+  assert.equal(fs.readFileSync(journalFile, 'utf8'), journalOrig);
+  assert.equal(fs.readFileSync(eventsFile, 'utf8'), eventsRaw);
+  assert.equal(fs.existsSync(path.join(root, 'state', 'agy-plans', token + '.plan.md')), false);
+  assert.equal(fs.existsSync(path.join(root, 'state', 'agy-plan-recoveries', token + '.json')), false);
+  assert.equal(readEffectiveAgyPlan(root, token, task).status, 'FAILED_UNKNOWN_NO_RETRY');
+  assert.equal(readEffectiveAgyDispatch(root, token, task), null);
+
+  const readBack = readAgyPartialHandoff(root, token, task);
+  assert.equal(readBack.excerpt_sha256, inspected.excerpt_sha256);
+
+  // Duplicate retention is forbidden (wx write-once).
+  assert.throws(() => retainAgyPartialHandoff(root, token, task, eventsSha),
+    /AGY_PARTIAL_HANDOFF_EXISTS_NO_OVERWRITE/);
+
+  // Tampering with the companion excerpt or events fails closed on readback.
+  const excerptPath = path.join(root, retained.excerpt_file);
+  const origExcerpt = fs.readFileSync(excerptPath, 'utf8');
+  fs.writeFileSync(excerptPath, origExcerpt + '\nextra');
+  assert.throws(() => readAgyPartialHandoff(root, token, task), /AGY_PARTIAL_HANDOFF_EXCERPT_CHANGED/);
+  fs.writeFileSync(excerptPath, origExcerpt);
+
+  // Complete PR302 Plan must still classify as COMPLETE_VERIFIED_PLAN and refuse partial retention.
+  const completeToken = 'DOT_INFRA_COMPLETE_302_20261229';
+  const completeTask = { ...task, task_id: 'DOT-INFRA-COMPLETE-302', task_token: completeToken, plan_token: 'DOT_INFRA_COMPLETE_PLAN_20261229' };
+  const completeBody = `${completeTask.task_id} ${completeToken}\n` +
+    Array.from({ length: 40 }, (_, i) => `item-${i} `).join('') +
+    `\nPLAN_TOKEN: ${completeTask.plan_token}\n`;
+  const cEventsFile = path.join(root, 'state', 'agy-cli', completeToken + '.plan.events.jsonl');
+  const cEventsRaw = [
+    { type: 'init', conversation_id: conv, model: 'gemini-helium-high' },
+    { type: 'result', conversation_id: conv, status: 'SUCCESS', is_error: false,
+      visible_response_truncated: true, visible_response_sanitized: completeBody.slice(0, 180),
+      response_chars: completeBody.length, response_sha256: sha(completeBody) },
+    { type: 'visible_diagnostic_summary', conversation_id: conv,
+      stream_anomaly: { reason_codes: ['TRUNCATED_DISK_PROJECTION'] },
+      visible_excerpt: { tail: completeBody.slice(80) } }
+  ].map(x => JSON.stringify(x)).join('\n') + '\n';
+  fs.writeFileSync(cEventsFile, cEventsRaw);
+  const cEventsSha = sha(cEventsRaw);
+  fs.writeFileSync(path.join(root, 'state', 'agy-cli', completeToken + '.plan.json'), JSON.stringify({
+    ...journal, task_id: completeTask.task_id, task_token: completeToken, plan_token: completeTask.plan_token,
+    events_file: cEventsFile, events_sha256: cEventsSha
+  }));
+  assert.equal(classifyAgyPublicOutput(root, completeToken, completeTask).classification,
+    PARTIAL_HANDOFF_CLASSIFICATIONS.COMPLETE_VERIFIED_PLAN);
+  assert.throws(() => retainAgyPartialHandoff(root, completeToken, completeTask, cEventsSha),
+    /AGY_PARTIAL_HANDOFF_USE_PR302_RECOVERY/);
+});
+
+test('0036 empty ambiguous tool-error classifies as metadata-only NO_USABLE_OUTPUT and rejects ambiguous nonempty/secret/active-writer cases', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-partial-0036-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const token = 'DOT_INFRA_0036_EMPTY_20261229';
+  const conv = '33333333-4444-4555-8666-777777777777';
+  const invId = 'agy_inv_33333333-4444-4555-8666-777777777777';
+  const task = {
+    task_id: 'DOT-INFRA-0036-EMPTY',
+    task_token: token,
+    plan_token: 'DOT_INFRA_0036_PLAN_20261229',
+    executor: 'agy-cli',
+    mode: 'Plan',
+    workspace: root,
+    plan_model_profile: { model: 'Gemini Helium', reasoning: 'High', context: 'default', fast: false }
+  };
+  const eventsFile = path.join(root, 'state', 'agy-cli', token + '.plan.events.jsonl');
+  const journalFile = path.join(root, 'state', 'agy-cli', token + '.plan.json');
+  fs.mkdirSync(path.dirname(eventsFile), { recursive: true });
+
+  const emptyEvents = [
+    { type: 'init', conversation_id: conv, model: 'gemini-helium-high' },
+    { type: 'step_update', conversation_id: conv, step_index: 4, step_type: 'tool', tool_name: 'read_file', state: 'ERROR', is_error: true },
+    { type: 'result', conversation_id: conv, status: 'SUCCESS', is_error: false, response_chars: 0 },
+    { type: 'visible_diagnostic_summary', conversation_id: conv,
+      stream_anomaly: { stream_ambiguous: true, reason_codes: ['AGY_VISIBLE_STREAM_AMBIGUOUS', 'TOOL_STEP_ERROR_WITH_STREAM_DELTAS'] },
+      visible_excerpt: { head: 'should-not-extract-when-empty', tail: null } }
+  ].map(x => JSON.stringify(x)).join('\n') + '\n';
+  fs.writeFileSync(eventsFile, emptyEvents);
+  const emptyEventsSha = sha(emptyEvents);
+  const baseJournal = {
+    executor: 'agy-cli', phase: 'plan', mode: 'Plan',
+    task_id: task.task_id, task_token: token, plan_token: task.plan_token,
+    status: 'FAILED_UNKNOWN_NO_RETRY', error_code: 'AGY_EXIT_0', failure_category: 'UNKNOWN_OUTCOME',
+    submission_state: 'UNKNOWN', no_retry: true, exit_code: 0, model_verified: true,
+    requested_model: 'gemini-helium-high', observed_model: 'gemini-helium-high',
+    conversation_id: conv, local_invocation_id: invId, workspace: root,
+    visible_response_truncated: false, events_truncated: false,
+    sanitized_error: 'AGY_VISIBLE_STREAM_AMBIGUOUS Visible response stream could not be bound uniquely to the terminal result',
+    events_file: eventsFile, events_sha256: emptyEventsSha
+  };
+  fs.writeFileSync(journalFile, JSON.stringify(baseJournal));
+
+  // Active writer probe must fail closed before writing anything.
+  assert.throws(() => retainAgyPartialHandoffRecord(task, { workspace: root }, emptyEventsSha, {
+    root,
+    occupancyProbe: () => ({ matching_task_process_count: 1, shared_ui_lease_available: true })
+  }), /AGY_PARTIAL_HANDOFF_ACTIVE_WRITER/);
+  assert.equal(fs.existsSync(path.join(root, 'state', 'agy-partial-handoffs', token + '.json')), false);
+
+  const emptyRetained = retainAgyPartialHandoffRecord(task, { workspace: root }, emptyEventsSha, {
+    root,
+    occupancyProbe: () => ({ matching_task_process_count: 0, shared_ui_lease_available: true })
+  });
+  assert.equal(emptyRetained.stage, 'AGY_PARTIAL_HANDOFF_NO_USABLE_OUTPUT_RECORDED');
+  assert.equal(emptyRetained.classification, PARTIAL_HANDOFF_CLASSIFICATIONS.NO_USABLE_OUTPUT);
+  assert.equal(emptyRetained.excerpt_file, null);
+  assert.equal(emptyRetained.record.excerpt_text, '');
+  assert.equal(emptyRetained.record.tool_error_count, 1);
+  assert.deepEqual(emptyRetained.record.tool_error_names, ['read_file']);
+  assert.equal(fs.existsSync(path.join(root, 'state', 'agy-partial-handoffs', token + '.partial.md')), false);
+  assert.equal(readAgyPartialHandoff(root, token, task).classification, PARTIAL_HANDOFF_CLASSIFICATIONS.NO_USABLE_OUTPUT);
+
+  // Ambiguous nonempty stream must be rejected (never consumed as partial context).
+  const ambToken = 'DOT_INFRA_AMBIG_NONEMPTY_20261229';
+  const ambTask = { ...task, task_id: 'DOT-INFRA-AMBIG-NONEMPTY', task_token: ambToken };
+  const ambEventsFile = path.join(root, 'state', 'agy-cli', ambToken + '.plan.events.jsonl');
+  const ambEvents = [
+    { type: 'init', conversation_id: conv, model: 'gemini-helium-high' },
+    { type: 'step_update', conversation_id: conv, step_index: 1, step_type: 'tool', tool_name: 'read_file', state: 'ERROR', is_error: true },
+    { type: 'result', conversation_id: conv, status: 'SUCCESS', is_error: false,
+      visible_response_sanitized: 'ambiguous nonempty text', response_chars: 23, response_sha256: sha('ambiguous nonempty text') },
+    { type: 'visible_diagnostic_summary', conversation_id: conv,
+      stream_anomaly: { stream_ambiguous: true, reason_codes: ['AGY_VISIBLE_STREAM_AMBIGUOUS'] } }
+  ].map(x => JSON.stringify(x)).join('\n') + '\n';
+  fs.writeFileSync(ambEventsFile, ambEvents);
+  fs.writeFileSync(path.join(root, 'state', 'agy-cli', ambToken + '.plan.json'), JSON.stringify({
+    ...baseJournal, task_id: ambTask.task_id, task_token: ambToken,
+    events_file: ambEventsFile, events_sha256: sha(ambEvents)
+  }));
+  assert.throws(() => classifyAgyPublicOutput(root, ambToken, ambTask), /AGY_PARTIAL_HANDOFF_AMBIGUOUS_NONEMPTY_STREAM/);
+
+  // Secret-bearing visible excerpt must fail closed.
+  const secToken = 'DOT_INFRA_SECRET_PARTIAL_20261229';
+  const secTask = { ...task, task_id: 'DOT-INFRA-SECRET-PARTIAL', task_token: secToken };
+  const secEventsFile = path.join(root, 'state', 'agy-cli', secToken + '.plan.events.jsonl');
+  const secBody = 'Partial text with Bearer secretTokenValue12345 leaked';
+  const secEvents = [
+    { type: 'init', conversation_id: conv, model: 'gemini-helium-high' },
+    { type: 'result', conversation_id: conv, status: 'SUCCESS', is_error: false,
+      visible_response_truncated: true, visible_response_sanitized: secBody,
+      response_chars: 9000, response_sha256: 'C'.repeat(64) }
+  ].map(x => JSON.stringify(x)).join('\n') + '\n';
+  fs.writeFileSync(secEventsFile, secEvents);
+  fs.writeFileSync(path.join(root, 'state', 'agy-cli', secToken + '.plan.json'), JSON.stringify({
+    ...baseJournal, task_id: secTask.task_id, task_token: secToken,
+    error_code: 'AGY_RESPONSE_TOKEN_MISMATCH', sanitized_error: null,
+    visible_response_truncated: true, events_file: secEventsFile, events_sha256: sha(secEvents)
+  }));
+  assert.throws(() => classifyAgyPublicOutput(root, secToken, secTask), /AGY_PARTIAL_HANDOFF_SECRET_REJECTED/);
+
+  // Wrong workspace / non-regular events path / mismatched events hash fail closed.
+  assert.throws(() => classifyAgyPublicOutput(root, secToken, { ...secTask, workspace: path.join(root, 'other') }),
+    /AGY_PARTIAL_HANDOFF_JOURNAL_IDENTITY_INVALID/);
+  assert.throws(() => retainAgyPartialHandoff(root, token, task, 'D'.repeat(64)),
+    /AGY_PARTIAL_HANDOFF_EVENTS_SHA_MISMATCH/);
+
+  const dirToken = 'DOT_INFRA_UNSAFE_DIR_20261229';
+  const dirTask = { ...task, task_id: 'DOT-INFRA-UNSAFE-DIR', task_token: dirToken };
+  const dirEvents = path.join(root, 'state', 'agy-cli', dirToken + '.plan.events.jsonl');
+  fs.mkdirSync(dirEvents, { recursive: true });
+  fs.writeFileSync(path.join(root, 'state', 'agy-cli', dirToken + '.plan.json'), JSON.stringify({
+    ...baseJournal, task_id: dirTask.task_id, task_token: dirToken, events_file: dirEvents, events_sha256: 'E'.repeat(64)
+  }));
+  assert.throws(() => classifyAgyPublicOutput(root, dirToken, dirTask), /AGY_PARTIAL_HANDOFF_EVENTS_UNSAFE/);
 });
