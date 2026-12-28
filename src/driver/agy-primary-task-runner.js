@@ -973,7 +973,13 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
     reduced.errors.some((err) => /headless mode cannot prompt|auto-denied|permission/i.test(err.sanitized_message || ''))
   );
   const hasToolStepError = isDirectAgent && reduced.step_updates.some((s) => s.is_error === true);
-  const streamTruncated = runResult.events_truncated === true || reduced.visible_response_truncated === true;
+  // The persisted event projection is bounded, but an in-memory Plan may
+  // still be complete. Only accept it when its full length and hash agree.
+  const completePlanResponse = e.mode === 'Plan' && typeof reduced.visible_response === 'string' &&
+    reduced.visible_response.length === reduced.response_chars &&
+    sha256(reduced.visible_response) === reduced.response_sha256;
+  const streamTruncated = runResult.events_truncated === true ||
+    (reduced.visible_response_truncated === true && !completePlanResponse);
   const scopeWithin = isDirectAgent && scopeDiffVerdict?.status === 'WITHIN_FROZEN_SCOPE';
   const inheritancePreserved = !inheritancePostCheck || inheritancePostCheck.ok === true;
 

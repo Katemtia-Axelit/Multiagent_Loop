@@ -828,8 +828,12 @@ function verifyAgyEventStream(eventsFile, expectedJournal, {
   const results = events.filter((ev) => ev.type === 'result');
   const hasStepError = events.some((ev) => ev.type === 'step_update' && ev.is_error === true);
   const hasMismatchConv = events.some((ev) => ev.conversation_id && ev.conversation_id !== expectedJournal.conversation_id);
-  const hasAmbiguousSummary = events.some((ev) =>
-    ev.type === 'visible_diagnostic_summary' && ev.stream_anomaly?.stream_ambiguous === true);
+  const hasAmbiguousSummary = events.some((ev) => {
+    if (ev.type !== 'visible_diagnostic_summary' || ev.stream_anomaly?.stream_ambiguous !== true) return false;
+    const reasons = ev.stream_anomaly.reason_codes;
+    return requireNoTruncation || !Array.isArray(reasons) || reasons.length === 0 ||
+      reasons.some((reason) => reason !== 'TRUNCATED_DISK_PROJECTION');
+  });
   if (inits.length !== 1 || results.length !== 1) return false;
   if (inits[0].conversation_id !== expectedJournal.conversation_id) return false;
   if (inits[0].model !== expectedJournal.observed_model) return false;
