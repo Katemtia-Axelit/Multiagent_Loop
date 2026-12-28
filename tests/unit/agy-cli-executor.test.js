@@ -226,6 +226,40 @@ if (mode === 'accept-edits') {
     }) + '\\n');
     process.exit(0);
   }
+  if (scenario.startsWith('build-edit-err-')) {
+    const body = 'Build verified after edit_file recovery.\\n' + 'E'.repeat(1600) + '\\nTASK_TOKEN: ' + token;
+    const errStep = {
+      type: 'step_update', step_index: 23, step_type: 'tool_call',
+      tool_name: 'edit_file', state: 'ERROR', is_error: true
+    };
+    if (scenario === 'build-edit-err-escaping-target') errStep.path = '../outside.js';
+    else if (scenario !== 'build-edit-err-null-target') errStep.path = 'src/app.js';
+    process.stdout.write(JSON.stringify(errStep) + '\\n');
+    if (scenario === 'build-edit-err-unknown-tool') {
+      process.stdout.write(JSON.stringify({
+        type: 'step_update', step_index: 24, step_type: 'tool_call',
+        tool_name: 'unknown_tool', state: 'COMPLETED'
+      }) + '\\n');
+    }
+    fs.writeFileSync(path.join(process.cwd(), 'src', 'app.js'), 'module.exports = "updated-edit-rec";\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'step_update', step_index: 25, step_type: 'tool_call',
+      tool_name: scenario === 'build-edit-err-no-later-edit' ? 'read_file' : 'edit_file',
+      state: 'COMPLETED', path: 'src/app.js'
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'step_update', conversation_id: conv, step_index: 26, step_type: 'agent_response',
+      state: 'ACTIVE', text_delta: body.slice(0, 700)
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'step_update', conversation_id: conv, step_index: 26, step_type: 'agent_response',
+      state: 'DONE', text_delta: body.slice(700)
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'result', status: 'SUCCESS', is_error: false, response: body
+    }) + '\\n');
+    process.exit(scenario === 'build-edit-err-nonzero-exit' ? 1 : 0);
+  }
   if (process.env.FAKE_AGY_DIRECT_AGENT === '1') {
     if (args.includes('--conversation')) {
       process.stderr.write('AGY_STUB_DIRECT_AGENT_MUST_NOT_PASS_CONVERSATION\\n');
@@ -2733,5 +2767,335 @@ test('AGY Build intermediate tool-error recovery rejects delta conflicts, permis
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }
+  }
+});
+
+function setupAgyBuildUncertainFixture({ base, root, repo, stub, token, planToken, taskId, batchId, scenario, archivedUnknown = false }) {
+  const env = {
+    CONTROLLER_LOOP_ROOT: root, CONTROLLER_LOOP_WS_MAIN: repo, CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_VERIFY_TARGET: '1', CONTROLLER_LOOP_WAKE_POST_COMMENT: '1',
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1', FAKE_AGY_SCENARIO: 'happy'
+  };
+  const saved = { ws: process.env.CONTROLLER_LOOP_WS_MAIN, agy: process.env.CONTROLLER_LOOP_TOOL_AGY };
+  process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+  process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+  try {
+    poolStore.writeConfig(root, {
+      schema_version: 1, capacity: 1,
+      resources: [{
+        worker_id: 'agy-slot-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+        workspace_path: repo, controller_id: '01a2785c-625d-79a1-b728-68899efd09e7',
+        executor: 'agy-cli', status: 'REGISTERED'
+      }]
+    });
+  } finally {
+    if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+    if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+  }
+  fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'dispatch-prompts'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'dispatch-plans', token + '.json'), JSON.stringify({
+    schema_version: 1, executor: 'agy-cli', task_token: token, task_id: taskId,
+    batch_id: batchId, batch_title: 'Synthetic AGY Edit Recovery Test', create_batch_if_missing: true,
+    purpose: 'Verify Build recovery from intermediate edit_file error with controller digest',
+    mode: 'Plan', mutation: 'READ_ONLY', allowed_write_files: [], plan_token: planToken,
+    build_scope_policy: { kind: 'DERIVED_PLAN_V1', modules: ['src'], forbidden_paths: [] },
+    plan_model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+    build_model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+    deliverables: ['src/app.js'], max_tool_calls: 10, max_debug_cycles: 1, workspace: repo
+  }, null, 2));
+  fs.writeFileSync(path.join(root, 'dispatch-prompts', token + '.md'),
+    'Inspect src/app.js in read-only plan mode and propose a 1-file modification to update the greeting while preserving dirty.txt. '.repeat(3));
+  assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Synthetic AGY Edit Recovery Test'], env).status, 0);
+  assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, token, taskId,
+    'Verify Build recovery from intermediate edit_file error with controller digest'], env).status, 0);
+  assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['prepare', token], env).status, 0);
+  assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['preflight', token], env).status, 0);
+
+  process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+  process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+  try {
+    assert.equal(poolStore.acquireSlotLease(root, {
+      worker_id: 'agy-slot-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+      workspace_path: repo, controller_id: '01a2785c-625d-79a1-b728-68899efd09e7', executor: 'agy-cli',
+      task_id: taskId, task_token: token, owner: 'test-edit-rec'
+    }).ok, true);
+  } finally {
+    if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+    if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+  }
+  const bindRes = cp.spawnSync(process.execPath, [
+    '-e',
+    'const d = require("./src/dispatch/controller-dispatch-task.js"); const { m, e } = d.load(process.argv[1]); d.prepareAgyPlanBinding(m, e, { root: process.env.CONTROLLER_LOOP_ROOT });',
+    token
+  ], { cwd: CODE_ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env: { ...process.env, ...env } });
+  assert.equal(bindRes.status, 0, bindRes.stdout + bindRes.stderr);
+
+  const envSha = shaFile(path.join(root, 'envelopes', token + '.json'));
+  fs.mkdirSync(path.join(root, 'state', 'dispatch-auto'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state', 'dispatch-auto-runtime'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'state', 'dispatch-auto', token + '.json'), JSON.stringify({
+    schema_version: 1, task_token: token, task_id: taskId, executor: 'agy-cli',
+    envelope_sha256: envSha, requested_mode: 'Plan', status: 'SEND_INTENT_NO_AUTO_RETRY',
+    created_at: new Date().toISOString()
+  }, null, 2));
+  fs.writeFileSync(path.join(root, 'state', 'dispatch-auto-runtime', token + '.json'), JSON.stringify({
+    schema_version: 1, task_token: token, task_id: taskId, status: 'STARTING',
+    envelope_sha256: envSha, no_retry: true, runner_exit_code: 0,
+    runner_exited_at: new Date().toISOString(), started_at: new Date().toISOString()
+  }, null, 2));
+
+  assert.equal(runNode('src/driver/agy-primary-task-runner.js', ['send', token], {
+    ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-slot-1'
+  }).status, 0);
+  assert.equal(runNode('src/collect/controller-loop.js', ['collect-plan', token], env).status, 0);
+  assert.equal(runNode('src/collect/controller-loop.js', ['review', token, 'ACCEPTED', 'Plan approved'], env).status, 0);
+  const reviewSha = shaFile(path.join(root, 'reviews', token + '.json'));
+  assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['freeze-build-scope', token, reviewSha], env).status, 0);
+  assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['arm-build', token], env).status, 0);
+  assert.notEqual(runNode('src/dispatch/controller-dispatch-task.js', ['invoke-build', token], {
+    ...env, FAKE_AGY_SCENARIO: scenario
+  }).status, 0);
+
+  let archiveFile = null;
+  if (archivedUnknown) {
+    const archScript = [
+      'const d = require("./src/dispatch/controller-dispatch-task.js");',
+      'const { m, e } = d.load(process.argv[1]);',
+      'const probe = () => ({ matching_task_process_count: 0, shared_ui_lease_available: true, sampled_at: new Date().toISOString() });',
+      'd.forceArchiveStoppedUnknownBinding(m, e, { root: process.env.CONTROLLER_LOOP_ROOT, workspaceId: "main", confirmation: "USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY", occupancyProbe: probe });'
+    ].join(' ');
+    const archRun = cp.spawnSync(process.execPath, ['-e', archScript, token], {
+      cwd: CODE_ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env: { ...process.env, ...env }
+    });
+    assert.equal(archRun.status, 0, archRun.stdout + archRun.stderr);
+    archiveFile = path.join(root, 'state', 'cursor-wake-binding-archives', token + '.json');
+  }
+  return { env, archiveFile };
+}
+
+for (const cfg of [
+  { label: 'armed-explicit', scenario: 'build-edit-err-recovered', archivedUnknown: false, expectedTarget: 'src/app.js' },
+  { label: 'archived-null-target', scenario: 'build-edit-err-null-target', archivedUnknown: true, expectedTarget: null }
+]) {
+  test(`AGY Build intermediate edit_file error recovers with controller-approved artifact digest (${cfg.label})`, () => {
+    const base = fs.mkdtempSync(path.join(realTmpDir(), `agy-edit-rec-${cfg.label}-`));
+    const root = path.join(base, 'data-root');
+    fs.mkdirSync(root, { recursive: true });
+    const repo = makeSyntheticRepo(base, 'ws-main');
+    const stub = makeFakeAgyStub(base);
+    const token = cfg.archivedUnknown ? 'DOT_AGY_EDIT_REC_ARCH_20261228' : 'DOT_AGY_EDIT_REC_ARM_20261228';
+    const planToken = cfg.archivedUnknown ? 'PLAN_AGY_EDIT_REC_ARCH_20261228' : 'PLAN_AGY_EDIT_REC_ARM_20261228';
+    const taskId = cfg.archivedUnknown ? 'DOT-AGY-EDIT-REC-ARCH-001' : 'DOT-AGY-EDIT-REC-ARM-001';
+    const batchId = cfg.archivedUnknown ? 'BATCH_AGY_EDIT_ARCH_01' : 'BATCH_AGY_EDIT_ARM_01';
+
+    try {
+      const { env, archiveFile } = setupAgyBuildUncertainFixture({
+        base, root, repo, stub, token, planToken, taskId, batchId,
+        scenario: cfg.scenario, archivedUnknown: cfg.archivedUnknown
+      });
+      const invFile = path.join(root, 'state', 'agy-build-invocations', token + '.json');
+      const eventsFile = path.join(root, 'state', 'agy-cli', token + '.build.events.jsonl');
+      const bindingFile = bindingStore.taskBindingPath(root, token);
+      const invShaBefore = shaFile(invFile);
+      const eventsShaBefore = shaFile(eventsFile);
+      const bindingShaBefore = shaFile(bindingFile);
+      const archiveShaBefore = archiveFile ? shaFile(archiveFile) : null;
+
+      // Read-only recovery MUST still reject edit_file error; early collect and replay MUST fail.
+      assert.notEqual(runNode('src/dispatch/controller-dispatch-task.js', [
+        'recover-agy-build-tool-error', token, eventsShaBefore, 'CONTROLLER_CONFIRMED'
+      ], env).status, 0);
+      assert.notEqual(runNode('src/collect/controller-loop.js', ['collect', token], env).status, 0);
+      assert.notEqual(runNode('src/dispatch/controller-dispatch-task.js', ['invoke-build', token], env).status, 0);
+
+      // Compute externally supplied controller-approved artifact fingerprints SHA-256.
+      const appFile = path.join(repo, 'src', 'app.js');
+      const artifactsSha = agyContract.artifactFingerprintsSha256([
+        { path: 'src/app.js', sha256: shaFile(appFile) }
+      ]);
+      assert.match(artifactsSha, /^[A-F0-9]{64}$/);
+
+      // Missing or wrong ARTIFACTS_SHA MUST be rejected with no sidecar written.
+      assert.notEqual(runNode('src/dispatch/controller-dispatch-task.js', [
+        'recover-agy-build-edit-tool-error', token, eventsShaBefore, 'CONTROLLER_CONFIRMED'
+      ], env).status, 0);
+      assert.notEqual(runNode('src/dispatch/controller-dispatch-task.js', [
+        'recover-agy-build-edit-tool-error', token, eventsShaBefore, '0'.repeat(64), 'CONTROLLER_CONFIRMED'
+      ], env).status, 0);
+      const sidecarFile = path.join(root, 'state', 'agy-build-edit-recoveries', token + '.json');
+      assert.equal(fs.existsSync(sidecarFile), false);
+
+      // Execute explicit edit recovery CLI with controller-approved fingerprints SHA.
+      const rec = runNode('src/dispatch/controller-dispatch-task.js', [
+        'recover-agy-build-edit-tool-error', token, eventsShaBefore, artifactsSha, 'CONTROLLER_CONFIRMED'
+      ], env);
+      assert.equal(rec.status, 0, rec.stdout + rec.stderr);
+      assert.equal(rec.json.stage, 'AGY_BUILD_EDIT_TOOL_ERROR_RECOVERY_RECORDED_NO_RETRY');
+      assert.equal(rec.json.recovery_kind, agyContract.EDIT_RECOVERY_KIND);
+      assert.equal(rec.json.recovery_status, agyContract.EDIT_RECOVERY_STATUS);
+      assert.equal(rec.json.original_build_status, 'BUILD_EXEC_UNCERTAIN_NO_RETRY');
+      assert.equal(rec.json.original_submission_state, 'UNKNOWN');
+      assert.equal(rec.json.approved_artifact_fingerprints_sha256, artifactsSha);
+      assert.equal(rec.json.recovered_tool_errors[0].target_path_rel, cfg.expectedTarget);
+      assert.equal(rec.json.review_required, true);
+      assert.equal(rec.json.no_retry, true);
+
+      // Original records & UNKNOWN pool lease remain byte-identical; duplicate recovery refused.
+      assert.equal(shaFile(invFile), invShaBefore);
+      assert.equal(shaFile(eventsFile), eventsShaBefore);
+      assert.equal(shaFile(bindingFile), bindingShaBefore);
+      if (archiveFile) assert.equal(shaFile(archiveFile), archiveShaBefore);
+      assert.equal(poolStore.readLease(root, 'agy-slot-1').state, 'UNKNOWN');
+      assert.notEqual(runNode('src/dispatch/controller-dispatch-task.js', [
+        'recover-agy-build-edit-tool-error', token, eventsShaBefore, artifactsSha, 'CONTROLLER_CONFIRMED'
+      ], env).status, 0);
+
+      // Offline collection binds to edit sidecar + live hashes, preserves UNKNOWN/no-retry, and requires review.
+      const col = runNode('src/collect/controller-loop.js', ['collect', token], env);
+      assert.equal(col.status, 0, col.stdout + col.stderr);
+      const buildColFile = path.join(root, 'collections', token + '.build.json');
+      const buildCol = JSON.parse(fs.readFileSync(buildColFile, 'utf8'));
+      assert.equal(buildCol.original_build_status, 'BUILD_EXEC_UNCERTAIN_NO_RETRY');
+      assert.equal(buildCol.original_submission_state, 'UNKNOWN');
+      assert.equal(buildCol.collection_policy, 'RECOVERED_INTERMEDIATE_EDIT_TOOL_ERROR_REQUIRES_REVIEW');
+      assert.equal(buildCol.review_required, true);
+      assert.equal(buildCol.recovery_evidence.kind, agyContract.EDIT_RECOVERY_KIND);
+      assert.equal(buildCol.recovery_evidence.status, agyContract.EDIT_RECOVERY_STATUS);
+      assert.equal(buildCol.recovery_evidence.sha256, shaFile(sidecarFile));
+      assert.equal(buildCol.recovery_evidence.events_sha256, eventsShaBefore);
+      assert.equal(buildCol.recovery_evidence.approved_artifact_fingerprints_sha256, artifactsSha);
+      assert.equal(buildCol.recovery_evidence.recovered_tool_errors[0].target_path_rel, cfg.expectedTarget);
+      assert.equal(fs.existsSync(path.join(root, 'reviews', token + '.build.json')), false);
+
+      assert.equal(runNode('src/collect/controller-loop.js', ['review', token, 'ACCEPTED', 'Edit recovery reviewed'], env).status, 0);
+      assert.equal(runNode('src/batch/batch-supervisor.js', ['resolve', batchId, token, 'ACCEPTED', 'Done'], env).status, 0);
+      assert.equal(runNode('src/batch/batch-supervisor.js', ['close', batchId], env).status, 0);
+      assert.equal(fs.readFileSync(path.join(repo, 'dirty.txt'), 'utf8'), 'preexisting-user-edit\n');
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+}
+
+test('AGY Build edit recovery and collector reject changed artifacts, active writers, invalid streams, and sidecar conflicts without mutating originals', () => {
+  const scenarios = [
+    { name: 'build-edit-err-no-later-edit' },
+    { name: 'build-edit-err-unknown-tool' },
+    { name: 'build-edit-err-escaping-target' },
+    { name: 'build-edit-err-nonzero-exit' }
+  ];
+  for (const [idx, s] of scenarios.entries()) {
+    const base = fs.mkdtempSync(path.join(realTmpDir(), `agy-edit-neg-${idx}-`));
+    const root = path.join(base, 'data-root');
+    fs.mkdirSync(root, { recursive: true });
+    const repo = makeSyntheticRepo(base, 'ws-main');
+    const stub = makeFakeAgyStub(base);
+    const token = `DOT_AGY_EDIT_NEG_${idx}_20261228`;
+    const planToken = `PLAN_AGY_EDIT_NEG_${idx}_20261228`;
+    const taskId = `DOT-AGY-EDIT-NEG-${idx}`;
+    const batchId = `BATCH_AGY_EDIT_NEG_${idx}`;
+    try {
+      const { env } = setupAgyBuildUncertainFixture({
+        base, root, repo, stub, token, planToken, taskId, batchId, scenario: s.name
+      });
+      const eventsSha = shaFile(path.join(root, 'state', 'agy-cli', token + '.build.events.jsonl'));
+      const artifactsSha = agyContract.artifactFingerprintsSha256([
+        { path: 'src/app.js', sha256: shaFile(path.join(repo, 'src', 'app.js')) }
+      ]);
+      const rec = runNode('src/dispatch/controller-dispatch-task.js', [
+        'recover-agy-build-edit-tool-error', token, eventsSha, artifactsSha, 'CONTROLLER_CONFIRMED'
+      ], env);
+      assert.notEqual(rec.status, 0, s.name);
+      assert.equal(fs.existsSync(path.join(root, 'state', 'agy-build-edit-recoveries', token + '.json')), false, s.name);
+      assert.notEqual(runNode('src/collect/controller-loop.js', ['collect', token], env).status, 0, s.name);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  }
+
+  // Active writer, changed artifacts before/after recovery, and dual sidecar conflict.
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-edit-conflict-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeSyntheticRepo(base, 'ws-main');
+  const stub = makeFakeAgyStub(base);
+  const token = 'DOT_AGY_EDIT_CONFLICT_20261228';
+  const planToken = 'PLAN_AGY_EDIT_CONFLICT_20261228';
+  const taskId = 'DOT-AGY-EDIT-CONFLICT-001';
+  const batchId = 'BATCH_AGY_EDIT_CONFLICT';
+  try {
+    const { env } = setupAgyBuildUncertainFixture({
+      base, root, repo, stub, token, planToken, taskId, batchId, scenario: 'build-edit-err-recovered'
+    });
+    const invFile = path.join(root, 'state', 'agy-build-invocations', token + '.json');
+    const eventsFile = path.join(root, 'state', 'agy-cli', token + '.build.events.jsonl');
+    const bindingFile = bindingStore.taskBindingPath(root, token);
+    const invShaBefore = shaFile(invFile);
+    const eventsShaBefore = shaFile(eventsFile);
+    const bindingShaBefore = shaFile(bindingFile);
+    const appPath = path.join(repo, 'src', 'app.js');
+    const originalApp = fs.readFileSync(appPath);
+    const approvedSha = agyContract.artifactFingerprintsSha256([
+      { path: 'src/app.js', sha256: shaFile(appPath) }
+    ]);
+
+    // 1. Active writer (occupancyProbe / pidAliveProbe) MUST block edit recovery without creating sidecar.
+    const activeScript = [
+      'const assert = require("node:assert/strict");',
+      'const d = require("./src/dispatch/controller-dispatch-task.js");',
+      'const { m, e } = d.load(process.argv[1]);',
+      'assert.throws(() => d.recoverAgyBuildEditToolError(m, e, process.argv[2], process.argv[3], {',
+      '  root: process.env.CONTROLLER_LOOP_ROOT,',
+      '  occupancyProbe: () => ({ matching_task_process_count: 1, shared_ui_lease_available: true })',
+      '}), /AGY_BUILD_EDIT_RECOVERY_ACTIVE_WRITER/);',
+      'assert.throws(() => d.recoverAgyBuildEditToolError(m, e, process.argv[2], process.argv[3], {',
+      '  root: process.env.CONTROLLER_LOOP_ROOT,',
+      '  occupancyProbe: () => ({ matching_task_process_count: 0, shared_ui_lease_available: true }),',
+      '  pidAliveProbe: () => true',
+      '}), /AGY_BUILD_EDIT_RECOVERY_WRITER_ALIVE_OR_UNVERIFIED/);'
+    ].join('\n');
+    const activeRes = cp.spawnSync(process.execPath, ['-e', activeScript, token, eventsShaBefore, approvedSha], {
+      cwd: CODE_ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env: { ...process.env, ...env }
+    });
+    assert.equal(activeRes.status, 0, activeRes.stdout + activeRes.stderr);
+    const editSidecar = path.join(root, 'state', 'agy-build-edit-recoveries', token + '.json');
+    assert.equal(fs.existsSync(editSidecar), false);
+
+    // 2. Changed artifact BEFORE recovery fails against approved digest.
+    fs.writeFileSync(appPath, 'module.exports = "pre-recovery-drift";\n');
+    assert.notEqual(runNode('src/dispatch/controller-dispatch-task.js', [
+      'recover-agy-build-edit-tool-error', token, eventsShaBefore, approvedSha, 'CONTROLLER_CONFIRMED'
+    ], env).status, 0);
+    assert.equal(fs.existsSync(editSidecar), false);
+    fs.writeFileSync(appPath, originalApp);
+
+    // Record valid edit sidecar now.
+    assert.equal(runNode('src/dispatch/controller-dispatch-task.js', [
+      'recover-agy-build-edit-tool-error', token, eventsShaBefore, approvedSha, 'CONTROLLER_CONFIRMED'
+    ], env).status, 0);
+
+    // 3. Changed artifact AFTER recovery MUST fail collection.
+    fs.writeFileSync(appPath, 'module.exports = "post-recovery-drift";\n');
+    assert.notEqual(runNode('src/collect/controller-loop.js', ['collect', token], env).status, 0);
+    fs.writeFileSync(appPath, originalApp);
+
+    // 4. Conflicting read-only + edit recovery sidecars MUST fail collection fail-closed.
+    const readOnlySidecar = path.join(root, 'state', 'agy-build-recoveries', token + '.json');
+    fs.mkdirSync(path.dirname(readOnlySidecar), { recursive: true });
+    fs.writeFileSync(readOnlySidecar, JSON.stringify({
+      schema_version: 1, status: 'RECOVERED_INTERMEDIATE_TOOL_ERROR_NO_RETRY', no_retry: true
+    }));
+    const conflictCollect = runNode('src/collect/controller-loop.js', ['collect', token], env);
+    assert.notEqual(conflictCollect.status, 0);
+    assert.equal(conflictCollect.json?.code, 'AGY_BUILD_RECOVERY_SIDECAR_CONFLICT');
+    assert.equal(fs.existsSync(path.join(root, 'collections', token + '.build.json')), false);
+
+    // Original evidence remains intact throughout.
+    assert.equal(shaFile(invFile), invShaBefore);
+    assert.equal(shaFile(eventsFile), eventsShaBefore);
+    assert.equal(shaFile(bindingFile), bindingShaBefore);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });
