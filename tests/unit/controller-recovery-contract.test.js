@@ -342,11 +342,15 @@ test('collect binds historical Handoffs to the original task prompt before dupli
         { role: 'assistant', message: { content: [{ type: 'text', text: responseText }] } },
         { type: 'turn_ended', status: 'success' }
       ];
-      fs.writeFileSync(transcriptPath, transcriptRows.map(x => JSON.stringify(x)).join('\n') + '\n', 'utf8');
+      if (fs.existsSync(transcriptPath)) {
+        fs.appendFileSync(transcriptPath, transcriptRows.slice(1).map(x => JSON.stringify(x)).join('\n') + '\n', 'utf8');
+      } else {
+        fs.writeFileSync(transcriptPath, transcriptRows.map(x => JSON.stringify(x)).join('\n') + '\n', 'utf8');
+      }
       const responsePath = path.join(traceDir, 'responses.jsonl');
       const response = {
         timestamp, conversation_id: conversation, generation_id: generation,
-        model: 'claude-opus-5-5-medium', transcript_path: transcriptPath,
+        model: 'claude-opus-5-5-medium', hook_event_name: 'afterAgentResponse', transcript_path: transcriptPath,
         text: responseText
       };
       fs.appendFileSync(responsePath, JSON.stringify(response) + '\n', 'utf8');
@@ -369,9 +373,11 @@ test('collect binds historical Handoffs to the original task prompt before dupli
     }
 
     writeCandidate(validConversation, 'valid-generation-1', '2026-10-31T00:10:00.000Z',
-      promptText, 'Intermediate completion. TASK_TOKEN: ' + token, '01-intermediate.md');
+      promptText, 'Intermediate completion.\nTASK_TOKEN: ' + token, '01-intermediate.md');
     writeCandidate(validConversation, 'valid-generation-2', '2026-10-31T00:11:00.000Z',
       promptText, finalText, '02-final.md');
+    writeCandidate(validConversation, 'valid-generation-3', '2026-10-31T00:11:30.000Z',
+      promptText, 'A later summary without the task token.', '03-summary.md');
     writeCandidate(unrelatedConversation, 'quoted-generation', '2026-10-31T00:12:00.000Z',
       'READ-ONLY Infrastructure Baseline V1; no W02 task was assigned.',
       'Audit report quotes historical token TASK_TOKEN: ' + token,

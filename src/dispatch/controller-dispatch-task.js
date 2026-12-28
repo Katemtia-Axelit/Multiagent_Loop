@@ -495,11 +495,32 @@ function atomicallySettleTaskSlot(root,m,e,{disposition='TASK_SETTLED_SLOT_RELEA
 }
 function directAgentReviewDisposition(decision,resolution){
  return (decision==='ACCEPTED'&&resolution==='ACCEPTED')||
-  (decision==='NEEDS_FOLLOWUP'&&resolution==='COMPLETED_WITH_FOLLOWUP');
+  (decision==='NEEDS_FOLLOWUP'&&['COMPLETED_WITH_FOLLOWUP','NEEDS_FOLLOWUP'].includes(resolution));
 }
 function directAgentTokenTail(text,token){
  const tail=String(text||'').trimEnd().split(/\r?\n/).at(-1);
  return tail===token||tail==='TASK_TOKEN: '+token;
+}
+function closedDirectAgentBatchMatches(root,ledger){
+ try{
+  // The legacy spelling is supported only for a single, immutable reviewed task.
+  if(ledger?.status!=='CLOSED'||!Array.isArray(ledger.tasks)||ledger.tasks.length!==1||
+   !Array.isArray(ledger.closure_snapshot)||ledger.closure_snapshot.length!==1||!ledger.closure_digest||
+   sha(JSON.stringify(ledger.closure_snapshot))!==ledger.closure_digest)return false;
+  const row=ledger.tasks[0],snapshot=ledger.closure_snapshot[0],token=row.task_token;
+  const cp=phasePaths.resultPath(root,'collections',token),rp=phasePaths.resultPath(root,'reviews',token);
+  const review=readMaybe(rp),state=readMaybe(path.join(root,'state',token+'.json'));
+  const collectionSha=shaFile(cp),reviewSha=shaFile(rp);
+  return row.resolution==='NEEDS_FOLLOWUP'&&snapshot.task_token===token&&snapshot.task_id===row.task_id&&
+   snapshot.resolution===row.resolution&&snapshot.resolution_note===row.resolution_note&&
+   snapshot.task_state==='CONTROLLER_READY'&&state?.task_token===token&&state.state==='CONTROLLER_READY'&&
+   state.collection_sha256===collectionSha&&snapshot.current_collection_sha256===collectionSha&&
+   snapshot.review_decision==='NEEDS_FOLLOWUP'&&snapshot.review_file_sha256===reviewSha&&
+   snapshot.review_collection_sha256===collectionSha&&review?.task_token===token&&
+   review.task_id===row.task_id&&review.batch_id===ledger.batch_id&&review.decision==='NEEDS_FOLLOWUP'&&
+   review.collection_sha256===collectionSha&&path.resolve(review.collection_path||'')===path.resolve(cp)&&
+   path.resolve(snapshot.collection_path||'')===path.resolve(cp)&&path.resolve(snapshot.review_path||'')===path.resolve(rp);
+ }catch{return false}
 }
 function reviewedDirectAgentEvidence(root,m,e,lease){
  try{
@@ -533,6 +554,12 @@ function reviewedDirectAgentEvidence(root,m,e,lease){
   if(memberships.length!==1||memberships[0].ledger.status!=='CLOSED'||
    memberships[0].row.task_id!==m.task_id||
    !directAgentReviewDisposition(review.decision,memberships[0].row.resolution))return null;
+  // A legacy closed batch can use NEEDS_FOLLOWUP as its disposition. Accept
+  // that spelling only when its immutable closure still matches all live evidence.
+  const ledger=memberships[0].ledger;
+  if(memberships[0].row.resolution==='NEEDS_FOLLOWUP'){
+   if(!closedDirectAgentBatchMatches(root,ledger))return null;
+  }
   const occupancy=probeOperatorArchiveOccupancy(root,token);
   if(occupancy.matching_task_process_count!==0||occupancy.shared_ui_lease_available!==true)return null;
   return {kind:'REVIEWED_TERMINAL_DIRECT_AGENT',collection_sha256:state.collection_sha256,
@@ -1116,6 +1143,40 @@ function bindingClaimRows(root,binding){
  const claims=claimRows(root,binding.task_token);
  return binding.plan_ready_claim_selection?selectPlanReadyClaims(claims,binding).claims:claims;
 }
+// A reviewed same-session revision can have only pre-send hook refusals.
+// Do not turn those refusals into a confirmed wake or accept an uncertain send.
+function reviewedRevisionWithoutWake(root,m,e,binding,claims,model,proven){
+ const plans=claims.filter(c=>c.phase==='PlanReady');
+ if(plans.length!==claims.length||!plans.length)return null;
+ const same=c=>c.task_id===m.task_id&&c.task_token===m.task_token&&c.no_retry===true&&
+  c.conversation_id===proven.conversation_id&&UUID.test(c.generation_id||'')&&c.model===model&&
+  canonicalWorkspacePath(c.workspace)===canonicalWorkspacePath(e.workspace)&&
+  c.event?.hook_event_name==='afterAgentResponse'&&c.event.conversation_id===c.conversation_id&&
+  c.event.generation_id===c.generation_id&&c.event.model===model&&
+  Array.isArray(c.event.workspace_roots)&&c.event.workspace_roots.length===1&&
+  canonicalWorkspacePath(c.event.workspace_roots[0])===canonicalWorkspacePath(e.workspace)&&
+  c.binding?.task_id===m.task_id&&c.binding.task_token===m.task_token&&
+  c.binding.plan_token===m.plan_token&&c.binding.codex_thread_id===binding.codex_thread_id&&
+  c.binding.expected_model===model&&
+  canonicalWorkspacePath(c.binding.expected_workspace)===canonicalWorkspacePath(e.workspace)&&
+  (c.binding.conversation_id==null||c.binding.conversation_id===proven.conversation_id);
+ const missingBeforeBinding=c=>c.status==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&
+  c.receiver_status===c.status&&c.receiver_exit_code===3&&c.receiver_ok===false&&
+  c.receiver_send_attempted===false&&c.receiver_send_method==null&&
+  Array.isArray(c.receiver_stages)&&c.receiver_stages.at(-1)==='transcript_success_verified'&&
+  ['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+   'response_journal_read','expected_generation_found','transcript_success_verified']
+   .every(s=>c.receiver_stages.includes(s))&&
+  !c.receiver_stages.some(s=>/invoke|draft|submit|enter_sent|message_marker/.test(s));
+ const selected=plans.filter(c=>c.generation_id===proven.generation_id);
+ if(new Set(plans.map(c=>c.generation_id)).size!==plans.length||selected.length!==1||
+  !plans.every(c=>same(c)&&(preSendPlanReadyFailure(c)||missingBeforeBinding(c))))return null;
+ const proof={schema_version:1,selected_claim_sha256:sha(JSON.stringify(selected[0])),
+  excluded_claim_sha256:plans.filter(c=>c!==selected[0]).map(c=>sha(JSON.stringify(c))).sort()};
+ if(binding.phase==='BuildComplete'&&
+  JSON.stringify(binding.reviewed_revision_claim_selection)!==JSON.stringify(proof))return null;
+ return {...proven,revision_claim_selection:proof};
+}
 function acceptedPlanWithoutWake(root,m,e,binding,claims,model){
  // A quota-failed or pre-send-refused earlier Plan generation never displaces a
  // later reviewed, committed Plan generation. Resolve the committed generation
@@ -1128,6 +1189,11 @@ function acceptedPlanWithoutWake(root,m,e,binding,claims,model){
     c.generation_id!==proven.generation_id&&c.no_retry===true);
    const committedClaim=claims.find(c=>c.phase==='PlanReady'&&c.generation_id===proven.generation_id);
    if(revisionCollection.revision_evidence){
+    const noWake=reviewedRevisionWithoutWake(root,m,e,binding,claims,model,proven);
+    if(noWake)return {...noWake,source:'COMMITTED_ACCEPTED_REVIEWED_REVISION_NO_WAKE',
+     committed_plan_generation_id:proven.generation_id,
+     earlier_failed_generation_ids:earlierFailures.map(c=>c.generation_id),
+     generation_isolation:'REVIEWED_COMMITTED_PLAN_PRE_SEND_REFUSALS'};
     const revision=reviewedRevisionForBinding({root,m,e,expectedModel:model,claims,
      binding:{...binding,conversation_id:proven.conversation_id,build_armed_from_generation:proven.generation_id}});
     return {...revision,source:'COMMITTED_ACCEPTED_REVIEWED_REVISION',
@@ -3295,8 +3361,8 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  assert((planClaims.length===1&&claims.length===1)||accepted,'BUILD_EVENT_ALREADY_EXISTS_NO_RETRY');
  const claim=accepted||planClaims[0];
  const revisionCollection=readMaybe(path.join(root,'collections',m.task_token+'.json'));
- const revision=revisionCollection?.revision_evidence?reviewedRevisionForBinding({root,m,e,binding,
-  expectedModel:planExpectedModel,claims:claimRows(root,m.task_token)}):null;
+ const revision=revisionCollection?.revision_evidence?(accepted?.revision_claim_selection?accepted:reviewedRevisionForBinding({root,m,e,binding,
+  expectedModel:planExpectedModel,claims:claimRows(root,m.task_token)})):null;
  const manualReceipt=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
  const autoConfirmed=claim.status==='WAKE_CONFIRMED'&&claim.receiver_exit_code===0&&
   claim.receiver_status==='UIA_WAKE_CONFIRMED';
@@ -3843,7 +3909,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,selectPlanReadyClaims,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,prepareAgyPlanBinding,selectExecutorForNewTask,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,

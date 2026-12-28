@@ -718,16 +718,12 @@ function handoffBindsTaskPrompt(match, token, envelope, submitIntentMs) {
 
   const invocationProof = buildHandoffHasExactInvocationProof(token, envelope, match, response, rows);
   if (invocationProof !== null) return invocationProof;
-  const end = rows[rows.length - 1];
-  if (!end || end.type !== 'turn_ended' || end.status !== 'success') return false;
-
-  const finalAssistant = rows.filter(r =>
-    r && r.role === 'assistant' && Array.isArray(r.message?.content)
-  ).at(-1);
-  const finalText = finalAssistant?.message.content
-    .filter(item => item?.type === 'text')
-    .map(item => item.text || '').join('') || '';
-  return finalText.includes(token);
+  // A later tokenless summary must not replace the task's completed response.
+  // Bind this handoff to its exact native generation and successful turn boundary.
+  // The later response and handoff remain in the historical trace.
+  if (!transcriptHasExactCompletedResponse(rows, response)) return false;
+  const tail = response.text.trimEnd().split(/\r?\n/).at(-1);
+  return tail === token || tail === 'TASK_TOKEN: ' + token;
 }
 function transcriptHasExactPrompt(filePath, expectedPrompt) {
   if (typeof filePath !== 'string' || !filePath || typeof expectedPrompt !== 'string' ||
