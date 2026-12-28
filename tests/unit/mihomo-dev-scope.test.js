@@ -6,10 +6,11 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { DEV_SERVICE_TARGETS, classifyDevProxyFault, discoverMihomoPipe, inspectMihomo,
-  latestProbeStatus, latestRecoveryStatus, planDevListener, probeDevelopmentEgress, putJson,
+const { CANDIDATE_DELAY_TIMEOUT_MS, CANDIDATE_HEALTH_URL, DEV_SERVICE_TARGETS,
+  MAX_CANDIDATE_REFRESH_CONCURRENCY, MAX_CANDIDATE_REFRESH_COUNT, classifyDevProxyFault, discoverMihomoPipe,
+  inspectMihomo, latestProbeStatus, latestRecoveryStatus, planDevListener, probeDevelopmentEgress, putJson,
   rankHealthyCandidates, readMihomoPanelStatus, readVergeScriptStage, recoverDevelopmentProxy,
-  refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript } = require('../../src/dev-env/mihomo-dev-scope.js');
+  refreshCandidateDelays, refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript } = require('../../src/dev-env/mihomo-dev-scope.js');
 const { main: cliMain } = require('../../src/dev-env/mihomo-dev-cli.js');
 
 test('read-only Mihomo status returns counts and never exposes proxy/group names', async () => {
@@ -744,5 +745,202 @@ test('rechecks exclusive developer scope immediately before switching', async ()
     });
     assert.equal(result.code, 'DEV_PROXY_SCOPE_CHANGED_NO_SWITCH');
     assert.equal(puts, 0);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('refreshCandidateDelays bounds count and concurrency, uses encoded leaf delay endpoint, and preserves only fresh results', async () => {
+  const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+  const staleTime = '2026-12-28T09:00:00.000Z';
+  const leafNames = Array.from({ length: 25 }, (_, i) => `leaf ${String(i).padStart(2, '0')}/x`);
+  const snapshot = {
+    ok: true, mode: 'rule', version: 'v1.19.33', observed_at: '2026-12-28T10:00:00.000Z',
+    planning_data: {
+      provider_members: [...leafNames, 'DIRECT', 'REJECT', 'GLOBAL', 'GROUP-LEAF', 'unknown-leaf'],
+      groups: [
+        { name: 'AUTO', type: 'URLTest', members: [...leafNames, 'DIRECT', 'REJECT', 'GLOBAL', 'GROUP-LEAF', 'unknown-leaf'] },
+        { name: 'GROUP-LEAF', type: 'Selector', members: [] }
+      ],
+      provider_leaves: [
+        ...leafNames.map(name => ({ name, type: 'AnyTLS', last_delay_ms: 120, last_delay_observed_at: staleTime })),
+        { name: 'DIRECT', type: 'Direct', last_delay_ms: 1, last_delay_observed_at: staleTime },
+        { name: 'GROUP-LEAF', type: 'Selector', last_delay_ms: 10, last_delay_observed_at: staleTime }
+      ],
+      listeners: [],
+      dev_group_key_mismatch: false,
+      dev_group_rule_refs: 0
+    }
+  };
+  assert.equal(planDevListener(snapshot, { port: 17897, occupied_tcp_ports: [] }).code,
+    'DEV_HEALTHY_PROVIDER_CANDIDATES_UNAVAILABLE');
+
+  const seenEndpoints = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let clockMs = Date.parse('2026-12-28T10:00:01.000Z');
+  const expectedQuery = `url=${encodeURIComponent(CANDIDATE_HEALTH_URL)}&timeout=${CANDIDATE_DELAY_TIMEOUT_MS}`;
+  const refreshed = await refreshCandidateDelays(pipe, snapshot, {
+    maxCandidates: 999,
+    concurrency: 99,
+    now: () => new Date(clockMs++).toISOString(),
+    getJson: async (_pipe, endpoint, timeoutMs) => {
+      seenEndpoints.push({ endpoint, timeoutMs });
+      assert.doesNotMatch(endpoint, /^\/group\//);
+      assert.equal(endpoint.includes(expectedQuery), true);
+      assert.equal(timeoutMs, CANDIDATE_DELAY_TIMEOUT_MS + 1000);
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await new Promise(resolve => setImmediate(resolve));
+      inFlight--;
+      if (endpoint.includes(encodeURIComponent('leaf 00/x'))) return { delay: 55 };
+      if (endpoint.includes(encodeURIComponent('leaf 01/x'))) return { delay: 0 };
+      if (endpoint.includes(encodeURIComponent('leaf 02/x'))) return { delay: CANDIDATE_DELAY_TIMEOUT_MS };
+      if (endpoint.includes(encodeURIComponent('leaf 03/x'))) return { message: 'timeout' };
+      if (endpoint.includes(encodeURIComponent('leaf 04/x'))) throw Object.assign(new Error('TIMEOUT'), { code: 'PIPE_TIMEOUT' });
+      return { delay: 180 };
+    }
+  });
+
+  assert.equal(refreshed.ok, true);
+  assert.equal(refreshed.code, 'CANDIDATE_REFRESH_VERIFIED');
+  assert.equal(seenEndpoints.length, MAX_CANDIDATE_REFRESH_COUNT);
+  assert.equal(maxInFlight <= MAX_CANDIDATE_REFRESH_CONCURRENCY, true);
+  assert.equal(refreshed.summary.eligible_count, 25);
+  assert.equal(refreshed.summary.truncated_count, 5);
+  assert.equal(refreshed.summary.failed_count, 4);
+  assert.equal(refreshed.summary.fresh_count, MAX_CANDIDATE_REFRESH_COUNT - 4);
+  assert.equal(refreshed.summary.applies, false);
+  assert.equal(refreshed.summary.mutated, false);
+  assert.equal(refreshed.summary.installed, false);
+  // Original snapshot must remain untouched.
+  assert.equal(snapshot.planning_data.provider_leaves[0].last_delay_observed_at, staleTime);
+  // Unrefreshed and failed leaves must not preserve stale latency.
+  const leafByName = new Map(refreshed.snapshot.planning_data.provider_leaves.map(item => [item.name, item]));
+  assert.equal(leafByName.get('leaf 00/x').last_delay_ms, 55);
+  assert.equal(leafByName.get('leaf 01/x').last_delay_ms, null);
+  assert.equal(leafByName.get('leaf 02/x').last_delay_ms, null);
+  assert.equal(leafByName.get('leaf 03/x').last_delay_ms, null);
+  assert.equal(leafByName.get('leaf 04/x').last_delay_ms, null);
+  assert.equal(leafByName.get('leaf 24/x').last_delay_ms, null);
+
+  const dryRun = planDevListener(refreshed.snapshot, { port: 17897, occupied_tcp_ports: [] });
+  assert.equal(dryRun.ok, true);
+  assert.equal(dryRun.code, 'DEV_LOOPBACK_LISTENER_DRY_RUN_ONLY');
+  assert.equal(dryRun.applies, false);
+  assert.equal(dryRun.scope.candidate_count, MAX_CANDIDATE_REFRESH_COUNT - 4);
+  assert.equal(dryRun.scope.measured_delay_min_ms, 55);
+});
+
+test('refreshCandidateDelays rejects URL overrides, wrong/shared scopes, ambiguous leaves, and stops on 403/429', async () => {
+  const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+  const stale = '2026-12-28T09:00:00.000Z';
+  const base = {
+    ok: true, mode: 'rule', version: 'v1.19.33', observed_at: '2026-12-28T10:00:00.000Z',
+    planning_data: {
+      provider_members: ['dev-leaf', 'other-leaf', 'dup-leaf'],
+      groups: [
+        { name: 'AUTO', type: 'URLTest', members: ['dev-leaf', 'other-leaf', 'dup-leaf'] }
+      ],
+      provider_leaves: [
+        { name: 'dev-leaf', type: 'AnyTLS', last_delay_ms: 90, last_delay_observed_at: stale },
+        { name: 'other-leaf', type: 'AnyTLS', last_delay_ms: 90, last_delay_observed_at: stale },
+        { name: 'dup-leaf', type: 'AnyTLS', last_delay_ms: 90, last_delay_observed_at: stale },
+        { name: 'dup-leaf', type: 'AnyTLS', last_delay_ms: 95, last_delay_observed_at: stale }
+      ],
+      listeners: [], dev_group_key_mismatch: false, dev_group_rule_refs: 0
+    }
+  };
+
+  assert.equal((await refreshCandidateDelays(pipe, base, { url: 'https://evil.example/' })).code,
+    'CANDIDATE_REFRESH_URL_OVERRIDE_FORBIDDEN');
+  assert.equal((await refreshCandidateDelays('\\\\.\\pipe\\other', base)).code,
+    'MIHOMO_PRODUCTION_PIPE_ID_INVALID');
+
+  const sharedRef = structuredClone(base);
+  sharedRef.planning_data.dev_group_rule_refs = 1;
+  assert.equal((await refreshCandidateDelays(pipe, sharedRef)).code, 'DEV_GROUP_SHARED_REFERENCE');
+
+  const keyMismatch = structuredClone(base);
+  keyMismatch.planning_data.dev_group_key_mismatch = true;
+  assert.equal((await refreshCandidateDelays(pipe, keyMismatch)).code, 'DEV_GROUP_AMBIGUOUS');
+
+  // Installed MAL-DEV-PROXY restricts refresh strictly to its own members.
+  const withDevGroup = structuredClone(base);
+  withDevGroup.planning_data.groups.push({ key: 'MAL-DEV-PROXY', name: 'MAL-DEV-PROXY', type: 'Selector', members: ['dev-leaf'] });
+  const devEndpoints = [];
+  const devRes = await refreshCandidateDelays(pipe, withDevGroup, {
+    now: () => '2026-12-28T10:00:05.000Z',
+    getJson: async (_pipe, endpoint) => { devEndpoints.push(endpoint); return { delay: 40 }; }
+  });
+  assert.equal(devRes.ok, true);
+  assert.equal(devRes.summary.source, 'dev_group');
+  assert.equal(devEndpoints.length, 1);
+  assert.match(devEndpoints[0], /^\/proxies\/dev-leaf\/delay\?/);
+
+  // Access denial / rate limit stops further probing and returns non-ok.
+  let rateLimitCalls = 0;
+  const denied = await refreshCandidateDelays(pipe, base, {
+    concurrency: 1,
+    now: () => '2026-12-28T10:00:05.000Z',
+    getJson: async () => {
+      rateLimitCalls++;
+      throw Object.assign(new Error('HTTP_STATUS'), { code: 'HTTP_429' });
+    }
+  });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.code, 'CANDIDATE_REFRESH_ACCESS_DENIED_OR_RATE_LIMITED');
+  assert.equal(denied.summary.stopped_reason, 'HTTP_ACCESS_DENIED_OR_RATE_LIMITED');
+  assert.equal(denied.summary.error_code, 'HTTP_429');
+  assert.equal(rateLimitCalls, 1);
+});
+
+test('CLI refresh-candidates runs read-only, feeds dry-run staging without writing, and rejects --apply', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-refresh-cand-'));
+  try {
+    const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+    const stale = '2026-12-28T09:00:00.000Z';
+    const responses = {
+      '/version': { version: 'v1.19.33' },
+      '/configs': { mode: 'rule', listeners: [] },
+      '/proxies': { proxies: {
+        'private-leaf': { name: 'private-leaf', type: 'AnyTLS', history: [{ delay: 50, time: stale }] },
+        'AUTO': { name: 'AUTO', type: 'URLTest', all: ['private-leaf'] }
+      } },
+      '/rules': { rules: [] },
+      '/providers/proxies': { providers: { p: { type: 'Proxy', proxies: [{ name: 'private-leaf' }] } } },
+      '/providers/rules': { providers: {} }
+    };
+    const requested = [];
+    const deps = {
+      dataRoot,
+      portFree: true,
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      inspectOptions: {
+        now: () => '2026-12-28T10:00:00.000Z',
+        getJson: async (_pipe, endpoint) => responses[endpoint]
+      },
+      refreshOptions: {
+        now: () => '2026-12-28T10:00:05.000Z',
+        getJson: async (_pipe, endpoint) => { requested.push(endpoint); return { delay: 65 }; }
+      }
+    };
+
+    assert.equal((await cliMain(['refresh-candidates', '--apply'], deps)).code, 'USAGE');
+    assert.equal((await cliMain(['refresh-candidates', '--group-type', 'urltest'], deps)).code,
+      'DEV_GROUP_TYPE_UNSUPPORTED');
+
+    const res = await cliMain(['refresh-candidates', '--group-type', 'selector'], deps);
+    assert.equal(res.ok, true);
+    assert.equal(res.code, 'DEV_LOOPBACK_LISTENER_DRY_RUN_ONLY');
+    assert.equal(res.read_only, true);
+    assert.equal(res.applies, false);
+    assert.equal(res.installed, false);
+    assert.equal(res.dry_run.ok, true);
+    assert.equal(res.dry_run.scope.group_type, 'selector');
+    assert.equal(res.dry_run.scope.candidate_count, 1);
+    assert.equal(res.dry_run.scope.measured_delay_min_ms, 65);
+    assert.equal(requested.length, 1);
+    assert.match(requested[0], /^\/proxies\/private-leaf\/delay\?/);
+    assert.equal(JSON.stringify(res).includes('private-leaf'), false);
+    assert.equal(fs.existsSync(path.join(dataRoot, 'dev-proxy', 'verge-dev-listener.stage.json')), false);
   } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
 });

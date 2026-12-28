@@ -6,7 +6,7 @@ const net = require('node:net');
 const { DATA_ROOT } = require('../core/paths.js');
 const defaultScope = require('./mihomo-dev-scope.js');
 
-const USAGE = 'node src/dev-env/mihomo-dev-cli.js status|probe [--services npm,github]|heal [--services npm,github] [--apply]|stage [--group-type fallback|selector]|refresh-stage [--group-type fallback|selector]|read-stage; run -- PROGRAM [ARG ...]';
+const USAGE = 'node src/dev-env/mihomo-dev-cli.js status|probe [--services npm,github]|heal [--services npm,github] [--apply]|refresh-candidates [--group-type fallback|selector]|stage [--group-type fallback|selector]|refresh-stage [--group-type fallback|selector]|read-stage; run -- PROGRAM [ARG ...]';
 
 function parseOptionArgs(rest, allowedFlags) {
   let services;
@@ -55,6 +55,34 @@ async function main(argv, deps = {}) {
     const manifest = result.ok ? Object.fromEntries(Object.entries(result.manifest).filter(([key]) => key !== 'script')) : null;
     return result.ok ? { ok: true, code: result.code, manifest,
       staged_script_path: path.join(dataRoot, 'dev-proxy', 'verge-dev-listener.stage.json') } : result;
+  }
+
+  if (command === 'refresh-candidates') {
+    const parsed = parseOptionArgs(rest, ['group-type']);
+    if (!parsed.ok) return { ok: false, code: parsed.code, ...(parsed.code === 'USAGE' ? { usage: USAGE } : {}) };
+    if (parsed.groupType !== undefined && parsed.groupType !== 'fallback' && parsed.groupType !== 'selector')
+      return { ok: false, code: 'DEV_GROUP_TYPE_UNSUPPORTED' };
+    const found = (deps.discoverPipe || scope.discoverMihomoPipe)();
+    if (!found.ok) return found;
+    const snapshot = await scope.inspectMihomo(found.pipePath, { includePlanningData: true, ...(deps.inspectOptions || {}) });
+    if (!snapshot.ok) return snapshot;
+    const refreshed = await scope.refreshCandidateDelays(found.pipePath, snapshot, deps.refreshOptions || {});
+    if (!refreshed.ok)
+      return { ok: false, code: refreshed.code, read_only: true, applies: false, installed: false,
+        refresh: refreshed.summary };
+    const portFree = typeof deps.portFree === 'boolean' ? deps.portFree : await new Promise(resolve => {
+      const server = net.createServer();
+      server.once('error', () => resolve(false));
+      server.listen(scope.DEV_LISTENER_PORT, '127.0.0.1', () => server.close(() => resolve(true)));
+    });
+    const stageInput = { port: scope.DEV_LISTENER_PORT, occupied_tcp_ports: portFree ? [] : [scope.DEV_LISTENER_PORT],
+      existing_listeners: refreshed.snapshot.planning_data?.listeners || [],
+      ...(parsed.groupType ? { group_type: parsed.groupType } : {}) };
+    const dryRun = scope.planDevListener(refreshed.snapshot, stageInput);
+    return { ok: dryRun.ok === true, code: dryRun.code, read_only: true, applies: false, installed: false,
+      refresh: refreshed.summary,
+      dry_run: dryRun.ok ? { ok: true, code: dryRun.code, applies: false, scope: dryRun.scope }
+        : { ok: false, code: dryRun.code, applies: false } };
   }
 
   if (command === 'stage' || command === 'refresh-stage') {

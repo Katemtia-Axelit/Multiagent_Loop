@@ -22,6 +22,10 @@ const PROBE_COOLDOWN_MS = 60 * 1000;
 const RECOVERY_DEBOUNCE_MS = 30 * 1000;
 const RECOVERY_WINDOW_MS = 10 * 60 * 1000;
 const MAX_RECOVERY_ATTEMPTS = 2;
+const CANDIDATE_HEALTH_URL = 'https://www.gstatic.com/generate_204';
+const CANDIDATE_DELAY_TIMEOUT_MS = 5000;
+const MAX_CANDIDATE_REFRESH_COUNT = 20;
+const MAX_CANDIDATE_REFRESH_CONCURRENCY = 4;
 
 const DEV_SERVICE_TARGETS = Object.freeze({
   npm: Object.freeze({ id: 'npm', url: 'https://registry.npmjs.org/-/ping' }),
@@ -706,6 +710,188 @@ function rankHealthyCandidates(snapshot, options = {}) {
   return { ok: true, candidates };
 }
 
+function isAccessDenialOrRateLimit(error) {
+  const code = sanitizeErrorCode(error?.code, '');
+  return code === 'HTTP_401' || code === 'HTTP_403' || code === 'HTTP_429';
+}
+
+function resolveEligibleRefreshLeaves(snapshot) {
+  if (!snapshot || snapshot.ok !== true || snapshot.mode !== 'rule')
+    return { ok: false, code: 'DEV_LISTENER_REQUIRES_VERIFIED_RULE_MODE' };
+  const data = snapshot.planning_data;
+  if (!data || !Array.isArray(data.provider_members) || !Array.isArray(data.groups) || !Array.isArray(data.provider_leaves))
+    return { ok: false, code: 'DEV_LISTENER_PROVIDER_DATA_UNAVAILABLE' };
+
+  const devMatches = data.groups.filter(group => group?.name === DEV_GROUP_NAME || group?.key === DEV_GROUP_NAME);
+  if (devMatches.length > 0) {
+    const details = inspectDevScopeDetails(snapshot);
+    if (!details.ok) return { ok: false, code: `DEV_GROUP_${details.state}` };
+    const listenerInfo = developmentListenerInfo(snapshot);
+    if (listenerInfo.state === 'SHARED_REFERENCE')
+      return { ok: false, code: 'DEV_LISTENER_CONFIG_SHARED_REFERENCE' };
+    const leafCounts = new Map();
+    for (const leaf of data.provider_leaves) {
+      if (leaf && typeof leaf.name === 'string')
+        leafCounts.set(leaf.name, (leafCounts.get(leaf.name) || 0) + 1);
+    }
+    const eligible = [...new Set(details.members)]
+      .filter(name => leafCounts.get(name) === 1)
+      .sort((a, b) => a.localeCompare(b));
+    if (!eligible.length) return { ok: false, code: 'DEV_HEALTHY_PROVIDER_CANDIDATES_UNAVAILABLE' };
+    return { ok: true, source: 'dev_group', eligible_leaves: eligible };
+  }
+
+  if (data.dev_group_key_mismatch === true)
+    return { ok: false, code: 'DEV_GROUP_AMBIGUOUS' };
+  const referencedByGroup = data.groups.some(other => other &&
+    Array.isArray(other.members) && other.members.includes(DEV_GROUP_NAME));
+  const referencedByRule = Number(data.dev_group_rule_refs || 0) > 0;
+  if (referencedByGroup || referencedByRule)
+    return { ok: false, code: 'DEV_GROUP_SHARED_REFERENCE' };
+  const listenerInfo = developmentListenerInfo(snapshot);
+  if (listenerInfo.state === 'SHARED_REFERENCE')
+    return { ok: false, code: 'DEV_LISTENER_CONFIG_SHARED_REFERENCE' };
+
+  const existingGroups = new Set(data.groups.map(group => group?.name).filter(name => typeof name === 'string'));
+  const providerMembers = new Set(data.provider_members.filter(name => typeof name === 'string'));
+  const leafCounts = new Map();
+  for (const leaf of data.provider_leaves) {
+    if (leaf && typeof leaf.name === 'string')
+      leafCounts.set(leaf.name, (leafCounts.get(leaf.name) || 0) + 1);
+  }
+  const allowedPool = new Set(data.groups
+    .filter(group => ['URLTest', 'Fallback'].includes(group?.type) && Array.isArray(group?.members))
+    .flatMap(group => group.members)
+    .filter(name => typeof name === 'string'));
+  const eligible = [...allowedPool]
+    .filter(name =>
+      !BLOCKED.has(name.toUpperCase()) &&
+      !existingGroups.has(name) &&
+      providerMembers.has(name) &&
+      leafCounts.get(name) === 1)
+    .sort((a, b) => a.localeCompare(b));
+  if (!eligible.length) return { ok: false, code: 'DEV_HEALTHY_PROVIDER_CANDIDATES_UNAVAILABLE' };
+  return { ok: true, source: 'urltest_or_fallback', eligible_leaves: eligible };
+}
+
+async function refreshCandidateDelays(pipePath, snapshot, options = {}) {
+  const now = options.now || (() => new Date().toISOString());
+  if (typeof pipePath !== 'string' || !PIPE.test(pipePath))
+    return { ok: false, code: 'MIHOMO_PRODUCTION_PIPE_ID_INVALID', snapshot: null,
+      summary: { state: 'BLOCKED', code: 'MIHOMO_PRODUCTION_PIPE_ID_INVALID', applies: false, mutated: false, installed: false } };
+  if (options.url !== undefined && options.url !== CANDIDATE_HEALTH_URL)
+    return { ok: false, code: 'CANDIDATE_REFRESH_URL_OVERRIDE_FORBIDDEN', snapshot: null,
+      summary: { state: 'BLOCKED', code: 'CANDIDATE_REFRESH_URL_OVERRIDE_FORBIDDEN', applies: false, mutated: false, installed: false } };
+
+  const eligibility = resolveEligibleRefreshLeaves(snapshot);
+  if (!eligibility.ok)
+    return { ok: false, code: eligibility.code, snapshot: null,
+      summary: { state: 'BLOCKED', code: eligibility.code, applies: false, mutated: false, installed: false } };
+
+  const maxCandidates = Number.isFinite(options.maxCandidates)
+    ? Math.min(MAX_CANDIDATE_REFRESH_COUNT, Math.max(1, Math.floor(options.maxCandidates)))
+    : MAX_CANDIDATE_REFRESH_COUNT;
+  const maxConcurrency = Number.isFinite(options.concurrency)
+    ? Math.min(MAX_CANDIDATE_REFRESH_CONCURRENCY, Math.max(1, Math.floor(options.concurrency)))
+    : MAX_CANDIDATE_REFRESH_CONCURRENCY;
+  const maxDelayMs = Number.isFinite(options.maxDelayMs) && options.maxDelayMs > 0
+    ? Math.min(CANDIDATE_DELAY_TIMEOUT_MS, options.maxDelayMs)
+    : CANDIDATE_DELAY_TIMEOUT_MS;
+  const requestTimeoutMs = CANDIDATE_DELAY_TIMEOUT_MS + 1000;
+  const request = options.getJson || getJson;
+
+  const selected = eligibility.eligible_leaves.slice(0, maxCandidates);
+  const truncatedCount = Math.max(0, eligibility.eligible_leaves.length - selected.length);
+  const workerCount = Math.min(maxConcurrency, selected.length);
+
+  const freshByName = new Map();
+  let nextIndex = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+  let stoppedReason = null;
+  let accessDeniedErrorCode = null;
+  let latestMeasuredMs = Date.parse(snapshot.observed_at);
+  if (!Number.isFinite(latestMeasuredMs)) latestMeasuredMs = -Infinity;
+
+  const runWorker = async () => {
+    while (true) {
+      if (stoppedReason !== null) return;
+      const index = nextIndex++;
+      if (index >= selected.length) return;
+      const leafName = selected[index];
+      const endpoint = `/proxies/${encodeURIComponent(leafName)}/delay?url=${encodeURIComponent(CANDIDATE_HEALTH_URL)}&timeout=${CANDIDATE_DELAY_TIMEOUT_MS}`;
+      try {
+        const response = await request(pipePath, endpoint, requestTimeoutMs);
+        const delay = response && typeof response === 'object' && !Array.isArray(response) ? response.delay : NaN;
+        const measuredAt = now();
+        const measuredMs = Date.parse(measuredAt);
+        if (typeof delay === 'number' && Number.isFinite(delay) && delay > 0 && delay < maxDelayMs && Number.isFinite(measuredMs)) {
+          freshByName.set(leafName, { last_delay_ms: delay, last_delay_observed_at: measuredAt });
+          if (measuredMs > latestMeasuredMs) latestMeasuredMs = measuredMs;
+        } else {
+          failedCount++;
+        }
+      } catch (error) {
+        failedCount++;
+        if (isAccessDenialOrRateLimit(error)) {
+          stoppedReason = 'HTTP_ACCESS_DENIED_OR_RATE_LIMITED';
+          accessDeniedErrorCode = sanitizeErrorCode(error?.code, 'HTTP_ACCESS_DENIED');
+          return;
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  skippedCount = Math.max(0, selected.length - freshByName.size - failedCount);
+
+  const completedAt = now();
+  const completedMs = Date.parse(completedAt);
+  const snapshotObservedAt = Number.isFinite(completedMs) && completedMs >= latestMeasuredMs
+    ? completedAt
+    : (Number.isFinite(latestMeasuredMs) ? new Date(latestMeasuredMs).toISOString() : snapshot.observed_at);
+
+  const refreshedLeaves = snapshot.planning_data.provider_leaves.map(leaf => {
+    const fresh = freshByName.get(leaf.name);
+    if (fresh) return { ...leaf, last_delay_ms: fresh.last_delay_ms, last_delay_observed_at: fresh.last_delay_observed_at };
+    return { ...leaf, last_delay_ms: null, last_delay_observed_at: '' };
+  });
+  const refreshedSnapshot = {
+    ...snapshot,
+    observed_at: snapshotObservedAt,
+    planning_data: {
+      ...snapshot.planning_data,
+      provider_leaves: refreshedLeaves
+    }
+  };
+
+  const summary = {
+    state: stoppedReason ? 'BLOCKED' : (freshByName.size > 0 ? 'REFRESHED' : 'NO_FRESH_CANDIDATES'),
+    source: eligibility.source,
+    health_url: CANDIDATE_HEALTH_URL,
+    timeout_ms: CANDIDATE_DELAY_TIMEOUT_MS,
+    max_candidates: maxCandidates,
+    concurrency: workerCount,
+    eligible_count: eligibility.eligible_leaves.length,
+    probed_count: freshByName.size + failedCount,
+    fresh_count: freshByName.size,
+    failed_count: failedCount,
+    skipped_count: skippedCount,
+    truncated_count: truncatedCount,
+    observed_at: snapshotObservedAt,
+    applies: false,
+    mutated: false,
+    installed: false,
+    ...(stoppedReason ? { stopped_reason: stoppedReason, error_code: accessDeniedErrorCode } : {})
+  };
+
+  if (stoppedReason)
+    return { ok: false, code: 'CANDIDATE_REFRESH_ACCESS_DENIED_OR_RATE_LIMITED', snapshot: refreshedSnapshot, summary };
+  if (!freshByName.size)
+    return { ok: false, code: 'DEV_HEALTHY_PROVIDER_CANDIDATES_UNAVAILABLE', snapshot: refreshedSnapshot, summary };
+  return { ok: true, code: 'CANDIDATE_REFRESH_VERIFIED', snapshot: refreshedSnapshot, summary };
+}
+
 function planDevListener(snapshot, input) {
   if (!snapshot || snapshot.ok !== true || snapshot.mode !== 'rule')
     return { ok: false, code: 'DEV_LISTENER_REQUIRES_VERIFIED_RULE_MODE' };
@@ -737,7 +923,7 @@ function planDevListener(snapshot, input) {
   const group = requestedGroupType === 'selector'
     ? { name: groupName, type: 'select', proxies: names }
     : { name: groupName, type: 'fallback', proxies: names,
-      url: 'https://www.gstatic.com/generate_204', interval: 60, 'max-failed-times': 2 };
+      url: CANDIDATE_HEALTH_URL, interval: 60, 'max-failed-times': 2 };
   const listener = { name: listenerName, type: 'mixed', listen: '127.0.0.1', port, udp: false, proxy: groupName };
   const script = [
     'function main(config) {',
@@ -1198,7 +1384,8 @@ async function recoverDevelopmentProxy(options = {}) {
   }
 }
 
-module.exports = { DEV_LISTENER_PORT, DEV_SERVICE_TARGETS, classifyDevProxyFault, discoverMihomoPipe,
+module.exports = { CANDIDATE_DELAY_TIMEOUT_MS, CANDIDATE_HEALTH_URL, DEV_LISTENER_PORT, DEV_SERVICE_TARGETS,
+  MAX_CANDIDATE_REFRESH_CONCURRENCY, MAX_CANDIDATE_REFRESH_COUNT, classifyDevProxyFault, discoverMihomoPipe,
   inspectMihomo, latestProbeStatus, latestRecoveryStatus, planDevListener, probeDevelopmentEgress,
   putJson, rankHealthyCandidates, readMihomoPanelStatus, readVergeScriptStage, recordProbeObservation,
-  recoverDevelopmentProxy, refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript };
+  recoverDevelopmentProxy, refreshCandidateDelays, refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript };
