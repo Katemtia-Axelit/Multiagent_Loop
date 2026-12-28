@@ -2,7 +2,7 @@
 // A controller correction is separate from the original review and Plan.
 // It can constrain only files already authorized by the original contract.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
-const {readEffectiveAgyPlan}=require('./agy-public-plan-recovery.js');
+const {readEffectiveAgyPlan,readEffectiveAgyDispatch}=require('./agy-public-plan-recovery.js');
 const {scanPromptSecrets,isValidUuid,isValidLocalInvocationId}=require('./agy-cli-contract.js');
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const check=(ok,code)=>{if(!ok)throw Error(code)};
@@ -29,7 +29,7 @@ function evidence({root,m,e,binding}){
  const cb=bytes(file('collections'),4*1024*1024),c=JSON.parse(cb),collectionSha=sha(cb);
  const rb=bytes(file('reviews'),4*1024*1024),review=JSON.parse(rb);
  const state=json(path.join(root,'state',t+'.json')),commit=state.collection_commit;
- const dispatch=json(file('dispatches')),eb=bytes(file('envelopes'),4*1024*1024),envelope=JSON.parse(eb);
+ const dispatch=readEffectiveAgyDispatch(root,t,m),eb=bytes(file('envelopes'),4*1024*1024),envelope=JSON.parse(eb);
  const id=c.identity,r=c.response_evidence,p=c.plan_artifact;
  const scope=m.build_allowed_write_files;
  check(journal.status==='COMPLETED'&&journal.submission_state==='SUBMITTED'&&journal.no_retry===true&&
@@ -49,7 +49,7 @@ function evidence({root,m,e,binding}){
   commit.conversation_id===id.conversation_id&&samePath(commit.handoff_path,p.path)&&commit.handoff_sha256===p.sha256&&
   review.task_token===t&&review.task_id===m.task_id&&review.batch_id===m.batch_id&&
   review.decision==='NEEDS_FOLLOWUP'&&review.collection_sha256===collectionSha&&samePath(review.collection_path,file('collections'))&&
-  dispatch.status==='SUBMITTED'&&dispatch.verified_mode==='Plan'&&dispatch.task_id===m.task_id&&
+  ['SUBMITTED','AGY_PUBLIC_RESULT_VERIFIED'].includes(dispatch?.status)&&dispatch.verified_mode==='Plan'&&dispatch.task_id===m.task_id&&
   dispatch.task_token===t&&dispatch.conversation_id===id.conversation_id&&dispatch.envelope_sha256===sha(eb)&&
   envelope.task_id===m.task_id&&envelope.task_token===t&&envelope.executor==='agy-cli'&&
   samePath(envelope.workspace,e.workspace)&&envelope.phase_write_profiles?.build?.mutation==='ALLOW'&&
