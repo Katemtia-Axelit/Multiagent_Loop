@@ -440,7 +440,8 @@ function reconcileLatePlanClaimsUnlocked(root=DATA_ROOT,options={}){
  return summary;
 }
 function reconcileLatePlanClaims(root=DATA_ROOT,options={}){
- try{return reconcileLatePlanClaimsUnlocked(root,options);}
+ try{runtimeQuiescence.withAdmission(root,'cursor-hook-late-plan-scan',()=>null);
+  return reconcileLatePlanClaimsUnlocked(root,options);}
  catch(error){return {checked:0,eligible:0,plan_pending:0,wake_confirmed:0,validated_no_send:0,
   no_retry:0,unknown:1,reason_code:error.message==='RUNTIME_QUIESCING_NO_SEND'?
    'RUNTIME_QUIESCING_NO_SEND':'RUNTIME_ADMISSION_UNAVAILABLE_NO_SEND'};}
