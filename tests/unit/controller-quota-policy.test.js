@@ -423,6 +423,152 @@ test('probeUsage uses agy usage --json, preserves provenance/timestamps, and fai
   assert.ok(!failed.error_summary.includes('secret-token-12345678'));
 });
 
+test('probeUsage parses native agy usage --json bucket envelope, preserves 50% boundary precision, and fails closed on invalid or duplicate buckets', () => {
+  const realShaped = {
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.6419, reset_time: '2027-01-03T10:01:33Z' },
+              { id: 'gemini-5h', window: '5h', remaining_fraction: 0.755, reset_time: '2026-12-28T16:43:30Z' }
+            ]
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.4788, reset_time: '2027-01-03T17:38:17Z' },
+              { id: '3p-5h', window: '5h', remaining_fraction: 1 }
+            ]
+          }
+        ]
+      }
+    }
+  };
+
+  const runProbe = (payload) => probeUsage({
+    agyExe: 'agy',
+    now: NOW,
+    spawnSyncFn: () => ({
+      status: 0,
+      stdout: JSON.stringify(payload),
+      stderr: ''
+    })
+  });
+
+  const ok = runProbe(realShaped);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.status, 'OBSERVED');
+  assert.equal(ok.code, 'AGY_USAGE_OBSERVED');
+  assert.equal(ok.source, 'AGY_CLI_USAGE_JSON');
+  assert.equal(ok.observed_at, NOW_ISO);
+  assert.match(ok.evidence_sha256, /^[A-F0-9]{64}$/);
+  assert.equal(ok.observations.length, 4);
+  assert.equal(ok.groups.gemini.weekly.remaining_pct, 64.19);
+  assert.equal(ok.groups.gemini.weekly.exhausted, false);
+  assert.equal(ok.groups.gemini.weekly.reset_at, '2027-01-03T10:01:33.000Z');
+  assert.equal(ok.groups.gemini['5h'].remaining_pct, 75.5);
+  assert.equal(ok.groups.gemini['5h'].reset_at, '2026-12-28T16:43:30.000Z');
+  assert.equal(ok.groups['claude-third-party'].weekly.remaining_pct, 47.88);
+  assert.equal(ok.groups['claude-third-party'].weekly.reset_at, '2027-01-03T17:38:17.000Z');
+  assert.equal(ok.groups['claude-third-party']['5h'].remaining_pct, 100);
+  assert.equal(ok.groups['claude-third-party']['5h'].exhausted, false);
+  assert.equal(ok.groups['claude-third-party']['5h'].reset_at, null);
+
+  const policyAllowed = evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    observations: ok.observations,
+    now: NOW
+  });
+  assert.equal(policyAllowed.allow, true);
+  assert.equal(policyAllowed.weekly_remaining_pct, 64.19);
+
+  // 50% boundary precision: exact 0.5 -> protected, just above 0.5 -> allowed, 0 -> exhausted
+  const makeGeminiPayload = (weeklyFraction, fiveHourFraction = 0.5) => ({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [{
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-weekly', window: 'weekly', remaining_fraction: weeklyFraction, reset_time: '2027-01-03T10:01:33Z' },
+            { id: 'gemini-5h', window: '5h', remaining_fraction: fiveHourFraction }
+          ]
+        }]
+      }
+    }
+  });
+
+  const atExact50 = runProbe(makeGeminiPayload(0.5));
+  assert.equal(atExact50.ok, true);
+  assert.equal(atExact50.groups.gemini.weekly.remaining_pct, 50);
+  const evalAt50 = evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    observations: atExact50.observations,
+    now: NOW
+  });
+  assert.equal(evalAt50.allow, false);
+  assert.equal(evalAt50.code, 'AGY_GEMINI_WEEKLY_RESERVE_PROTECTED');
+
+  const justAbove50 = runProbe(makeGeminiPayload(0.5001));
+  assert.equal(justAbove50.ok, true);
+  assert.equal(justAbove50.groups.gemini.weekly.remaining_pct, 50.01);
+  const evalAbove50 = evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    observations: justAbove50.observations,
+    now: NOW
+  });
+  assert.equal(evalAbove50.allow, true);
+  assert.equal(evalAbove50.weekly_remaining_pct, 50.01);
+
+  const tinyAbove50 = runProbe(makeGeminiPayload(0.500001));
+  assert.equal(tinyAbove50.ok, true);
+  assert.equal(tinyAbove50.groups.gemini.weekly.remaining_pct, 50.0001);
+  assert.equal(evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    observations: tinyAbove50.observations,
+    now: NOW
+  }).allow, true);
+
+  const zeroExhausted = runProbe(makeGeminiPayload(0, 0));
+  assert.equal(zeroExhausted.ok, true);
+  assert.equal(zeroExhausted.groups.gemini.weekly.remaining_pct, 0);
+  assert.equal(zeroExhausted.groups.gemini.weekly.exhausted, true);
+  assert.equal(zeroExhausted.groups.gemini['5h'].exhausted, true);
+
+  // Fail-closed invalid, mismatched, missing, token-only, and duplicate cases
+  const invalidCases = [
+    ['non-SUCCESS status', { ...realShaped, status: 'ERROR' }],
+    ['wrong command name', { status: 'SUCCESS', command: { name: 'models', data: realShaped.command.data } }],
+    ['token-only native data', { status: 'SUCCESS', command: { name: 'usage', data: { usage: { input_tokens: 100 } } } }],
+    ['empty groups', { status: 'SUCCESS', command: { name: 'usage', data: { groups: [] } } }],
+    ['unknown group name', { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Other Models', buckets: [{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.8 }] }] } } }],
+    ['unknown bucket id', { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-monthly', window: 'weekly', remaining_fraction: 0.8 }] }] } } }],
+    ['mismatched group and bucket id', { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Claude and GPT models', buckets: [{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.8 }] }] } } }],
+    ['mismatched window and bucket id', { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-weekly', window: '5h', remaining_fraction: 0.8 }] }] } } }],
+    ['fraction below 0', makeGeminiPayload(-0.01)],
+    ['fraction above 1', makeGeminiPayload(1.01)],
+    ['fraction as string', makeGeminiPayload('0.6419')],
+    ['exhausted with positive fraction', { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.6, exhausted: true }] }] } } }],
+    ['invalid reset_time', { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.6, reset_time: 'not-a-timestamp' }] }] } } }],
+    ['contradictory exhausted flag', { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0, exhausted: false }] }] } } }],
+    ['duplicate bucket same value', { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.6 }, { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.6 }] }] } } }],
+    ['contradictory duplicate bucket', { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.6 }, { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.2 }] }] } } }]
+  ];
+
+  for (const [label, payload] of invalidCases) {
+    const res = runProbe(payload);
+    assert.equal(res.ok, false, `expected fail-closed for ${label}`);
+    assert.equal(res.status, 'UNKNOWN', `expected UNKNOWN status for ${label}`);
+    assert.equal(res.observations.length, 0, `expected empty observations for ${label}`);
+    assert.deepEqual(res.groups, {}, `expected empty groups for ${label}`);
+  }
+});
+
 test('durable handover and return persist atomically with CAS, UNKNOWN preservation, and wrong-identity rejection', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctrl-handover-cas-'));
   try {
