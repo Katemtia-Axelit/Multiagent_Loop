@@ -77,6 +77,36 @@ function readEffectiveAgyPlan(root, token, task) {
     response_sha256: verified.sha256, response_chars: verified.body.length,
     plan_file: planFile, plan_sha256: verified.sha256, recovery_evidence_file: file };
 }
+// A failed local runner may omit its dispatch receipt even though the exact
+// public CLI result proves execution. Keep that distinction in the evidence.
+function readEffectiveAgyDispatch(root, token, task) {
+  const receipt = path.join(root, 'dispatches', token + '.json');
+  if (fs.existsSync(receipt)) return json(receipt);
+  const recovery = recoveryPath(root, token);
+  if (!fs.existsSync(recovery)) return null;
+  const journal = readEffectiveAgyPlan(root, token, task);
+  const envelopeFile = path.join(root, 'envelopes', token + '.json');
+  const taskFile = path.join(root, 'tasks', token + '.json');
+  const intentFile = path.join(root, 'state', 'dispatch-auto', token + '.json');
+  const runtimeFile = path.join(root, 'state', 'dispatch-auto-runtime', token + '.json');
+  const envelope = json(envelopeFile), intent = json(intentFile), runtime = json(runtimeFile);
+  const envelopeSha = hash(fs.readFileSync(envelopeFile));
+  check(journal?.recovery_evidence_file === recovery && envelope.task_id === task.task_id &&
+    envelope.task_token === token && envelope.executor === 'agy-cli' && envelope.mode === 'Plan' &&
+    path.resolve(envelope.workspace) === path.resolve(task.workspace) &&
+    hash(fs.readFileSync(taskFile)) === envelopeSha && hash(envelope.prompt) === journal.canonical_prompt_sha256 &&
+    intent.task_id === task.task_id && intent.task_token === token && intent.executor === 'agy-cli' &&
+    intent.requested_mode === 'Plan' && intent.status === 'SEND_INTENT_NO_AUTO_RETRY' &&
+    intent.envelope_sha256 === envelopeSha && runtime.task_id === task.task_id &&
+    runtime.task_token === token && runtime.envelope_sha256 === envelopeSha &&
+    runtime.status === 'DECISION_REQUIRED' && runtime.runner_exit_code === 2 &&
+    runtime.no_retry === true && runtime.receipt_missing === true &&
+    runtime.runner_received_task_token === token && runtime.runner_receive_result === 'ACCEPTED' &&
+    typeof runtime.runner_exited_at === 'string', 'AGY_RECOVERED_DISPATCH_EVIDENCE_INVALID');
+  return { status: 'AGY_PUBLIC_RESULT_VERIFIED', executor: 'agy-cli', verified_mode: 'Plan',
+    task_id: task.task_id, task_token: token, conversation_id: journal.conversation_id,
+    envelope_sha256: envelopeSha, evidence_file: recovery, no_retry: true };
+}
 function recoverAgyPublicPlan(root, token, task, binding, baseline, confirmedSha) {
   check(binding?.executor === 'agy-cli' && binding.state === 'ARMED' && binding.phase === 'PlanReady' &&
     binding.task_id === task.task_id && binding.task_token === token && binding.plan_token === task.plan_token &&
@@ -102,4 +132,4 @@ function recoverAgyPublicPlan(root, token, task, binding, baseline, confirmedSha
   fs.writeFileSync(file, JSON.stringify(record, null, 2) + '\n', { flag: 'wx' });
   return record;
 }
-module.exports = { verifyPublicPlan, readEffectiveAgyPlan, recoverAgyPublicPlan };
+module.exports = { verifyPublicPlan, readEffectiveAgyPlan, readEffectiveAgyDispatch, recoverAgyPublicPlan };

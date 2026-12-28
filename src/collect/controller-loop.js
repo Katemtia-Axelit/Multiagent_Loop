@@ -13,7 +13,7 @@ const runInheritance = require('../transport/run-artifact-inheritance.js');
 
 const HOME = os.homedir();
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
-const { readEffectiveAgyPlan } = require('../core/agy-public-plan-recovery.js');
+const { readEffectiveAgyPlan, readEffectiveAgyDispatch } = require('../core/agy-public-plan-recovery.js');
 const TASKS_DIR = path.join(ROOT, 'tasks');
 const COLLECTIONS_DIR = path.join(ROOT, 'collections');
 const STATE_DIR = path.join(ROOT, 'state');
@@ -919,10 +919,10 @@ function collectAgyPlan(token) {
   const dispatchFile = dispatchPath(token);
   const journalFile = path.join(STATE_DIR, 'agy-cli', sanitizeToken(token) + '.plan.json');
   const task = readJsonMaybe(taskFile);
-  const dispatch = readJsonMaybe(dispatchFile);
+  const dispatch = readEffectiveAgyDispatch(ROOT, token, task);
   const journal = readEffectiveAgyPlan(ROOT, token, task);
   if (!task || task.executor !== 'agy-cli' || task.mode !== 'Plan' ||
-      !dispatch || dispatch.status !== 'SUBMITTED' || dispatch.executor !== 'agy-cli' ||
+      !dispatch || !['SUBMITTED', 'AGY_PUBLIC_RESULT_VERIFIED'].includes(dispatch.status) || dispatch.executor !== 'agy-cli' ||
       dispatch.envelope_sha256 !== sha256File(taskFile) ||
       !journal || journal.status !== 'COMPLETED' || journal.submission_state !== 'SUBMITTED' ||
       journal.task_token !== token || journal.task_id !== task.task_id ||
@@ -1017,7 +1017,7 @@ function collectAgyPlan(token) {
           step_count: journal.step_count || 0,
           steps: journal.step_updates || []
         },
-        dispatch: { path: dispatchFile, ...dispatch },
+        dispatch: { path: dispatch.evidence_file || dispatchFile, ...dispatch },
         envelope: {
           path: taskFile, task_id: task.task_id, mode: task.mode, workspace: task.workspace,
           mutation: task.mutation, subagent_policy: task.subagent_policy, executor: 'agy-cli'
