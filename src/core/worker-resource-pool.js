@@ -55,6 +55,37 @@ function resourceKey(resource) {
   return crypto.createHash('sha256').update(key).digest('hex').toUpperCase();
 }
 
+function validateCapabilities(capabilities) {
+  if (capabilities === undefined) return undefined;
+  check(capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities), 'POOL_CAPABILITIES_INVALID');
+  const keys = Object.keys(capabilities);
+  check(keys.length === 1 && keys[0] === 'executors', 'POOL_CAPABILITIES_INVALID');
+  const executors = capabilities.executors;
+  check(Array.isArray(executors) && executors.length > 0 && executors.length <= EXECUTORS.size, 'POOL_CAPABILITIES_INVALID');
+  const seen = new Set();
+  for (const executor of executors) {
+    check(EXECUTORS.has(executor) && !seen.has(executor), 'POOL_CAPABILITIES_INVALID');
+    seen.add(executor);
+  }
+  return capabilities;
+}
+
+function supportedExecutors(resource) {
+  if (resource?.capabilities?.executors) return [...resource.capabilities.executors];
+  return [resource?.executor || 'cursor'];
+}
+
+function supportsExecutor(resource, executor) {
+  return EXECUTORS.has(executor) && supportedExecutors(resource).includes(executor);
+}
+
+function resolveRunExecutor(resource, requestedExecutor) {
+  if (requestedExecutor === undefined) return { ok: true, executor: resource?.executor };
+  if (!EXECUTORS.has(requestedExecutor)) return { ok: false, code: 'POOL_EXECUTOR_INVALID', no_retry: true };
+  if (!supportsExecutor(resource, requestedExecutor)) return { ok: false, code: 'POOL_EXECUTOR_MISMATCH', no_retry: true };
+  return { ok: true, executor: requestedExecutor };
+}
+
 function validateResource(resource, { registeredWorkspaces = [] } = {}) {
   check(resource && typeof resource === 'object' && !Array.isArray(resource), 'POOL_RESOURCE_INVALID');
   check(ID.test(resource.worker_id || ''), 'POOL_WORKER_ID_INVALID');
@@ -69,6 +100,8 @@ function validateResource(resource, { registeredWorkspaces = [] } = {}) {
     check(bounded(resource.session_scope, 120), 'POOL_SESSION_SCOPE_INVALID');
   if (resource.executor !== undefined)
     check(EXECUTORS.has(resource.executor), 'POOL_EXECUTOR_INVALID');
+  if (resource.capabilities !== undefined)
+    validateCapabilities(resource.capabilities);
   check(RESOURCE_STATUSES.has(resource.status || 'REGISTERED'), 'POOL_RESOURCE_STATUS_INVALID');
   if (Array.isArray(registeredWorkspaces) && registeredWorkspaces.length)
     check(registeredWorkspaces.includes(resource.workspace_id), 'POOL_WORKSPACE_NOT_REGISTERED');
@@ -175,11 +208,21 @@ function canAdmit(config, leases, workspaceLocks, request, { registeredWorkspace
   const candidate = validated.resources.find(r => (request?.worker_id === undefined || r.worker_id === request.worker_id) &&
     (requestedWorkspace === null || normalizeWorkspace(r.workspace_path) === requestedWorkspace));
   if (!candidate) return { ok: false, code: 'POOL_WORKSPACE_NOT_REGISTERED', no_retry: true };
-  if (request?.executor !== undefined && (candidate.executor || 'cursor') !== request.executor)
-    return { ok: false, code: 'POOL_EXECUTOR_MISMATCH', no_retry: true };
+  const resolvedExecutor = resolveRunExecutor(candidate, request?.executor);
+  if (!resolvedExecutor.ok) return resolvedExecutor;
+  const selectedExecutor = request?.executor !== undefined ? request.executor : (candidate.executor || 'cursor');
+  const isCrossExecutor = request?.executor !== undefined && request.executor !== (candidate.executor || 'cursor');
   if (targets) {
-    const target = targets.find(t => t.worker_id === candidate.worker_id);
+    const target = targets.find(t => t.worker_id === candidate.worker_id &&
+      (t.executor || 'cursor') === selectedExecutor);
     if (!target) return { ok: false, code: 'POOL_TARGET_NOT_REGISTERED', no_retry: true };
+    if (isCrossExecutor && selectedExecutor === 'cursor' &&
+        (target.identity_observed !== true || !target.window_id || !target.cdp_page_id))
+      return { ok: false, code: 'POOL_TARGET_OBSERVATION_UNPROVEN', no_retry: true };
+    if (isCrossExecutor && selectedExecutor === 'agy-cli' &&
+        (request?.window_id !== undefined && request.window_id !== null ||
+         request?.cdp_page_id !== undefined && request.cdp_page_id !== null))
+      return { ok: false, code: 'POOL_TARGET_IDENTITY_MISMATCH', no_retry: true };
     if ((request?.target_key && target.target_key !== request.target_key) ||
         (request?.browser_key && target.browser_key !== request.browser_key) ||
         (request?.window_id && target.window_id !== request.window_id) ||
@@ -190,12 +233,12 @@ function canAdmit(config, leases, workspaceLocks, request, { registeredWorkspace
     if (activeTargets.has(target.target_key))
       return { ok: false, code: 'POOL_SLOT_BUSY_OR_UNKNOWN', no_retry: true };
   }
-  const active = leases.filter(l => l.worker_id === candidate.worker_id &&
+  const workspace = normalizeWorkspace(candidate.workspace_path);
+  const active = leases.filter(l =>
+    (l.worker_id === candidate.worker_id || normalizeWorkspace(l.workspace_path) === workspace) &&
     ['RESERVED', 'ACTIVE', 'UNKNOWN', 'DRAINING'].includes(l.state));
   if (active.length) return { ok: false, code: 'POOL_SLOT_BUSY_OR_UNKNOWN', no_retry: true };
-  const workspace = normalizeWorkspace(candidate.workspace_path);
-  const blocking = workspaceLocks.filter(l => normalizeWorkspace(l.workspace_path) === workspace &&
-    l.worker_id !== candidate.worker_id);
+  const blocking = workspaceLocks.filter(l => normalizeWorkspace(l.workspace_path) === workspace);
   if (blocking.length) return { ok: false, code: 'WORKSPACE_WRITE_CONFLICT', no_retry: true };
   return { ok: true, code: 'POOL_ADMISSION_GRANTED', resource: candidate, workspace_key: workspace };
 }
@@ -301,7 +344,8 @@ function planDynamicResourceTransition({ registryRecord, config, leases = [], wo
 
 module.exports = {
   ID, TOKEN, UUID, SLOT_STATES, RESOURCE_STATUSES, EXECUTORS,
-  normalizeWorkspace, resourceKey, validateConfig, validateResource,
+  normalizeWorkspace, resourceKey, validateConfig, validateResource, validateCapabilities,
+  supportedExecutors, supportsExecutor, resolveRunExecutor,
   validateLease, validateWorkspaceLock, poolIdentityKey, capacityFor,
   canAdmit, assertWorkspaceWritable,
   validateRetirementEvidence, planDynamicResourceTransition

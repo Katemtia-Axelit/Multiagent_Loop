@@ -234,3 +234,91 @@ test('reviewed AGY lease recovery preserves unknown evidence and requires exact 
     assert.equal(store.resumeReviewedAgyLease(env.root, req, options).ok, false);
   } finally { env.cleanup(); }
 });
+
+test('capabilities are strictly opt-in and validated without inferring availability', () => {
+  assert.equal(pool.validateCapabilities(undefined), undefined);
+  assert.deepEqual(pool.validateCapabilities({ executors: ['cursor', 'agy-cli'] }), { executors: ['cursor', 'agy-cli'] });
+  for (const bad of [null, [], {}, { executors: [] }, { executors: ['cursor', 'cursor'] },
+    { executors: ['other'] }, { executors: ['cursor'], extra: true }]) {
+    assert.throws(() => pool.validateCapabilities(bad), /POOL_CAPABILITIES_INVALID/);
+    assert.throws(() => pool.validateResource({
+      worker_id: 'worker-1', project_id: 'proj-1', workspace_id: 'main',
+      controller_id: 'ctl-1', capabilities: bad
+    }), /POOL_CAPABILITIES_INVALID/);
+  }
+  const legacyCursor = { worker_id: 'worker-1', project_id: 'proj-1', workspace_id: 'main',
+    workspace_path: 'C:\\tmp\\a', controller_id: 'ctl-1' };
+  const legacyAgy = { ...legacyCursor, executor: 'agy-cli' };
+  const optedIn = { ...legacyCursor, capabilities: { executors: ['cursor', 'agy-cli'] } };
+  assert.deepEqual(pool.supportedExecutors(legacyCursor), ['cursor']);
+  assert.deepEqual(pool.supportedExecutors(legacyAgy), ['agy-cli']);
+  assert.deepEqual(pool.supportedExecutors(optedIn), ['cursor', 'agy-cli']);
+  assert.equal(pool.supportsExecutor(legacyCursor, 'agy-cli'), false);
+  assert.equal(pool.supportsExecutor(legacyAgy, 'cursor'), false);
+  assert.equal(pool.supportsExecutor(optedIn, 'agy-cli'), true);
+  assert.equal(pool.resolveRunExecutor(legacyCursor, 'agy-cli').code, 'POOL_EXECUTOR_MISMATCH');
+  assert.equal(pool.resolveRunExecutor(optedIn, 'unknown').code, 'POOL_EXECUTOR_INVALID');
+  assert.deepEqual(pool.resolveRunExecutor(optedIn, 'agy-cli'), { ok: true, executor: 'agy-cli' });
+});
+
+test('opted-in workspace slot admits cursor and agy-cli sequentially and blocks concurrent cross-executor writers', () => {
+  const extraKeys = ['CONTROLLER_LOOP_TOOL_AGY', 'CONTROLLER_LOOP_TOOL_CURSOR', 'APPDATA'];
+  const savedExtra = Object.fromEntries(extraKeys.map(k => [k, process.env[k]]));
+  const env = tempEnv(1);
+  try {
+    const toolDir = path.join(env.base, 'tools');
+    fs.mkdirSync(toolDir, { recursive: true });
+    process.env.CONTROLLER_LOOP_TOOL_AGY = path.join(toolDir, 'agy.exe');
+    process.env.CONTROLLER_LOOP_TOOL_CURSOR = path.join(toolDir, 'cursor.exe');
+    process.env.APPDATA = path.join(env.base, 'appdata');
+
+    env.resources[0].capabilities = { executors: ['cursor', 'agy-cli'] };
+    store.writeConfig(env.root, { ...env.config, resources: env.resources });
+
+    const cursorRun = { ...identity(env.resources[0], 101), executor: 'cursor' };
+    const agyRun = { ...identity(env.resources[0], 102), executor: 'agy-cli' };
+    const leasedCursor = store.acquireSlotLease(env.root, cursorRun);
+    assert.equal(leasedCursor.ok, true);
+    assert.equal(leasedCursor.lease.executor, 'cursor');
+    assert.equal(leasedCursor.lease.cross_executor, undefined);
+
+    // Concurrent AGY Run on the same workspace is blocked while Cursor holds the slot.
+    const blockedAgy = store.acquireSlotLease(env.root, agyRun);
+    assert.equal(blockedAgy.ok, false);
+    assert.equal(blockedAgy.code, 'POOL_SLOT_BUSY_OR_UNKNOWN');
+
+    // Pure contract also blocks when a lease exists for the same workspace even with a different worker_id and no lock.
+    const conflictSameWorkspace = pool.canAdmit(
+      { schema_version: 1, capacity: 1, resources: env.resources },
+      [{ ...leasedCursor.lease, worker_id: 'other-worker' }],
+      [],
+      agyRun
+    );
+    assert.equal(conflictSameWorkspace.ok, false);
+    assert.equal(conflictSameWorkspace.code, 'POOL_SLOT_BUSY_OR_UNKNOWN');
+
+    assert.equal(store.verifyIdentity(env.root, { ...cursorRun, executor: 'agy-cli' }).code, 'POOL_LEASE_EXECUTOR_MISMATCH');
+    assert.equal(store.releaseSlotLease(env.root, cursorRun).ok, true);
+
+    // After release, the same workspace admits AGY CLI with its own executor & target identity.
+    const leasedAgy = store.acquireSlotLease(env.root, agyRun);
+    assert.equal(leasedAgy.ok, true);
+    assert.equal(leasedAgy.lease.executor, 'agy-cli');
+    assert.equal(leasedAgy.lease.cross_executor, true);
+    assert.equal(leasedAgy.lease.resource_executor, 'cursor');
+    assert.notEqual(leasedAgy.lease.browser_key, leasedCursor.lease.browser_key);
+    assert.notEqual(leasedAgy.lease.target_key, leasedCursor.lease.target_key);
+
+    // UNKNOWN AGY lease continues blocking Cursor on the same workspace.
+    assert.equal(store.markSlotUnknown(env.root, agyRun, { reason_code: 'AGY_UNKNOWN_LOCK' }).ok, true);
+    const blockedByUnknown = store.acquireSlotLease(env.root, { ...identity(env.resources[0], 103), executor: 'cursor' });
+    assert.equal(blockedByUnknown.ok, false);
+    assert.equal(blockedByUnknown.code, 'POOL_SLOT_BUSY_OR_UNKNOWN');
+    assert.equal(store.releaseSlotLease(env.root, agyRun).code, 'POOL_UNKNOWN_LEASE_NO_AUTO_RELEASE');
+  } finally {
+    for (const [k, v] of Object.entries(savedExtra)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    env.cleanup();
+  }
+});

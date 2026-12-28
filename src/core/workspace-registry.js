@@ -46,6 +46,21 @@ const DYNAMIC_KIND = 'DYNAMIC_WORKSPACE_REGISTRY';
 const DYNAMIC_MAX_BYTES = 64 * 1024;
 const DYNAMIC_ID = /^[a-z0-9][a-z0-9-]{2,62}$/;
 const DYNAMIC_WORKSPACE_STATES = new Set(['ACTIVE', 'RETIRED']);
+const DYNAMIC_CAPABILITY_EXECUTORS = new Set(['cursor', 'agy-cli']);
+
+function hasValidDynamicCapabilities(capabilities) {
+  if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) return false;
+  const keys = Object.keys(capabilities);
+  if (keys.length !== 1 || keys[0] !== 'executors') return false;
+  const executors = capabilities.executors;
+  if (!Array.isArray(executors) || !executors.length || executors.length > DYNAMIC_CAPABILITY_EXECUTORS.size) return false;
+  const seen = new Set();
+  for (const ex of executors) {
+    if (!DYNAMIC_CAPABILITY_EXECUTORS.has(ex) || seen.has(ex)) return false;
+    seen.add(ex);
+  }
+  return true;
+}
 
 /** Normalize a Windows path for comparison: lowercase, normalized separators. */
 const normWin = (value) => path.win32.normalize(String(value || '')).toLowerCase();
@@ -182,6 +197,9 @@ function validateDynamicWorkspace(id, entry, options = {}) {
   if (options.allowRetired !== true && retired) return ['DYNAMIC_WORKSPACE_RETIRED'];
   if (entry.kind !== 'workspace') return ['DYNAMIC_WORKSPACE_KIND_INVALID'];
   if (entry.executor !== 'agy-cli') return ['DYNAMIC_WORKSPACE_EXECUTOR_INVALID'];
+  if (entry.capabilities !== undefined && !hasValidDynamicCapabilities(entry.capabilities)) {
+    return ['DYNAMIC_WORKSPACE_CAPABILITIES_INVALID'];
+  }
   if (entry.workspace_state !== undefined && !DYNAMIC_WORKSPACE_STATES.has(entry.workspace_state)) {
     return ['DYNAMIC_WORKSPACE_STATE_INVALID'];
   }

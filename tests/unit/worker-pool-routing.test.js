@@ -19,12 +19,16 @@ const recipientReceipt = require('../../src/dispatcher/recipient-receipt.js');
 const { ingestEnvelope, readMessage } = require('../../src/dispatcher/message-store.js');
 const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox.js');
 const { readRunSummaries } = require('../../src/viz/gui/control-run-summary.js');
+const targetContract = require('../../src/core/worker-resource-target.js');
+const registry = require('../../src/core/workspace-registry.js');
+const dispatchTask = require('../../src/dispatch/controller-dispatch-task.js');
 
 const UUID = n => String(n).padStart(8, '0') + '-1111-4111-8111-' + String(n).padStart(12, '0');
-const ENV_KEYS = ['CONTROLLER_LOOP_WS_MAIN', 'CONTROLLER_LOOP_WS_TRAINING', 'CONTROLLER_LOOP_WS_AR03', 'CONTROLLER_LOOP_ROOT'];
+const ENV_KEYS = ['CONTROLLER_LOOP_WS_MAIN', 'CONTROLLER_LOOP_WS_TRAINING', 'CONTROLLER_LOOP_WS_AR03',
+  'CONTROLLER_LOOP_ROOT', 'CONTROLLER_LOOP_TOOL_AGY', 'CONTROLLER_LOOP_TOOL_CURSOR', 'APPDATA'];
 
 function envFor(count = 2) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-routing-'));
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pool-routing-')));
   const root = path.join(base, 'data-root');
   fs.mkdirSync(root, { recursive: true });
   const saved = Object.fromEntries(ENV_KEYS.map(k => [k, process.env[k]]));
@@ -223,5 +227,260 @@ test('no new admission during DRAINING; recovery quarantines only proven-dead UN
     assert.equal(store.readWorkspaceLock(env.root, a.workspace_path), null);
     assert.equal(quiescence.resume(env.root, fence.maintenance_id).state, 'OPEN');
     assert.equal(store.acquireSlotLease(env.root, identity(env.resources[1], 9)).ok, true);
+  } finally { env.cleanup(); }
+});
+
+test('cross-executor target derivation produces distinct identities, rejects bad observations/tampering, and blocks second writers', () => {
+  const env = envFor(2);
+  try {
+    const toolDir = path.join(env.base, 'tools');
+    fs.mkdirSync(toolDir, { recursive: true });
+    process.env.CONTROLLER_LOOP_TOOL_AGY = path.join(toolDir, 'agy.exe');
+    process.env.CONTROLLER_LOOP_TOOL_CURSOR = path.join(toolDir, 'cursor.exe');
+    process.env.APPDATA = path.join(env.base, 'appdata');
+
+    // Slot 1 defaults to cursor with explicit opt-in for agy-cli and pinned default target_key.
+    // Slot 2 defaults to agy-cli with explicit opt-in for cursor and pinned default target_key.
+    const cfg = store.readConfig(env.root);
+    cfg.resources[0] = { ...cfg.resources[0], executor: 'cursor', target_key: 'CURSOR_PINNED_DEFAULT_KEY_01',
+      capabilities: { executors: ['cursor', 'agy-cli'] } };
+    cfg.resources[1] = { ...cfg.resources[1], executor: 'agy-cli', target_key: 'AGY_PINNED_DEFAULT_KEY_02',
+      capabilities: { executors: ['cursor', 'agy-cli'] } };
+    store.writeConfig(env.root, cfg);
+
+    // 1. Opted-in cross-executor AGY Run on Slot 1 derives AGY target (never reusing CURSOR_PINNED_DEFAULT_KEY_01).
+    const slot1CursorDefault = targetContract.resolveResourceTarget(cfg.resources[0], registry.forRoot(env.root), null);
+    const agyOnSlot1 = { ...identity(cfg.resources[0], 301), executor: 'agy-cli' };
+    // Reject AGY Run if caller supplies Cursor window/page fields.
+    const agyWithWindow = store.acquireSlotLease(env.root, { ...agyOnSlot1, window_id: '12345' });
+    assert.equal(agyWithWindow.ok, false);
+    assert.equal(agyWithWindow.code, 'POOL_TARGET_IDENTITY_MISMATCH');
+
+    const leasedAgy1 = store.acquireSlotLease(env.root, agyOnSlot1);
+    assert.equal(leasedAgy1.ok, true);
+    assert.equal(leasedAgy1.lease.executor, 'agy-cli');
+    assert.equal(leasedAgy1.lease.cross_executor, true);
+    assert.equal(leasedAgy1.lease.resource_executor, 'cursor');
+    assert.equal(leasedAgy1.lease.window_id, null);
+    assert.equal(leasedAgy1.lease.cdp_page_id, null);
+    assert.equal(leasedAgy1.lease.cdp_port, null);
+    assert.notEqual(leasedAgy1.lease.browser_key, slot1CursorDefault.browser_key);
+    assert.notEqual(leasedAgy1.lease.target_key, slot1CursorDefault.target_key);
+    assert.notEqual(leasedAgy1.lease.target_key, 'CURSOR_PINNED_DEFAULT_KEY_01');
+    assert.ok(leasedAgy1.lease.target_binding_sha256);
+
+    // Second writer using Cursor on Slot 1 is blocked while AGY holds the slot.
+    const secondCursor = store.acquireSlotLease(env.root, { ...identity(cfg.resources[0], 302), executor: 'cursor' });
+    assert.equal(secondCursor.ok, false);
+    assert.equal(secondCursor.code, 'POOL_SLOT_BUSY_OR_UNKNOWN');
+
+    // Tampering with selected-executor lease identity is caught on every mutation.
+    const leaseFile1 = store.leasePath(env.root, cfg.resources[0].worker_id);
+    const savedLease1 = fs.readFileSync(leaseFile1, 'utf8');
+    const tamperedTarget = { ...leasedAgy1.lease, target_key: 'CURSOR_PINNED_DEFAULT_KEY_01' };
+    fs.writeFileSync(leaseFile1, JSON.stringify(tamperedTarget));
+    assert.equal(store.verifyIdentity(env.root, agyOnSlot1).code, 'POOL_LEASE_TARGET_BINDING_MISMATCH');
+    assert.equal(store.renewSlotLease(env.root, agyOnSlot1).code, 'POOL_LEASE_TARGET_BINDING_MISMATCH');
+    assert.equal(store.markSlotUnknown(env.root, agyOnSlot1).code, 'POOL_LEASE_TARGET_BINDING_MISMATCH');
+    assert.equal(store.releaseSlotLease(env.root, agyOnSlot1).code, 'POOL_LEASE_TARGET_BINDING_MISMATCH');
+    fs.writeFileSync(leaseFile1, savedLease1);
+
+    // Mark Slot 1 UNKNOWN and verify Cursor cannot acquire or switch it.
+    assert.equal(store.markSlotUnknown(env.root, agyOnSlot1, { reason_code: 'AGY_DELIVERY_UNCERTAIN' }).ok, true);
+    assert.equal(store.acquireSlotLease(env.root, { ...identity(cfg.resources[0], 303), executor: 'cursor' }).code,
+      'POOL_SLOT_BUSY_OR_UNKNOWN');
+
+    // 2. Opted-in cross-executor Cursor Run on Slot 2 rejects missing/wrong Cursor observation.
+    const slot2AgyDefault = targetContract.resolveResourceTarget(cfg.resources[1], registry.forRoot(env.root), null);
+    const cursorOnSlot2 = { ...identity(cfg.resources[1], 304), executor: 'cursor' };
+    assert.equal(store.acquireSlotLease(env.root, cursorOnSlot2).code, 'POOL_TARGET_OBSERVATION_UNPROVEN');
+    assert.equal(store.acquireSlotLease(env.root, cursorOnSlot2, {
+      observationsByWorker: [{ worker_id: cfg.resources[1].worker_id, window_id: '223344', cdp_page_id: 'PAGEABCD1234',
+        workspace_path: cfg.resources[1].workspace_path, evidence: false }]
+    }).code, 'POOL_TARGET_OBSERVATION_UNPROVEN');
+    assert.equal(store.acquireSlotLease(env.root, cursorOnSlot2, {
+      observationsByWorker: [{ worker_id: cfg.resources[1].worker_id, window_id: '223344', cdp_page_id: 'PAGEABCD1234',
+        workspace_path: cfg.resources[0].workspace_path, evidence: true }]
+    }).code, 'POOL_TARGET_WORKSPACE_MISMATCH');
+    assert.equal(store.readLease(env.root, cfg.resources[1].worker_id), null);
+
+    // Valid independent Cursor observation succeeds with distinct browser_key & target_key.
+    const leasedCursor2 = store.acquireSlotLease(env.root, cursorOnSlot2, {
+      observationsByWorker: [{ worker_id: cfg.resources[1].worker_id, window_id: '223344', cdp_page_id: 'PAGEABCD1234',
+        workspace_path: cfg.resources[1].workspace_path, evidence: true }]
+    });
+    assert.equal(leasedCursor2.ok, true);
+    assert.equal(leasedCursor2.lease.executor, 'cursor');
+    assert.equal(leasedCursor2.lease.cross_executor, true);
+    assert.equal(leasedCursor2.lease.resource_executor, 'agy-cli');
+    assert.equal(leasedCursor2.lease.window_id, '223344');
+    assert.equal(leasedCursor2.lease.cdp_page_id, 'PAGEABCD1234');
+    assert.notEqual(leasedCursor2.lease.browser_key, slot2AgyDefault.browser_key);
+    assert.notEqual(leasedCursor2.lease.target_key, slot2AgyDefault.target_key);
+    assert.notEqual(leasedCursor2.lease.target_key, 'AGY_PINNED_DEFAULT_KEY_02');
+
+    // Second writer (agy-cli) blocked while Cursor holds Slot 2; release works when untampered.
+    assert.equal(store.acquireSlotLease(env.root, { ...identity(cfg.resources[1], 305), executor: 'agy-cli' }).code,
+      'POOL_SLOT_BUSY_OR_UNKNOWN');
+    assert.equal(store.verifyIdentity(env.root, { ...cursorOnSlot2, target_key: 'AGY_PINNED_DEFAULT_KEY_02' }).code,
+      'POOL_TARGET_IDENTITY_MISMATCH');
+    assert.equal(store.releaseSlotLease(env.root, cursorOnSlot2).ok, true);
+  } finally { env.cleanup(); }
+});
+
+test('offline dispatcher preflight and run validate per-run executor targets and block concurrent cross-executor writers', () => {
+  const env = envFor(2);
+  try {
+    const toolDir = path.join(env.base, 'tools');
+    fs.mkdirSync(toolDir, { recursive: true });
+    process.env.CONTROLLER_LOOP_TOOL_AGY = path.join(toolDir, 'agy.exe');
+    process.env.CONTROLLER_LOOP_TOOL_CURSOR = path.join(toolDir, 'cursor.exe');
+    process.env.APPDATA = path.join(env.base, 'appdata');
+
+    // Slot 1: opted-in (default agy-cli, allows cursor + agy-cli).
+    // Slot 2: legacy cursor only (no opt-in capabilities).
+    const cfg = store.readConfig(env.root);
+    cfg.resources[0] = { ...cfg.resources[0], executor: 'agy-cli', capabilities: { executors: ['cursor', 'agy-cli'] } };
+    cfg.resources[1] = { worker_id: cfg.resources[1].worker_id, project_id: cfg.resources[1].project_id,
+      workspace_id: cfg.resources[1].workspace_id, workspace_path: cfg.resources[1].workspace_path,
+      controller_id: cfg.resources[1].controller_id, status: 'REGISTERED' };
+    store.writeConfig(env.root, cfg);
+
+    const shaFake = 'A'.repeat(64);
+    const makePair = (n, workspace, { executor, model, context, reasoning, fast }) => {
+      const token = 'DOT_ROUTING_OFFLINE_' + String(n).padStart(6, '0');
+      const planToken = 'DOT_ROUTING_PLAN_' + String(n).padStart(6, '0');
+      const manifest = {
+        schema_version: 1, task_token: token, task_id: 'DOT-ROUTE-' + n,
+        batch_id: 'BATCH_OFFLINE_ROUTING_01', purpose: 'Offline per-run executor decoupling test.',
+        model_profile: { model, context, reasoning, fast },
+        mode: 'Plan', mutation: 'READ_ONLY', allowed_write_files: [],
+        deliverables: ['plan'], max_tool_calls: 10, max_debug_cycles: 1,
+        workspace, plan_token: planToken,
+        ...(executor !== undefined ? { executor } : {})
+      };
+      const body = 'Offline test plan body ensuring minimum length requirement is satisfied cleanly without any mutation or external side effects in this unit test.';
+      const envelope = dispatchTask.contract(manifest, body + ' ' + body, { root: env.root });
+      return { m: manifest, e: envelope };
+    };
+
+    // Unconfigured Slot 2 rejects AGY Run in preflight (no implicit inference/fallback).
+    const unoptedAgy = makePair(401, env.dirs[1], {
+      executor: 'agy-cli', model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false
+    });
+    assert.throws(() => dispatchTask.preflight(unoptedAgy.m, unoptedAgy.e, {
+      root: env.root,
+      prepareFn: () => ({ stage: 'VALIDATED', sha256: shaFake }),
+      invokeFn: () => ({ stage: 'PREFLIGHT', code: 'READY_FOR_AGY_CLI_DISPATCH', sha256: shaFake, report: {} })
+    }), /POOL_EXECUTOR_RESOURCE_NOT_REGISTERED_NO_SEND/);
+
+    // Opted-in Slot 1 with explicit m.executor='cursor' keeps Cursor envelope unchanged (e.executor === undefined)
+    // and fails closed in preflight/run when Cursor observation is missing or points to the wrong workspace.
+    const cursorOnSlot1 = makePair(402, env.dirs[0], {
+      executor: 'cursor', model: 'GPT-6 Astra', context: '272K', reasoning: 'High', fast: false
+    });
+    assert.equal(cursorOnSlot1.e.executor, undefined);
+    assert.throws(() => dispatchTask.preflight(cursorOnSlot1.m, cursorOnSlot1.e, {
+      root: env.root,
+      prepareFn: () => ({ stage: 'VALIDATED', sha256: shaFake }),
+      ensureWindowFn: () => ({ code: 'WORKSPACE_WINDOW_ALREADY_PRESENT', window_id: '778899' }),
+      observeTargetFn: () => ({
+        ...targetContract.resolveResourceTarget({ ...cfg.resources[0], executor: 'cursor' }, registry.forRoot(env.root),
+          { worker_id: cfg.resources[0].worker_id, window_id: '778899', cdp_page_id: 'CURSORSLOT1PAGE', workspace_path: env.dirs[1], evidence: true }),
+        workspace_path: env.dirs[1]
+      }),
+      invokeFn: () => ({ stage: 'PREFLIGHT', code: 'READY_FOR_FOCUS_FREE_DISPATCH', sha256: shaFake, report: {} })
+    }), /POOL_TARGET_WORKSPACE_MISMATCH|POOL_TARGET_OBSERVATION_UNPROVEN/);
+
+    // Valid Cursor observation succeeds in preflight and run, stamping lease.executor === 'cursor' + Cursor target.
+    const validCursorTarget = (resource) => targetContract.resolveResourceTarget(
+      { ...resource, executor: 'cursor' },
+      registry.forRoot(env.root),
+      { worker_id: resource.worker_id, window_id: '778899', cdp_page_id: 'CURSORSLOT1PAGE', workspace_path: env.dirs[0], evidence: true }
+    );
+    let ensureCount = 0;
+    const preflightRes = dispatchTask.preflight(cursorOnSlot1.m, cursorOnSlot1.e, {
+      root: env.root,
+      prepareFn: () => ({ stage: 'VALIDATED', sha256: shaFake }),
+      ensureWindowFn: () => { ensureCount += 1; return { code: 'WORKSPACE_WINDOW_ALREADY_PRESENT', window_id: '778899' }; },
+      observeTargetFn: (root, e, res) => validCursorTarget(res),
+      invokeFn: () => ({ stage: 'PREFLIGHT', code: 'READY_FOR_FOCUS_FREE_DISPATCH', sha256: shaFake, report: {} })
+    });
+    assert.equal(ensureCount, 1);
+    assert.equal(preflightRes.observed_target.window_id, '778899');
+
+    let startedWorker = 0;
+    const runCursor = dispatchTask.run(cursorOnSlot1.m, cursorOnSlot1.e, {
+      root: env.root,
+      preflightFn: () => preflightRes,
+      prepareBindingFn: () => ({ binding_file: path.join(env.root, 'synthetic-binding.json') }),
+      observeTargetFn: (root, e, res) => validCursorTarget(res),
+      startWorkerFn: () => { startedWorker += 1; return { stage: 'SUBMISSION_STARTED', code: 'PRIMARY_DISPATCH_STARTED' }; }
+    });
+    assert.equal(runCursor.stage, 'SUBMISSION_STARTED');
+    assert.equal(startedWorker, 1);
+    const liveLease = store.readLease(env.root, cfg.resources[0].worker_id);
+    assert.equal(liveLease.executor, 'cursor');
+    assert.equal(liveLease.cross_executor, true);
+    assert.equal(liveLease.window_id, '778899');
+    assert.equal(liveLease.cdp_page_id, 'CURSORSLOT1PAGE');
+    assert.throws(() => dispatchTask.assertPoolLease(env.root, { ...cursorOnSlot1.e, executor: 'agy-cli' }),
+      /POOL_LEASE_EXECUTOR_MISMATCH/);
+
+    // Concurrent AGY Run on Slot 1 is blocked without writing dispatch-auto or starting worker.
+    const agyOnSlot1 = makePair(403, env.dirs[0], {
+      executor: 'agy-cli', model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false
+    });
+    let agyStarted = 0;
+    assert.throws(() => dispatchTask.run(agyOnSlot1.m, agyOnSlot1.e, {
+      root: env.root,
+      preflightFn: () => ({ stage: 'PREFLIGHT', sha256: shaFake }),
+      startWorkerFn: () => { agyStarted += 1; return { stage: 'SUBMISSION_STARTED' }; }
+    }), /POOL_SLOT_BUSY_OR_UNKNOWN/);
+    assert.equal(agyStarted, 0);
+    assert.equal(fs.existsSync(path.join(env.root, 'state', 'dispatch-auto', agyOnSlot1.m.task_token + '.json')), false);
+
+    // Release Cursor lease, then run AGY on Slot 1 (verifying CDP window hooks are NOT called for AGY).
+    assert.equal(store.releaseSlotLease(env.root, {
+      worker_id: cfg.resources[0].worker_id, task_id: cursorOnSlot1.m.task_id,
+      task_token: cursorOnSlot1.m.task_token, workspace_path: env.dirs[0], executor: 'cursor'
+    }).ok, true);
+
+    let cdpCalledForAgy = 0;
+    const agyPreflight = dispatchTask.preflight(agyOnSlot1.m, agyOnSlot1.e, {
+      root: env.root,
+      prepareFn: () => ({ stage: 'VALIDATED', sha256: shaFake }),
+      ensureWindowFn: () => { cdpCalledForAgy += 1; return {}; },
+      observeTargetFn: () => { cdpCalledForAgy += 1; return {}; },
+      invokeFn: () => ({ stage: 'PREFLIGHT', code: 'READY_FOR_AGY_CLI_DISPATCH', sha256: shaFake, report: {} })
+    });
+    assert.equal(cdpCalledForAgy, 0);
+    assert.equal(agyPreflight.observed_target, undefined);
+
+    const runAgy = dispatchTask.run(agyOnSlot1.m, agyOnSlot1.e, {
+      root: env.root,
+      preflightFn: () => agyPreflight,
+      startWorkerFn: () => { agyStarted += 1; return { stage: 'SUBMISSION_STARTED', code: 'PRIMARY_DISPATCH_STARTED' }; }
+    });
+    assert.equal(runAgy.stage, 'SUBMISSION_STARTED');
+    assert.equal(agyStarted, 1);
+    const agyLease = store.readLease(env.root, cfg.resources[0].worker_id);
+    assert.equal(agyLease.executor, 'agy-cli');
+    assert.equal(agyLease.window_id, null);
+
+    // Mark AGY lease UNKNOWN and confirm neither Cursor nor AGY can admit/switch.
+    assert.equal(store.markSlotUnknown(env.root, {
+      worker_id: cfg.resources[0].worker_id, task_id: agyOnSlot1.m.task_id,
+      task_token: agyOnSlot1.m.task_token, workspace_path: env.dirs[0], executor: 'agy-cli'
+    }, { reason_code: 'AGY_UNKNOWN_BLOCK' }).ok, true);
+    const cursorRetryOnSlot1 = makePair(404, env.dirs[0], {
+      executor: 'cursor', model: 'GPT-6 Astra', context: '272K', reasoning: 'High', fast: false
+    });
+    assert.throws(() => dispatchTask.run(cursorRetryOnSlot1.m, cursorRetryOnSlot1.e, {
+      root: env.root,
+      preflightFn: () => preflightRes,
+      observeTargetFn: (root, e, res) => validCursorTarget(res),
+      startWorkerFn: () => ({ stage: 'SUBMISSION_STARTED' })
+    }), /POOL_SLOT_BUSY_OR_UNKNOWN/);
   } finally { env.cleanup(); }
 });
