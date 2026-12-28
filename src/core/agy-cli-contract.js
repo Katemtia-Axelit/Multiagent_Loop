@@ -29,7 +29,8 @@ const MAX_PROMPT_CHARS = 9500;
 // exceed the ordinary planning prompt bound. Both remain bounded below and
 // enforce Windows command-line quoting limits before a send intent exists.
 const MAX_INHERITED_PROMPT_CHARS = 24000;
-const MAX_BUILD_PROMPT_CHARS = 24000;
+// The separate Windows command-line bound remains authoritative after quoting.
+const MAX_BUILD_PROMPT_CHARS = 28000;
 const WINDOWS_COMMAND_LINE_MAX = 32767;
 function windowsCommandLineUpperBound(args) {
   let size = 1024; // executable path, separators and terminating NUL reserve

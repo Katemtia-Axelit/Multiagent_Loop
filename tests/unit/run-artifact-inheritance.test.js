@@ -962,9 +962,9 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id
       }
       assert.equal(fs.existsSync(intentFile), false);
 
-      // Restore verified journal, then make reviewedPlanText (~23,200 chars: under 24000 alone, over 24000 with Build wrapper + inheritance section) -> must fail BEFORE intentFile
+      // Restore verified journal, then exceed the Build bound only after adding the wrapper.
       fs.writeFileSync(planJournalPath, JSON.stringify(tamperedPlanJournal, null, 2));
-      const oversizedPlan = reviewedPlanText + '\n' + 'x'.repeat(23200 - reviewedPlanText.length);
+      const oversizedPlan = reviewedPlanText + '\n' + 'x'.repeat(agyContract.MAX_BUILD_PROMPT_CHARS - 100 - reviewedPlanText.length);
       assert.ok(oversizedPlan.length < agyContract.MAX_BUILD_PROMPT_CHARS);
       fs.writeFileSync(reviewedPlanFile, oversizedPlan, 'utf8');
       const oversizedSha = shaFile(reviewedPlanFile);

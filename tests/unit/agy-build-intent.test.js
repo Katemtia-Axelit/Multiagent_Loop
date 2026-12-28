@@ -21,3 +21,12 @@ test('explicit AGY scope verifies new and existing files with their actual inten
   assert.throws(()=>scope.verifyBase(dir,base,files),/DERIVED_SCOPE_EXISTING_CHANGE/);
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('AGY Build accepts a complete bounded reviewed plan and rejects oversized prompts',()=>{
+ const contract=require('../../src/core/agy-cli-contract.js');
+ const options={phase:'build',model:'gemini-4-hydrogen-high',effort:'high',
+  conversationId:'11111111-2222-4333-8444-555555555555'};
+ const prompt='x'.repeat(26000);
+ assert.equal(contract.buildAgyArgs({...options,prompt}).prompt_chars,prompt.length);
+ assert.throws(()=>contract.buildAgyArgs({...options,prompt:'x'.repeat(28001)}),/AGY_PROMPT_EXCEEDS_BOUND/);
+});
