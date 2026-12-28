@@ -7,10 +7,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { CANDIDATE_DELAY_TIMEOUT_MS, CANDIDATE_HEALTH_URL, DEV_SERVICE_TARGETS,
-  MAX_CANDIDATE_REFRESH_CONCURRENCY, MAX_CANDIDATE_REFRESH_COUNT, classifyDevProxyFault, discoverMihomoPipe,
-  inspectMihomo, latestProbeStatus, latestRecoveryStatus, planDevListener, probeDevelopmentEgress, putJson,
-  rankHealthyCandidates, readMihomoPanelStatus, readVergeScriptStage, recoverDevelopmentProxy,
-  refreshCandidateDelays, refreshVergeScriptStage, runDevelopmentCommand, stageVergeScript } = require('../../src/dev-env/mihomo-dev-scope.js');
+  MAX_CANDIDATE_REFRESH_CONCURRENCY, MAX_CANDIDATE_REFRESH_COUNT, classifyDevProxyFault, developmentListenerInfo,
+  discoverMihomoPipe, inspectMihomo, latestProbeStatus, latestRecoveryStatus, planDevListener, probeDevelopmentEgress,
+  proveLoopbackListenerViaConnection, putJson, rankHealthyCandidates, readMihomoPanelStatus, readVergeScriptStage,
+  recoverDevelopmentProxy, refreshCandidateDelays, refreshVergeScriptStage, resolveListenerEvidence,
+  runDevelopmentCommand, stageVergeScript, verifyOwnConnectionProof } = require('../../src/dev-env/mihomo-dev-scope.js');
 const { main: cliMain } = require('../../src/dev-env/mihomo-dev-cli.js');
 
 test('read-only Mihomo status returns counts and never exposes proxy/group names', async () => {
@@ -219,7 +220,7 @@ test('configured egress probe uses only a child-scoped loopback proxy and stores
     assert.equal(childCall.config.env.HTTPS_PROXY, 'http://127.0.0.1:17897');
     assert.equal(childCall.config.env.NO_PROXY, '');
     assert.equal(Object.hasOwn(childCall.config.env, 'GITHUB_TOKEN'), false);
-    assert.equal(childCall.config.timeout, 5000);
+    assert.equal(childCall.config.timeout, 18000);
     assert.equal(latestProbeStatus(dataRoot, '2026-12-23T15:00:01.000Z').state, 'REACHABLE');
     assert.equal(latestProbeStatus(dataRoot, '2026-12-23T15:06:00.000Z').state, 'UNKNOWN');
     const repeated = await probeDevelopmentEgress(options);
@@ -958,4 +959,410 @@ test('CLI refresh-candidates runs read-only, feeds dry-run staging without writi
     assert.equal(stagedSnapshot.planning_data.provider_leaves[0].last_delay_ms, 65);
     assert.equal((await cliMain(['stage', '--refresh-candidates'], deps)).code, 'USAGE');
   } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('built-in GLOBAL Selector is non-routing only in strict rule mode with no GLOBAL rules or mismatches', async () => {
+  const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+  const makeLiveLike = ({ mode = 'rule', globalType = 'Selector', globalKey = 'GLOBAL', globalName = 'GLOBAL',
+    rules = [], extraGroup = null, omitGlobalRuleRefs = false } = {}) => {
+    const res = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig', rules, extraGroup });
+    res['/configs'] = { mode, listeners: res['/configs'].listeners };
+    res['/proxies'].proxies[globalKey] = {
+      name: globalName, type: globalType, all: ['DIRECT', 'MAL-DEV-PROXY', 'node-orig'], now: 'DIRECT'
+    };
+    return res;
+  };
+  const makeDataRoot = () => fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-global-'));
+
+  // Positive: mode rule, built-in GLOBAL Selector contains MAL-DEV-PROXY, no rules target GLOBAL or MAL-DEV-PROXY.
+  const dr1 = makeDataRoot();
+  try {
+    const okRes = makeLiveLike();
+    const dryRun = await recoverDevelopmentProxy({
+      dataRoot: dr1, apply: false, now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => okRes[endpoint],
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => ({ status: 0, stdout: '{"status":200,"ok":true}' })
+    });
+    assert.equal(dryRun.ok, true);
+    assert.equal(dryRun.code, 'DEV_PROXY_HEALTHY');
+
+    // Negative: mode global.
+    const globalMode = makeLiveLike({ mode: 'global' });
+    const gRes = await recoverDevelopmentProxy({
+      dataRoot: dr1, apply: false, now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => globalMode[endpoint],
+      connect: (_host, _port, done) => done(true)
+    });
+    assert.equal(gRes.code, 'DEV_GROUP_SHARED_REFERENCE');
+
+    // A nested reference can also route traffic through GLOBAL in rule mode.
+    const nested = makeLiveLike();
+    nested['/proxies'].proxies['Other'] = {
+      name: 'Other', type: 'Selector', all: ['GLOBAL'], now: 'GLOBAL'
+    };
+    const nestedResult = await recoverDevelopmentProxy({
+      dataRoot: dr1, apply: false, discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => nested[endpoint], connect: (_host, _port, done) => done(true)
+    });
+    assert.equal(nestedResult.code, 'DEV_GROUP_SHARED_REFERENCE');
+    // Negative: rule references GLOBAL.
+    const ruleGlobal = makeLiveLike({ rules: [{ type: 'MATCH', proxy: 'GLOBAL' }] });
+    const rgRes = await recoverDevelopmentProxy({
+      dataRoot: dr1, apply: false, now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => ruleGlobal[endpoint],
+      connect: (_host, _port, done) => done(true)
+    });
+    assert.equal(rgRes.code, 'DEV_GROUP_SHARED_REFERENCE');
+
+    // Negative: rule references MAL-DEV-PROXY.
+    const ruleDev = makeLiveLike({ rules: [{ type: 'DOMAIN', payload: 'x.test', proxy: 'MAL-DEV-PROXY' }] });
+    const rdRes = await recoverDevelopmentProxy({
+      dataRoot: dr1, apply: false, now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => ruleDev[endpoint],
+      connect: (_host, _port, done) => done(true)
+    });
+    assert.equal(rdRes.code, 'DEV_GROUP_SHARED_REFERENCE');
+
+    // Negative: another group references MAL-DEV-PROXY even when GLOBAL also does.
+    const otherRef = makeLiveLike({
+      extraGroup: { name: 'OTHER-GROUP', type: 'Selector', all: ['MAL-DEV-PROXY'], now: 'MAL-DEV-PROXY' }
+    });
+    const orRes = await recoverDevelopmentProxy({
+      dataRoot: dr1, apply: false, now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => otherRef[endpoint],
+      connect: (_host, _port, done) => done(true)
+    });
+    assert.equal(orRes.code, 'DEV_GROUP_SHARED_REFERENCE');
+
+    // Negative: GLOBAL is non-Selector type.
+    const wrongType = makeLiveLike({ globalType: 'Fallback' });
+    const wtRes = await recoverDevelopmentProxy({
+      dataRoot: dr1, apply: false, now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => wrongType[endpoint],
+      connect: (_host, _port, done) => done(true)
+    });
+    assert.equal(wtRes.code, 'DEV_GROUP_SHARED_REFERENCE');
+
+    // Negative: GLOBAL key/name mismatch.
+    const mismatch = makeLiveLike({ globalKey: 'FAKE-GLOBAL', globalName: 'GLOBAL' });
+    const mmRes = await recoverDevelopmentProxy({
+      dataRoot: dr1, apply: false, now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => mismatch[endpoint],
+      connect: (_host, _port, done) => done(true)
+    });
+    assert.equal(mmRes.code, 'DEV_GROUP_SHARED_REFERENCE');
+
+    // Negative: missing global_rule_refs evidence in refreshCandidateDelays path.
+    const missingRefs = {
+      ok: true, mode: 'rule', version: 'v1.19.33', observed_at: '2026-12-28T10:00:00.000Z',
+      planning_data: {
+        provider_members: ['node-orig'],
+        groups: [
+          { key: 'MAL-DEV-PROXY', name: 'MAL-DEV-PROXY', type: 'Selector', members: ['node-orig'] },
+          { key: 'GLOBAL', name: 'GLOBAL', type: 'Selector', members: ['MAL-DEV-PROXY'] }
+        ],
+        provider_leaves: [{ name: 'node-orig', type: 'AnyTLS', last_delay_ms: 50, last_delay_observed_at: '2026-12-28T09:59:30.000Z' }],
+        listeners: [], dev_group_key_mismatch: false, global_key_mismatch: false, dev_group_rule_refs: 0
+      }
+    };
+    assert.equal((await refreshCandidateDelays(pipe, missingRefs)).code, 'DEV_GROUP_SHARED_REFERENCE');
+  } finally { fs.rmSync(dr1, { recursive: true, force: true }); }
+});
+
+test('verifyOwnConnectionProof validates exact ephemeral identity, inbound, port, target host, and chain', () => {
+  const identity = { sourceIP: '127.0.0.1', sourcePort: 54321, statusCode: 200 };
+  const validConn = {
+    metadata: {
+      sourceIP: '127.0.0.1',
+      sourcePort: '54321',
+      inboundName: 'mal-dev-loopback',
+      inboundPort: '17897',
+      host: 'www.gstatic.com'
+    },
+    chains: ['node-fast', 'MAL-DEV-PROXY']
+  };
+  const ok = verifyOwnConnectionProof({ connections: [validConn] }, identity);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.state, 'VERIFIED');
+  assert.equal(ok.inbound_name, 'mal-dev-loopback');
+  assert.equal(ok.inbound_port, 17897);
+
+  assert.equal(verifyOwnConnectionProof({ connections: [] }, identity).reason, 'CONNECTION_PROOF_NOT_FOUND');
+  assert.equal(verifyOwnConnectionProof({ connections: [validConn, validConn] }, identity).reason, 'CONNECTION_PROOF_AMBIGUOUS');
+  assert.equal(verifyOwnConnectionProof({}, identity).reason, 'CONNECTION_PROOF_SHAPE_UNKNOWN');
+  assert.equal(verifyOwnConnectionProof({ connections: [validConn] }, { ...identity, sourceIP: '10.0.0.1' }).reason,
+    'CONNECTION_PROOF_SOURCE_INVALID');
+
+  const wrongInbound = structuredClone(validConn);
+  wrongInbound.metadata.inboundName = 'default-mixed';
+  assert.equal(verifyOwnConnectionProof({ connections: [wrongInbound] }, identity).reason,
+    'CONNECTION_PROOF_INBOUND_MISMATCH');
+
+  const wrongPort = structuredClone(validConn);
+  wrongPort.metadata.inboundPort = '7897';
+  assert.equal(verifyOwnConnectionProof({ connections: [wrongPort] }, identity).reason,
+    'CONNECTION_PROOF_PORT_MISMATCH');
+
+  const wrongChain = structuredClone(validConn);
+  wrongChain.chains = ['node-fast', 'OTHER-GROUP'];
+  assert.equal(verifyOwnConnectionProof({ connections: [wrongChain] }, identity).reason,
+    'CONNECTION_PROOF_CHAIN_MISMATCH');
+
+  const wrongHost = structuredClone(validConn);
+  wrongHost.metadata.host = 'evil.example';
+  assert.equal(verifyOwnConnectionProof({ connections: [wrongHost] }, identity).reason,
+    'CONNECTION_PROOF_TARGET_MISMATCH');
+});
+
+test('omitted /configs listeners use fail-closed effective config + own-connection proof and never infer from open port', async () => {
+  const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+  const omittedResponses = () => {
+    const res = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    delete res['/configs'].listeners;
+    res['/proxies'].proxies['GLOBAL'] = {
+      name: 'GLOBAL', type: 'Selector', all: ['DIRECT', 'MAL-DEV-PROXY', 'node-orig'], now: 'DIRECT'
+    };
+    return res;
+  };
+  const validProof = async () => ({
+    ok: true,
+    identity: { sourceIP: '127.0.0.1', sourcePort: 51234, statusCode: 200 },
+    connectionsPayload: {
+      connections: [{
+        metadata: {
+          sourceIP: '127.0.0.1', sourcePort: '51234', inboundName: 'mal-dev-loopback',
+          inboundPort: 17897, host: 'www.gstatic.com'
+        },
+        chains: ['node-orig', 'MAL-DEV-PROXY']
+      }]
+    }
+  });
+  const validEffective = [{ name: 'mal-dev-loopback', type: 'mixed', listen: '127.0.0.1', port: 17897, proxy: 'MAL-DEV-PROXY' }];
+
+  // Explicitly empty /configs.listeners MUST stay NOT_CONFIGURED and must not use connection proof.
+  const emptySnapshot = { planning_data: { listeners: [], listeners_source: 'configs_api' } };
+  let proofCalled = false;
+  const fromEmpty = await resolveListenerEvidence(pipe, emptySnapshot, {
+    proveListenerConnection: async () => { proofCalled = true; return validProof(); }
+  });
+  assert.equal(fromEmpty.state, 'NOT_CONFIGURED');
+  assert.equal(proofCalled, false);
+  assert.equal(developmentListenerInfo(emptySnapshot).state, 'NOT_CONFIGURED');
+
+  // Target URL override in proof is rejected.
+  assert.equal((await proveLoopbackListenerViaConnection(pipe, { targetUrl: 'https://evil.example/' })).reason,
+    'CONNECTION_PROOF_TARGET_OVERRIDE_FORBIDDEN');
+
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-omitted-'));
+  try {
+    const res = omittedResponses();
+    let putCount = 0;
+
+    // Open port + failed proof -> UNKNOWN; probe refused; mutation refused.
+    const failedProofStatus = await readMihomoPanelStatus({
+      dataRoot,
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => res[endpoint],
+      connect: (_host, _port, done) => done('LISTENING'),
+      proveListenerConnection: async () => ({ ok: false, reason: 'CONNECTION_PROOF_NOT_FOUND' }),
+      now: () => '2026-12-28T10:00:00.000Z'
+    });
+    assert.equal(failedProofStatus.development_listener.config_state, 'UNKNOWN');
+    assert.equal(failedProofStatus.development_listener.connection_proof, 'FAILED');
+    assert.equal(failedProofStatus.development_listener.config_reason, 'CONNECTION_PROOF_NOT_FOUND');
+
+    const refusedProbe = await probeDevelopmentEgress({
+      dataRoot,
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => res[endpoint],
+      connect: (_host, _port, done) => done(true),
+      proveListenerConnection: async () => ({ ok: false, reason: 'CONNECTION_PROOF_NOT_FOUND' }),
+      now: () => '2026-12-28T10:00:00.000Z',
+      spawnSync: () => { throw new Error('probe must not execute'); }
+    });
+    assert.equal(refusedProbe.event.state, 'NOT_PROBED');
+    assert.equal(refusedProbe.event.reason, 'DEV_LISTENER_CONFIG_UNKNOWN');
+
+    // Own-connection proof WITHOUT effectiveListenerConfig: read-only probe allowed, mutation REFUSED as UNKNOWN.
+    const connOnlyStatus = await readMihomoPanelStatus({
+      dataRoot,
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => res[endpoint],
+      connect: (_host, _port, done) => done('LISTENING'),
+      proveListenerConnection: validProof,
+      now: () => '2026-12-28T10:00:00.000Z'
+    });
+    assert.equal(connOnlyStatus.development_listener.config_state, 'UNKNOWN');
+    assert.equal(connOnlyStatus.development_listener.evidence_source, 'own_connection_proof');
+    assert.equal(connOnlyStatus.development_listener.connection_proof, 'VERIFIED');
+    assert.equal(connOnlyStatus.development_listener.other_listener_refs_verified, false);
+    assert.equal(connOnlyStatus.development_listener.config_reason, 'LISTENER_OTHER_REFS_UNVERIFIED');
+
+    const allowedProbe = await probeDevelopmentEgress({
+      dataRoot, services: ['npm'], forceFresh: true,
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => res[endpoint],
+      connect: (_host, _port, done) => done(true),
+      proveListenerConnection: validProof,
+      now: () => '2026-12-28T10:00:00.000Z',
+      spawnSync: () => ({ status: 0, stdout: '{"status":200,"ok":true}' })
+    });
+    assert.equal(allowedProbe.event.state, 'REACHABLE');
+
+    const refusedApply = await recoverDevelopmentProxy({
+      dataRoot, apply: true, services: ['npm', 'github'],
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => res[endpoint],
+      putJson: async () => { putCount++; },
+      connect: (_host, _port, done) => done(true),
+      proveListenerConnection: validProof,
+      now: () => '2026-12-28T10:00:00.000Z',
+      spawnSync: () => ({ status: 0, stdout: '{"error_code":"ETIMEDOUT"}' })
+    });
+    assert.equal(refusedApply.ok, false);
+    assert.equal(refusedApply.code, 'DEV_LISTENER_CONFIG_UNKNOWN');
+    assert.equal(refusedApply.listener_reason, 'LISTENER_OTHER_REFS_UNVERIFIED');
+    assert.equal(refusedApply.mutated, false);
+    assert.equal(putCount, 0);
+
+    // Effective config with shared listener or unsafe bind/type refuses mutation.
+    const sharedEffective = [
+      ...validEffective,
+      { name: 'other', type: 'mixed', listen: '127.0.0.1', port: 7897, proxy: 'MAL-DEV-PROXY' }
+    ];
+    const refusedShared = await recoverDevelopmentProxy({
+      dataRoot, apply: true, services: ['npm'],
+      effectiveListenerConfig: sharedEffective,
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => res[endpoint],
+      putJson: async () => { putCount++; },
+      connect: (_host, _port, done) => done(true),
+      proveListenerConnection: validProof,
+      now: () => '2026-12-28T10:00:00.000Z'
+    });
+    assert.equal(refusedShared.code, 'DEV_LISTENER_CONFIG_SHARED_REFERENCE');
+    assert.equal(putCount, 0);
+
+    const unsafeEffective = [{ name: 'mal-dev-loopback', type: 'socks', listen: '0.0.0.0', port: 17897, proxy: 'MAL-DEV-PROXY' }];
+    const refusedUnsafe = await recoverDevelopmentProxy({
+      dataRoot, apply: true, services: ['npm'],
+      effectiveListenerConfig: unsafeEffective,
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => res[endpoint],
+      putJson: async () => { putCount++; },
+      connect: (_host, _port, done) => done(true),
+      proveListenerConnection: validProof,
+      now: () => '2026-12-28T10:00:00.000Z'
+    });
+    assert.equal(refusedUnsafe.code, 'DEV_LISTENER_CONFIG_UNSAFE_CONFIGURATION');
+    assert.equal(putCount, 0);
+  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+});
+
+test('simulated live-shaped omitted-listener recovery switches MAL-DEV-PROXY, verifies health, and rolls back on failure', async () => {
+  const pipe = String.raw`\\.\pipe\verge-mihomo-production-0123456789abcdef0123456789abcdef`;
+  const effectiveListenerConfig = [
+    { name: 'mal-dev-loopback', type: 'mixed', listen: '127.0.0.1', port: 17897, proxy: 'MAL-DEV-PROXY' }
+  ];
+  const makeEnv = () => {
+    const res = selectorResponses({ groupType: 'Selector', nowMember: 'node-orig' });
+    delete res['/configs'].listeners;
+    res['/proxies'].proxies['GLOBAL'] = {
+      name: 'GLOBAL', type: 'Selector', all: ['DIRECT', 'MAL-DEV-PROXY', 'node-orig', 'node-fast'], now: 'DIRECT'
+    };
+    return res;
+  };
+  const validProof = async () => ({
+    ok: true,
+    identity: { sourceIP: '127.0.0.1', sourcePort: 52345, statusCode: 200 },
+    connectionsPayload: {
+      connections: [{
+        metadata: {
+          sourceIP: '127.0.0.1', sourcePort: '52345', inboundName: 'mal-dev-loopback',
+          inboundPort: '17897', host: 'www.gstatic.com'
+        },
+        chains: ['node-orig', 'MAL-DEV-PROXY']
+      }]
+    }
+  });
+
+  // 1) Failed business probe -> scoped switch -> verified healthy recovery.
+  const drRecover = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-live-recover-'));
+  try {
+    const res = makeEnv();
+    const puts = [];
+    const recovered = await recoverDevelopmentProxy({
+      dataRoot: drRecover, apply: true, services: ['npm', 'github'],
+      effectiveListenerConfig,
+      proveListenerConnection: validProof,
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => endpoint === '/proxies/MAL-DEV-PROXY'
+        ? res['/proxies'].proxies['MAL-DEV-PROXY'] : res[endpoint],
+      putJson: async (_pipe, endpoint, body) => {
+        assert.notEqual(endpoint, '/proxies/GLOBAL');
+        puts.push({ endpoint, body });
+        res['/proxies'].proxies['MAL-DEV-PROXY'].now = body.name;
+      },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => res['/proxies'].proxies['MAL-DEV-PROXY'].now === 'node-fast'
+        ? { status: 0, stdout: '{"status":200,"ok":true}' }
+        : { status: 0, stdout: '{"error_code":"ETIMEDOUT"}' }
+    });
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.code, 'DEV_PROXY_RECOVERED_VERIFIED');
+    assert.equal(recovered.verified, true);
+    assert.deepEqual(puts, [{ endpoint: '/proxies/MAL-DEV-PROXY', body: { name: 'node-fast' } }]);
+    assert.equal(res['/proxies'].proxies['GLOBAL'].now, 'DIRECT');
+  } finally { fs.rmSync(drRecover, { recursive: true, force: true }); }
+
+  // 2) Failed business probe -> scoped switch -> failed post-switch probe -> rollback to prior member.
+  const drRollback = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-dev-live-rollback-'));
+  try {
+    const res = makeEnv();
+    const puts = [];
+    const rolledBack = await recoverDevelopmentProxy({
+      dataRoot: drRollback, apply: true, services: ['npm', 'github'],
+      effectiveListenerConfig,
+      proveListenerConnection: validProof,
+      now: () => '2026-12-28T10:00:00.000Z',
+      discoverPipe: () => ({ ok: true, pipePath: pipe }),
+      getJson: async (_pipe, endpoint) => endpoint === '/proxies/MAL-DEV-PROXY'
+        ? res['/proxies'].proxies['MAL-DEV-PROXY'] : res[endpoint],
+      putJson: async (_pipe, endpoint, body) => {
+        assert.notEqual(endpoint, '/proxies/GLOBAL');
+        puts.push({ endpoint, body });
+        res['/proxies'].proxies['MAL-DEV-PROXY'].now = body.name;
+      },
+      connect: (_host, _port, done) => done(true),
+      spawnSync: () => ({ status: 0, stdout: '{"error_code":"ETIMEDOUT"}' })
+    });
+    assert.equal(rolledBack.ok, false);
+    assert.equal(rolledBack.code, 'POST_SWITCH_VERIFICATION_FAILED');
+    assert.equal(rolledBack.rollback_state, 'ATTEMPTED_OK');
+    assert.deepEqual(puts.map(p => p.body.name), ['node-fast', 'node-orig']);
+    assert.equal(res['/proxies'].proxies['MAL-DEV-PROXY'].now, 'node-orig');
+    assert.equal(res['/proxies'].proxies['GLOBAL'].now, 'DIRECT');
+  } finally { fs.rmSync(drRollback, { recursive: true, force: true }); }
+});
+
+test('effective Verge listener extraction accepts only a unique simple listener section', () => {
+  const { parseEffectiveVergeListeners } = require('../../src/dev-env/mihomo-dev-scope.js');
+  const config = 'mode: rule\nlisteners:\n- name: mal-dev-loopback\n  type: mixed\n  listen: 127.0.0.1\n  port: 17897\n  udp: true\n  proxy: MAL-DEV-PROXY\nrules:\n- MATCH,DIRECT\n';
+  assert.deepEqual(parseEffectiveVergeListeners(config), [{
+    name: 'mal-dev-loopback', type: 'mixed', listen: '127.0.0.1', port: 17897,
+    udp: 'true', proxy: 'MAL-DEV-PROXY'
+  }]);
+  assert.equal(parseEffectiveVergeListeners(config + 'listeners: []\n'), null);
+  assert.equal(parseEffectiveVergeListeners(config.replace('  proxy: MAL-DEV-PROXY', '  proxy: *alias')), null);
+  assert.equal(parseEffectiveVergeListeners(config.replace('  udp: true', '  proxy: DIRECT')), null);
+  assert.equal(parseEffectiveVergeListeners(config.replace('listeners:', '<<: *defaults\nlisteners:')), null);
 });
