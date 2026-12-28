@@ -3818,7 +3818,7 @@ async function main(argv){
     'STOPPED_DIRECT_AGENT_PROCESS_ACTIVE');
    const proof=require('../core/stopped-direct-agent-evidence.js').proveStoppedDirectAgent({
     root:ROOT,m,e,lease,expectedModel:knownHookModelId(e.model_profile),
-    findTaskTranscript:require('../collect/controller-loop.js').findTaskTranscript});
+    findTaskTranscript:require('../core/cursor-task-transcript.js').findTaskTranscript});
    return {...proof,occupancy};
   };
   if(!releasing){
