@@ -4,11 +4,13 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const cp = require('child_process');
 const crypto = require('crypto');
 const { probe: probePlanArtifact } = require('../core/plan-artifact-proof.js');
 const phasePaths = require('../core/phase-result-paths.js');
 const agyContract = require('../core/agy-cli-contract.js');
 const derivedScope = require('../transport/derived-build-scope-store.js');
+const { readTaskBinding, forceArchivePath } = require('../core/cursor-wake-binding-store.js');
 const runInheritance = require('../transport/run-artifact-inheritance.js');
 
 const HOME = os.homedir();
@@ -822,7 +824,10 @@ function findCompletedPlanArtifact(token) {
 
 function verifyAgyEventStream(eventsFile, expectedJournal, {
   requireResponseSha = true,
-  requireNoTruncation = true
+  requireNoTruncation = true,
+  allowRecoveredIntermediateToolError = false,
+  taskToken = null,
+  phase = null
 } = {}) {
   const events = parseJsonl(eventsFile);
   const inits = events.filter((ev) => ev.type === 'init');
@@ -844,7 +849,21 @@ function verifyAgyEventStream(eventsFile, expectedJournal, {
   if (results[0].is_error !== false || !/^success$/i.test(results[0].status || '')) return false;
   if (requireResponseSha && results[0].response_sha256 !== expectedJournal.response_sha256) return false;
   if (requireNoTruncation && results[0].visible_response_truncated === true) return false;
-  if (hasStepError || hasMismatchConv || hasAmbiguousSummary) return false;
+  if (hasMismatchConv) return false;
+  if (allowRecoveredIntermediateToolError) {
+    const verdict = agyContract.classifyRecoveredIntermediateToolError(events, null, {
+      expectedConversationId: expectedJournal.conversation_id,
+      expectedModel: expectedJournal.observed_model,
+      phase: phase || 'build',
+      taskToken: taskToken || expectedJournal.task_token,
+      eventsTruncated: expectedJournal.events_truncated === true,
+      eventsDroppedCount: expectedJournal.events_dropped_count || 0
+    });
+    if (!verdict.eligible) return false;
+    if (requireResponseSha && verdict.response_sha256 !== expectedJournal.response_sha256) return false;
+    return true;
+  }
+  if (hasStepError || hasAmbiguousSummary) return false;
   return true;
 }
 
@@ -1816,6 +1835,158 @@ function assessObservedContinuation(root=ROOT,options={}){
   ? options.assessContinuationRequired(root,options)
   : null;
 }
+function explicitBuildFilesAtBaseHead(workspace, base, paths) {
+  const head = base?.head;
+  const dirtySet = new Set((base?.dirty || []).map((d) => d?.path).filter(Boolean));
+  return (paths || []).map((p) => {
+    if (dirtySet.has(p)) return { path: p, intent: 'MODIFY' };
+    if (typeof head === 'string' && /^[0-9a-f]{40}$/i.test(head)) {
+      const r = cp.spawnSync('git', ['-C', workspace, 'cat-file', '-e', `${head}:${p}`], {
+        stdio: 'ignore', windowsHide: true, timeout: 10000
+      });
+      return { path: p, intent: r.status === 0 ? 'MODIFY' : 'ADD' };
+    }
+    return { path: p, intent: fs.existsSync(path.join(workspace, p)) ? 'MODIFY' : 'ADD' };
+  });
+}
+
+function verifyRecoveredAgyBuildEvidence(token, task, invFile, inv) {
+  const recoveryFile = path.join(STATE_DIR, 'agy-build-recoveries', sanitizeToken(token) + '.json');
+  if (!fs.existsSync(recoveryFile)) return null;
+  let stat;
+  try { stat = fs.lstatSync(recoveryFile); } catch { return null; }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) return { ok: false };
+  const recovery = readJsonMaybe(recoveryFile);
+  const bindingFile = path.join(STATE_DIR, 'cursor-wake-bindings', sanitizeToken(token) + '.json');
+  let binding;
+  try { binding = readTaskBinding(ROOT, token); } catch { return { ok: false }; }
+  if (!agyContract.verifyRecoveredAgyBuildSidecarShape(recovery, inv, binding, task)) return { ok: false };
+
+  let expectedModel = null;
+  try {
+    expectedModel = agyContract.resolveAgyProfile(task.phase_model_profiles?.build || task.model_profile).model;
+  } catch { return { ok: false }; }
+  if (inv.model_verified !== true || inv.requested_model !== expectedModel || inv.observed_model !== expectedModel ||
+      recovery.requested_model !== expectedModel || recovery.observed_model !== expectedModel) {
+    return { ok: false };
+  }
+  if (!sameWorkspacePath(binding.expected_workspace, task.workspace) ||
+      !sameWorkspacePath(inv.workspace, task.workspace) ||
+      !sameWorkspacePath(recovery.workspace, task.workspace)) {
+    return { ok: false };
+  }
+  if (recovery.invocation_sha256 !== sha256File(invFile) ||
+      recovery.binding_file_sha256 !== sha256File(bindingFile)) {
+    return { ok: false };
+  }
+  if (!inv.events_file || !fs.existsSync(inv.events_file) ||
+      sha256File(inv.events_file) !== inv.events_sha256 ||
+      inv.events_truncated === true || (inv.events_dropped_count || 0) !== 0 ||
+      inv.visible_response_truncated === true) {
+    return { ok: false };
+  }
+  if (binding.state === 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY') {
+    const archiveFile = forceArchivePath(ROOT, token);
+    const archive = readJsonMaybe(archiveFile);
+    if (!archive || archive.kind !== 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY' ||
+        archive.task_token !== token || archive.task_id !== task.task_id ||
+        archive.delivery_outcome !== 'UNKNOWN' || archive.no_retry !== true ||
+        archive.archived_at !== binding.operator_archived_at ||
+        recovery.previously_archived_unknown !== true ||
+        recovery.operator_archive_sha256 !== binding.operator_archive_sha256) {
+      return { ok: false };
+    }
+  }
+  if (!verifyAgyEventStream(inv.events_file, { ...inv, response_sha256: recovery.response_sha256 }, {
+    requireResponseSha: true,
+    requireNoTruncation: true,
+    allowRecoveredIntermediateToolError: true,
+    taskToken: token,
+    phase: 'build'
+  })) {
+    return { ok: false };
+  }
+  if (inv.scope_diff_verdict?.status !== 'WITHIN_FROZEN_SCOPE' ||
+      (inv.scope_diff_verdict.violations || []).length > 0 ||
+      (inv.scope_diff_verdict.intent_violations || []).length > 0 ||
+      !Array.isArray(inv.scope_diff_verdict.changed_paths) ||
+      inv.scope_diff_verdict.changed_paths.length === 0) {
+    return { ok: false };
+  }
+  const bindingForScope = binding.state === 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'
+    ? { ...binding, state: 'ARMED' }
+    : binding;
+  let approvedFiles = [];
+  let base = null;
+  try {
+    if (task.derived_build_scope) {
+      const frozen = derivedScope.verifyFrozen(ROOT, token, bindingForScope, task.derived_build_scope, {
+        conversation: binding.conversation_id,
+        generation: binding.plan_provider_generation_id ?? null,
+        planFile: binding.build_plan_file,
+        planSha: binding.build_plan_sha256
+      });
+      if (sha256File(derivedScope.frozenPath(ROOT, token)) !== binding.frozen_build_scope_sha256) {
+        return { ok: false };
+      }
+      approvedFiles = frozen.proposal.files;
+      base = derivedScope.readBase(ROOT, token, bindingForScope);
+      if (frozen.execution_base_head) base = { ...base, head: frozen.execution_base_head };
+    } else if (Array.isArray(inv.approved_write_scope) && inv.approved_write_scope.length > 0) {
+      const scopeSha = crypto.createHash('sha256')
+        .update(JSON.stringify(inv.approved_write_scope))
+        .digest('hex').toUpperCase();
+      if (scopeSha !== inv.approved_write_scope_sha256 ||
+          scopeSha !== binding.approved_write_scope_sha256) {
+        return { ok: false };
+      }
+      base = binding.derived_scope_base ? derivedScope.readBase(ROOT, token, bindingForScope) : null;
+      approvedFiles = explicitBuildFilesAtBaseHead(task.workspace, base, inv.approved_write_scope);
+    } else {
+      return { ok: false };
+    }
+    if (!base || (inv.base_head && base.head !== inv.base_head)) return { ok: false };
+    const lockedPaths = task.run_artifact_inheritance
+      ? [
+          ...(task.run_artifact_inheritance.completed_artifacts || []).map((a) => a.path),
+          ...(task.run_artifact_inheritance.preexisting_user_dirty || []).map((d) => d.path)
+        ]
+      : undefined;
+    const liveDiff = derivedScope.inspectBuildDiff(
+      task.workspace, base, approvedFiles, lockedPaths ? { lockedPaths } : {}
+    );
+    if (liveDiff.status !== 'WITHIN_FROZEN_SCOPE' ||
+        (liveDiff.violations || []).length > 0 ||
+        (liveDiff.intent_violations || []).length > 0 ||
+        !Array.isArray(liveDiff.changed_paths) ||
+        liveDiff.changed_paths.length === 0) {
+      return { ok: false };
+    }
+    const sortedLive = JSON.stringify([...liveDiff.changed_paths].sort());
+    const sortedInv = JSON.stringify([...inv.scope_diff_verdict.changed_paths].sort());
+    const sortedRec = JSON.stringify([...(recovery.scope_diff_verdict?.changed_paths || [])].sort());
+    if (sortedLive !== sortedInv || sortedLive !== sortedRec) return { ok: false };
+    const artifactPaths = new Set(liveDiff.changed_paths);
+    for (const rel of artifactPaths) derivedScope.safeFile(task.workspace, rel);
+    const fingerprints = derivedScope.dirtySnapshot(task.workspace).filter((item) => artifactPaths.has(item.path));
+    if (fingerprints.length !== artifactPaths.size ||
+        fingerprints.some((item) => !/^[A-F0-9]{64}$|^ABSENT$/.test(item.sha256)) ||
+        JSON.stringify(fingerprints) !== JSON.stringify(recovery.artifact_fingerprints)) return { ok: false };
+  } catch {
+    return { ok: false };
+  }
+  const resultEvent = parseJsonl(inv.events_file).find((ev) => ev && ev.type === 'result');
+  if (!resultEvent || typeof resultEvent.visible_response_sanitized !== 'string') return { ok: false };
+  return {
+    ok: true,
+    recoveryFile,
+    recoverySha256: sha256File(recoveryFile),
+    recovery,
+    visibleResponse: resultEvent.visible_response_sanitized,
+    completedAt: inv.failed_at || resultEvent.timestamp || recovery.recorded_at
+  };
+}
+
 function collectAgyBuild(token) {
   sanitizeToken(token);
   const taskFile = taskPath(token);
@@ -1824,13 +1995,22 @@ function collectAgyBuild(token) {
   const task = readJsonMaybe(taskFile);
   const dispatch = readJsonMaybe(dispatchFile);
   const inv = readJsonMaybe(invFile);
-  if (!task || task.executor !== 'agy-cli' || !inv || inv.status !== 'BUILD_EXEC_COMPLETED' ||
-      inv.no_retry !== true || inv.task_token !== token || inv.task_id !== task.task_id ||
-      inv.observed_conversation_id !== inv.conversation_id || inv.model_verified !== true ||
-      inv.events_truncated === true || inv.visible_response_truncated === true ||
-      !inv.local_invocation_id || !inv.events_file || !fs.existsSync(inv.events_file) ||
-      sha256File(inv.events_file) !== inv.events_sha256 ||
-      !verifyAgyEventStream(inv.events_file, inv, { requireResponseSha: true, requireNoTruncation: true })) {
+  const recovered = (task && task.executor === 'agy-cli' && inv && inv.status === 'BUILD_EXEC_UNCERTAIN_NO_RETRY')
+    ? verifyRecoveredAgyBuildEvidence(token, task, invFile, inv)
+    : null;
+  if (recovered && !recovered.ok) {
+    return fail('AGY_BUILD_RECOVERY_EVIDENCE_INVALID', 'AGY Build recovery evidence could not be verified', { task_token: token });
+  }
+  const completedValid = Boolean(
+    task && task.executor === 'agy-cli' && inv && inv.status === 'BUILD_EXEC_COMPLETED' &&
+    inv.no_retry === true && inv.task_token === token && inv.task_id === task.task_id &&
+    inv.observed_conversation_id !== undefined && inv.observed_conversation_id === inv.conversation_id &&
+    inv.model_verified === true && inv.events_truncated !== true && inv.visible_response_truncated !== true &&
+    inv.local_invocation_id && inv.events_file && fs.existsSync(inv.events_file) &&
+    sha256File(inv.events_file) === inv.events_sha256 &&
+    verifyAgyEventStream(inv.events_file, inv, { requireResponseSha: true, requireNoTruncation: true })
+  );
+  if (!completedValid && !recovered?.ok) {
     return fail('AGY_BUILD_EVIDENCE_INVALID', 'AGY Build evidence could not be verified', { task_token: token });
   }
   let inheritanceEvidence = null;
@@ -1847,7 +2027,7 @@ function collectAgyBuild(token) {
     generation_id: inv.provider_generation_id ?? null,
     local_invocation_id: inv.local_invocation_id,
     workspace: task.workspace,
-    final_response_time: inv.completed_at
+    final_response_time: recovered ? recovered.completedAt : inv.completed_at
   };
   let result;
   try {
@@ -1871,7 +2051,8 @@ function collectAgyBuild(token) {
           build_local_invocation_id: inv.local_invocation_id
         }, { kind: 'AGY_BUILD_PHASE', verified_plan_collection_sha256: prior.collection_commit.collection_sha256 });
       } else if (prior?.state !== 'RUNNING') {
-        prior = writeStateUnlocked(token, 'RUNNING', { operation: 'collect-build', executor: 'agy-cli' });
+        prior = writeStateUnlocked(token, 'RUNNING', { operation: 'collect-build', executor: 'agy-cli' },
+          prior?.state === 'NEEDS_CONTROLLER_DECISION' ? { kind: 'CONTROLLER_RESUME' } : {});
       }
       const verdict = inv.scope_diff_verdict || { status: 'SCOPE_UNVERIFIED' };
       const collection = {
@@ -1889,16 +2070,16 @@ function collectAgyBuild(token) {
           plan_local_invocation_id: inv.plan_local_invocation_id
         },
         response_evidence: {
-          timestamp: inv.completed_at,
+          timestamp: recovered ? recovered.completedAt : inv.completed_at,
           conversation_id: inv.conversation_id,
           generation_id: inv.provider_generation_id ?? null,
           requested_model: inv.requested_model,
           observed_model: inv.observed_model,
           model: inv.observed_model,
           model_verified: inv.model_verified === true,
-          final_response_text: inv.visible_response || null,
-          final_response_sha256: inv.response_sha256,
-          final_response_chars: inv.response_chars,
+          final_response_text: recovered ? recovered.visibleResponse : (inv.visible_response || null),
+          final_response_sha256: recovered ? recovered.recovery.response_sha256 : inv.response_sha256,
+          final_response_chars: recovered ? recovered.recovery.response_chars : inv.response_chars,
           token_present: true
         },
         usage_evidence: {
@@ -1913,6 +2094,17 @@ function collectAgyBuild(token) {
         },
         ...(inv.frozen_build_scope_sha256 ? { frozen_build_scope_sha256: inv.frozen_build_scope_sha256, derived_scope_verdict: verdict } : {}),
         ...(inheritanceEvidence ? { inheritance_evidence: inheritanceEvidence } : {}),
+        ...(recovered ? {
+          original_build_status: 'BUILD_EXEC_UNCERTAIN_NO_RETRY',
+          original_submission_state: 'UNKNOWN',
+          collection_policy: 'RECOVERED_INTERMEDIATE_TOOL_ERROR_REQUIRES_REVIEW',
+          recovery_evidence: {
+            path: recovered.recoveryFile,
+            sha256: recovered.recoverySha256,
+            recovered_tool_errors: recovered.recovery.recovered_tool_errors,
+            previously_archived_unknown: recovered.recovery.previously_archived_unknown === true
+          }
+        } : {}),
         approved_build_scope_sha256: inv.approved_write_scope_sha256,
         scope_diff_verdict: verdict,
         dispatch: dispatch ? { path: dispatchFile, ...dispatch } : null,

@@ -241,3 +241,24 @@ test('observed classification rejects ambiguous identity, multiple genuine work 
       'CONTINUATION_UNCLAIMED_REAL_TERMINAL');
   }finally{f.cleanup()}
 });
+
+test('unknown or zero-claim continuation records remain UNKNOWN and never convert into settled/sent claims',()=>{
+  const f=observedFixture();
+  try{
+    const noClaim=continuationDecision({
+      observed:true,binding:f.binding,lease:f.lease,settlements:[],
+      responses:f.responses,transcript:f.transcript,handoffs:f.handoffs,
+      dispatch:f.dispatch,task:f.task,planArtifact:f.planArtifact
+    });
+    assert.equal(noClaim.status,'CONTINUATION_UNCLAIMED_REAL_TERMINAL');
+    assert.equal(noClaim.send_state,'UNKNOWN');
+    assert.equal(noClaim.receipt_claimed,false);
+    assert.equal(noClaim.claim_id,null);
+
+    const mismatchedLease=continuationDecision({
+      claim:baseClaim(),claimFile,binding,
+      lease:{state:'UNKNOWN',task_token:'OTHER_TASK_123456',identity_sha256:'A'.repeat(64)}
+    });
+    assert.equal(mismatchedLease.status,'CONTINUATION_REGISTERED_BINDING_MISMATCH_NO_SEND');
+  }finally{f.cleanup()}
+});

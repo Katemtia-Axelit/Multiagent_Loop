@@ -1129,6 +1129,299 @@ function summarizeStreamAnomaly(parsedEvents, reduced, {
   };
 }
 
+const READ_ONLY_RECOVERABLE_TOOL_NAMES = Object.freeze(new Set(['read_file']));
+const RECOVERABLE_INTERMEDIATE_STREAM_REASONS = Object.freeze(new Set([
+  'AGY_VISIBLE_STREAM_AMBIGUOUS',
+  'TOOL_STEP_ERROR_WITH_STREAM_DELTAS'
+]));
+const FORBIDDEN_RECOVERY_ERROR_TEXT_RE = /\b(?:permission|auto-denied|headless\s+mode\s+cannot\s+prompt|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|UNAUTHENTICATED|AUTH_REQUIRED|ECONNREFUSED|ECONNRESET|ETIMEDOUT|MODEL_NOT_FOUND|MODEL_UNAVAILABLE)\b/i;
+const FORBIDDEN_VISIBLE_RESPONSE_MARKER_RE = /(?:headless\s+mode\s+cannot\s+prompt|was\s+auto-denied|\b(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|UNAUTHENTICATED|AUTH_REQUIRED)\b)/i;
+
+/**
+ * Pure predicate distinguishing a demonstrably intermediate, recovered
+ * read-only tool error (`read_file`) on an otherwise intact terminal Build
+ * stream from ambiguous, truncated, permission-denied, or unrecovered runs.
+ * Exit code 0 alone is never sufficient; caller must still verify task,
+ * session, model, frozen/approved write scope, real workspace artifacts, and
+ * independent Controller review.
+ */
+function classifyRecoveredIntermediateToolError(parsedEvents, reduced = null, {
+  expectedConversationId = null,
+  expectedModel = null,
+  phase = 'build',
+  taskToken = null,
+  eventsTruncated = false,
+  eventsDroppedCount = 0
+} = {}) {
+  const rejected = new Set();
+  const addReject = (code) => { if (code) rejected.add(code); };
+
+  if (phase !== 'build') addReject('NON_BUILD_PHASE_UNSUPPORTED');
+  if (eventsTruncated === true) addReject('TRUNCATED_EVENTS_FILE');
+  if (Number.isInteger(eventsDroppedCount) && eventsDroppedCount > 0) addReject('DROPPED_STREAM_EVENTS');
+  if (!isValidUuid(expectedConversationId)) addReject('EXPECTED_CONVERSATION_ID_INVALID');
+  if (typeof expectedModel !== 'string' || !Object.hasOwn(ALLOWED_MODELS, expectedModel)) {
+    addReject('EXPECTED_MODEL_INVALID');
+  }
+  if (typeof taskToken !== 'string' || !TOKEN.test(taskToken)) addReject('TASK_TOKEN_INVALID');
+  if (!Array.isArray(parsedEvents) || parsedEvents.length === 0) addReject('EMPTY_STREAM_EVENTS');
+
+  const events = Array.isArray(parsedEvents) ? parsedEvents : [];
+  const inits = [];
+  const results = [];
+  const errorEvents = [];
+  const summaries = [];
+  const stepUpdates = [];
+  let sawResult = false;
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (!ev || typeof ev !== 'object') {
+      addReject('MALFORMED_STREAM_EVENT');
+      continue;
+    }
+    if (ev.conversation_id && ev.conversation_id !== expectedConversationId) {
+      addReject('CONVERSATION_MISMATCH');
+    }
+    if (ev.type === 'init') {
+      if (stepUpdates.length > 0 || sawResult) addReject('INIT_OUT_OF_ORDER');
+      inits.push(ev);
+    } else if (ev.type === 'step_update') {
+      if (sawResult) addReject('STEP_AFTER_RESULT');
+      stepUpdates.push({ ev, order: i });
+    } else if (ev.type === 'result') {
+      sawResult = true;
+      results.push(ev);
+    } else if (ev.type === 'error') {
+      errorEvents.push(ev);
+    } else if (ev.type === 'visible_diagnostic_summary') {
+      summaries.push(ev);
+    }
+  }
+
+  if (inits.length !== 1) addReject(inits.length === 0 ? 'STREAM_INITIALIZATION_MISSING' : 'DUPLICATE_INIT');
+  if (results.length !== 1) addReject(results.length === 0 ? 'MISSING_TERMINAL_RESULT' : 'MULTIPLE_RESULTS');
+  if (errorEvents.length > 0) addReject('STREAM_ERROR_EVENT_PRESENT');
+
+  const init = inits[0] || null;
+  if (init) {
+    if (init.conversation_id !== expectedConversationId) addReject('INIT_CONVERSATION_MISMATCH');
+    if (init.model !== expectedModel) addReject('INIT_MODEL_MISMATCH');
+  }
+
+  if (reduced && typeof reduced === 'object') {
+    if (reduced.conversation_mismatch === true) addReject('CONVERSATION_MISMATCH');
+    if (reduced.conversation_id !== expectedConversationId) addReject('REDUCED_CONVERSATION_MISMATCH');
+    if (reduced.model_verified !== true || reduced.observed_model !== expectedModel) {
+      addReject('REDUCED_MODEL_UNVERIFIED');
+    }
+    if (reduced.visible_response_truncated === true) addReject('TRUNCATED_DISK_PROJECTION');
+    if (Array.isArray(reduced.stream_anomaly_reasons)) {
+      for (const reason of reduced.stream_anomaly_reasons) {
+        if (!RECOVERABLE_INTERMEDIATE_STREAM_REASONS.has(reason)) addReject(reason);
+      }
+    }
+    if (Array.isArray(reduced.errors)) {
+      for (const err of reduced.errors) {
+        if (err?.error_code !== 'AGY_VISIBLE_STREAM_AMBIGUOUS' ||
+            FORBIDDEN_RECOVERY_ERROR_TEXT_RE.test(err?.sanitized_message || '')) {
+          addReject(err?.error_code || 'REDUCED_ERROR_PRESENT');
+        }
+      }
+    }
+  }
+
+  for (const s of summaries) {
+    const anomaly = s?.stream_anomaly;
+    if (!anomaly || typeof anomaly !== 'object') continue;
+    if (anomaly.disk_projection_truncated === true) addReject('TRUNCATED_DISK_PROJECTION');
+    if (anomaly.events_truncated === true) addReject('TRUNCATED_EVENTS_FILE');
+    if (Number.isInteger(anomaly.events_dropped_count) && anomaly.events_dropped_count > 0) {
+      addReject('DROPPED_STREAM_EVENTS');
+    }
+    if (Array.isArray(anomaly.reason_codes)) {
+      for (const reason of anomaly.reason_codes) {
+        if (!RECOVERABLE_INTERMEDIATE_STREAM_REASONS.has(reason)) addReject(reason);
+      }
+    }
+  }
+
+  const result = results[0] || null;
+  let visibleText = null;
+  let responseSha = null;
+  let responseChars = 0;
+
+  if (result) {
+    if (!/^success$/i.test(result.status || '') || result.is_error === true) {
+      addReject('RESULT_NOT_SUCCESS');
+    }
+    if (result.error_message) addReject('RESULT_ERROR_MESSAGE_PRESENT');
+    if (result.visible_response_truncated === true) addReject('TRUNCATED_DISK_PROJECTION');
+    if (result.conversation_id && result.conversation_id !== expectedConversationId) {
+      addReject('RESULT_CONVERSATION_MISMATCH');
+    }
+    visibleText = typeof result._visible_response === 'string'
+      ? result._visible_response
+      : (typeof result.visible_response_sanitized === 'string' ? result.visible_response_sanitized : null);
+    responseChars = Number.isSafeInteger(result.response_chars) ? result.response_chars : 0;
+    responseSha = typeof result.response_sha256 === 'string' ? result.response_sha256 : null;
+
+    if (typeof visibleText !== 'string' || visibleText.length === 0 || responseChars <= 0) {
+      addReject('EMPTY_VISIBLE_RESPONSE');
+    } else {
+      if (visibleText.length !== responseChars) addReject('RESPONSE_LENGTH_MISMATCH');
+      if (!/^[A-F0-9]{64}$/.test(responseSha || '') || sha256(visibleText) !== responseSha) {
+        addReject('RESPONSE_SHA256_MISMATCH');
+      }
+      if (reduced && typeof reduced.visible_response === 'string' && reduced.visible_response !== visibleText) {
+        addReject('RESULT_DELTA_CONFLICT');
+      }
+      if (FORBIDDEN_VISIBLE_RESPONSE_MARKER_RE.test(visibleText)) {
+        addReject('FORBIDDEN_ERROR_TEXT_IN_RESPONSE');
+      }
+      const lastLine = visibleText.trimEnd().split(/\r?\n/).at(-1)?.trim() || '';
+      if (!taskToken || lastLine !== 'TASK_TOKEN: ' + taskToken) {
+        addReject('TERMINAL_TASK_TOKEN_MISMATCH');
+      }
+    }
+  }
+
+  const recoveredToolErrors = [];
+  const errorEntries = stepUpdates.filter(({ ev }) => ev.is_error === true);
+  if (errorEntries.length === 0) {
+    addReject('NO_TOOL_STEP_ERROR_TO_RECOVER');
+  }
+
+  let lastToolStepIndex = -1;
+  const responseStepStates = new Map();
+  for (const { ev } of stepUpdates) {
+    const stepType = typeof ev.step_type === 'string' ? ev.step_type : '';
+    if (/^(?:tool|tool_call)$/i.test(stepType) && Number.isInteger(ev.step_index)) {
+      lastToolStepIndex = Math.max(lastToolStepIndex, ev.step_index);
+    }
+    if (/^agent_response$/i.test(stepType)) {
+      if (!Number.isInteger(ev.step_index) || !/^(?:ACTIVE|DONE)$/i.test(ev.state || '')) {
+        addReject('AGENT_RESPONSE_STEP_INVALID');
+      } else {
+        const prev = responseStepStates.get(ev.step_index) || { done: false };
+        if (prev.done) addReject('AGENT_RESPONSE_DUPLICATE_DONE');
+        responseStepStates.set(ev.step_index, { done: prev.done || /^DONE$/i.test(ev.state || '') });
+      }
+    }
+  }
+  if (responseStepStates.size > 0) {
+    const finalResp = [...responseStepStates.entries()].filter(([idx]) => idx > lastToolStepIndex);
+    if (finalResp.length !== 1 || finalResp[0][1].done !== true) {
+      addReject('FINAL_RESPONSE_STEP_AMBIGUOUS');
+    }
+  }
+
+  for (const { ev, order } of stepUpdates) {
+    if (ev.visible_delta_truncated === true) addReject('OVERSIZED_VISIBLE_DELTA');
+    if (ev.is_error !== true) continue;
+    const stepType = typeof ev.step_type === 'string' ? ev.step_type : '';
+    const toolName = typeof ev.tool_name === 'string' ? ev.tool_name : '';
+    if (!/^(?:tool|tool_call)$/i.test(stepType)) {
+      addReject('NON_TOOL_STEP_ERROR');
+      continue;
+    }
+    if (!READ_ONLY_RECOVERABLE_TOOL_NAMES.has(toolName)) {
+      addReject('TOOL_ERROR_NOT_RECOVERABLE_ALLOWLIST');
+      continue;
+    }
+    if (!Number.isInteger(ev.step_index) || ev.step_index < 0) {
+      addReject('TOOL_STEP_INDEX_INVALID');
+      continue;
+    }
+    if (typeof ev._visible_delta === 'string' && ev._visible_delta.length > 0) {
+      addReject('TOOL_STEP_WITH_VISIBLE_DELTA');
+      continue;
+    }
+    const laterSteps = stepUpdates.filter((later) => later.order > order);
+    const continuedCleanly = laterSteps.some((later) =>
+      later.ev.is_error !== true &&
+      (!Number.isInteger(later.ev.step_index) || later.ev.step_index > ev.step_index)
+    );
+    if (!continuedCleanly) {
+      addReject('TOOL_ERROR_NOT_FOLLOWED_BY_CONTINUED_WORK');
+      continue;
+    }
+    recoveredToolErrors.push({
+      step_index: ev.step_index,
+      step_type: stepType,
+      tool_name: toolName,
+      state: ev.state ?? null,
+      target_path_rel: ev.target_path_rel ?? null
+    });
+  }
+
+  const eligible = rejected.size === 0 && recoveredToolErrors.length === errorEntries.length && recoveredToolErrors.length > 0;
+  return {
+    eligible,
+    code: eligible ? 'RECOVERED_INTERMEDIATE_READ_TOOL_ERROR' : [...rejected].sort()[0] || 'RECOVERY_NOT_ELIGIBLE',
+    recovered_tool_errors: eligible ? recoveredToolErrors : [],
+    rejected_reasons: [...rejected].sort(),
+    response_sha256: eligible ? responseSha : null,
+    response_chars: eligible ? responseChars : 0
+  };
+}
+
+/**
+ * Pure verification of a persisted Build intermediate-tool-error recovery
+ * sidecar against its immutable invocation journal and envelope/binding.
+ */
+function verifyRecoveredAgyBuildSidecarShape(recovery, inv, binding, task) {
+  if (!recovery || typeof recovery !== 'object' || Array.isArray(recovery)) return false;
+  if (!inv || typeof inv !== 'object' || !binding || typeof binding !== 'object' || !task || typeof task !== 'object') {
+    return false;
+  }
+  const token = task.task_token;
+  if (!TOKEN.test(token || '') || !task.task_id) return false;
+  return (
+    recovery.schema_version === 1 &&
+    recovery.status === 'RECOVERED_INTERMEDIATE_TOOL_ERROR_NO_RETRY' &&
+    recovery.no_retry === true &&
+    recovery.review_required === true &&
+    recovery.executor === EXECUTOR_ID &&
+    recovery.phase === 'BuildComplete' &&
+    recovery.task_token === token &&
+    recovery.task_id === task.task_id &&
+    recovery.original_build_status === 'BUILD_EXEC_UNCERTAIN_NO_RETRY' &&
+    recovery.original_submission_state === 'UNKNOWN' &&
+    inv.executor === EXECUTOR_ID &&
+    inv.status === 'BUILD_EXEC_UNCERTAIN_NO_RETRY' &&
+    inv.submission_state === 'UNKNOWN' &&
+    inv.no_retry === true &&
+    inv.task_token === token &&
+    inv.task_id === task.task_id &&
+    isValidUuid(inv.conversation_id) &&
+    inv.observed_conversation_id === inv.conversation_id &&
+    isValidLocalInvocationId(inv.local_invocation_id) &&
+    recovery.conversation_id === inv.conversation_id &&
+    recovery.local_invocation_id === inv.local_invocation_id &&
+    recovery.plan_local_invocation_id === inv.plan_local_invocation_id &&
+    binding.executor === EXECUTOR_ID &&
+    binding.phase === 'BuildComplete' &&
+    binding.no_retry === true &&
+    ['ARMED', 'OPERATOR_ARCHIVED_UNKNOWN_NO_RETRY'].includes(binding.state) &&
+    binding.task_token === token &&
+    binding.task_id === task.task_id &&
+    binding.conversation_id === inv.conversation_id &&
+    binding.plan_local_invocation_id === inv.plan_local_invocation_id &&
+    recovery.binding_state === binding.state &&
+    /^[A-F0-9]{64}$/.test(recovery.invocation_sha256 || '') &&
+    /^[A-F0-9]{64}$/.test(recovery.events_sha256 || '') &&
+    /^[A-F0-9]{64}$/.test(recovery.response_sha256 || '') &&
+    Number.isSafeInteger(recovery.response_chars) &&
+    recovery.response_chars > 0 &&
+    recovery.events_sha256 === inv.events_sha256 &&
+    (!inv.response_sha256 || inv.response_sha256 === recovery.response_sha256) &&
+    Array.isArray(recovery.recovered_tool_errors) &&
+    recovery.recovered_tool_errors.length > 0 &&
+    recovery.recovered_tool_errors.every((e) => e && READ_ONLY_RECOVERABLE_TOOL_NAMES.has(e.tool_name))
+  );
+}
+
 /**
  * Honestly classify a non-successful AGY CLI execution.
  * Distinguishes explicit `QUOTA_EXHAUSTED` from `NETWORK_ERROR`, `MODEL_ERROR`,
@@ -1437,6 +1730,10 @@ module.exports = {
   QUOTA_GROUP_EXPIRY_MS,
   QUOTA_EVIDENCE_LIMIT,
   QUOTA_EVIDENCE_SCHEMA,
+  READ_ONLY_RECOVERABLE_TOOL_NAMES,
+  RECOVERABLE_INTERMEDIATE_STREAM_REASONS,
+  classifyRecoveredIntermediateToolError,
+  verifyRecoveredAgyBuildSidecarShape,
   planTerminalProtocolVerdict,
   canFallbackNextTaskToCursor,
   isAgyDirectAgent,

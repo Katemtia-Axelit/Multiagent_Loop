@@ -195,6 +195,37 @@ if (mode === 'accept-edits') {
     }) + '\\n');
     process.exit(0);
   }
+  if (scenario === 'build-read-err-recovered' || scenario === 'build-read-err-delta-conflict' ||
+      scenario === 'build-read-err-edit' || scenario === 'build-read-err-no-changes') {
+    const body = 'Build verified after read_file recovery.\\n' + 'H'.repeat(5116) + '\\nTASK_TOKEN: ' + token;
+    process.stdout.write(JSON.stringify({
+      type: 'step_update', step_index: 23, step_type: 'tool_call',
+      tool_name: scenario === 'build-read-err-edit' ? 'edit_file' : 'read_file',
+      state: 'ERROR', is_error: true, path: 'src/missing.js'
+    }) + '\\n');
+    if (scenario !== 'build-read-err-no-changes') {
+      fs.writeFileSync(path.join(process.cwd(), 'src', 'app.js'), 'module.exports = "updated-1921";\\n');
+    }
+    process.stdout.write(JSON.stringify({
+      type: 'step_update', step_index: 24, step_type: 'tool_call',
+      tool_name: 'edit_file', state: 'COMPLETED', path: 'src/app.js'
+    }) + '\\n');
+    const deltaText = scenario === 'build-read-err-delta-conflict'
+      ? 'CONFLICTING_DELTA\\nTASK_TOKEN: ' + token
+      : body;
+    process.stdout.write(JSON.stringify({
+      type: 'step_update', conversation_id: conv, step_index: 25, step_type: 'agent_response',
+      state: 'ACTIVE', text_delta: deltaText.slice(0, 1200)
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'step_update', conversation_id: conv, step_index: 25, step_type: 'agent_response',
+      state: 'DONE', text_delta: deltaText.slice(1200)
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'result', status: 'SUCCESS', is_error: false, response: body
+    }) + '\\n');
+    process.exit(0);
+  }
   if (process.env.FAKE_AGY_DIRECT_AGENT === '1') {
     if (args.includes('--conversation')) {
       process.stderr.write('AGY_STUB_DIRECT_AGENT_MUST_NOT_PASS_CONVERSATION\\n');
@@ -511,6 +542,10 @@ for (const supplemental of [false, true]) test(supplemental
     assert.equal(built.json.terminal_wake.target_repo, 'Katemtia-Axelit/Multiagent_Loop');
     assert.equal(built.json.terminal_wake.target_pr, 125);
     assert.equal(built.json.terminal_wake.recipient_received, false);
+    assert.equal(built.json.controller_continuation && typeof built.json.controller_continuation, 'object');
+    assert.equal(built.json.controller_continuation.code, 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND');
+    assert.equal(built.json.controller_continuation.recipient_received, false);
+    assert.equal(built.json.controller_continuation.recipient_processed, false);
     assert.notEqual(built.json.terminal_wake.event_message_id, sendOut.json.terminal_wake.event_message_id);
     const buildWake = JSON.parse(fs.readFileSync(
       path.join(root, 'dispatcher', 'messages', built.json.terminal_wake.event_message_id + '.json'), 'utf8'));
@@ -2297,5 +2332,430 @@ test('AR05-like exit-0 ambiguous truncated Plan stream preserves FAILED_UNKNOWN_
     assert.equal(fs.existsSync(path.join(root, 'collections', token + '.json')), false);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+for (const archivedUnknown of [false, true]) test(archivedUnknown
+  ? 'AGY Build 1921-like recovered intermediate read_file error recovers from formally archived UNKNOWN without editing history or releasing another lease'
+  : 'AGY Build 1921-like recovered intermediate read_file error stays UNKNOWN until write-once recovery, then collects and requires review', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), archivedUnknown ? 'agy-1921-arch-' : 'agy-1921-arm-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeSyntheticRepo(base, 'ws-main');
+  const stub = makeFakeAgyStub(base);
+  const token = archivedUnknown ? 'DOT_AGY_1921_ARCHIVED_20261228' : 'DOT_AGY_1921_ARMED_20261228';
+  const planToken = archivedUnknown ? 'PLAN_AGY_1921_ARCHIVED_20261228' : 'PLAN_AGY_1921_ARMED_20261228';
+  const taskId = archivedUnknown ? 'DOT-AGY-1921-ARCH-001' : 'DOT-AGY-1921-ARM-001';
+  const batchId = archivedUnknown ? 'BATCH_AGY_1921_ARCH_01' : 'BATCH_AGY_1921_ARM_01';
+  const env = {
+    CONTROLLER_LOOP_ROOT: root,
+    CONTROLLER_LOOP_WS_MAIN: repo,
+    CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_VERIFY_TARGET: '1',
+    CONTROLLER_LOOP_WAKE_POST_COMMENT: '1',
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1',
+    FAKE_AGY_SCENARIO: 'happy'
+  };
+
+  try {
+    const saved = { ws: process.env.CONTROLLER_LOOP_WS_MAIN, agy: process.env.CONTROLLER_LOOP_TOOL_AGY };
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+    try {
+      poolStore.writeConfig(root, {
+        schema_version: 1,
+        capacity: 1,
+        resources: [{
+          worker_id: 'agy-slot-1',
+          project_id: 'Multiagent_Loop',
+          workspace_id: 'main',
+          workspace_path: repo,
+          controller_id: '01a2785c-625d-79a1-b728-68899efd09e7',
+          executor: 'agy-cli',
+          status: 'REGISTERED'
+        }]
+      });
+    } finally {
+      if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+      if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+    }
+
+    fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'dispatch-prompts'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'dispatch-plans', token + '.json'), JSON.stringify({
+      schema_version: 1,
+      executor: 'agy-cli',
+      task_token: token,
+      task_id: taskId,
+      batch_id: batchId,
+      batch_title: 'Synthetic AGY 1921 Recovery Test',
+      create_batch_if_missing: true,
+      purpose: 'Verify Build recovery from intermediate read_file error without mutation or replay',
+      mode: 'Plan',
+      mutation: 'READ_ONLY',
+      allowed_write_files: [],
+      plan_token: planToken,
+      build_scope_policy: { kind: 'DERIVED_PLAN_V1', modules: ['src'], forbidden_paths: [] },
+      plan_model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+      build_model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+      deliverables: ['src/app.js'],
+      max_tool_calls: 10,
+      max_debug_cycles: 1,
+      workspace: repo
+    }, null, 2));
+    fs.writeFileSync(
+      path.join(root, 'dispatch-prompts', token + '.md'),
+      'Inspect src/app.js in read-only plan mode and propose a 1-file modification to update the greeting while preserving dirty.txt. '.repeat(3)
+    );
+
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Synthetic AGY 1921 Recovery Test'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, token, taskId,
+      'Verify Build recovery from intermediate read_file error without mutation or replay'], env).status, 0);
+    assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['prepare', token], env).status, 0);
+    assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['preflight', token], env).status, 0);
+
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+    try {
+      assert.equal(poolStore.acquireSlotLease(root, {
+        worker_id: 'agy-slot-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+        workspace_path: repo, controller_id: '01a2785c-625d-79a1-b728-68899efd09e7', executor: 'agy-cli',
+        task_id: taskId, task_token: token, owner: 'test-1921'
+      }).ok, true);
+    } finally {
+      if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+      if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+    }
+
+    const bindRes = cp.spawnSync(process.execPath, [
+      '-e',
+      'const d = require("./src/dispatch/controller-dispatch-task.js"); const { m, e } = d.load(process.argv[1]); d.prepareAgyPlanBinding(m, e, { root: process.env.CONTROLLER_LOOP_ROOT });',
+      token
+    ], { cwd: CODE_ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env: { ...process.env, ...env } });
+    assert.equal(bindRes.status, 0, bindRes.stdout + bindRes.stderr);
+
+    // Persist dispatch-auto + dispatch-auto-runtime for formal archive path if archivedUnknown is true.
+    const envSha = shaFile(path.join(root, 'envelopes', token + '.json'));
+    fs.mkdirSync(path.join(root, 'state', 'dispatch-auto'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'state', 'dispatch-auto-runtime'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'state', 'dispatch-auto', token + '.json'), JSON.stringify({
+      schema_version: 1, task_token: token, task_id: taskId, executor: 'agy-cli',
+      envelope_sha256: envSha, requested_mode: 'Plan', status: 'SEND_INTENT_NO_AUTO_RETRY',
+      created_at: new Date().toISOString()
+    }, null, 2));
+    fs.writeFileSync(path.join(root, 'state', 'dispatch-auto-runtime', token + '.json'), JSON.stringify({
+      schema_version: 1, task_token: token, task_id: taskId, status: 'STARTING',
+      envelope_sha256: envSha, no_retry: true, runner_exit_code: 0,
+      runner_exited_at: new Date().toISOString(), started_at: new Date().toISOString()
+    }, null, 2));
+
+    assert.equal(runNode('src/driver/agy-primary-task-runner.js', ['send', token], {
+      ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-slot-1'
+    }).status, 0);
+    assert.equal(runNode('src/collect/controller-loop.js', ['collect-plan', token], env).status, 0);
+    assert.equal(runNode('src/collect/controller-loop.js', ['review', token, 'ACCEPTED', 'Plan approved'], env).status, 0);
+    const reviewSha = shaFile(path.join(root, 'reviews', token + '.json'));
+    assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['freeze-build-scope', token, reviewSha], env).status, 0);
+    assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['arm-build', token], env).status, 0);
+
+    // Invoke Build with 1921-shaped intermediate read_file error: MUST fail closed to BUILD_EXEC_UNCERTAIN_NO_RETRY + UNKNOWN.
+    const buildRes = runNode('src/dispatch/controller-dispatch-task.js', ['invoke-build', token], {
+      ...env, FAKE_AGY_SCENARIO: 'build-read-err-recovered'
+    });
+    assert.notEqual(buildRes.status, 0);
+    const invFile = path.join(root, 'state', 'agy-build-invocations', token + '.json');
+    const eventsFile = path.join(root, 'state', 'agy-cli', token + '.build.events.jsonl');
+    const inv = JSON.parse(fs.readFileSync(invFile, 'utf8'));
+    assert.equal(inv.status, 'BUILD_EXEC_UNCERTAIN_NO_RETRY');
+    assert.equal(inv.submission_state, 'UNKNOWN');
+    assert.equal(inv.no_retry, true);
+    assert.equal(inv.model_verified, true);
+    assert.equal(inv.observed_model, 'gemini-4-hydrogen-high');
+    assert.equal(inv.events_truncated, false);
+    assert.equal(inv.visible_response_truncated, false);
+    assert.equal(inv.scope_diff_verdict.status, 'WITHIN_FROZEN_SCOPE');
+    assert.equal(inv.intermediate_tool_error_verdict.eligible, true, JSON.stringify(inv.intermediate_tool_error_verdict));
+    assert.equal(poolStore.readLease(root, 'agy-slot-1').state, 'UNKNOWN');
+
+    // Collect before recovery sidecar MUST fail closed.
+    const earlyCollect = runNode('src/collect/controller-loop.js', ['collect', token], env);
+    assert.notEqual(earlyCollect.status, 0);
+    assert.equal(fs.existsSync(path.join(root, 'collections', token + '.build.json')), false);
+
+    // Second invoke-build replay MUST be refused.
+    const replayBuild = runNode('src/dispatch/controller-dispatch-task.js', ['invoke-build', token], env);
+    assert.notEqual(replayBuild.status, 0);
+
+    let archiveFile = null;
+    let archiveShaBefore = null;
+    if (archivedUnknown) {
+      const archScript = [
+        'const d = require("./src/dispatch/controller-dispatch-task.js");',
+        'const { m, e } = d.load(process.argv[1]);',
+        'const probe = () => ({ matching_task_process_count: 0, shared_ui_lease_available: true, sampled_at: new Date().toISOString() });',
+        'd.forceArchiveStoppedUnknownBinding(m, e, { root: process.env.CONTROLLER_LOOP_ROOT, workspaceId: "main", confirmation: "USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY", occupancyProbe: probe });'
+      ].join(' ');
+      const archRun = cp.spawnSync(process.execPath, ['-e', archScript, token], {
+        cwd: CODE_ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env: { ...process.env, ...env }
+      });
+      assert.equal(archRun.status, 0, archRun.stdout + archRun.stderr);
+      assert.equal(poolStore.readLease(root, 'agy-slot-1').state, 'UNKNOWN');
+      archiveFile = path.join(root, 'state', 'cursor-wake-binding-archives', token + '.json');
+      archiveShaBefore = shaFile(archiveFile);
+    }
+
+    const bindingFile = bindingStore.taskBindingPath(root, token);
+    const invShaBefore = shaFile(invFile);
+    const eventsShaBefore = shaFile(eventsFile);
+    const bindingShaBefore = shaFile(bindingFile);
+
+    // Recover write-once sidecar without modifying historical records or touching leases.
+    const rec = runNode('src/dispatch/controller-dispatch-task.js', [
+      'recover-agy-build-tool-error', token, eventsShaBefore, 'CONTROLLER_CONFIRMED'
+    ], env);
+    assert.equal(rec.status, 0, rec.stdout + rec.stderr);
+    assert.equal(rec.json.stage, 'AGY_BUILD_TOOL_ERROR_RECOVERY_RECORDED_NO_RETRY');
+    assert.equal(rec.json.original_build_status, 'BUILD_EXEC_UNCERTAIN_NO_RETRY');
+    assert.equal(rec.json.original_submission_state, 'UNKNOWN');
+    assert.equal(rec.json.previously_archived_unknown, archivedUnknown);
+    assert.equal(rec.json.review_required, true);
+    assert.equal(rec.json.no_retry, true);
+
+    // Verify zero mutation of original files, no replay, no external claims.
+    assert.equal(shaFile(invFile), invShaBefore);
+    assert.equal(shaFile(eventsFile), eventsShaBefore);
+    assert.equal(shaFile(bindingFile), bindingShaBefore);
+    if (archivedUnknown) {
+      assert.equal(shaFile(archiveFile), archiveShaBefore);
+      assert.equal(poolStore.readLease(root, 'agy-slot-1').state, 'UNKNOWN');
+    } else {
+      assert.equal(poolStore.readLease(root, 'agy-slot-1').state, 'UNKNOWN');
+    }
+    assert.equal(fs.existsSync(path.join(root, 'state', 'cursor-wake-event-claims')), false);
+
+    // Duplicate recovery write MUST be refused (wx).
+    const dupRec = runNode('src/dispatch/controller-dispatch-task.js', [
+      'recover-agy-build-tool-error', token, eventsShaBefore, 'CONTROLLER_CONFIRMED'
+    ], env);
+    assert.notEqual(dupRec.status, 0);
+
+    // Collect Build -> review ACCEPTED -> resolve -> close batch.
+    const colBuild = runNode('src/collect/controller-loop.js', ['collect', token], env);
+    assert.equal(colBuild.status, 0, colBuild.stdout + colBuild.stderr);
+    const buildCol = JSON.parse(fs.readFileSync(path.join(root, 'collections', token + '.build.json'), 'utf8'));
+    assert.equal(buildCol.original_build_status, 'BUILD_EXEC_UNCERTAIN_NO_RETRY');
+    assert.equal(buildCol.original_submission_state, 'UNKNOWN');
+    assert.equal(buildCol.collection_policy, 'RECOVERED_INTERMEDIATE_TOOL_ERROR_REQUIRES_REVIEW');
+    assert.equal(buildCol.review_required, true);
+    assert.equal(buildCol.response_evidence.final_response_chars > 5100, true);
+    assert.equal(buildCol.recovery_evidence.previously_archived_unknown, archivedUnknown);
+
+    assert.equal(runNode('src/collect/controller-loop.js', ['review', token, 'ACCEPTED', 'Recovered Build reviewed'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['resolve', batchId, token, 'ACCEPTED', 'Done'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['close', batchId], env).status, 0);
+    if (!archivedUnknown) {
+      const settled = runNode('src/dispatch/controller-dispatch-task.js', ['settle-task-slot', token], env);
+      assert.notEqual(settled.status, 0);
+      assert.equal(settled.json.error, 'POOL_UNKNOWN_LEASE_NO_AUTO_RELEASE');
+      assert.equal(poolStore.readLease(root, 'agy-slot-1').state, 'UNKNOWN');
+    }
+    assert.equal(fs.readFileSync(path.join(repo, 'dirty.txt'), 'utf8'), 'preexisting-user-edit\n');
+    assert.equal(fs.readFileSync(path.join(repo, 'src', 'app.js'), 'utf8'), 'module.exports = "updated-1921";\n');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('AGY Build collection refuses if events or workspace artifacts drift after recovery sidecar creation', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-1921-tamper-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeSyntheticRepo(base, 'ws-main');
+  const stub = makeFakeAgyStub(base);
+  const token = 'DOT_AGY_1921_TAMPER_20261228';
+  const planToken = 'PLAN_AGY_1921_TAMPER_20261228';
+  const taskId = 'DOT-AGY-1921-TAMPER-001';
+  const batchId = 'BATCH_AGY_1921_TAMPER_01';
+  const env = {
+    CONTROLLER_LOOP_ROOT: root, CONTROLLER_LOOP_WS_MAIN: repo, CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_VERIFY_TARGET: '1', CONTROLLER_LOOP_WAKE_POST_COMMENT: '1',
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1', FAKE_AGY_SCENARIO: 'happy'
+  };
+  try {
+    const saved = { ws: process.env.CONTROLLER_LOOP_WS_MAIN, agy: process.env.CONTROLLER_LOOP_TOOL_AGY };
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+    try {
+      poolStore.writeConfig(root, {
+        schema_version: 1, capacity: 1,
+        resources: [{
+          worker_id: 'agy-slot-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+          workspace_path: repo, controller_id: '01a2785c-625d-79a1-b728-68899efd09e7',
+          executor: 'agy-cli', status: 'REGISTERED'
+        }]
+      });
+    } finally {
+      if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+      if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+    }
+    fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'dispatch-prompts'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'dispatch-plans', token + '.json'), JSON.stringify({
+      schema_version: 1, executor: 'agy-cli', task_token: token, task_id: taskId,
+      batch_id: batchId, batch_title: 'Tamper Guard Test', create_batch_if_missing: true,
+      purpose: 'Verify collection rejects post-recovery stream or artifact drift',
+      mode: 'Plan', mutation: 'READ_ONLY', allowed_write_files: [], plan_token: planToken,
+      build_scope_policy: { kind: 'DERIVED_PLAN_V1', modules: ['src'], forbidden_paths: [] },
+      plan_model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+      build_model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+      deliverables: ['src/app.js'], max_tool_calls: 10, max_debug_cycles: 1, workspace: repo
+    }, null, 2));
+    fs.writeFileSync(path.join(root, 'dispatch-prompts', token + '.md'),
+      'Inspect src/app.js in read-only plan mode and propose a 1-file modification to update the greeting while preserving dirty.txt. '.repeat(3));
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Tamper Guard Test'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, token, taskId, 'Verify collection rejects post-recovery stream or artifact drift'], env).status, 0);
+    const prepareResult = runNode('src/dispatch/controller-dispatch-task.js', ['prepare', token], env);
+    assert.equal(prepareResult.status, 0, prepareResult.stdout + prepareResult.stderr);
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+    try {
+      assert.equal(poolStore.acquireSlotLease(root, {
+        worker_id: 'agy-slot-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+        workspace_path: repo, controller_id: '01a2785c-625d-79a1-b728-68899efd09e7', executor: 'agy-cli',
+        task_id: taskId, task_token: token, owner: 'test-tamper'
+      }).ok, true);
+    } finally {
+      if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+      if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+    }
+    const bindRes = cp.spawnSync(process.execPath, [
+      '-e',
+      'const d = require("./src/dispatch/controller-dispatch-task.js"); const { m, e } = d.load(process.argv[1]); d.prepareAgyPlanBinding(m, e, { root: process.env.CONTROLLER_LOOP_ROOT });',
+      token
+    ], { cwd: CODE_ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env: { ...process.env, ...env } });
+    assert.equal(bindRes.status, 0, bindRes.stdout + bindRes.stderr);
+    assert.equal(runNode('src/driver/agy-primary-task-runner.js', ['send', token], { ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-slot-1' }).status, 0);
+    assert.equal(runNode('src/collect/controller-loop.js', ['collect-plan', token], env).status, 0);
+    assert.equal(runNode('src/collect/controller-loop.js', ['review', token, 'ACCEPTED', 'Plan approved'], env).status, 0);
+    const reviewSha = shaFile(path.join(root, 'reviews', token + '.json'));
+    assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['freeze-build-scope', token, reviewSha], env).status, 0);
+    assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['arm-build', token], env).status, 0);
+    assert.notEqual(runNode('src/dispatch/controller-dispatch-task.js', ['invoke-build', token], {
+      ...env, FAKE_AGY_SCENARIO: 'build-read-err-recovered'
+    }).status, 0);
+    const eventsFile = path.join(root, 'state', 'agy-cli', token + '.build.events.jsonl');
+    const eventsSha = shaFile(eventsFile);
+    assert.equal(runNode('src/dispatch/controller-dispatch-task.js', [
+      'recover-agy-build-tool-error', token, eventsSha, 'CONTROLLER_CONFIRMED'
+    ], env).status, 0);
+    const artifact = path.join(repo, 'src', 'app.js');
+    const originalArtifact = fs.readFileSync(artifact);
+    fs.writeFileSync(artifact, 'unexpected-same-path-drift\n');
+    assert.notEqual(runNode('src/collect/controller-loop.js', ['collect', token], env).status, 0);
+    fs.writeFileSync(artifact, originalArtifact);
+    fs.writeFileSync(path.join(repo, 'outside.txt'), 'unexpected-post-recovery-drift\n');
+    const colOut = runNode('src/collect/controller-loop.js', ['collect', token], env);
+    assert.notEqual(colOut.status, 0);
+    assert.equal(fs.existsSync(path.join(root, 'collections', token + '.build.json')), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('AGY Build intermediate tool-error recovery rejects delta conflicts, permission denials, edit errors, empty diffs, and post-recovery tampering', () => {
+  for (const [idx, scenario] of [
+    'build-read-err-delta-conflict',
+    'build-read-err-edit',
+    'agent-permission-denied',
+    'build-read-err-no-changes',
+    'agent-truncated'
+  ].entries()) {
+    const base = fs.mkdtempSync(path.join(realTmpDir(), `agy-1921-neg-${idx}-`));
+    const root = path.join(base, 'data-root');
+    fs.mkdirSync(root, { recursive: true });
+    const repo = makeSyntheticRepo(base, 'ws-main');
+    const stub = makeFakeAgyStub(base);
+    const token = `DOT_AGY_1921_NEG_${idx}_20261228`;
+    const planToken = `PLAN_AGY_1921_NEG_${idx}_20261228`;
+    const taskId = `DOT-AGY-1921-NEG-${idx}`;
+    const batchId = `BATCH_AGY_1921_NEG_${idx}`;
+    const env = {
+      CONTROLLER_LOOP_ROOT: root, CONTROLLER_LOOP_WS_MAIN: repo, CONTROLLER_LOOP_TOOL_AGY: stub,
+      CONTROLLER_LOOP_WAKE_VERIFY_TARGET: '1', CONTROLLER_LOOP_WAKE_POST_COMMENT: '1',
+      CONTROLLER_LOOP_WAKE_OFFLINE: '1', FAKE_AGY_SCENARIO: 'happy'
+    };
+    try {
+      const saved = { ws: process.env.CONTROLLER_LOOP_WS_MAIN, agy: process.env.CONTROLLER_LOOP_TOOL_AGY };
+      process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+      process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+      try {
+        poolStore.writeConfig(root, {
+          schema_version: 1, capacity: 1,
+          resources: [{
+            worker_id: 'agy-slot-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+            workspace_path: repo, controller_id: '01a2785c-625d-79a1-b728-68899efd09e7',
+            executor: 'agy-cli', status: 'REGISTERED'
+          }]
+        });
+      } finally {
+        if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+        if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+      }
+      fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+      fs.mkdirSync(path.join(root, 'dispatch-prompts'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'dispatch-plans', token + '.json'), JSON.stringify({
+        schema_version: 1, executor: 'agy-cli', task_token: token, task_id: taskId,
+        batch_id: batchId, batch_title: `Synthetic 1921 Neg ${idx}`, create_batch_if_missing: true,
+        purpose: 'Verify negative intermediate tool-error recovery evidence', mode: 'Plan', mutation: 'READ_ONLY',
+        allowed_write_files: [], plan_token: planToken,
+        build_scope_policy: { kind: 'DERIVED_PLAN_V1', modules: ['src'], forbidden_paths: [] },
+        plan_model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+        build_model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+        deliverables: ['src/app.js'], max_tool_calls: 10, max_debug_cycles: 1, workspace: repo
+      }, null, 2));
+      fs.writeFileSync(path.join(root, 'dispatch-prompts', token + '.md'),
+        'Inspect src/app.js in read-only plan mode and propose a 1-file modification to update the greeting while preserving dirty.txt. '.repeat(3));
+      assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, `Synthetic 1921 Neg ${idx}`], env).status, 0);
+      assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, token, taskId, 'Verify negative intermediate tool-error recovery evidence'], env).status, 0);
+      const prepareResult = runNode('src/dispatch/controller-dispatch-task.js', ['prepare', token], env);
+      assert.equal(prepareResult.status, 0, prepareResult.stdout + prepareResult.stderr);
+      process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+      process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+      try {
+        assert.equal(poolStore.acquireSlotLease(root, {
+          worker_id: 'agy-slot-1', project_id: 'Multiagent_Loop', workspace_id: 'main',
+          workspace_path: repo, controller_id: '01a2785c-625d-79a1-b728-68899efd09e7', executor: 'agy-cli',
+          task_id: taskId, task_token: token, owner: 'test-1921-neg'
+        }).ok, true);
+      } finally {
+        if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+        if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+      }
+      const bindRes = cp.spawnSync(process.execPath, [
+        '-e',
+        'const d = require("./src/dispatch/controller-dispatch-task.js"); const { m, e } = d.load(process.argv[1]); d.prepareAgyPlanBinding(m, e, { root: process.env.CONTROLLER_LOOP_ROOT });',
+        token
+      ], { cwd: CODE_ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env: { ...process.env, ...env } });
+      assert.equal(bindRes.status, 0, bindRes.stdout + bindRes.stderr);
+      assert.equal(runNode('src/driver/agy-primary-task-runner.js', ['send', token], { ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-slot-1' }).status, 0);
+      assert.equal(runNode('src/collect/controller-loop.js', ['collect-plan', token], env).status, 0);
+      assert.equal(runNode('src/collect/controller-loop.js', ['review', token, 'ACCEPTED', 'Plan approved'], env).status, 0);
+      const reviewSha = shaFile(path.join(root, 'reviews', token + '.json'));
+      assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['freeze-build-scope', token, reviewSha], env).status, 0);
+      assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['arm-build', token], env).status, 0);
+
+      assert.notEqual(runNode('src/dispatch/controller-dispatch-task.js', ['invoke-build', token], {
+        ...env, FAKE_AGY_SCENARIO: scenario
+      }).status, 0);
+      const eventsSha = shaFile(path.join(root, 'state', 'agy-cli', token + '.build.events.jsonl'));
+      const rec = runNode('src/dispatch/controller-dispatch-task.js', [
+        'recover-agy-build-tool-error', token, eventsSha, 'CONTROLLER_CONFIRMED'
+      ], env);
+      assert.notEqual(rec.status, 0, scenario);
+      assert.equal(fs.existsSync(path.join(root, 'state', 'agy-build-recoveries', token + '.json')), false, scenario);
+      assert.notEqual(runNode('src/collect/controller-loop.js', ['collect', token], env).status, 0, scenario);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   }
 });
