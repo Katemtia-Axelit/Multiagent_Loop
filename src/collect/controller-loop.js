@@ -2531,7 +2531,7 @@ if (require.main === module) {
 module.exports = {
   TERMINAL_STATES, transitionAllowed, writeState, writeStateUnlocked,
   findCompletedPlanArtifact, collect, collectLocked, commitCollectionLocked, recoverPreparedCollectionLocked,
-  reviewedRevisionBase, commitReviewedRevisionLocked,
+  reviewedRevisionBase, commitReviewedRevisionLocked, findTaskTranscript,
   markState, watch, findHandoffMatches, resolveResponseAndTranscript, detectPendingAskQuestion,
   dispatchFailureRecoveryEvidence, recoverDispatchReceiptLocked,
   reviewTask, writeLateCompletionReport
