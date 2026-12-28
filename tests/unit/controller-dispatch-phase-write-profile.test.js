@@ -120,3 +120,37 @@ const withoutOpt=runPlan({...firstUse,plan_model_profile:{model:'GPT-6.2 Astra',
  reasoning:'High',fast:false},first_hook_observation:undefined});
 assert.notEqual(withoutOpt.status,0,'unmapped Plan cannot silently opt in');
 assert.match(withoutOpt.stdout+withoutOpt.stderr,/WAKE_MODEL_ID_UNMAPPED/);
+
+const agyPlanProfile={model:'Gemini Helium',context:'default',reasoning:'Medium',fast:false};
+const agyPlanManifest={...base,executor:'agy-cli',
+ plan_model_profile:agyPlanProfile,build_model_profile:agyPlanProfile,
+ build_mutation:'ALLOW',build_allowed_write_files:buildFiles};
+const agyPlanContract=dispatch.contract(dispatch.parseManifest(JSON.stringify(agyPlanManifest),token),promptBody);
+assert.match(agyPlanContract.prompt,/AGY Plan 响应为只读，不得修改工作区文件。/);
+assert.match(agyPlanContract.prompt,/HEADLESS EXECUTION CONSTRAINT: Do NOT call run_command or any shell tool in this headless context\./);
+assert.match(agyPlanContract.prompt,/Use read_file only; defer any necessary commands or tests to the Controller after review\./);
+assert.match(agyPlanContract.prompt,/If any tool call is denied or unavailable, stop immediately and emit a visible final response reporting limitations without claiming success\./);
+assert.match(agyPlanContract.prompt,new RegExp('TASK_ID: '+agyPlanManifest.task_id));
+assert.match(agyPlanContract.prompt,new RegExp('TASK_TOKEN: '+token));
+assert.match(agyPlanContract.prompt,new RegExp('PLAN_TOKEN: '+agyPlanManifest.plan_token));
+assert.doesNotMatch(agyPlanContract.prompt,/accept-edits/);
+assert.doesNotMatch(agyPlanContract.prompt,/Use only file reading\/editing tools/);
+
+const cursorPlanContract=dispatch.contract(dispatch.parseManifest(JSON.stringify(base),token),promptBody);
+assert.match(cursorPlanContract.prompt,/原生 Plan 文件必须包含本任务 TASK_ID 与 TASK_TOKEN。/);
+assert.match(cursorPlanContract.prompt,new RegExp('Plan 文件最后一行必须严格为：PLAN_TOKEN: '+base.plan_token));
+assert.doesNotMatch(cursorPlanContract.prompt,/HEADLESS EXECUTION CONSTRAINT/);
+assert.doesNotMatch(cursorPlanContract.prompt,/Use read_file only/);
+
+const agyDirectAgentManifest={...base,executor:'agy-cli',mode:'Agent',mutation:'ALLOW',
+ model_profile:agyPlanProfile,plan_model_profile:undefined,build_model_profile:undefined,
+ build_mutation:undefined,build_allowed_write_files:undefined,plan_token:undefined,
+ allowed_write_files:['src/dispatch/controller-dispatch-task.js'],
+ deliverables:['src/dispatch/controller-dispatch-task.js']};
+const agyDirectAgentContract=dispatch.contract(dispatch.parseManifest(JSON.stringify(agyDirectAgentManifest),token),promptBody);
+assert.match(agyDirectAgentContract.prompt,/AGY 直接 Agent（accept-edits 新会话）硬约束/);
+assert.match(agyDirectAgentContract.prompt,/HEADLESS EXECUTION CONSTRAINT: Do NOT call run_command or any shell tool in this headless context\./);
+assert.match(agyDirectAgentContract.prompt,/Use only file reading\/editing tools and defer all command\/test execution to the Controller\./);
+assert.doesNotMatch(agyDirectAgentContract.prompt,/Use read_file only/);
+assert.doesNotMatch(agyDirectAgentContract.prompt,/PLAN_TOKEN:/);
+assert.equal(agyDirectAgentContract.prompt.split('\n').at(-1),'TASK_TOKEN: '+token);
