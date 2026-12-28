@@ -852,8 +852,10 @@ function collectInheritanceEvidence(token, task, executionEvidence = null) {
   const spec = task.run_artifact_inheritance;
   if (executionEvidence) {
     const contract = runInheritance.validateInheritanceContract(spec);
+    const snapshot = runInheritance.verifyInheritanceSnapshot({ root: ROOT, spec, taskToken: token });
     if (!contract.ok || executionEvidence.task_token !== token ||
         executionEvidence.inheritance_contract_sha256 !== contract.contract_sha256 ||
+        executionEvidence.inheritance_snapshot_sha256 !== snapshot.sha256 ||
         executionEvidence.source_task_token !== spec.source_task_token) {
       throw Object.assign(new Error('INHERITANCE_EXECUTION_BINDING_MISMATCH'), {
         code: 'INHERITANCE_EXECUTION_BINDING_MISMATCH'

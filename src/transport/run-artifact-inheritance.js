@@ -151,6 +151,81 @@ function readRegularBounded(filePath, maxBytes = MAX_FILE_READ_BYTES) {
   return fs.readFileSync(filePath);
 }
 
+function writeImmutable(file, bytes) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let fd;
+  try {
+    fd = fs.openSync(file, 'wx', 0o600);
+    fs.writeFileSync(fd, bytes);
+    fs.fsyncSync(fd);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    if (!readRegularBounded(file).equals(bytes)) throw Error('INHERITANCE_SNAPSHOT_CONFLICT');
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+// Preserve only explicitly authorized evidence and deliverables, never user-dirty
+// files. The manifest is committed last so an interrupted copy can be resumed.
+function persistInheritanceSnapshot({ root, spec, workspace, taskToken }) {
+  if (!agyContract.TOKEN.test(taskToken || '')) throw Error('INHERITANCE_SNAPSHOT_TOKEN_INVALID');
+  const checked = validateInheritanceContract(spec, { currentTaskToken: taskToken, currentWorkspace: workspace });
+  if (!checked.ok) throw Error(checked.issues[0]);
+  const norm = checked.normalized;
+  const entries = [];
+  let total = 0;
+  const sources = [
+    ...norm.source_evidence.map((e) => ({ kind: e.kind, path: e.rel_path, sha256: e.sha256, root })),
+    ...norm.completed_artifacts.map((e) => ({ kind: 'completed', ...e, root: workspace })),
+    ...norm.partial_artifacts.map((e) => ({ kind: 'partial', ...e, root: workspace }))
+  ];
+  for (const source of sources) {
+    const file = safeResolveUnder(source.root, source.path, 'INHERITANCE_SNAPSHOT_PATH_INVALID');
+    const bytes = readRegularBounded(file);
+    total += bytes.length;
+    if (total > 64 * 1024 * 1024) throw Error('INHERITANCE_SNAPSHOT_TOO_LARGE');
+    if (sha256Buffer(bytes) !== source.sha256) throw Error('INHERITANCE_SNAPSHOT_HASH_MISMATCH');
+    const blob = safeResolveUnder(root, `state/run-artifact-inheritance/blobs/${source.sha256}.bin`, 'INHERITANCE_SNAPSHOT_PATH_INVALID');
+    writeImmutable(blob, bytes);
+    entries.push({ kind: source.kind, path: source.path, sha256: source.sha256 });
+  }
+  const manifest = { schema_version: 1, task_token: taskToken, source_task_token: norm.source_task_token,
+    contract_sha256: checked.contract_sha256, entries, remaining_items: norm.remaining_items,
+    remaining_write_scope: norm.remaining_write_scope };
+  const bytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  const file = safeResolveUnder(root, `state/run-artifact-inheritance/${taskToken}.json`, 'INHERITANCE_SNAPSHOT_PATH_INVALID');
+  writeImmutable(file, bytes);
+  return { path: file, sha256: sha256Buffer(bytes) };
+}
+
+function verifyInheritanceSnapshot({ root, spec, taskToken }) {
+  if (!agyContract.TOKEN.test(taskToken || '')) throw Error('INHERITANCE_SNAPSHOT_TOKEN_INVALID');
+  const checked = validateInheritanceContract(spec, { currentTaskToken: taskToken });
+  if (!checked.ok) throw Error(checked.issues[0]);
+  const file = safeResolveUnder(root, `state/run-artifact-inheritance/${taskToken}.json`, 'INHERITANCE_SNAPSHOT_PATH_INVALID');
+  const bytes = readRegularBounded(file);
+  const manifest = JSON.parse(bytes.toString('utf8'));
+  const expectedEntries = [
+    ...checked.normalized.source_evidence.map((e) => ({ kind: e.kind, path: e.rel_path, sha256: e.sha256 })),
+    ...checked.normalized.completed_artifacts.map((e) => ({ kind: 'completed', path: e.path, sha256: e.sha256 })),
+    ...checked.normalized.partial_artifacts.map((e) => ({ kind: 'partial', path: e.path, sha256: e.sha256 }))
+  ];
+  if (manifest.task_token !== taskToken || manifest.source_task_token !== spec.source_task_token ||
+      manifest.contract_sha256 !== checked.contract_sha256 ||
+      JSON.stringify(manifest.entries) !== JSON.stringify(expectedEntries) ||
+      JSON.stringify(manifest.remaining_items) !== JSON.stringify(checked.normalized.remaining_items) ||
+      JSON.stringify(manifest.remaining_write_scope) !== JSON.stringify(checked.normalized.remaining_write_scope)) {
+    throw Error('INHERITANCE_SNAPSHOT_BINDING_MISMATCH');
+  }
+  for (const entry of manifest.entries) {
+    if (!SHA256_RE.test(entry.sha256 || '')) throw Error('INHERITANCE_SNAPSHOT_HASH_INVALID');
+    const blob = safeResolveUnder(root, `state/run-artifact-inheritance/blobs/${entry.sha256}.bin`, 'INHERITANCE_SNAPSHOT_PATH_INVALID');
+    if (sha256Buffer(readRegularBounded(blob)) !== entry.sha256) throw Error('INHERITANCE_SNAPSHOT_HASH_MISMATCH');
+  }
+  return { path: file, sha256: sha256Buffer(bytes) };
+}
+
 function validateArtifactList(list, fieldCode, issues) {
   if (!Array.isArray(list) || list.length > MAX_WRITE_SCOPE_FILES) {
     issues.push(fieldCode + '_INVALID');
@@ -946,7 +1021,7 @@ function verifyInheritedPostRun({
  * Render a bounded, deterministic prompt block so the successor Run actually
  * consumes the inheritance contract and works ONLY on remaining items.
  */
-function renderInheritancePromptSection(spec, verification = null, { root = null } = {}) {
+function renderInheritancePromptSection(spec, verification = null, { root = null, taskToken = null } = {}) {
   const checkRes = validateInheritanceContract(spec);
   if (!checkRes.ok) {
     throw Object.assign(new Error(checkRes.issues[0] || 'INHERITANCE_CONTRACT_INVALID'), {
@@ -983,6 +1058,8 @@ function renderInheritancePromptSection(spec, verification = null, { root = null
   const lines = [
     '--- RUN ARTIFACT INHERITANCE (OPT-IN NEW SESSION) ---',
     `Contract SHA-256: ${checkRes.contract_sha256}`,
+    ...(taskToken ? [`Preserved snapshot: state/run-artifact-inheritance/${taskToken}.json`,
+      ...(verification?.snapshot_sha256 ? [`Snapshot SHA-256: ${verification.snapshot_sha256}`] : [])] : []),
     `Source Run: task_token=${norm.source_task_token} executor=${norm.source_executor} outcome=${norm.source_outcome} (read-only; do NOT resume or retry prior session/token)`,
     ...(verification?.degradation_reason ? [`Degradation Notice: ${verification.degradation_reason}`] : []),
     'Source Evidence (read-only, relative to controller data root):',
@@ -1008,6 +1085,8 @@ module.exports = {
   EVIDENCE_KINDS,
   DEGRADATION_POLICIES,
   hashCanonical,
+  persistInheritanceSnapshot,
+  verifyInheritanceSnapshot,
   normalizeWorkspace,
   validateInheritanceContract,
   detectSourceActiveWriter,

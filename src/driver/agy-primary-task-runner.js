@@ -812,6 +812,8 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
         }
       });
       check(inheritanceCheck.ok, inheritanceCheck.code);
+      const snapshot = runInheritance.verifyInheritanceSnapshot({ root, spec: e.run_artifact_inheritance, taskToken: token });
+      inheritanceCheck.snapshot_sha256 = snapshot.sha256;
     }
 
     const taskFile = path.join(root, 'tasks', token + '.json');
@@ -841,6 +843,7 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       }),
       ...(inheritanceCheck ? {
         inheritance_contract_sha256: inheritanceCheck.contract_sha256,
+        inheritance_snapshot_sha256: inheritanceCheck.snapshot_sha256,
         source_task_token: e.run_artifact_inheritance.source_task_token,
         inheritance_status: inheritanceCheck.status,
         inheritance_degradation_reason: inheritanceCheck.degradation_reason || null

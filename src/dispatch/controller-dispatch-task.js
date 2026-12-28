@@ -268,7 +268,7 @@ function contract(m,body){
   }):null;
  if(inheritanceSpec)assert(inheritanceSpec.ok,inheritanceSpec.issues[0]||'INHERITANCE_CONTRACT_INVALID');
  const inheritanceSection=inheritanceSpec
-  ?runInheritance.renderInheritancePromptSection(inheritanceSpec.normalized,null,{root:ROOT}):null;
+  ?runInheritance.renderInheritancePromptSection(inheritanceSpec.normalized,null,{root:ROOT,taskToken:m.task_token}):null;
  const prompt='TASK_TOKEN: '+m.task_token+'\nTASK_ID: '+m.task_id+'\n'+
   (m.mode==='Plan'?'PLAN_TOKEN: '+m.plan_token+'\n':'')+'\n'+planDirective+agentDirective+
   (m.build_scope_policy?'在 Plan 内输出唯一 build-scope-proposal-v1 围栏 JSON，字段 schema_version:1、files（每项 path、intent:ADD|MODIFY|DELETE、owner、reason）、interfaces（行为与依赖说明数组）、invariants（验收不变量数组）。逐项列出精确路径。仅为提议，不授予写权。\n':'')+
@@ -387,7 +387,7 @@ function ensureEnvelope(e){
  fs.writeFileSync(f,canonical,{encoding:'utf8',flag:'wx'});
  return {file:f,created:true};
 }
-function verifyTaskInheritance(root,e){
+function verifyTaskInheritance(root,e,{requireSnapshot=true}={}){
  if(!e?.run_artifact_inheritance)return null;
  const verification=runInheritance.verifyInheritanceOnDisk({
   root,
@@ -403,6 +403,10 @@ function verifyTaskInheritance(root,e){
   }
  });
  assert(verification.ok,verification.code||'INHERITANCE_VERIFICATION_FAILED');
+ if(requireSnapshot){
+  const snapshot=runInheritance.verifyInheritanceSnapshot({root,spec:e.run_artifact_inheritance,taskToken:e.task_token});
+  verification.snapshot_sha256=snapshot.sha256;
+ }
  return verification;
 }
 function inheritedBaseOptions(e){
@@ -416,7 +420,12 @@ function inheritedBaseOptions(e){
 }
 function prepare(m,e,{root=ROOT}={}){
  guardUnused(m.task_token,e);
- const inheritanceCheck=verifyTaskInheritance(root,e);
+ const inheritanceCheck=verifyTaskInheritance(root,e,{requireSnapshot:false});
+ if(inheritanceCheck){
+  const snapshot=runInheritance.persistInheritanceSnapshot({root,spec:e.run_artifact_inheritance,
+   workspace:e.workspace,taskToken:e.task_token});
+  inheritanceCheck.snapshot_sha256=snapshot.sha256;
+ }
  let gate=checkBatch(m,true);
  if(gate.needsCreate){
   invoke('batch-supervisor.js',['open',m.batch_id,m.batch_title]);
@@ -434,7 +443,7 @@ function prepare(m,e,{root=ROOT}={}){
  return {stage:'VALIDATED',envelope:file.file,envelope_created:file.created,sha256:ok.sha256,
   ...(inheritanceCheck?{inheritance_verification:{status:inheritanceCheck.status,
    code:inheritanceCheck.code,degradation_reason:inheritanceCheck.degradation_reason,
-   contract_sha256:inheritanceCheck.contract_sha256}}:{})};
+   contract_sha256:inheritanceCheck.contract_sha256,snapshot_sha256:inheritanceCheck.snapshot_sha256}}:{})};
 }
 function preflightFailureFields(error){
  const message=String(error?.message||error||'');
@@ -1158,6 +1167,7 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
     ...(isAgy?{executor:'agy-cli'}:{}),
     ...(isAgy&&e.mode==='Agent'?{execution_kind:'DIRECT_AGENT',allowed_write_scope_sha256:sha(JSON.stringify(e.write_scope))}:{}),
     ...(inheritanceCheck?{inheritance_contract_sha256:inheritanceCheck.contract_sha256,
+     inheritance_snapshot_sha256:inheritanceCheck.snapshot_sha256,
      source_task_token:e.run_artifact_inheritance.source_task_token,
      inheritance_status:inheritanceCheck.status,
      inheritance_degradation_reason:inheritanceCheck.degradation_reason||null}:{}),
@@ -3578,6 +3588,7 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    approved_write_scope_sha256:sha(JSON.stringify(approvedPaths)),
    ...(binding.frozen_build_scope_sha256?{frozen_build_scope_sha256:binding.frozen_build_scope_sha256}:{}),
    ...(inheritanceCheck?{inheritance_contract_sha256:inheritanceCheck.contract_sha256,
+    inheritance_snapshot_sha256:inheritanceCheck.snapshot_sha256,
     source_task_token:e.run_artifact_inheritance.source_task_token,
     inheritance_status:inheritanceCheck.status,
     inheritance_degradation_reason:inheritanceCheck.degradation_reason||null}:{}),
@@ -3589,7 +3600,7 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
   // later requirements; buildAgyArgs rejects an oversized command before intent.
   const boundedPlanText=rawPlanText;
   const inheritanceSection=inheritanceCheck
-   ?runInheritance.renderInheritancePromptSection(e.run_artifact_inheritance,inheritanceCheck,{root}):null;
+   ?runInheritance.renderInheritancePromptSection(e.run_artifact_inheritance,inheritanceCheck,{root,taskToken:m.task_token}):null;
   const buildPrompt=[
    'TASK_TOKEN: '+m.task_token,
    'TASK_ID: '+m.task_id,

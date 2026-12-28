@@ -284,6 +284,12 @@ test('cross-session new Run inherits verified AGY FAILED_UNKNOWN_NO_RETRY artifa
     const pre = runNode('src/dispatch/controller-dispatch-task.js', ['preflight', succToken], env);
     assert.equal(pre.status, 0, pre.stdout + pre.stderr);
 
+    const snapshot = runInheritance.verifyInheritanceSnapshot({ root, spec: inheritance, taskToken: succToken });
+    const snapshotRecord = JSON.parse(fs.readFileSync(snapshot.path, 'utf8'));
+    const partialBlob = path.join(root, 'state', 'run-artifact-inheritance', 'blobs', inheritance.partial_artifacts[0].sha256 + '.bin');
+    assert.equal(snapshotRecord.source_task_token, srcToken);
+    assert.equal(shaFile(partialBlob), inheritance.partial_artifacts[0].sha256);
+
     const envelope = JSON.parse(fs.readFileSync(path.join(root, 'envelopes', succToken + '.json'), 'utf8'));
     assert.equal(envelope.prompt.includes('RUN ARTIFACT INHERITANCE'), true);
     assert.equal(envelope.prompt.includes('src/part1.js'), true);
@@ -322,6 +328,7 @@ test('cross-session new Run inherits verified AGY FAILED_UNKNOWN_NO_RETRY artifa
     assert.equal(shaFile(path.join(root, 'state', 'agy-cli', srcToken + '.plan.events.jsonl')), srcEventsBefore);
     assert.equal(shaFile(path.join(repo, 'src', 'part1.js')), completedBefore);
     assert.equal(shaFile(path.join(repo, 'user-dirty.txt')), userDirtyBefore);
+    assert.equal(shaFile(partialBlob), inheritance.partial_artifacts[0].sha256);
     assert.equal(fs.readFileSync(path.join(repo, 'src', 'part2.js'), 'utf8'), 'exports.two = 2;\n');
 
     const colOut = runNode('src/collect/controller-loop.js', ['collect', succToken], env);
@@ -334,6 +341,9 @@ test('cross-session new Run inherits verified AGY FAILED_UNKNOWN_NO_RETRY artifa
 
     const revOut = runNode('src/collect/controller-loop.js', ['review', succToken, 'ACCEPTED', 'Remaining item verified'], env);
     assert.equal(revOut.status, 0, revOut.stdout + revOut.stderr);
+    fs.writeFileSync(partialBlob, 'tampered synthetic snapshot');
+    assert.throws(() => runInheritance.verifyInheritanceSnapshot({ root, spec: inheritance, taskToken: succToken }),
+      /INHERITANCE_SNAPSHOT_HASH_MISMATCH/);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
