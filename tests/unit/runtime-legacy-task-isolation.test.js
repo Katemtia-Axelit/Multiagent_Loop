@@ -278,7 +278,87 @@ test('maintenance snapshots exclude only registered observer attestation files',
  for(const name of ['controller-activity-watchdog.owner.json','late-handoff-reconciler.'+id+'.version.json',
   'long-running-watch.'+id+'.stopped.json','unknown.owner.json','controller-activity-watchdog.user.json'])
   fs.writeFileSync(path.join(dir,name),'{}');
- const manifest=require('../../src/core/runtime-maintenance-transaction.js').recordManifest(root);
+  const manifest=require('../../src/core/runtime-maintenance-transaction.js').recordManifest(root);
  assert.equal(manifest.unreadable,0);
  assert.equal(manifest.records.length,2);
+});
+
+test('original exact-ten stays unchanged while supplemental proof inspects live, rejects asserted status, and binds verified proof by hash', (t) => {
+ const root = fixture(t);
+ const crypto = require('node:crypto');
+ const sha = (b) => crypto.createHash('sha256').update(b).digest('hex').toUpperCase();
+ const put = (rel, val) => {
+  const f = path.join(root, rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  const bytes = Buffer.from(typeof val === 'string' ? val : JSON.stringify(val));
+  fs.writeFileSync(f, bytes);
+  return { present: true, size_bytes: bytes.length, sha256: sha(bytes) };
+ };
+
+ const exactTenBefore = JSON.stringify(isolation.APPROVED_RECORDS);
+ const unprovable0333 = 'DOT_HIST_UNPROVABLE_0333';
+ const unprovable0439 = 'DOT_HIST_UNARCHIVE_0439';
+ const provable1415 = 'DOT_HIST_CHILD_EXIT_1415';
+ put('state/' + unprovable0333 + '.json', { task_id: 'DOT-0333', task_token: unprovable0333, state: 'DISPATCHED' });
+ put('state/' + unprovable0439 + '.json', { task_id: 'DOT-0439', task_token: unprovable0439, state: 'DISPATCHED' });
+ put('state/dispatch-auto/' + unprovable0439 + '.json', { task_id: 'DOT-0439', task_token: unprovable0439, status: 'SEND_INTENT_NO_AUTO_RETRY' });
+ put('state/dispatch-auto-runtime/' + unprovable0439 + '.json', { task_id: 'DOT-0439', task_token: unprovable0439, status: 'RUNNER_RUNNING', no_retry: true, runner_pid: 43901 });
+
+ put('state/' + provable1415 + '.json', { task_id: 'DOT-1415', task_token: provable1415, state: 'DISPATCHED' });
+ const sources1415 = {
+  task: put('tasks/' + provable1415 + '.json', { task_id: 'DOT-1415', task_token: provable1415 }),
+  dispatch_intent: put('state/dispatch-auto/' + provable1415 + '.json', { task_id: 'DOT-1415', task_token: provable1415, status: 'SEND_INTENT_NO_AUTO_RETRY' }),
+  runtime: put('state/dispatch-auto-runtime/' + provable1415 + '.json', { task_id: 'DOT-1415', task_token: provable1415, status: 'CHILD_EXITED_WITHOUT_RECEIPT', no_retry: true, runner_pid: 14151 }),
+  dispatch_receipt: { present: false }
+ };
+ put('state/cursor-wake-binding-archives/' + provable1415 + '.json', {
+  schema_version: 1, kind: 'OPERATOR_FORCE_ARCHIVE_UNKNOWN_NO_RETRY', task_id: 'DOT-1415', task_token: provable1415,
+  workspace: 'ws', delivery_outcome: 'UNKNOWN', no_retry: true, archived_at: '2026-12-28T00:00:00.000Z',
+  authorization: { source: 'USER_DIRECT', confirmation: 'USER_CONFIRMED_STOPPED_UNKNOWN_NO_RETRY' },
+  operator_observation: { status: 'USER_CONFIRMED_STOPPED' },
+  source_snapshot: { conversation_bound: false, generation_bound: false, occupancy: { matching_task_process_count: 0 }, sources: sources1415 }
+ });
+
+ // Collect read-only evidence while services are still running.
+ const activeScan = require('../../src/core/runtime-path-scope.js').inspectActiveTasks(root);
+ const checks = { inventory: () => ({ complete: true, matches: 0 }), signalAbsent: () => true, taskProcessAbsent: () => true };
+ const report = isolation.collectSupplementalEvidence(root, activeScan, { archivedSendChecks: checks });
+ assert.deepEqual(report.provable_tokens, [provable1415]);
+ const blockedMap = new Map(report.blocked.map((b) => [b.task_token, b.reason_code]));
+ assert.equal(blockedMap.get(unprovable0333), 'ASSERTED_STATUS_NOT_STOP_PROOF');
+ assert.equal(blockedMap.get(unprovable0439), 'MISSING_ARCHIVE');
+
+ const begun = quiescence.begin(root, { reason: 'APPROVED_CUTOVER' }).maintenance_id;
+ transaction.prepare(root, { maintenanceId: begun, authorizationReference: 'USER_APPROVED_SUPP', processProbe: serviceProbe });
+ assert.throws(() => transaction.recordSupplementalProof(root, {
+  maintenanceId: begun, authorizationReference: 'USER_APPROVED_SUPP',
+  confirmation: 'RECORD_VERIFIED_SUPPLEMENTAL_TASK_PROOF_NO_RECORD_CHANGES',
+  taskToken: unprovable0333, archivedSendChecks: checks
+ }), /SUPPLEMENTAL_TASK_PROOF_NOT_VERIFIED:ASSERTED_STATUS_NOT_STOP_PROOF/);
+ assert.throws(() => transaction.recordSupplementalProof(root, {
+  maintenanceId: begun, authorizationReference: 'USER_APPROVED_SUPP',
+  confirmation: 'RECORD_VERIFIED_SUPPLEMENTAL_TASK_PROOF_NO_RECORD_CHANGES',
+  taskToken: unprovable0439, archivedSendChecks: checks
+ }), /SUPPLEMENTAL_TASK_PROOF_NOT_VERIFIED:MISSING_ARCHIVE/);
+
+ const state1415Before = fs.readFileSync(path.join(root, 'state', provable1415 + '.json'), 'utf8');
+ const bound = transaction.recordSupplementalProof(root, {
+  maintenanceId: begun, authorizationReference: 'USER_APPROVED_SUPP',
+  confirmation: 'RECORD_VERIFIED_SUPPLEMENTAL_TASK_PROOF_NO_RECORD_CHANGES',
+  taskToken: provable1415, archivedSendChecks: checks
+ });
+ assert.equal(bound.bound, true);
+ assert.equal(bound.records_modified, false);
+ assert.equal(fs.readFileSync(path.join(root, 'state', provable1415 + '.json'), 'utf8'), state1415Before);
+ assert.equal(JSON.stringify(isolation.APPROVED_RECORDS), exactTenBefore);
+
+ const tx = transaction.readTransaction(root, begun);
+ assert.equal(isolation.verifiedSupplementalTokensForTransaction(root, tx, { archivedSendChecks: checks }).has(provable1415), true);
+ // Tampered hash or live process fails closed.
+ const tampered = { ...tx, supplemental_proof_digests: { [provable1415]: '0'.repeat(64) } };
+ assert.equal(isolation.verifiedSupplementalTokensForTransaction(root, tampered, { archivedSendChecks: checks }).has(provable1415), false);
+ assert.equal(isolation.verifiedSupplementalTokensForTransaction(root, tx, {
+  archivedSendChecks: { ...checks, signalAbsent: () => false }
+ }).has(provable1415), false);
+ assert.equal(fs.existsSync(path.join(root, 'events')), false);
 });

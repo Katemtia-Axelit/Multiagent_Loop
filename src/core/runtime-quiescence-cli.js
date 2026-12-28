@@ -11,6 +11,8 @@ const runtimePathScope = require('./runtime-path-scope.js');
 const terminalEvidence = require('./cursor-terminal-evidence.js');
 const legacyTaskIsolation = require('./runtime-legacy-task-isolation.js');
 const cursorProcessInventory = require('./cursor-process-inventory.js');
+const archivedStoppedSend = require('./archived-stopped-send.js');
+const observerOwnership = require('./runtime-observer-ownership.js');
 
 function migrationPlan(root, processProbe, cursorProcessProbe = require('./cursor-process-inventory.js').inspect,
   inspectOptions = {}) {
@@ -49,14 +51,21 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
     status.active_send_records === 0 && status.unreadable_send_records === 0 &&
     (status.active_agy_executions || 0) === 0 && (status.unreadable_agy_executions || 0) === 0 &&
     status.admission_lock === 'ABSENT';
-  let activeTasks;
-  try { activeTasks = runtimePathScope.inspectActiveTasks(root); }
-  catch { activeTasks = { count: 0, by_state: {}, errors: ['ACTIVE_TASK_SCAN_FAILED'] }; }
-  const activeTaskSessionEnds = terminalEvidence.inspectActiveTaskProofs(root, activeTasks);
-  const lateEventFenceConfigured = maintenanceTransaction.hookFenceConfigured();
   let transaction = null;
   try { if (status.maintenance_id) transaction = maintenanceTransaction.readTransaction(root, status.maintenance_id); }
   catch {}
+  let activeTasks;
+  try {
+    activeTasks = runtimePathScope.inspectActiveTasks(root, {
+      transaction, isPidAlive: pidProbe, archivedSendChecks: inspectOptions.archivedSendChecks
+    });
+  } catch { activeTasks = { count: 0, by_state: {}, tasks: [], errors: ['ACTIVE_TASK_SCAN_FAILED'] }; }
+  const supplemental = legacyTaskIsolation.collectSupplementalEvidence(root, activeTasks, {
+    isPidAlive: pidProbe, archivedSendChecks: inspectOptions.archivedSendChecks
+  });
+  const childExits = archivedStoppedSend.inspectArchivedChildExits(root, inspectOptions.archivedSendChecks || {});
+  const activeTaskSessionEnds = terminalEvidence.inspectActiveTaskProofs(root, activeTasks);
+  const lateEventFenceConfigured = maintenanceTransaction.hookFenceConfigured();
   const legacyIsolation = legacyTaskIsolation.read(root);
   let manifestMatches = false;
   try {
@@ -82,9 +91,13 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
   if ((status.active_agy_executions || 0) > 0 || (status.unreadable_agy_executions || 0) > 0) {
     blockers.push('AGY_EXECUTION_DRAIN_NOT_PROVEN');
   }
+  if (childExits.unproven > 0) blockers.push('ARCHIVED_CHILD_EXITS_NOT_PROVEN');
   const observerStopFences = maintenanceTransaction.listActiveObserverStopFences(root);
   if (observerStopFences.length > 0) blockers.push('OBSERVER_STOP_FENCE_ACTIVE');
   if (activeTasks.count > 0) blockers.push('ACTIVE_TASKS_PRESENT');
+  for (const item of supplemental.blocked) {
+    blockers.push(`SUPPLEMENTAL_TASK_EVIDENCE_BLOCKED:${item.task_token}:${item.reason_code}`);
+  }
   if (activeTasks.errors?.length) blockers.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
   if (status.unreadable_send_intents > 0) blockers.push('LEGACY_INTENT_SCAN_NOT_CLEAR');
   if (status.shared_ui_lease !== 'ABSENT') blockers.push('SHARED_UI_LEASE_NOT_PROVEN_ABSENT');
@@ -111,6 +124,19 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
         exact_legacy_isolation_bound: isolationBound
       } : { status: 'NOT_PREPARED', record_snapshot_matches: false, exact_legacy_isolation_bound: false },
       legacy_task_isolation: legacyIsolation.status,
+      relay_cooperative_stop_excluded: true,
+      supplemental_task_evidence: {
+        inspected_count: supplemental.inspected_count,
+        provable_tokens: supplemental.provable_tokens,
+        blocked: supplemental.blocked,
+        bound_tokens: Array.isArray(transaction?.supplemental_task_proofs)
+          ? transaction.supplemental_task_proofs.map((item) => item.task_token) : []
+      },
+      archived_child_exits: {
+        proven: childExits.proven,
+        unproven: childExits.unproven,
+        items: childExits.items
+      },
       cursor_process_tree: {
         status: cursorProcessInventoryComplete ? 'COMPLETE' : 'INCOMPLETE',
         process_count: cursorProcessInventoryComplete ? cursorProcessState.process_count : null,
@@ -124,6 +150,11 @@ function migrationPlan(root, processProbe, cursorProcessProbe = require('./curso
       },
       service_registry_matches: serviceRegistryMatches,
       legacy_services: services.map((entry) => ({ id: entry.id,
+        from_repo: entry.from_repo === true,
+        from_other_root: entry.from_other_root === true,
+        match_scope: typeof entry.match_scope === 'string' ? entry.match_scope : null,
+        cooperative_stop_supported: observerOwnership.IDS.has(String(entry.id || '')),
+        observer_ownership: entry.observer_ownership || null,
         probe_status: ['IDENTIFIED_RUNNING','PROVEN_ABSENT','UNKNOWN','MULTIPLE_MATCHES'].includes(entry.probe_status)
           ? entry.probe_status : 'UNKNOWN' })),
       send_records: { active: status.active_send_records, unreadable: status.unreadable_send_records },
@@ -208,13 +239,19 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
   if (action === 'transaction-start-preflight' && args.length === 1) return maintenanceTransaction.startPreflight(root, {
     maintenanceId: args[0], processProbe, cursorProcessProbe
   });
+  if (action === 'transaction-bind-supplemental-proof' && args.length === 4) {
+    return maintenanceTransaction.recordSupplementalProof(root, {
+      maintenanceId: args[0], authorizationReference: args[1], taskToken: args[2], confirmation: args[3]
+    });
+  }
   if (action === 'inherit-prior-legacy-isolation' && args.length === 3) {
     const transaction = maintenanceTransaction.readTransaction(root, args[0]);
     return legacyTaskIsolation.inheritPrior(root, {
       maintenanceId: args[0], authorizationReference: args[1], confirmation: args[2], transaction,
       processProbe, cursorProcessProbe, activeTaskInspector: runtimePathScope.inspectActiveTasks,
       activeTaskProofInspector: terminalEvidence.inspectActiveTaskProofs,
-      recordManifest: maintenanceTransaction.recordManifest
+      recordManifest: maintenanceTransaction.recordManifest,
+      isPidAlive: maintenanceTransaction.createAgyPidAliveProbe()
     });
   }
   if (action === 'isolate-approved-legacy' && args.length === 3) {
@@ -223,7 +260,8 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
       maintenanceId: args[0], authorizationReference: args[1], transaction,
       confirmation: args[2],
       processProbe, cursorProcessProbe, activeTaskInspector: runtimePathScope.inspectActiveTasks,
-      recordManifest: maintenanceTransaction.recordManifest
+      recordManifest: maintenanceTransaction.recordManifest,
+      isPidAlive: maintenanceTransaction.createAgyPidAliveProbe()
     });
   }
   if (action === 'pre-stop' && args.length === 1) {
@@ -234,11 +272,21 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
     try { processes = processProbe(); }
     catch (error) { processes = { probe_error_code: String(error.code || 'PROCESS_PROBE_FAILED').replace(/[^A-Z0-9_]/g, '').slice(0, 48) }; }
     const entries = processes.services;
-    return { ...quiescence.inspect(root, { isPidAlive: maintenanceTransaction.createAgyPidAliveProbe() }),
+    const pidProbe = maintenanceTransaction.createAgyPidAliveProbe();
+    const childExits = archivedStoppedSend.inspectArchivedChildExits(root);
+    return { ...quiescence.inspect(root, { isPidAlive: pidProbe }),
       observed_at: new Date().toISOString(),
+      relay_cooperative_stop_excluded: true,
+      archived_child_exits: {
+        proven: childExits.proven, unproven: childExits.unproven, items: childExits.items
+      },
       legacy_services: Array.isArray(entries) ? entries.map((entry) => ({
         id: entry.id, pid: Number.isInteger(entry.pid) ? entry.pid : null,
         running: entry.running === true, from_repo: entry.from_repo === true,
+        from_other_root: entry.from_other_root === true,
+        match_scope: typeof entry.match_scope === 'string' ? entry.match_scope : null,
+        cooperative_stop_supported: observerOwnership.IDS.has(String(entry.id || '')),
+        observer_ownership: entry.observer_ownership || null,
         runtime_version: entry.runtime_version || { status: 'UNKNOWN' },
         probe_status: ['IDENTIFIED_RUNNING','PROVEN_ABSENT','UNKNOWN','MULTIPLE_MATCHES'].includes(entry.probe_status)
           ? entry.probe_status : 'UNKNOWN',
@@ -246,7 +294,8 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
       })) : null,
       legacy_services_stopped: Array.isArray(entries) &&
         entries.length === require('./runtime-services.js').SERVICES.length &&
-        entries.every((entry) => entry.running === false && entry.probe_status === 'PROVEN_ABSENT'),
+        entries.every((entry) => entry.running === false && entry.probe_status === 'PROVEN_ABSENT' &&
+          entry.from_other_root !== true),
       service_probe_status: Array.isArray(entries)
         ? (processes.process_inventory_status === 'INCOMPLETE' ||
           entries.some((entry) => entry.probe_status === 'UNKNOWN') ? 'INCOMPLETE' : 'OBSERVED')
@@ -264,11 +313,17 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
       if (!binding) throw Error('FIRST_START_ACTIVE_BINDING_UNREADABLE');
       return binding;
     });
+    let probedProcesses;
+    try { probedProcesses = processProbe(); }
+    catch {
+      return { ok: false, mode: 'SCOPED_FIRST_START_ADMISSION', read_only: true,
+        cutover_performed: false, errors: ['PROCESS_INVENTORY_INCOMPLETE'], side_effects: [] };
+    }
     return quiescence.inspectFirstStart(root, {
       codeRoot: CODE_ROOT,
       services: runtimeServices.SERVICES,
       serviceIds: requested.length ? requested : undefined,
-      processes: processProbe(),
+      processes: probedProcesses,
       activeTasks: runtimePathScope.inspectActiveTasks(root),
       activeBindings,
       pidRead: (file) => {
@@ -290,7 +345,7 @@ function main(argv, root = DATA_ROOT, processProbe = require('./cutover-cli.js')
     }
     return quiescence.resume(root, args[0]);
   }
-  throw Error('USAGE: runtime-quiescence-cli.js status | migration-plan | begin REASON_CODE | pre-stop MAINTENANCE_ID | resume MAINTENANCE_ID | transaction-prepare MAINTENANCE_ID AUTHORIZATION_REF | transaction-refresh-telemetry MAINTENANCE_ID REFRESH_KNOWN_RUNTIME_TELEMETRY | transaction-reconcile-review-events MAINTENANCE_ID RECONCILE_STALE_REVIEW_EVENTS_NO_REDISPATCH | transaction-start-preflight MAINTENANCE_ID | ensure-preflight MAINTENANCE_ID | transaction-inspect MAINTENANCE_ID | inherit-prior-legacy-isolation MAINTENANCE_ID AUTHORIZATION_REF INHERIT_PRIOR_EXACT_TEN_SCOPE_NO_RECORD_CHANGES | isolate-approved-legacy MAINTENANCE_ID AUTHORIZATION_REF USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY');
+  throw Error('USAGE: runtime-quiescence-cli.js status | migration-plan | first-start-admission | begin REASON_CODE | pre-stop MAINTENANCE_ID | resume MAINTENANCE_ID | transaction-prepare MAINTENANCE_ID AUTHORIZATION_REF | transaction-refresh-telemetry MAINTENANCE_ID REFRESH_KNOWN_RUNTIME_TELEMETRY | transaction-reconcile-review-events MAINTENANCE_ID RECONCILE_STALE_REVIEW_EVENTS_NO_REDISPATCH | transaction-bind-supplemental-proof MAINTENANCE_ID AUTHORIZATION_REF TASK_TOKEN RECORD_VERIFIED_SUPPLEMENTAL_TASK_PROOF_NO_RECORD_CHANGES | transaction-start-preflight MAINTENANCE_ID | ensure-preflight MAINTENANCE_ID | transaction-inspect MAINTENANCE_ID | inherit-prior-legacy-isolation MAINTENANCE_ID AUTHORIZATION_REF INHERIT_PRIOR_EXACT_TEN_SCOPE_NO_RECORD_CHANGES | isolate-approved-legacy MAINTENANCE_ID AUTHORIZATION_REF USER_CONFIRMED_EXACT_TEN_STOPPED_UNKNOWN_NO_RETRY');
 }
 
 if (require.main === module) {

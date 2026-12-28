@@ -384,10 +384,11 @@ function inspect(root,options={}){
 function scanFirstStartIntents(root,options={}){
  const dir=path.join(root,'state','dispatch-auto');
  const resolveDecision=options.resolveDecision||(()=>null);
+ const verifiedChildExitTokens=options.verifiedChildExitTokens instanceof Set?options.verifiedChildExitTokens:new Set();
  let names;
  try{names=fs.readdirSync(dir).filter(x=>x.endsWith('.json'))}
- catch(error){return error.code==='ENOENT'?{count:0,unresolved:0,unknown:0,decision_settled:0}:{count:0,unresolved:0,unknown:1,decision_settled:0}}
- let count=0,unresolved=0,unknown=0,decisionSettled=0;
+ catch(error){return error.code==='ENOENT'?{count:0,unresolved:0,unknown:0,decision_settled:0,archived_child_exits_settled:0}:{count:0,unresolved:0,unknown:1,decision_settled:0,archived_child_exits_settled:0}}
+ let count=0,unresolved=0,unknown=0,decisionSettled=0,archivedChildExitsSettled=0;
  for(const name of names){
   try{
    const file=path.join(dir,name),stat=fs.lstatSync(file);
@@ -407,6 +408,8 @@ function scanFirstStartIntents(root,options={}){
    if(runtime){
     if(runtime.task_token!==token||runtime.task_id!==intent.task_id)unresolved++;
     else if(ACTIVE_SEND_STATES.has(String(runtime.status||'')))continue;
+    else if(runtime.status==='CHILD_EXITED_WITHOUT_RECEIPT'&&runtime.no_retry===true&&
+            verifiedChildExitTokens.has(token))archivedChildExitsSettled++;
     else if(runtime.no_retry===false||!runtime.status||
             !FIRST_START_TERMINAL_RUNTIME_STATUSES.has(String(runtime.status)))unresolved++;
     else decisionSettled++;
@@ -423,7 +426,7 @@ function scanFirstStartIntents(root,options={}){
    unresolved++;
   }catch(error){if(error.code==='ENOENT')unresolved++;else unknown++}
  }
- return {count,unresolved,unknown,decision_settled:decisionSettled};
+ return {count,unresolved,unknown,decision_settled:decisionSettled,archived_child_exits_settled:archivedChildExitsSettled};
 }
 function readTerminalDecision(root,token,intent){
  const file=path.join(root,'state',token+'.json');
@@ -436,15 +439,20 @@ function readTerminalDecision(root,token,intent){
   return value;
  }catch{return null}
 }
-const {inspectArchivedStoppedSends,verifyArchivedCompatibilityPointer}=require("./archived-stopped-send.js");
+const {inspectArchivedStoppedSends,inspectArchivedChildExits,verifyArchivedCompatibilityPointer}=require("./archived-stopped-send.js");
 function inspectFirstStart(root,options={}){
  const errors=[];
  const status=inspect(root,options);
  if(status.state==='DRAINING')errors.push('MAINTENANCE_DRAINING_REQUIRES_CUTOVER');
  if(status.admission_lock!=='ABSENT')errors.push('ADMISSION_LOCK_NOT_CLEAR');
  const archived=inspectArchivedStoppedSends(root,options);
- const firstIntents=scanFirstStartIntents(root,{resolveDecision:(token,intent)=>readTerminalDecision(root,token,intent)});
+ const childExits=inspectArchivedChildExits(root,options);
+ const firstIntents=scanFirstStartIntents(root,{
+  resolveDecision:(token,intent)=>readTerminalDecision(root,token,intent),
+  verifiedChildExitTokens:childExits.proven_tokens
+ });
  if(archived.unproven!==0||status.unreadable_send_records!==0)errors.push('SEND_RECORDS_NOT_CLEAR');
+ if(childExits.unproven!==0)errors.push('ARCHIVED_CHILD_EXITS_NOT_PROVEN');
  if(status.active_agy_executions!==0||status.unreadable_agy_executions!==0)errors.push('AGY_EXECUTION_DRAIN_NOT_PROVEN');
  if(status.running_receiver_claims!==0||status.unreadable_receiver_claims!==0)errors.push('RECEIVER_CLAIMS_NOT_CLEAR');
  if(firstIntents.unresolved!==0||firstIntents.unknown!==0)errors.push('UNMATCHED_SEND_INTENTS_PRESENT');
@@ -454,7 +462,7 @@ function inspectFirstStart(root,options={}){
  const processes=options.processes;
  if(!processes||typeof processes!=='object')errors.push('PROCESS_INVENTORY_NOT_PROVIDED');
  else if(processes.process_inventory_status!=='COMPLETE')errors.push('PROCESS_INVENTORY_INCOMPLETE');
- let observed=Array.isArray(processes.services)?processes.services:[];
+ let observed=Array.isArray(processes?.services)?processes.services:[];
  const requested=Array.isArray(options.serviceIds)&&options.serviceIds.length>0
   ?options.serviceIds:require('./runtime-services.js').SERVICES.map((s)=>s.id);
  const registry=Array.isArray(options.services)?options.services:require('./runtime-services.js').SERVICES;
@@ -468,9 +476,11 @@ function inspectFirstStart(root,options={}){
   if(!entry){errors.push('PROCESS_INVENTORY_MISSING_SERVICE');continue}
   const probe=String(entry.probe_status||'UNKNOWN');
   if(!FIRST_START_STATUSES.has(probe))errors.push('SERVICE_NOT_PROVEN_ABSENT:'+id+':'+probe);
-  if(entry.from_repo===true||entry.from_legacy===true||Number.isInteger(entry.pid)&&entry.pid>0)
+  if(entry.from_repo===true||entry.from_legacy===true||entry.from_other_root===true||
+     entry.match_scope==='OTHER_ROOT'||(Number.isInteger(entry.pid)&&entry.pid>0))
    errors.push('SERVICE_PROCESS_PRESENT:'+id);
-  selected.push({id,probe_status:probe,pid:entry.pid??null,from_repo:entry.from_repo??null});
+  selected.push({id,probe_status:probe,pid:entry.pid??null,from_repo:entry.from_repo??null,
+   from_other_root:entry.from_other_root===true});
   const registered=registry.find((s)=>s.id===id);
   if(registered?.pid_file&&typeof options.pidRead==='function'){
    const pid=options.pidRead(path.join(root,registered.pid_file));
@@ -485,11 +495,13 @@ function inspectFirstStart(root,options={}){
  if(observed.length!==registry.length||observed.some((entry)=>!registry.some((s)=>s.id===entry.id)))
   errors.push('PROCESS_INVENTORY_REGISTRY_MISMATCH');
  const activeTasks=options.activeTasks;
+ const activeTaskList=Array.isArray(activeTasks?.tasks)?activeTasks.tasks:[];
  if(!activeTasks)errors.push('ACTIVE_TASK_SCAN_NOT_PROVIDED');
  else{
   if(activeTasks.errors?.length)errors.push('ACTIVE_TASK_SCAN_NOT_CLEAR');
-  const pending=(activeTasks.tasks||[]).filter((task)=>
-   !STALE_DECISION_TASK_STATES.has(String(task.state)));
+  const pending=activeTaskList.filter((task)=>
+   !STALE_DECISION_TASK_STATES.has(String(task.state))&&
+   !childExits.proven_tokens.has(task.task_token));
   if(pending.length)errors.push('ACTIVE_TASKS_PRESENT');
  }
  const bindings=Array.isArray(options.activeBindings)?options.activeBindings:
@@ -501,15 +513,20 @@ function inspectFirstStart(root,options={}){
   if(!workspace||workspace===path.resolve(root)||workspace===ownCodeRoot)
    continue;
   const taskScoped=!!binding.task_token&&!!binding.codex_thread_id&&
-   (activeTasks.tasks||[]).some((task)=>task.task_token===binding.task_token&&
+   activeTaskList.some((task)=>task.task_token===binding.task_token&&
     STALE_DECISION_TASK_STATES.has(String(task.state)));
   if(!taskScoped)errors.push('FOREIGN_ARMED_WORKSPACE_BINDING');
  }
  const activeBindings=Array.isArray(options.activeBindings)?options.activeBindings:
   (options.binding?[options.binding]:[]);
  return {ok:errors.length===0,errors,mode:'SCOPED_FIRST_START_ADMISSION',
+  read_only:true,cutover_performed:false,side_effects:[],
   requested_service_ids:requested,services:selected,maintenance:status,
-  archived_stopped_send_records:archived.proven,first_start_unmatched_send_intents:firstIntents.unresolved,
+  archived_stopped_send_records:archived.proven,
+  archived_child_exit_records:childExits.proven,
+  archived_child_exit_unproven:childExits.unproven,
+  archived_child_exit_details:childExits.items,
+  first_start_unmatched_send_intents:firstIntents.unresolved,
   archived_compatibility_pointer_verified:activeBindings.length===0&&verifyArchivedCompatibilityPointer(root),
   active_bindings_checked:activeBindings.filter((b)=>b&&b.state==='ARMED').length};
 }
