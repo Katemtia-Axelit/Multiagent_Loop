@@ -18,6 +18,162 @@ const detailsConversation = value => agyContract.isValidUuid(value) ? value : nu
 function sha256(text) { return crypto.createHash('sha256').update(text).digest('hex').toUpperCase(); }
 function sha256File(filePath) { return sha256(fs.readFileSync(filePath)); }
 
+function normalizePlanSha256(value) {
+  return /^[a-f0-9]{64}$/i.test(value || '') ? String(value).toUpperCase() : null;
+}
+
+function workspacesMatch(a, b) {
+  if (typeof a !== 'string' || !a || typeof b !== 'string' || !b) return false;
+  return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+}
+
+function readAgyLedgerEntries(ledgerDir, taskToken) {
+  let names;
+  try { names = fs.readdirSync(ledgerDir).filter(n => n.endsWith('.json')); }
+  catch (error) {
+    if (error?.code === 'ENOENT') return { ok: true, entries: [] };
+    return { ok: false, code: 'AGY_WAKE_LEDGER_UNREADABLE_NO_SEND' };
+  }
+  const entries = [];
+  for (const name of names) {
+    let parsed;
+    try { parsed = JSON.parse(fs.readFileSync(path.join(ledgerDir, name), 'utf8')); }
+    catch { return { ok: false, code: 'AGY_WAKE_LEDGER_CORRUPT_NO_SEND' }; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      return { ok: false, code: 'AGY_WAKE_LEDGER_CORRUPT_NO_SEND' };
+    if (parsed.task_token === taskToken) entries.push(parsed);
+  }
+  return { ok: true, entries };
+}
+
+function verifyAgyOriginalControllerPlanPrerequisite({
+  dataRoot,
+  taskToken,
+  taskId,
+  projectId,
+  workspace,
+  workspaceSha256 = null,
+  conversationId,
+  targetThreadId,
+  targetThreadSource = null,
+  buildLocalInvocationId,
+  planToken = null,
+  planSha256 = null,
+  originalLedgerEntries = null
+}) {
+  if (!dataRoot || !taskToken || !taskId || !projectId || !targetThreadId ||
+      !agyContract.isValidUuid(conversationId) ||
+      !agyContract.isValidLocalInvocationId(buildLocalInvocationId))
+    return { ok: false, code: 'AGY_WAKE_IDENTITY_INCOMPLETE_NO_SEND' };
+
+  const normalizedBuildPlanSha = normalizePlanSha256(planSha256);
+  const resolvedWorkspaceSha = workspaceSha256 ||
+    (typeof workspace === 'string' && workspace ? sha256(workspace.toLowerCase()) : null);
+  if (!normalizedBuildPlanSha || !resolvedWorkspaceSha)
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'PLAN_IDENTITY_INCOMPLETE' };
+
+  let entries = originalLedgerEntries;
+  if (!Array.isArray(entries)) {
+    const ledgerRead = readAgyLedgerEntries(
+      path.join(dataRoot, 'state', 'agy-original-controller-continuations'),
+      taskToken
+    );
+    if (!ledgerRead.ok) return ledgerRead;
+    entries = ledgerRead.entries;
+  }
+
+  const planEntries = entries.filter(r =>
+    r.phase === 'PlanReady' || r.receiver_status === 'AGY_CLI_PLAN_READY_CONFIRMED'
+  );
+  if (planEntries.length !== 1)
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND',
+      observed_count: planEntries.length, reason: 'ORIGINAL_PLAN_READY_COUNT_INVALID' };
+  const priorPlan = planEntries[0];
+  if (priorPlan.phase !== 'PlanReady' ||
+      priorPlan.receiver_status !== 'AGY_CLI_PLAN_READY_CONFIRMED' ||
+      priorPlan.send_adapter !== 'CODEX_QUEUE_ORIGINAL_CONTROLLER' ||
+      priorPlan.evidence_source !== 'agy-cli-plan-journal' ||
+      !['QUEUE_ACCEPTED_UNVERIFIED', 'SEND_OUTCOME_UNKNOWN_NO_RETRY'].includes(priorPlan.delivery_state) ||
+      !agyContract.isValidLocalInvocationId(priorPlan.local_invocation_id))
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'ORIGINAL_PLAN_READY_INVALID' };
+
+  if (priorPlan.local_invocation_id === buildLocalInvocationId)
+    return { ok: false, code: 'AGY_WAKE_DUPLICATE_NO_SEND', reason: 'BUILD_INVOCATION_NOT_DISTINCT' };
+
+  if (priorPlan.task_token !== taskToken ||
+      priorPlan.task_id !== taskId ||
+      priorPlan.project_id !== projectId ||
+      priorPlan.conversation_id !== conversationId ||
+      priorPlan.target_thread_id !== targetThreadId)
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'ORIGINAL_PLAN_READY_IDENTITY_MISMATCH' };
+
+  if (priorPlan.target_thread_source != null &&
+      priorPlan.target_thread_source !== (targetThreadSource ?? null))
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'ORIGINAL_PLAN_READY_ROUTE_MISMATCH' };
+  if (priorPlan.workspace_sha256 != null &&
+      priorPlan.workspace_sha256 !== resolvedWorkspaceSha)
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'ORIGINAL_PLAN_READY_WORKSPACE_MISMATCH' };
+  if (priorPlan.plan_token != null &&
+      priorPlan.plan_token !== (planToken ?? null))
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'ORIGINAL_PLAN_READY_PLAN_TOKEN_MISMATCH' };
+  if (priorPlan.plan_sha256 != null &&
+      normalizePlanSha256(priorPlan.plan_sha256) !== normalizedBuildPlanSha)
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'ORIGINAL_PLAN_READY_PLAN_HASH_MISMATCH' };
+
+  const journalPath = path.join(dataRoot, 'state', 'agy-cli', taskToken + '.plan.json');
+  let planJournal;
+  try { planJournal = JSON.parse(fs.readFileSync(journalPath, 'utf8')); }
+  catch { return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'PLAN_JOURNAL_UNREADABLE' }; }
+  if (!planJournal || typeof planJournal !== 'object' || Array.isArray(planJournal) ||
+      planJournal.executor !== agyContract.EXECUTOR_ID ||
+      planJournal.no_retry !== true ||
+      planJournal.phase !== 'plan' ||
+      planJournal.status !== 'COMPLETED' ||
+      planJournal.submission_state !== 'SUBMITTED' ||
+      planJournal.model_verified !== true ||
+      planJournal.task_token !== taskToken ||
+      planJournal.task_id !== taskId ||
+      (planJournal.project_id !== undefined && planJournal.project_id !== projectId) ||
+      !agyContract.isValidUuid(planJournal.conversation_id) ||
+      planJournal.conversation_id !== conversationId ||
+      !agyContract.isValidLocalInvocationId(planJournal.local_invocation_id) ||
+      planJournal.local_invocation_id !== priorPlan.local_invocation_id ||
+      planJournal.local_invocation_id === buildLocalInvocationId ||
+      (planJournal.plan_token ?? null) !== (planToken ?? null) ||
+      !workspacesMatch(planJournal.workspace, workspace))
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'PLAN_JOURNAL_IDENTITY_MISMATCH' };
+
+  const planModel = planJournal.observed_model || planJournal.requested_model || null;
+  if (typeof planModel !== 'string' || !planModel ||
+      (priorPlan.model != null && priorPlan.model !== planModel))
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'PLAN_MODEL_MISMATCH' };
+
+  const normalizedJournalPlanSha = normalizePlanSha256(planJournal.plan_sha256);
+  if (!normalizedJournalPlanSha || normalizedJournalPlanSha !== normalizedBuildPlanSha ||
+      !planJournal.plan_file || typeof planJournal.plan_file !== 'string')
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'PLAN_HASH_MISMATCH' };
+  let actualPlanSha;
+  try {
+    const stat = fs.lstatSync(planJournal.plan_file);
+    if (!stat.isFile() || stat.isSymbolicLink())
+      return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'PLAN_FILE_INVALID' };
+    actualPlanSha = sha256File(planJournal.plan_file);
+  } catch {
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'PLAN_FILE_UNREADABLE' };
+  }
+  if (actualPlanSha !== normalizedJournalPlanSha)
+    return { ok: false, code: 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND', reason: 'PLAN_FILE_HASH_MISMATCH' };
+
+  return {
+    ok: true,
+    prior_plan_event_message_id: priorPlan.event_message_id || null,
+    plan_local_invocation_id: planJournal.local_invocation_id,
+    plan_sha256: normalizedJournalPlanSha,
+    plan_model: planModel,
+    delivery_state: priorPlan.delivery_state
+  };
+}
+
 function observedEvidenceMatches(details, dataRoot) {
   if (details?.claim_id !== null || details.send_state !== 'UNKNOWN' ||
       details.continuation_class !== continuationContract.UNCLAIMED_REAL_TERMINAL ||
@@ -61,17 +217,26 @@ function agyTerminalEvidenceMatches(details, dataRoot) {
     : (details.send_state === 'NOT_SENT' ? 'AGY_CLI_NOT_SUBMITTED_NO_RETRY' : 'AGY_CLI_UNKNOWN_NO_RETRY');
   if (details.receiver_status !== expectedReceiverStatus) return false;
   const ledgerDir = path.join(dataRoot, 'state', 'agy-terminal-wake-events');
-  let ledger = [];
-  try { ledger = fs.readdirSync(ledgerDir).filter(n => n.endsWith('.json'))
-    .map(n => JSON.parse(fs.readFileSync(path.join(ledgerDir, n), 'utf8')))
-    .filter(r => r.task_token === details.task_token); }
-  catch (error) { if (error?.code !== 'ENOENT') return false; }
+  const ledgerRead = readAgyLedgerEntries(ledgerDir, details.task_token);
+  if (!ledgerRead.ok) return false;
+  const ledger = ledgerRead.entries;
   if (confirmed) {
-    const expectedLedgerCount = details.phase === 'BuildComplete' ? 1 : 0;
-    if (ledger.length !== expectedLedgerCount ||
-        ledger.some(r => r.receiver_status === expectedReceiverStatus ||
-          r.local_invocation_id === details.local_invocation_id))
+    if (ledger.length !== (details.phase === 'BuildComplete' ? 1 : 0)) return false;
+    if (ledger.some(r => r.receiver_status === expectedReceiverStatus ||
+        r.local_invocation_id === details.local_invocation_id))
       return false;
+    if (details.phase === 'BuildComplete') {
+      if (ledger.length === 1) {
+        if (ledger[0].phase !== 'PlanReady' ||
+            ledger[0].receiver_status !== 'AGY_CLI_PLAN_READY_CONFIRMED' ||
+            ledger[0].local_invocation_id === details.local_invocation_id)
+          return false;
+      } else if (ledger.length !== 0) {
+        return false;
+      }
+    } else if (ledger.length !== 0) {
+      return false;
+    }
   } else if (ledger.some(r => r.local_invocation_id === details.local_invocation_id)) {
     return false;
   }
@@ -693,4 +858,5 @@ function reconcileSystemEvent(messageId, options = {}) {
   finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
-module.exports = { publishSystemEvent, reconcileSystemEvent };
+module.exports = { publishSystemEvent, reconcileSystemEvent,
+  readAgyLedgerEntries, verifyAgyOriginalControllerPlanPrerequisite };

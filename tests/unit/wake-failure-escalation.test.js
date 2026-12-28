@@ -863,3 +863,260 @@ test('AGY original-controller continuation routes PlanReady, BuildComplete, Dire
     } finally { fs.rmSync(directRoot, { recursive: true, force: true }); }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('AGY original-controller BuildComplete requires verified PlanReady and never authorizes legacy delivery', () => {
+  const { continueAgyToOriginalController } = require('../../src/dispatcher/wake-failure-escalation.js');
+  const { verifyAgyOriginalControllerPlanPrerequisite } = require('../../src/dispatcher/system-event-outbox.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-two-phase-zero-legacy-'));
+  const comments = [];
+  const queueCalls = [];
+  const runQueue = (file, argv) => {
+    queueCalls.push({ file, argv });
+    return { status: 0, stdout: 'queued', stderr: '' };
+  };
+  const buildInv = 'agy_inv_e9f00000-0000-4000-8000-0000000000d2';
+  try {
+    // PlanReady queued ONLY on original-controller channel (legacy agy-terminal-wake-events stays empty)
+    writeAgyBinding(root, 'PlanReady');
+    const planJournal = writeAgyPlanJournal(root);
+    const planCont = continueAgyToOriginalController('runner-phase-terminal', {
+      dataRoot: root, phase: 'PlanReady', taskToken: AGY_TASK_TOKEN,
+      targetThreadId: AGY_THREAD, targetThreadSource: 'MANIFEST_OVERRIDE',
+      targetThreadTitle: 'Multiagent Loop | infrastructure', runQueue, offlineBlock: false
+    });
+    assert.equal(planCont.ok, true, String(planCont.code));
+    assert.equal(planCont.code, 'QUEUE_ACCEPTED_UNVERIFIED');
+    assert.equal(planCont.recipient_received, false);
+    assert.equal(fs.existsSync(path.join(root, 'state', 'agy-terminal-wake-events')), false);
+
+    // Check recorded PlanReady metadata binds exact route, model, workspace hash and plan hash
+    const origDir = path.join(root, 'state', 'agy-original-controller-continuations');
+    const origPlanFile = path.join(origDir, planCont.event_message_id + '.json');
+    const origPlanRecord = JSON.parse(fs.readFileSync(origPlanFile, 'utf8'));
+    assert.equal(origPlanRecord.model, 'gemini-4-neon-high');
+    assert.equal(origPlanRecord.plan_sha256, planJournal.plan_sha256);
+    assert.equal(origPlanRecord.plan_token, AGY_PLAN_TOKEN);
+    assert.equal(origPlanRecord.target_thread_source, 'MANIFEST_OVERRIDE');
+    assert.ok(/^[A-F0-9]{64}$/.test(origPlanRecord.workspace_sha256));
+
+    // BuildComplete with distinct invocation, same conversation/plan_sha256, different valid phase model
+    writeAgyBinding(root, 'BuildComplete');
+    writeAgyBuildRecord(root, { local_invocation_id: buildInv });
+
+    // An original-controller queue entry cannot authorize a legacy GitHub wake.
+    const legacyBuild = escalateRunnerPhaseTerminal(null, null, {
+      ...agyOptions(root, comments), phase: 'BuildComplete',
+      taskToken: AGY_TASK_TOKEN, targetThreadId: AGY_THREAD,
+      targetThreadSource: 'MANIFEST_OVERRIDE', targetThreadTitle: 'Multiagent Loop | infrastructure',
+      agyTerminalWake: { phase: 'BuildComplete', eventType: 'runner-phase-terminal' }
+    });
+    assert.equal(legacyBuild.ok, false);
+    assert.equal(legacyBuild.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+    assert.equal(comments.length, 0);
+    assert.equal(fs.existsSync(path.join(root, 'state', 'agy-terminal-wake-events')), false);
+
+    // Original-controller BuildComplete succeeds once and rejects duplicate without resending
+    const buildCont = continueAgyToOriginalController('runner-phase-terminal', {
+      dataRoot: root, phase: 'BuildComplete', taskToken: AGY_TASK_TOKEN,
+      targetThreadId: AGY_THREAD, targetThreadSource: 'MANIFEST_OVERRIDE',
+      targetThreadTitle: 'Multiagent Loop | infrastructure', runQueue, offlineBlock: false
+    });
+    assert.equal(buildCont.ok, true, String(buildCont.code));
+    assert.equal(buildCont.code, 'QUEUE_ACCEPTED_UNVERIFIED');
+    assert.equal(buildCont.local_invocation_id, buildInv);
+    assert.equal(buildCont.recipient_received, false);
+    assert.equal(buildCont.recipient_processed, false);
+    assert.equal(queueCalls.length, 2);
+
+    const dupOrig = continueAgyToOriginalController('runner-phase-terminal', {
+      dataRoot: root, phase: 'BuildComplete', taskToken: AGY_TASK_TOKEN,
+      targetThreadId: AGY_THREAD, targetThreadSource: 'MANIFEST_OVERRIDE',
+      targetThreadTitle: 'Multiagent Loop | infrastructure', runQueue, offlineBlock: false
+    });
+    assert.equal(dupOrig.ok, false);
+    assert.equal(dupOrig.code, 'AGY_WAKE_DUPLICATE_NO_SEND');
+    assert.equal(queueCalls.length, 2);
+
+    // Backward-compatible prerequisite check for 1935-style PlanReady entry lacking extended fields
+    const compatRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-1935-compat-'));
+    try {
+      const compatJournal = writeAgyPlanJournal(compatRoot);
+      const compatDir = path.join(compatRoot, 'state', 'agy-original-controller-continuations');
+      fs.mkdirSync(compatDir, { recursive: true });
+      fs.writeFileSync(path.join(compatDir, 'plan-1935.json'), JSON.stringify({
+        schema_version: 1, task_token: AGY_TASK_TOKEN, task_id: AGY_TASK_ID,
+        project_id: 'Multiagent_Loop', phase: 'PlanReady',
+        receiver_status: 'AGY_CLI_PLAN_READY_CONFIRMED',
+        local_invocation_id: AGY_INV, conversation_id: AGY_CONV,
+        target_thread_id: AGY_THREAD, event_message_id: 'e9f00000-0000-4000-8000-0000000000aa',
+        delivery_state: 'QUEUE_ACCEPTED_UNVERIFIED',
+        send_adapter: 'CODEX_QUEUE_ORIGINAL_CONTROLLER',
+        evidence_source: 'agy-cli-plan-journal'
+      }));
+      const prereq = verifyAgyOriginalControllerPlanPrerequisite({
+        dataRoot: compatRoot, taskToken: AGY_TASK_TOKEN, taskId: AGY_TASK_ID,
+        projectId: 'Multiagent_Loop', workspace: AGY_WORKSPACE,
+        conversationId: AGY_CONV, targetThreadId: AGY_THREAD,
+        targetThreadSource: 'MANIFEST_OVERRIDE', buildLocalInvocationId: buildInv,
+        planToken: AGY_PLAN_TOKEN, planSha256: compatJournal.plan_sha256
+      });
+      assert.equal(prereq.ok, true, String(prereq.reason || prereq.code));
+      assert.equal(prereq.plan_local_invocation_id, AGY_INV);
+      assert.equal(prereq.plan_sha256, compatJournal.plan_sha256);
+    } finally { fs.rmSync(compatRoot, { recursive: true, force: true }); }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('AGY two-phase prerequisite rejects missing, duplicate, mismatched, cross-project and corrupt evidence', () => {
+  const { continueAgyToOriginalController } = require('../../src/dispatcher/wake-failure-escalation.js');
+  const buildInv = 'agy_inv_e9f00000-0000-4000-8000-0000000000f4';
+
+  function makeScenario(setupFn) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-two-phase-neg-'));
+    const comments = [];
+    const queueCalls = [];
+    const runQueue = () => { queueCalls.push(1); return { status: 0, stdout: 'queued', stderr: '' }; };
+    writeAgyBinding(root, 'PlanReady');
+    const journal = writeAgyPlanJournal(root);
+    const origDir = path.join(root, 'state', 'agy-original-controller-continuations');
+    fs.mkdirSync(origDir, { recursive: true });
+    const planEntry = {
+      schema_version: 1, task_token: AGY_TASK_TOKEN, task_id: AGY_TASK_ID,
+      project_id: 'Multiagent_Loop', phase: 'PlanReady',
+      receiver_status: 'AGY_CLI_PLAN_READY_CONFIRMED',
+      local_invocation_id: AGY_INV, conversation_id: AGY_CONV,
+      target_thread_id: AGY_THREAD, target_thread_source: 'MANIFEST_OVERRIDE',
+      model: 'gemini-4-neon-high',
+      workspace_sha256: require('node:crypto').createHash('sha256')
+        .update(AGY_WORKSPACE.toLowerCase()).digest('hex').toUpperCase(),
+      plan_token: AGY_PLAN_TOKEN, plan_sha256: journal.plan_sha256,
+      event_message_id: 'e9f00000-0000-4000-8000-0000000000a1',
+      delivery_state: 'QUEUE_ACCEPTED_UNVERIFIED',
+      send_adapter: 'CODEX_QUEUE_ORIGINAL_CONTROLLER',
+      evidence_source: 'agy-cli-plan-journal'
+    };
+    fs.writeFileSync(path.join(origDir, 'plan.json'), JSON.stringify(planEntry));
+    writeAgyBinding(root, 'BuildComplete');
+    writeAgyBuildRecord(root, { local_invocation_id: buildInv });
+    setupFn({ root, origDir, planEntry, journal });
+    const origOut = continueAgyToOriginalController('runner-phase-terminal', {
+      dataRoot: root, phase: 'BuildComplete', taskToken: AGY_TASK_TOKEN,
+      targetThreadId: AGY_THREAD, targetThreadSource: 'MANIFEST_OVERRIDE',
+      targetThreadTitle: 'Multiagent Loop | infrastructure', runQueue, offlineBlock: false
+    });
+    const legacyOut = escalateRunnerPhaseTerminal(null, null, {
+      ...agyOptions(root, comments), phase: 'BuildComplete',
+      taskToken: AGY_TASK_TOKEN, targetThreadId: AGY_THREAD,
+      targetThreadSource: 'MANIFEST_OVERRIDE', targetThreadTitle: 'Multiagent Loop | infrastructure',
+      agyTerminalWake: { phase: 'BuildComplete', eventType: 'runner-phase-terminal' }
+    });
+    fs.rmSync(root, { recursive: true, force: true });
+    return { origOut, legacyOut, sends: queueCalls.length + comments.length };
+  }
+
+  // Missing PlanReady entry (even with real Plan journal)
+  const missingPlanReady = makeScenario(({ origDir }) => {
+    fs.unlinkSync(path.join(origDir, 'plan.json'));
+  });
+  assert.equal(missingPlanReady.origOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(missingPlanReady.legacyOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(missingPlanReady.legacyOut.observed_count, 0);
+  assert.equal(missingPlanReady.sends, 0);
+
+  // Missing Plan journal
+  const missingJournal = makeScenario(({ root }) => {
+    fs.unlinkSync(path.join(root, 'state', 'agy-cli', AGY_TASK_TOKEN + '.plan.json'));
+  });
+  assert.equal(missingJournal.origOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(missingJournal.legacyOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(missingJournal.sends, 0);
+
+  // Tampered plan file hash
+  const badPlanHash = makeScenario(({ journal }) => {
+    fs.writeFileSync(journal.plan_file, 'Tampered content\n', 'utf8');
+  });
+  assert.equal(badPlanHash.origOut.code, 'AGY_WAKE_TERMINAL_NOT_PROVEN_NO_SEND');
+  assert.equal(badPlanHash.legacyOut.code, 'AGY_WAKE_TERMINAL_NOT_PROVEN_NO_SEND');
+  assert.equal(badPlanHash.sends, 0);
+
+  // Same local_invocation_id for Plan and Build
+  const sameInv = makeScenario(({ root }) => {
+    writeAgyBuildRecord(root, { local_invocation_id: AGY_INV });
+  });
+  assert.equal(sameInv.origOut.code, 'AGY_WAKE_DUPLICATE_NO_SEND');
+  assert.equal(sameInv.legacyOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(sameInv.sends, 0);
+
+  // Mismatched conversation_id in Plan journal
+  const wrongConv = makeScenario(({ root }) => {
+    writeAgyPlanJournal(root, { conversation_id: 'e9f00000-0000-4000-8000-0000000000ff' });
+  });
+  assert.equal(wrongConv.origOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(wrongConv.legacyOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(wrongConv.sends, 0);
+
+  // Mismatched target_thread_id in prior PlanReady record
+  const wrongTarget = makeScenario(({ origDir, planEntry }) => {
+    fs.writeFileSync(path.join(origDir, 'plan.json'), JSON.stringify({
+      ...planEntry, target_thread_id: 'e9f00000-0000-4000-8000-0000000000f8'
+    }));
+  });
+  assert.equal(wrongTarget.origOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(wrongTarget.legacyOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(wrongTarget.sends, 0);
+
+  // Mismatched workspace in Plan journal
+  const wrongWorkspace = makeScenario(({ root }) => {
+    writeAgyPlanJournal(root, { workspace: path.join(os.tmpdir(), 'unrelated-workspace') });
+  });
+  assert.equal(wrongWorkspace.origOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(wrongWorkspace.legacyOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(wrongWorkspace.sends, 0);
+
+  // Mismatched model in prior PlanReady record
+  const wrongModel = makeScenario(({ origDir, planEntry }) => {
+    fs.writeFileSync(path.join(origDir, 'plan.json'), JSON.stringify({
+      ...planEntry, model: 'gemini-wrong-model'
+    }));
+  });
+  assert.equal(wrongModel.origOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(wrongModel.legacyOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(wrongModel.sends, 0);
+
+  // Cross-project mismatch in prior PlanReady record
+  const crossProject = makeScenario(({ origDir, planEntry }) => {
+    fs.writeFileSync(path.join(origDir, 'plan.json'), JSON.stringify({
+      ...planEntry, project_id: 'super-automation-learning-tool'
+    }));
+  });
+  assert.equal(crossProject.origOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(crossProject.legacyOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(crossProject.sends, 0);
+
+  // Corrupt original-controller ledger JSON
+  const corruptOrig = makeScenario(({ origDir }) => {
+    fs.writeFileSync(path.join(origDir, 'corrupt.json'), '{not-valid-json', 'utf8');
+  });
+  assert.equal(corruptOrig.origOut.code, 'AGY_WAKE_LEDGER_CORRUPT_NO_SEND');
+  assert.equal(corruptOrig.legacyOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(corruptOrig.sends, 0);
+
+  // Unknown delivery_state on prior PlanReady record must not be treated as confirmed receipt
+  const badDelivery = makeScenario(({ origDir, planEntry }) => {
+    fs.writeFileSync(path.join(origDir, 'plan.json'), JSON.stringify({
+      ...planEntry, delivery_state: 'FAKE_CONFIRMED_RECEIPT'
+    }));
+  });
+  assert.equal(badDelivery.origOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(badDelivery.legacyOut.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
+  assert.equal(badDelivery.sends, 0);
+
+  // Corrupt legacy ledger JSON
+  const corruptLegacy = makeScenario(({ root }) => {
+    const legacyDir = path.join(root, 'state', 'agy-terminal-wake-events');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'corrupt.json'), '{bad', 'utf8');
+  });
+  assert.equal(corruptLegacy.legacyOut.code, 'AGY_WAKE_LEDGER_CORRUPT_NO_SEND');
+  assert.equal(corruptLegacy.origOut.ok, true);
+});

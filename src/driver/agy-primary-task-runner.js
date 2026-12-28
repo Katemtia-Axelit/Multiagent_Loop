@@ -629,6 +629,13 @@ function optionsFromEnv() {
 }
 
 function emitAgyTerminalWake(root, e, eventType, options = {}) {
+  // The original-controller queue owns this delivery when enabled. Do not also
+  // publish the same terminal to the legacy GitHub route, including on UNKNOWN.
+  if (options.originalControllerQueue !== false &&
+      process.env.CONTROLLER_LOOP_AGY_ORIGINAL_CONTROLLER_QUEUE !== '0') {
+    return { ok: false, code: 'AGY_LEGACY_WAKE_NOT_SELECTED_NO_SEND', no_retry: true,
+      recipient_received: false };
+  }
   try {
     const wake = wakeEscalation[eventType === 'runner-phase-terminal'
       ? 'escalateRunnerPhaseTerminal' : 'escalateWakeFailure'](null, null, {
@@ -970,7 +977,7 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
       completed_at: new Date().toISOString()
     };
     writeAtomic(journalPath, failedJournal);
-    const wake = emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: 'PlanReady' });
+    const wake = emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: 'PlanReady', originalControllerQueue });
     const controllerContinuation = emitAgyOriginalControllerContinuation(root, e, 'runner-wake-failure', {
       phase: 'PlanReady', runQueue, originalControllerQueue, offlineBlock: continuationOfflineBlock
     });
@@ -1134,7 +1141,7 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
 
     const wakePhase = isDirectAgent ? 'DirectAgent' : 'PlanReady';
     const wake = failure.submission_state === 'UNKNOWN'
-      ? emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: wakePhase }) : null;
+      ? emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: wakePhase, originalControllerQueue }) : null;
     const controllerContinuation = emitAgyOriginalControllerContinuation(root, e, 'runner-wake-failure', {
       phase: wakePhase, runQueue, originalControllerQueue, offlineBlock: continuationOfflineBlock
     });
@@ -1253,7 +1260,7 @@ async function executeSend(root, token, { agyExe = null, promptDelivery = agyCon
 
   const wakePhase = isDirectAgent ? 'DirectAgent' : 'PlanReady';
   const wake = emitAgyTerminalWake(root, e, 'runner-phase-terminal', {
-    phase: wakePhase
+    phase: wakePhase, originalControllerQueue
   });
   const controllerContinuation = emitAgyOriginalControllerContinuation(root, e, 'runner-phase-terminal', {
     phase: wakePhase, runQueue, originalControllerQueue, offlineBlock: continuationOfflineBlock
@@ -1460,7 +1467,7 @@ async function executeBuild({
     };
     writeAtomic(intentFile, failedRecord);
     const wake = failure.submission_state === 'UNKNOWN'
-      ? emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: 'BuildComplete' }) : null;
+      ? emitAgyTerminalWake(root, e, 'runner-wake-failure', { phase: 'BuildComplete', originalControllerQueue }) : null;
     const controllerContinuation = emitAgyOriginalControllerContinuation(root, e, 'runner-wake-failure', {
       phase: 'BuildComplete', runQueue, originalControllerQueue
     });
@@ -1503,7 +1510,7 @@ async function executeBuild({
     completed_at: new Date().toISOString()
   };
   writeAtomic(intentFile, completedRecord);
-  const wake = emitAgyTerminalWake(root, e, 'runner-phase-terminal', { phase: 'BuildComplete' });
+  const wake = emitAgyTerminalWake(root, e, 'runner-phase-terminal', { phase: 'BuildComplete', originalControllerQueue });
   const controllerContinuation = emitAgyOriginalControllerContinuation(root, e, 'runner-phase-terminal', {
     phase: 'BuildComplete', runQueue, originalControllerQueue
   });
