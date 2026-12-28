@@ -27,6 +27,7 @@ const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=r
 const { DATA_ROOT: ROOT, CODE_ROOT, TRACE_ROOT, PROJECTS_ROOT } = require('../core/paths.js');
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
+const runInheritance=require('../transport/run-artifact-inheritance.js');
 const firstHook=require('../core/first-hook-profile.js');
 const {reviewedPlan,reviewedRevisionForBinding,reviewedPlanForStoppedArchive}=require('../core/reviewed-plan-evidence.js');
 const continuationContract=require('../core/wake-continuation-contract.js');
@@ -81,6 +82,7 @@ const MANIFEST_FIELDS=new Set(['schema_version','task_token','task_id','batch_id
   'allowed_write_files','deliverables',
   'mutation','max_tool_calls','max_debug_cycles','mode','workspace','plan_token',
   'build_mutation','build_allowed_write_files','build_scope_policy','first_hook_observation',
+  'run_artifact_inheritance',
  'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only',
  'codex_wake_disposition','executor','executor_fallback','worker_id']);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
@@ -194,6 +196,16 @@ function parseManifest(raw,token){
  assert(Array.isArray(m.deliverables),'DELIVERABLES_REQUIRED');
  assert(Number.isInteger(m.max_tool_calls)&&Number.isInteger(m.max_debug_cycles),
   'BUDGETS_MUST_BE_INTEGERS');
+ if(m.run_artifact_inheritance!==undefined){
+  const checkRes=runInheritance.validateInheritanceContract(m.run_artifact_inheritance,{
+   currentTaskToken:m.task_token,
+   currentWorkspace:m.workspace===undefined?WORKSPACE:m.workspace,
+   mutation:m.mutation,
+   writeScope:m.allowed_write_files,
+   buildAllowedWriteFiles:m.build_allowed_write_files
+  });
+  assert(checkRes.ok,checkRes.issues[0]||'INHERITANCE_CONTRACT_INVALID');
+ }
  phaseProfiles(m);
  return m;
 }
@@ -246,10 +258,21 @@ function contract(m,body){
    :['最终 Historical Handoff 必须列出实际修改文件、测试证据、工具调用数、',
      '未完成事项与风险；最后一行严格写原始 TASK_TOKEN。'])
  ].join('\n');
+ const inheritanceSpec=m.run_artifact_inheritance
+  ?runInheritance.validateInheritanceContract(m.run_artifact_inheritance,{
+   currentTaskToken:m.task_token,
+   currentWorkspace:m.workspace===undefined?WORKSPACE:m.workspace,
+   mutation:m.mutation,
+   writeScope:scope,
+   buildAllowedWriteFiles:m.build_allowed_write_files
+  }):null;
+ if(inheritanceSpec)assert(inheritanceSpec.ok,inheritanceSpec.issues[0]||'INHERITANCE_CONTRACT_INVALID');
+ const inheritanceSection=inheritanceSpec
+  ?runInheritance.renderInheritancePromptSection(inheritanceSpec.normalized):null;
  const prompt='TASK_TOKEN: '+m.task_token+'\nTASK_ID: '+m.task_id+'\n'+
   (m.mode==='Plan'?'PLAN_TOKEN: '+m.plan_token+'\n':'')+'\n'+planDirective+agentDirective+
   (m.build_scope_policy?'在 Plan 内输出唯一 build-scope-proposal-v1 围栏 JSON，字段 schema_version:1、files（每项 path、intent:ADD|MODIFY|DELETE、owner、reason）、interfaces（行为与依赖说明数组）、invariants（验收不变量数组）。逐项列出精确路径。仅为提议，不授予写权。\n':'')+
-  protectedNotice+'\n\n'+body.trim()+'\n\n'+footer;
+  protectedNotice+'\n\n'+(inheritanceSection?inheritanceSection+'\n\n':'')+body.trim()+'\n\n'+footer;
  const e={
   schema_version:1,contract_version:3,task_id:m.task_id,task_token:m.task_token,
   workspace:m.workspace===undefined?WORKSPACE:m.workspace,mode:m.mode||'Agent',chat:'NEW',mutation:m.mutation,
@@ -257,6 +280,7 @@ function contract(m,body){
   batch_id:m.batch_id,purpose:m.purpose,model_profile:profiles.plan,
   deliverables:m.deliverables,write_scope:scope,
   execution_budget:{max_tool_calls:m.max_tool_calls,max_debug_cycles:m.max_debug_cycles},
+  ...(inheritanceSpec?{run_artifact_inheritance:inheritanceSpec.normalized}:{}),
   prompt
  };
  if(e.mode==='Plan'){
@@ -363,8 +387,36 @@ function ensureEnvelope(e){
  fs.writeFileSync(f,canonical,{encoding:'utf8',flag:'wx'});
  return {file:f,created:true};
 }
-function prepare(m,e){
+function verifyTaskInheritance(root,e){
+ if(!e?.run_artifact_inheritance)return null;
+ const verification=runInheritance.verifyInheritanceOnDisk({
+  root,
+  spec:e.run_artifact_inheritance,
+  workspace:e.workspace,
+  currentTaskToken:e.task_token,
+  baselineFn:derivedScope.baseline,
+  safeFileFn:derivedScope.safeFile,
+  taskContractContext:{
+   mutation:e.mutation,
+   writeScope:e.write_scope,
+   buildAllowedWriteFiles:e.phase_write_profiles?.build?.write_scope
+  }
+ });
+ assert(verification.ok,verification.code||'INHERITANCE_VERIFICATION_FAILED');
+ return verification;
+}
+function inheritedBaseOptions(e){
+ if(!e?.run_artifact_inheritance)return {};
+ return {
+  inheritedArtifacts:[
+   ...(e.run_artifact_inheritance.completed_artifacts||[]),
+   ...(e.run_artifact_inheritance.partial_artifacts||[])
+  ].map(a=>({path:a.path,sha256:a.sha256,intent:a.intent}))
+ };
+}
+function prepare(m,e,{root=ROOT}={}){
  guardUnused(m.task_token,e);
+ const inheritanceCheck=verifyTaskInheritance(root,e);
  let gate=checkBatch(m,true);
  if(gate.needsCreate){
   invoke('batch-supervisor.js',['open',m.batch_id,m.batch_title]);
@@ -379,7 +431,10 @@ function prepare(m,e){
  const ok=invoke(runnerScript,['validate',m.task_token]);
  assert(ok.stage==='VALIDATED','VALIDATION_STAGE_MISMATCH');
  assert(ok.sha256===shaFile(file.file),'ENVELOPE_HASH_MISMATCH');
- return {stage:'VALIDATED',envelope:file.file,envelope_created:file.created,sha256:ok.sha256};
+ return {stage:'VALIDATED',envelope:file.file,envelope_created:file.created,sha256:ok.sha256,
+  ...(inheritanceCheck?{inheritance_verification:{status:inheritanceCheck.status,
+   code:inheritanceCheck.code,degradation_reason:inheritanceCheck.degradation_reason,
+   contract_sha256:inheritanceCheck.contract_sha256}}:{})};
 }
 function preflightFailureFields(error){
  const message=String(error?.message||error||'');
@@ -418,7 +473,19 @@ function recordPreflightAttempt(m,{result,code,diagnostic},{root=ROOT,now=()=>ne
 }
 function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new Date(),
   ensureWindowFn=ensurePoolWorkspaceWindow,observeTargetFn=observePoolTargetIdentity}={}){
- const stage=prepareFn(m,e);
+ const stage=prepareFn(m,e,{root});
+ let inheritanceCheck=stage.inheritance_verification||null;
+ if(e?.run_artifact_inheritance&&!inheritanceCheck){
+  try{
+   const v=verifyTaskInheritance(root,e);
+   inheritanceCheck={status:v.status,code:v.code,degradation_reason:v.degradation_reason,
+    contract_sha256:v.contract_sha256};
+  }catch(error){
+   const code=/^[A-Z0-9_]{1,80}$/.test(error?.code||error?.message||'')?String(error.code||error.message):'INHERITANCE_PREFLIGHT_REJECTED';
+   recordPreflightAttempt(m,{result:'BLOCKED',code,diagnostic:{code}},{root,now});
+   throw error;
+  }
+ }
  const isAgy=e.executor==='agy-cli';
  const poolResource=selectPoolResource(root,e);
  assert(!poolEnabled(root)||poolResource,'POOL_EXECUTOR_RESOURCE_NOT_REGISTERED_NO_SEND');
@@ -1012,6 +1079,8 @@ function prepareAgyPlanBinding(m,e,{root=ROOT,workspace=e.workspace,now=()=>new 
   expected_workspace:normalizedWorkspace,expected_model:planSpec.model,
   plan_expected_model:planSpec.model,build_expected_model:buildSpec.model,
   ...(derivedBase?{derived_scope_base:derivedBase}:{}),
+  ...(e.run_artifact_inheritance?{inheritance_contract_sha256:runInheritance.hashCanonical(e.run_artifact_inheritance),
+   source_task_token:e.run_artifact_inheritance.source_task_token}:{}),
   plans_directory:plansDirectory,conversation_id:null,
   ...(wakeTarget||{}),
   task_started_utc:now().toISOString()};
@@ -1080,6 +1149,7 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
     const base=derivedScope.baseline(path.resolve(e.workspace));
     assert(base&&/^[0-9a-f]{40}$/i.test(base.head||''),'AGY_DIRECT_AGENT_BASELINE_REQUIRED');
    }
+   const inheritanceCheck=verifyTaskInheritance(root,e);
    // Persist intent BEFORE the official primary runner can alter the GUI.
    const intent=path.join(root,'state','dispatch-auto',m.task_token+'.json');
    fs.mkdirSync(path.dirname(intent),{recursive:true});
@@ -1087,6 +1157,10 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
     schema_version:1,task_token:m.task_token,task_id:m.task_id,
     ...(isAgy?{executor:'agy-cli'}:{}),
     ...(isAgy&&e.mode==='Agent'?{execution_kind:'DIRECT_AGENT',allowed_write_scope_sha256:sha(JSON.stringify(e.write_scope))}:{}),
+    ...(inheritanceCheck?{inheritance_contract_sha256:inheritanceCheck.contract_sha256,
+     source_task_token:e.run_artifact_inheritance.source_task_token,
+     inheritance_status:inheritanceCheck.status,
+     inheritance_degradation_reason:inheritanceCheck.degradation_reason||null}:{}),
     envelope_sha256:ready.sha256,requested_mode:e.mode,
     requested_model_profile:planProfile(m),requested_plan_model_profile:planProfile(m),
     requested_build_model_profile:buildProfile(m),
@@ -3137,9 +3211,10 @@ function frozenBuildProfile(root,m,e,binding,expected,{checkBase=true}={}){
   const base=derivedScope.readBase(root,m.task_token,binding);
   const driverHead=derivedScope.readDriverBootstrap(root,m.task_token,
    derivedScope.readFrozen(root,m.task_token),e.workspace);
+  const baseOpts=inheritedBaseOptions(e);
   if(driverHead){
-   derivedScope.verifyBase(e.workspace,{...base,head:frozen.execution_base_head},frozen.proposal.files,driverHead);
-  }else derivedScope.verifyBase(e.workspace,base,frozen.proposal.files,frozen.reviewed_bootstrap_head||null);
+   derivedScope.verifyBase(e.workspace,{...base,head:frozen.execution_base_head},frozen.proposal.files,driverHead,baseOpts);
+  }else derivedScope.verifyBase(e.workspace,base,frozen.proposal.files,frozen.reviewed_bootstrap_head||null,baseOpts);
  }
  return {mutation:'ALLOW',write_scope:frozen.proposal.files.map(x=>x.path),
   frozen_sha256:shaFile(derivedScope.frozenPath(root,m.task_token))};
@@ -3280,7 +3355,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   const approvedScope=derived?derived.write_scope:(m.build_mutation==='ALLOW'?(m.build_allowed_write_files||[]):[]);
   if(!derived&&m.build_mutation==='ALLOW'&&binding.derived_scope_base){
    const base=derivedScope.readBase(root,m.task_token,binding);
-   derivedScope.verifyBase(normalizedWorkspace,base,explicitAgyBuildFiles(normalizedWorkspace,approvedScope));
+   derivedScope.verifyBase(normalizedWorkspace,base,explicitAgyBuildFiles(normalizedWorkspace,approvedScope),null,inheritedBaseOptions(e));
   }
   const buildSpec=agyContract.resolveAgyProfile(buildProfile(m));
   const armedAt=now().toISOString();
@@ -3480,9 +3555,10 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    approvedFiles=explicitAgyBuildFiles(normalizedWorkspace,m.build_allowed_write_files||[]);
    if(binding.derived_scope_base){
     base=derivedScope.readBase(root,m.task_token,binding);
-    derivedScope.verifyBase(normalizedWorkspace,base,approvedFiles);
+    derivedScope.verifyBase(normalizedWorkspace,base,approvedFiles,null,inheritedBaseOptions(e));
    }
   }
+  const inheritanceCheck=verifyTaskInheritance(root,e);
   const buildSpec=agyContract.resolveAgyProfile(buildProfile(m));
   const localInvocationId=agyContract.newLocalInvocationId();
   const intentFile=path.join(root,'state','agy-build-invocations',m.task_token+'.json');
@@ -3501,6 +3577,10 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    approved_write_scope:approvedPaths,
    approved_write_scope_sha256:sha(JSON.stringify(approvedPaths)),
    ...(binding.frozen_build_scope_sha256?{frozen_build_scope_sha256:binding.frozen_build_scope_sha256}:{}),
+   ...(inheritanceCheck?{inheritance_contract_sha256:inheritanceCheck.contract_sha256,
+    source_task_token:e.run_artifact_inheritance.source_task_token,
+    inheritance_status:inheritanceCheck.status,
+    inheritance_degradation_reason:inheritanceCheck.degradation_reason||null}:{}),
    ...(poolLease?{worker_id:poolLease.resource.worker_id,project_id:poolLease.resource.project_id,
     controller_id:poolLease.resource.controller_id,identity_sha256:poolLease.lease.identity_sha256}:{}),
    base_head:base?.head||null,runner_pid:process.pid,created_at:intentCreatedAt};
@@ -3508,6 +3588,8 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
   // The reviewed artifact is the complete contract. Never silently omit its
   // later requirements; buildAgyArgs rejects an oversized command before intent.
   const boundedPlanText=rawPlanText;
+  const inheritanceSection=inheritanceCheck
+   ?runInheritance.renderInheritancePromptSection(e.run_artifact_inheritance,inheritanceCheck):null;
   const buildPrompt=[
    'TASK_TOKEN: '+m.task_token,
    'TASK_ID: '+m.task_id,
@@ -3517,6 +3599,7 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    'Exact approved write scope: '+JSON.stringify(approvedPaths)+'.',
    'Follow the exact file contents and deliverables specified in the approved Plan below.',
    'Preserve all preexisting workspace edits outside the approved write scope. Do not use git reset/clean.',
+   ...(inheritanceSection?[inheritanceSection]:[]),
    'HEADLESS EXECUTION CONSTRAINT: Do NOT call run_command or any shell tool in this headless context. Use only file reading/editing tools and defer all command/test execution to the Controller. If any tool call is denied or unavailable, stop immediately and emit a visible final response reporting actual changes and limitations.',
    '--- APPROVED PLAN ---',
    boundedPlanText,

@@ -1,0 +1,579 @@
+'use strict';
+/**
+ * run-artifact-inheritance.test.js
+ *
+ * Synthetic isolated tests for opt-in cross-run intermediate artifact
+ * inheritance (#39/#32):
+ *   - New session inherits verified completed/partial files from a stopped
+ *     AGY `FAILED_UNKNOWN_NO_RETRY` or Cursor disconnect/quota Run without
+ *     resuming the original session or mutating source evidence/leases.
+ *   - Refuses bad hashes, active writers/leases, unknown-delivery token
+ *     replay, and post-run modifications to locked items or user dirty files.
+ *   - Emits explicit degradation reasons when source evidence is truncated or
+ *     insufficient; never fabricates VERIFIED/PASS.
+ *   - Preserves backward compatibility for legacy tasks without opt-in.
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const cp = require('node:child_process');
+const crypto = require('node:crypto');
+
+const { CODE_ROOT } = require('../../src/core/paths.js');
+const poolStore = require('../../src/core/worker-pool-store.js');
+const bindingStore = require('../../src/core/cursor-wake-binding-store.js');
+const runInheritance = require('../../src/transport/run-artifact-inheritance.js');
+const derivedScope = require('../../src/transport/derived-build-scope-store.js');
+
+const shaBuf = (b) => crypto.createHash('sha256').update(b).digest('hex').toUpperCase();
+const shaFile = (f) => shaBuf(fs.readFileSync(f));
+const realTmpDir = () => (fs.realpathSync.native ? fs.realpathSync.native(os.tmpdir()) : fs.realpathSync(os.tmpdir()));
+
+function git(cwd, ...args) {
+  const r = cp.spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+  assert.equal(r.status, 0, 'git ' + args.join(' ') + ' failed: ' + r.stderr);
+  return r.stdout.trim();
+}
+
+function makeRepo(base, name = 'ws-inherit') {
+  const repo = path.join(base, name);
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+  git(repo, 'init');
+  git(repo, 'config', 'user.name', 'Test');
+  git(repo, 'config', 'user.email', 'test@example.invalid');
+  fs.writeFileSync(path.join(repo, 'src', 'part1.js'), 'exports.one = 0;\n');
+  fs.writeFileSync(path.join(repo, 'src', 'part2.js'), 'exports.two = 0;\n');
+  fs.writeFileSync(path.join(repo, 'user-dirty.txt'), 'committed\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-m', 'base');
+  // Preexisting unrelated user dirty edit.
+  fs.writeFileSync(path.join(repo, 'user-dirty.txt'), 'preexisting-user-edit\n');
+  return fs.realpathSync.native ? fs.realpathSync.native(repo) : fs.realpathSync(repo);
+}
+
+function makeAgyInheritanceStub(dir) {
+  const stub = path.join(dir, 'fake-agy-inherit.js');
+  const script = `'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  process.stdout.write('antigravity-cli 0.0.1-synthetic\\n');
+  process.exit(0);
+}
+const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
+const model = get('--model');
+const prompt = args[args.length - 1] || '';
+const token = (prompt.match(/TASK_TOKEN:\\s*([A-Z0-9_]+)/) || [])[1] || '';
+const scenario = process.env.FAKE_INHERIT_SCENARIO || 'complete-remaining';
+const conv = '22222222-3333-4444-8555-666666666666';
+
+if (args.includes('--conversation')) {
+  process.stderr.write('MUST_NOT_RESUME_PRIOR_CONVERSATION\\n');
+  process.exit(9);
+}
+if (!prompt.includes('RUN ARTIFACT INHERITANCE') || !prompt.includes('Locked Completed Artifacts') ||
+    !prompt.includes('Remaining Items to Complete:')) {
+  process.stderr.write('INHERITANCE_PROMPT_CONTRACT_MISSING\\n');
+  process.exit(8);
+}
+
+process.stdout.write(JSON.stringify({ type: 'init', conversation_id: conv, model }) + '\\n');
+fs.writeFileSync(path.join(process.cwd(), 'src', 'part2.js'), 'exports.two = 2;\\n');
+if (scenario === 'tamper-completed') {
+  fs.writeFileSync(path.join(process.cwd(), 'src', 'part1.js'), 'exports.one = 999;\\n');
+}
+if (scenario === 'tamper-user-dirty') {
+  fs.writeFileSync(path.join(process.cwd(), 'user-dirty.txt'), 'clobbered-by-worker\\n');
+}
+process.stdout.write(JSON.stringify({
+  type: 'step_update', step_index: 0, step_type: 'tool', tool_name: 'edit_file', state: 'COMPLETED', path: 'src/part2.js'
+}) + '\\n');
+process.stdout.write(JSON.stringify({
+  type: 'result', status: 'SUCCESS', conversation_id: conv,
+  response: 'Completed remaining item only.\\nTASK_TOKEN: ' + token
+}) + '\\n');
+process.exit(0);
+`;
+  fs.writeFileSync(stub, script, 'utf8');
+  return stub;
+}
+
+function runNode(scriptRel, args, env) {
+  const r = cp.spawnSync(process.execPath, [path.join(CODE_ROOT, scriptRel), ...args], {
+    cwd: CODE_ROOT,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 60000,
+    env: { ...process.env, ...env }
+  });
+  let parsed = null;
+  try { parsed = JSON.parse((r.stdout || r.stderr || '').trim()); } catch {}
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, json: parsed };
+}
+
+function seedAgyFailedSource(root, repo, sourceToken, sourceTaskId, { truncated = false } = {}) {
+  fs.mkdirSync(path.join(root, 'state', 'agy-cli'), { recursive: true });
+  // Simulate reliable partial outputs left on disk by the failed Run.
+  fs.writeFileSync(path.join(repo, 'src', 'part1.js'), 'exports.one = 1;\n');
+  fs.writeFileSync(path.join(repo, 'src', 'part2.js'), 'exports.two = 1; // partial\n');
+
+  const eventsRel = `state/agy-cli/${sourceToken}.plan.events.jsonl`;
+  const journalRel = `state/agy-cli/${sourceToken}.plan.json`;
+  const eventsPath = path.join(root, eventsRel);
+  const journalPath = path.join(root, journalRel);
+  fs.writeFileSync(eventsPath, [
+    JSON.stringify({ type: 'init', conversation_id: 'aaaa1111-2222-4333-8444-555555555555', model: 'gemini-helium-high' }),
+    JSON.stringify({ type: 'step_update', step_index: 1, step_type: 'tool', tool_name: 'edit_file', state: 'COMPLETED', target_path_rel: 'src/part1.js', is_error: false }),
+    JSON.stringify({ type: 'result', conversation_id: 'aaaa1111-2222-4333-8444-555555555555', status: 'SUCCESS', is_error: false, visible_response_truncated: truncated, response_chars: truncated ? 12000 : 120 })
+  ].join('\n') + '\n');
+  const eventsSha = shaFile(eventsPath);
+  fs.writeFileSync(journalPath, JSON.stringify({
+    schema_version: 1,
+    executor: 'agy-cli',
+    phase: 'plan',
+    mode: 'Plan',
+    task_id: sourceTaskId,
+    task_token: sourceToken,
+    status: 'FAILED_UNKNOWN_NO_RETRY',
+    submission_state: 'UNKNOWN',
+    no_retry: true,
+    model_verified: true,
+    exit_code: 0,
+    step_count: 2,
+    response_chars: truncated ? 12000 : 120,
+    visible_response_truncated: truncated,
+    events_truncated: false,
+    events_file: eventsPath,
+    events_sha256: eventsSha
+  }, null, 2) + '\n');
+  const journalSha = shaFile(journalPath);
+
+  return {
+    schema_version: 1,
+    opt_in: true,
+    require_new_session: true,
+    source_task_token: sourceToken,
+    source_task_id: sourceTaskId,
+    source_executor: 'agy-cli',
+    source_outcome: 'FAILED_UNKNOWN_NO_RETRY',
+    source_workspace: repo,
+    source_delivery_policy: 'NO_RETRY_PRESERVE_UNKNOWN',
+    source_evidence: [
+      { kind: 'journal', rel_path: journalRel, sha256: journalSha },
+      { kind: 'events', rel_path: eventsRel, sha256: eventsSha }
+    ],
+    preexisting_user_dirty: [
+      { path: 'user-dirty.txt', sha256: shaFile(path.join(repo, 'user-dirty.txt')) }
+    ],
+    completed_artifacts: [
+      {
+        path: 'src/part1.js',
+        intent: 'MODIFY',
+        sha256: shaFile(path.join(repo, 'src', 'part1.js')),
+        item_id: 'ITEM-1',
+        summary: 'Completed part1 implementation'
+      }
+    ],
+    partial_artifacts: [
+      {
+        path: 'src/part2.js',
+        intent: 'MODIFY',
+        sha256: shaFile(path.join(repo, 'src', 'part2.js')),
+        item_id: 'ITEM-2',
+        summary: 'Partial stub for part2 awaiting completion'
+      }
+    ],
+    remaining_items: [
+      { item_id: 'ITEM-2', description: 'Finish exports.two = 2 in src/part2.js', paths: ['src/part2.js'] }
+    ],
+    remaining_write_scope: ['src/part2.js'],
+    degradation_policy: 'EXPLICIT_DEGRADE_NO_FAKE_PASS'
+  };
+}
+
+test('cross-session new Run inherits verified AGY FAILED_UNKNOWN_NO_RETRY artifacts, executes only remaining items, and leaves source evidence & user dirty untouched', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'inherit-e2e-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeRepo(base);
+  const stub = makeAgyInheritanceStub(base);
+  const srcToken = 'DOT_SOURCE_AGY_FAIL_20261228_01';
+  const srcTaskId = 'DOT-SOURCE-AGY-FAIL-20261228-01';
+  const succToken = 'DOT_SUCCESSOR_INHERIT_20261228_01';
+  const succTaskId = 'DOT-SUCCESSOR-INHERIT-20261228-01';
+  const batchId = 'BATCH_INHERIT_E2E_20261228';
+  const env = {
+    CONTROLLER_LOOP_ROOT: root,
+    CONTROLLER_LOOP_WS_MAIN: repo,
+    CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1',
+    FAKE_INHERIT_SCENARIO: 'complete-remaining'
+  };
+
+  try {
+    const saved = { ws: process.env.CONTROLLER_LOOP_WS_MAIN, agy: process.env.CONTROLLER_LOOP_TOOL_AGY };
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+    try {
+      poolStore.writeConfig(root, {
+        schema_version: 1,
+        capacity: 1,
+        resources: [{
+          worker_id: 'agy-inh-1',
+          project_id: 'proj-inh',
+          workspace_id: 'main',
+          workspace_path: repo,
+          controller_id: 'e9f00000-0000-4000-8000-000000000091',
+          executor: 'agy-cli',
+          status: 'REGISTERED'
+        }]
+      });
+    } finally {
+      if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+      if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+    }
+
+    // Source Run is truncated (AR05-like), original session unavailable -> explicit degradation recorded.
+    const inheritance = seedAgyFailedSource(root, repo, srcToken, srcTaskId, { truncated: true });
+    const srcJournalBefore = shaFile(path.join(root, 'state', 'agy-cli', srcToken + '.plan.json'));
+    const srcEventsBefore = shaFile(path.join(root, 'state', 'agy-cli', srcToken + '.plan.events.jsonl'));
+    const completedBefore = shaFile(path.join(repo, 'src', 'part1.js'));
+    const userDirtyBefore = shaFile(path.join(repo, 'user-dirty.txt'));
+
+    fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'dispatch-prompts'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'dispatch-plans', succToken + '.json'), JSON.stringify({
+      schema_version: 1,
+      executor: 'agy-cli',
+      task_token: succToken,
+      task_id: succTaskId,
+      batch_id: batchId,
+      batch_title: 'Cross-Run Inheritance Synthetic Test',
+      create_batch_if_missing: true,
+      purpose: 'Complete only remaining item using verified cross-run artifacts',
+      mode: 'Agent',
+      mutation: 'ALLOW',
+      allowed_write_files: ['src/part2.js'],
+      model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+      deliverables: ['src/part2.js'],
+      max_tool_calls: 10,
+      max_debug_cycles: 1,
+      workspace: repo,
+      run_artifact_inheritance: inheritance
+    }, null, 2));
+    fs.writeFileSync(
+      path.join(root, 'dispatch-prompts', succToken + '.md'),
+      'Complete only ITEM-2 in src/part2.js without modifying locked src/part1.js or user-dirty.txt. '.repeat(3)
+    );
+
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Cross-Run Inheritance Synthetic Test'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, succToken, succTaskId, 'Complete remaining item'], env).status, 0);
+
+    const prep = runNode('src/dispatch/controller-dispatch-task.js', ['prepare', succToken], env);
+    assert.equal(prep.status, 0, prep.stdout + prep.stderr);
+    assert.equal(prep.json.inheritance_verification.status, 'DEGRADED_INSUFFICIENT_EVIDENCE');
+    assert.equal(prep.json.inheritance_verification.degradation_reason, 'SOURCE_STREAM_TRUNCATED_OR_AMBIGUOUS_DISK_HASHES_VERIFIED');
+
+    const pre = runNode('src/dispatch/controller-dispatch-task.js', ['preflight', succToken], env);
+    assert.equal(pre.status, 0, pre.stdout + pre.stderr);
+
+    const envelope = JSON.parse(fs.readFileSync(path.join(root, 'envelopes', succToken + '.json'), 'utf8'));
+    assert.equal(envelope.prompt.includes('RUN ARTIFACT INHERITANCE'), true);
+    assert.equal(envelope.prompt.includes('src/part1.js'), true);
+    assert.equal(envelope.prompt.includes('ITEM-2'), true);
+
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+    try {
+      assert.equal(poolStore.acquireSlotLease(root, {
+        worker_id: 'agy-inh-1',
+        project_id: 'proj-inh',
+        workspace_id: 'main',
+        workspace_path: repo,
+        controller_id: 'e9f00000-0000-4000-8000-000000000091',
+        executor: 'agy-cli',
+        task_id: succTaskId,
+        task_token: succToken,
+        owner: 'test-inherit'
+      }).ok, true);
+    } finally {
+      if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+      if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+    }
+
+    const sendOut = runNode('src/driver/agy-primary-task-runner.js', ['send', succToken], {
+      ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-inh-1'
+    });
+    assert.equal(sendOut.status, 0, sendOut.stdout + sendOut.stderr);
+    assert.equal(sendOut.json.ok, true);
+
+    // Source evidence, locked completed item, and user dirty file are untouched.
+    assert.equal(shaFile(path.join(root, 'state', 'agy-cli', srcToken + '.plan.json')), srcJournalBefore);
+    assert.equal(shaFile(path.join(root, 'state', 'agy-cli', srcToken + '.plan.events.jsonl')), srcEventsBefore);
+    assert.equal(shaFile(path.join(repo, 'src', 'part1.js')), completedBefore);
+    assert.equal(shaFile(path.join(repo, 'user-dirty.txt')), userDirtyBefore);
+    assert.equal(fs.readFileSync(path.join(repo, 'src', 'part2.js'), 'utf8'), 'exports.two = 2;\n');
+
+    const colOut = runNode('src/collect/controller-loop.js', ['collect', succToken], env);
+    assert.equal(colOut.status, 0, colOut.stdout + colOut.stderr);
+    const colJson = JSON.parse(fs.readFileSync(path.join(root, 'collections', succToken + '.json'), 'utf8'));
+    assert.equal(colJson.inheritance_evidence.status, 'DEGRADED_INSUFFICIENT_EVIDENCE');
+    assert.equal(colJson.inheritance_evidence.source_evidence_immutable, true);
+    assert.equal(colJson.inheritance_evidence.completed_items_preserved, true);
+    assert.equal(colJson.inheritance_evidence.preexisting_user_dirty_preserved, true);
+
+    const revOut = runNode('src/collect/controller-loop.js', ['review', succToken, 'ACCEPTED', 'Remaining item verified'], env);
+    assert.equal(revOut.status, 0, revOut.stdout + revOut.stderr);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('inheritance rejects bad hashes, conflicting active/unknown writers, same-token replay, and locked-item tampering', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'inherit-neg-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeRepo(base);
+  const stub = makeAgyInheritanceStub(base);
+  const srcToken = 'DOT_SOURCE_NEG_20261228_01';
+  const srcTaskId = 'DOT-SOURCE-NEG-20261228-01';
+  const succToken = 'DOT_SUCC_NEG_20261228_01';
+  const env = {
+    CONTROLLER_LOOP_ROOT: root,
+    CONTROLLER_LOOP_WS_MAIN: repo,
+    CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1'
+  };
+
+  try {
+    const valid = seedAgyFailedSource(root, repo, srcToken, srcTaskId, { truncated: false });
+
+    // 1. Same-token replay is forbidden.
+    const sameTok = runInheritance.validateInheritanceContract(valid, {
+      currentTaskToken: srcToken,
+      currentWorkspace: repo,
+      mutation: 'ALLOW',
+      writeScope: ['src/part2.js']
+    });
+    assert.equal(sameTok.ok, false);
+    assert.ok(sameTok.issues.includes('INHERITANCE_SAME_TOKEN_REPLAY_FORBIDDEN'));
+
+    // 2. Bad source evidence hash fails closed before any send.
+    const badEvidence = {
+      ...valid,
+      source_evidence: [{ ...valid.source_evidence[0], sha256: 'F'.repeat(64) }, valid.source_evidence[1]]
+    };
+    const badEvCheck = runInheritance.verifyInheritanceOnDisk({
+      root, spec: badEvidence, workspace: repo, currentTaskToken: succToken,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(badEvCheck.ok, false);
+    assert.equal(badEvCheck.code, 'INHERITANCE_SOURCE_EVIDENCE_HASH_MISMATCH');
+
+    // 3. Bad artifact hash fails closed.
+    const badArt = {
+      ...valid,
+      completed_artifacts: [{ ...valid.completed_artifacts[0], sha256: 'A'.repeat(64) }]
+    };
+    const badArtCheck = runInheritance.verifyInheritanceOnDisk({
+      root, spec: badArt, workspace: repo, currentTaskToken: succToken,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(badArtCheck.ok, false);
+    assert.equal(badArtCheck.code, 'INHERITANCE_COMPLETED_ARTIFACT_HASH_MISMATCH');
+
+    // 4. Conflicting active writer / UNKNOWN source lease fails closed and never touches source lease.
+    const saved = { ws: process.env.CONTROLLER_LOOP_WS_MAIN, agy: process.env.CONTROLLER_LOOP_TOOL_AGY };
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+    try {
+      poolStore.writeConfig(root, {
+        schema_version: 1, capacity: 1,
+        resources: [{
+          worker_id: 'agy-neg-inh', project_id: 'proj-inh', workspace_id: 'main',
+          workspace_path: repo, controller_id: 'e9f00000-0000-4000-8000-000000000092',
+          executor: 'agy-cli', status: 'REGISTERED'
+        }]
+      });
+      assert.equal(poolStore.acquireSlotLease(root, {
+        worker_id: 'agy-neg-inh', project_id: 'proj-inh', workspace_id: 'main',
+        workspace_path: repo, controller_id: 'e9f00000-0000-4000-8000-000000000092',
+        executor: 'agy-cli', task_id: srcTaskId, task_token: srcToken, owner: 'src-active'
+      }).ok, true);
+      assert.equal(poolStore.markSlotUnknown(root, {
+        worker_id: 'agy-neg-inh', task_id: srcTaskId, task_token: srcToken, workspace_path: repo
+      }, { reason_code: 'AR05_UNKNOWN' }).ok, true);
+    } finally {
+      if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+      if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+    }
+    const leaseCheck = runInheritance.verifyInheritanceOnDisk({
+      root, spec: valid, workspace: repo, currentTaskToken: succToken,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(leaseCheck.ok, false);
+    assert.equal(leaseCheck.code, 'INHERITANCE_SOURCE_UNKNOWN_LEASE_NOT_ISOLATED');
+    // Confirm source UNKNOWN lease was never altered or released.
+    assert.equal(poolStore.readLease(root, 'agy-neg-inh').state, 'UNKNOWN');
+
+    // Release lease in test setup to test post-run tamper refusal cleanly.
+    fs.unlinkSync(path.join(root, 'state', 'worker-pool', 'leases', 'agy-neg-inh.json'));
+    fs.rmSync(path.join(root, 'state', 'worker-pool', 'workspace-locks'), { recursive: true, force: true });
+
+    // 5. Strict FAIL_CLOSED_ON_INSUFFICIENT_EVIDENCE rejects degraded evidence.
+    const degradedSpec = {
+      ...seedAgyFailedSource(root, repo, 'DOT_SOURCE_DEGR_20261228_01', 'DOT-SOURCE-DEGR-20261228-01', { truncated: true }),
+      degradation_policy: 'FAIL_CLOSED_ON_INSUFFICIENT_EVIDENCE'
+    };
+    const failClosed = runInheritance.verifyInheritanceOnDisk({
+      root, spec: degradedSpec, workspace: repo, currentTaskToken: succToken,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(failClosed.ok, false);
+    assert.equal(failClosed.code, 'INHERITANCE_INSUFFICIENT_EVIDENCE_REJECTED');
+
+    // 6. Locked completed artifact tampering during execution fails send & blocks collect.
+    const tamperToken = 'DOT_SUCC_TAMPER_20261228_01';
+    const tamperTaskId = 'DOT-SUCC-TAMPER-20261228-01';
+    const batchId = 'BATCH_INHERIT_TAMPER_20261228';
+    fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'dispatch-prompts'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'dispatch-plans', tamperToken + '.json'), JSON.stringify({
+      schema_version: 1, executor: 'agy-cli', task_token: tamperToken, task_id: tamperTaskId,
+      batch_id: batchId, batch_title: 'Tamper Check Batch', create_batch_if_missing: true,
+      purpose: 'Verify locked completed artifact tamper causes FAILED_UNKNOWN_NO_RETRY',
+      mode: 'Agent', mutation: 'ALLOW', allowed_write_files: ['src/part2.js'],
+      model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+      deliverables: ['src/part2.js'], max_tool_calls: 10, max_debug_cycles: 1, workspace: repo,
+      run_artifact_inheritance: valid
+    }, null, 2));
+    fs.writeFileSync(path.join(root, 'dispatch-prompts', tamperToken + '.md'),
+      'Complete ITEM-2 in src/part2.js only. '.repeat(5));
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Tamper Check Batch'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, tamperToken, tamperTaskId, 'Tamper check'], env).status, 0);
+    assert.equal(runNode('src/dispatch/controller-dispatch-task.js', ['prepare', tamperToken], env).status, 0);
+
+    process.env.CONTROLLER_LOOP_WS_MAIN = repo;
+    process.env.CONTROLLER_LOOP_TOOL_AGY = stub;
+    try {
+      assert.equal(poolStore.acquireSlotLease(root, {
+        worker_id: 'agy-neg-inh', project_id: 'proj-inh', workspace_id: 'main',
+        workspace_path: repo, controller_id: 'e9f00000-0000-4000-8000-000000000092',
+        executor: 'agy-cli', task_id: tamperTaskId, task_token: tamperToken, owner: 'tamper-test'
+      }).ok, true);
+    } finally {
+      if (saved.ws === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN; else process.env.CONTROLLER_LOOP_WS_MAIN = saved.ws;
+      if (saved.agy === undefined) delete process.env.CONTROLLER_LOOP_TOOL_AGY; else process.env.CONTROLLER_LOOP_TOOL_AGY = saved.agy;
+    }
+
+    const tamperOut = runNode('src/driver/agy-primary-task-runner.js', ['send', tamperToken], {
+      ...env, CONTROLLER_LOOP_WORKER_ID: 'agy-neg-inh', FAKE_INHERIT_SCENARIO: 'tamper-completed'
+    });
+    assert.notEqual(tamperOut.status, 0);
+    assert.equal(tamperOut.json.code, 'AGY_INHERITANCE_CONSTRAINT_VIOLATION');
+    assert.equal(tamperOut.json.submission_state, 'UNKNOWN');
+    assert.equal(tamperOut.json.no_retry, true);
+    assert.equal(fs.existsSync(path.join(root, 'dispatches', tamperToken + '.json')), false);
+    assert.notEqual(runNode('src/collect/controller-loop.js', ['collect', tamperToken], env).status, 0);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Cursor historical disconnect/quota failure uses the same inheritance contract and legacy tasks remain unchanged', () => {
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'inherit-cursor-'));
+  const root = path.join(base, 'data-root');
+  fs.mkdirSync(root, { recursive: true });
+  const repo = makeRepo(base, 'ws-cursor');
+  const stub = makeAgyInheritanceStub(base);
+  const srcToken = 'DOT_CURSOR_DISCONNECT_20261228';
+  const srcTaskId = 'DOT-CURSOR-DISCONNECT-20261228';
+  const succToken = 'DOT_SUCC_FROM_CURSOR_20261228';
+  const succTaskId = 'DOT-SUCC-FROM-CURSOR-20261228';
+  const batchId = 'BATCH_FROM_CURSOR_20261228';
+  const env = {
+    CONTROLLER_LOOP_ROOT: root,
+    CONTROLLER_LOOP_WS_MAIN: repo,
+    CONTROLLER_LOOP_TOOL_AGY: stub,
+    CONTROLLER_LOOP_WAKE_OFFLINE: '1'
+  };
+
+  try {
+    fs.mkdirSync(path.join(root, 'dispatches'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'state', 'dispatch-auto-runtime'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'part1.js'), 'exports.one = 1;\n');
+    const receiptRel = `dispatches/${srcToken}.json`;
+    const runtimeRel = `state/dispatch-auto-runtime/${srcToken}.json`;
+    fs.writeFileSync(path.join(root, receiptRel), JSON.stringify({
+      schema_version: 1, task_token: srcToken, task_id: srcTaskId, status: 'SUBMITTED', no_retry: true
+    }));
+    fs.writeFileSync(path.join(root, runtimeRel), JSON.stringify({
+      schema_version: 1, task_token: srcToken, task_id: srcTaskId, status: 'DECISION_REQUIRED', no_retry: true
+    }));
+
+    const cursorSpec = {
+      schema_version: 1,
+      opt_in: true,
+      require_new_session: true,
+      source_task_token: srcToken,
+      source_task_id: srcTaskId,
+      source_executor: 'cursor',
+      source_outcome: 'DISCONNECTED_UNKNOWN_NO_RETRY',
+      source_workspace: repo,
+      source_delivery_policy: 'NO_RETRY_PRESERVE_UNKNOWN',
+      source_evidence: [
+        { kind: 'receipt', rel_path: receiptRel, sha256: shaFile(path.join(root, receiptRel)) },
+        { kind: 'runtime', rel_path: runtimeRel, sha256: shaFile(path.join(root, runtimeRel)) }
+      ],
+      preexisting_user_dirty: [
+        { path: 'user-dirty.txt', sha256: shaFile(path.join(repo, 'user-dirty.txt')) }
+      ],
+      completed_artifacts: [
+        { path: 'src/part1.js', intent: 'MODIFY', sha256: shaFile(path.join(repo, 'src', 'part1.js')), item_id: 'C-1', summary: 'Completed before Cursor disconnect' }
+      ],
+      partial_artifacts: [],
+      remaining_items: [
+        { item_id: 'C-2', description: 'Complete src/part2.js', paths: ['src/part2.js'] }
+      ],
+      remaining_write_scope: ['src/part2.js']
+    };
+
+    const verified = runInheritance.verifyInheritanceOnDisk({
+      root, spec: cursorSpec, workspace: repo, currentTaskToken: succToken,
+      baselineFn: derivedScope.baseline, safeFileFn: derivedScope.safeFile
+    });
+    assert.equal(verified.ok, true);
+    assert.equal(verified.status, 'DEGRADED_INSUFFICIENT_EVIDENCE');
+    assert.equal(verified.degradation_reason, 'SOURCE_EVIDENCE_PARTIAL_MISSING_COMPANION_RECORD');
+
+    // Legacy task without run_artifact_inheritance validates and prepares identically.
+    const legacyToken = 'DOT_LEGACY_NO_INHERIT_20261228';
+    const legacyTaskId = 'DOT-LEGACY-NO-INHERIT-20261228';
+    fs.mkdirSync(path.join(root, 'dispatch-plans'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'dispatch-prompts'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'dispatch-plans', legacyToken + '.json'), JSON.stringify({
+      schema_version: 1, executor: 'agy-cli', task_token: legacyToken, task_id: legacyTaskId,
+      batch_id: batchId, batch_title: 'Legacy No Inheritance Test', create_batch_if_missing: true,
+      purpose: 'Confirm legacy manifest without run_artifact_inheritance stays valid',
+      mode: 'Agent', mutation: 'ALLOW', allowed_write_files: ['src/part2.js'],
+      model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+      deliverables: ['src/part2.js'], max_tool_calls: 10, max_debug_cycles: 1, workspace: repo
+    }, null, 2));
+    fs.writeFileSync(path.join(root, 'dispatch-prompts', legacyToken + '.md'),
+      'Legacy task prompt without run_artifact_inheritance field. '.repeat(4));
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['open', batchId, 'Legacy No Inheritance Test'], env).status, 0);
+    assert.equal(runNode('src/batch/batch-supervisor.js', ['add', batchId, legacyToken, legacyTaskId, 'Legacy check'], env).status, 0);
+    const legacyPrep = runNode('src/dispatch/controller-dispatch-task.js', ['prepare', legacyToken], env);
+    assert.equal(legacyPrep.status, 0, legacyPrep.stdout + legacyPrep.stderr);
+    assert.equal(legacyPrep.json.inheritance_verification, undefined);
+
+    // Ensure bindingStore import is clean and unused active pointer untouched.
+    assert.equal(fs.existsSync(bindingStore.activeBindingPath(root)), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

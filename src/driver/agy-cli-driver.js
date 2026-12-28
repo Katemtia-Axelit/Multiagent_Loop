@@ -135,6 +135,8 @@ function executeAgyRun({
 
   let eventsBytes = 0;
   let eventsTruncated = false;
+  let eventsDroppedCount = 0;
+  let firstTruncatedSeq = null;
   let seq = 0;
   let visibleDeltaChars = 0;
   const parsedEvents = [];
@@ -153,6 +155,10 @@ function executeAgyRun({
     const bytes = Buffer.byteLength(line, 'utf8');
     if (eventsBytes + bytes > agyContract.MAX_EVENTS_FILE_BYTES) {
       eventsTruncated = true;
+      eventsDroppedCount++;
+      if (firstTruncatedSeq === null && Number.isInteger(ev.seq)) {
+        firstTruncatedSeq = ev.seq;
+      }
       return;
     }
     fs.writeSync(eventsFd, line, null, 'utf8');
@@ -200,6 +206,11 @@ function executeAgyRun({
         planToken,
         phase
       });
+      const streamAnomaly = agyContract.summarizeStreamAnomaly(parsedEvents, reduced, {
+        eventsTruncated,
+        eventsDroppedCount,
+        firstTruncatedSeq
+      });
       closeEventsFd();
       resolve({
         local_invocation_id: localInvocationId,
@@ -216,6 +227,10 @@ function executeAgyRun({
         events_file: eventsFile,
         events_sha256: sha256File(eventsFile),
         events_truncated: eventsTruncated,
+        events_dropped_count: eventsDroppedCount,
+        first_truncated_seq: firstTruncatedSeq,
+        stream_anomaly: streamAnomaly,
+        visible_excerpt: null,
         reduced
       });
       return;
@@ -261,6 +276,15 @@ function executeAgyRun({
         planToken,
         phase
       });
+      const streamAnomaly = agyContract.summarizeStreamAnomaly(parsedEvents, reduced, {
+        eventsTruncated,
+        eventsDroppedCount,
+        firstTruncatedSeq
+      });
+      const visibleExcerpt = (reduced.visible_response_truncated === true || reduced.result_is_error === true || eventsTruncated) &&
+        typeof reduced.visible_response === 'string' && reduced.visible_response.length > 0
+        ? agyContract.sanitizeVisibleExcerpt(reduced.visible_response)
+        : null;
       if (reduced.visible_response_source === 'agent_response' && !reduced.result_is_error) {
         const projection = agyContract.sanitizeVisibleResponse(reduced.visible_response, agyContract.MAX_VISIBLE_STREAM_CHARS);
         persistSanitizedEvent({
@@ -270,6 +294,13 @@ function executeAgyRun({
           response_chars: reduced.response_chars,
           visible_response_sanitized: projection.text,
           visible_response_truncated: projection.truncated
+        });
+      } else if (streamAnomaly.stream_ambiguous && !eventsTruncated) {
+        persistSanitizedEvent({
+          type: 'visible_diagnostic_summary',
+          conversation_id: reduced.conversation_id,
+          stream_anomaly: streamAnomaly,
+          visible_excerpt: visibleExcerpt
         });
       }
       closeEventsFd();
@@ -288,6 +319,10 @@ function executeAgyRun({
         events_file: eventsFile,
         events_sha256: sha256File(eventsFile),
         events_truncated: eventsTruncated,
+        events_dropped_count: eventsDroppedCount,
+        first_truncated_seq: firstTruncatedSeq,
+        stream_anomaly: streamAnomaly,
+        visible_excerpt: visibleExcerpt,
         reduced
       });
     };

@@ -8,6 +8,8 @@ const crypto = require('crypto');
 const { probe: probePlanArtifact } = require('../core/plan-artifact-proof.js');
 const phasePaths = require('../core/phase-result-paths.js');
 const agyContract = require('../core/agy-cli-contract.js');
+const derivedScope = require('../transport/derived-build-scope-store.js');
+const runInheritance = require('../transport/run-artifact-inheritance.js');
 
 const HOME = os.homedir();
 const { DATA_ROOT: ROOT } = require('../core/paths.js');
@@ -817,6 +819,77 @@ function findCompletedPlanArtifact(token) {
   return { envelope, dispatch, dispatchFile, proof: proofs[0] };
 }
 
+function verifyAgyEventStream(eventsFile, expectedJournal, {
+  requireResponseSha = true,
+  requireNoTruncation = true
+} = {}) {
+  const events = parseJsonl(eventsFile);
+  const inits = events.filter((ev) => ev.type === 'init');
+  const results = events.filter((ev) => ev.type === 'result');
+  const hasStepError = events.some((ev) => ev.type === 'step_update' && ev.is_error === true);
+  const hasMismatchConv = events.some((ev) => ev.conversation_id && ev.conversation_id !== expectedJournal.conversation_id);
+  const hasAmbiguousSummary = events.some((ev) =>
+    ev.type === 'visible_diagnostic_summary' && ev.stream_anomaly?.stream_ambiguous === true);
+  if (inits.length !== 1 || results.length !== 1) return false;
+  if (inits[0].conversation_id !== expectedJournal.conversation_id) return false;
+  if (inits[0].model !== expectedJournal.observed_model) return false;
+  if (results[0].conversation_id !== expectedJournal.conversation_id) return false;
+  if (results[0].is_error !== false || !/^success$/i.test(results[0].status || '')) return false;
+  if (requireResponseSha && results[0].response_sha256 !== expectedJournal.response_sha256) return false;
+  if (requireNoTruncation && results[0].visible_response_truncated === true) return false;
+  if (hasStepError || hasMismatchConv || hasAmbiguousSummary) return false;
+  return true;
+}
+
+function collectInheritanceEvidence(token, task) {
+  if (!task?.run_artifact_inheritance) return null;
+  const spec = task.run_artifact_inheritance;
+  const preCheck = runInheritance.verifyInheritanceOnDisk({
+    root: ROOT,
+    spec,
+    workspace: task.workspace,
+    currentTaskToken: token,
+    checkWriter: false,
+    baselineFn: derivedScope.baseline,
+    safeFileFn: derivedScope.safeFile,
+    taskContractContext: {
+      mutation: task.mutation,
+      writeScope: task.write_scope,
+      buildAllowedWriteFiles: task.phase_write_profiles?.build?.write_scope
+    }
+  });
+  if (!preCheck.ok) {
+    throw Object.assign(new Error(preCheck.code || 'INHERITANCE_SOURCE_VERIFICATION_FAILED'), {
+      code: preCheck.code || 'INHERITANCE_SOURCE_VERIFICATION_FAILED'
+    });
+  }
+  const postCheck = runInheritance.verifyInheritedPostRun({
+    root: ROOT,
+    spec,
+    workspace: task.workspace,
+    safeFileFn: derivedScope.safeFile
+  });
+  if (!postCheck.ok) {
+    throw Object.assign(new Error('INHERITANCE_POST_RUN_CONSTRAINT_VIOLATED'), {
+      code: 'INHERITANCE_POST_RUN_CONSTRAINT_VIOLATED'
+    });
+  }
+  return {
+    schema_version: 1,
+    contract_sha256: preCheck.contract_sha256,
+    source_task_token: spec.source_task_token,
+    source_executor: spec.source_executor,
+    source_outcome: spec.source_outcome,
+    status: preCheck.status,
+    degradation_reason: preCheck.degradation_reason || null,
+    source_evidence_immutable: postCheck.source_evidence_immutable,
+    completed_items_preserved: postCheck.completed_items_preserved,
+    preexisting_user_dirty_preserved: postCheck.preexisting_user_dirty_preserved,
+    remaining_items: spec.remaining_items,
+    violations: postCheck.violations
+  };
+}
+
 function collectAgyPlan(token) {
   sanitizeToken(token);
   if (agyBuildPhase(token)) return fail('AGY_BUILD_PHASE_ALREADY_STARTED', 'Plan Collection remains preserved');
@@ -832,9 +905,18 @@ function collectAgyPlan(token) {
       !journal || journal.status !== 'COMPLETED' || journal.submission_state !== 'SUBMITTED' ||
       journal.task_token !== token || journal.task_id !== task.task_id ||
       journal.model_verified !== true || !journal.conversation_id || !journal.local_invocation_id ||
+      journal.events_truncated === true || journal.visible_response_truncated === true ||
       !journal.plan_file || !fs.existsSync(journal.plan_file) || sha256File(journal.plan_file) !== journal.plan_sha256 ||
-      !journal.events_file || !fs.existsSync(journal.events_file) || sha256File(journal.events_file) !== journal.events_sha256) {
+      !journal.events_file || !fs.existsSync(journal.events_file) || sha256File(journal.events_file) !== journal.events_sha256 ||
+      !verifyAgyEventStream(journal.events_file, journal, { requireResponseSha: true, requireNoTruncation: true })) {
     return fail('AGY_PLAN_EVIDENCE_INVALID', 'AGY Plan evidence could not be verified', { task_token: token });
+  }
+  let inheritanceEvidence = null;
+  try {
+    inheritanceEvidence = collectInheritanceEvidence(token, task);
+  } catch (error) {
+    return fail(error.code || error.message || 'INHERITANCE_EVIDENCE_INVALID',
+      'Inherited artifact constraints could not be verified', { task_token: token });
   }
   const match = {
     path: journal.plan_file,
@@ -914,6 +996,7 @@ function collectAgyPlan(token) {
           mutation: task.mutation, subagent_policy: task.subagent_policy, executor: 'agy-cli'
         },
         ...(derivedProposal ? { derived_scope_proposal_sha256: require('../transport/derived-build-scope-store.js').hash(JSON.stringify(derivedProposal)) } : {}),
+        ...(inheritanceEvidence ? { inheritance_evidence: inheritanceEvidence } : {}),
         collection_policy: 'PLAN_ARTIFACT_IDENTIFIED_NOT_ACCEPTED',
         review_required: true
       };
@@ -1056,6 +1139,7 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
         envelope: { path: taskFile, task_id: task.task_id, mode: task.mode, workspace: task.workspace,
           mutation: task.mutation, subagent_policy: task.subagent_policy },
         ...(derivedProposal ? { derived_scope_proposal_sha256: require('../transport/derived-build-scope-store.js').hash(JSON.stringify(derivedProposal)) } : {}),
+        ...(inheritanceEvidence ? { inheritance_evidence: inheritanceEvidence } : {}),
         collection_policy: 'PLAN_ARTIFACT_IDENTIFIED_NOT_ACCEPTED', review_required: true
       };
       try {
@@ -1636,6 +1720,14 @@ function collectLocked(token, matches) {
       derivedScopeVerdict = { status: 'UNKNOWN', code: String(error.message || 'SCOPE_INSPECTION_FAILED').slice(0, 80) };
     }
   }
+  let inheritanceEvidence = null;
+  if (envelope.run_artifact_inheritance) {
+    try {
+      inheritanceEvidence = collectInheritanceEvidence(token, envelope);
+    } catch (error) {
+      return { kind: 'FAIL', code: error.code || error.message || 'INHERITANCE_EVIDENCE_INVALID' };
+    }
+  }
   const collection = {
     schema_version: 1, task_token: token, collected_at: nowIso(),
     identity: {
@@ -1653,6 +1745,7 @@ function collectLocked(token, matches) {
     dispatch: dispatch ? Object.assign({ path: dispatchFile }, dispatch) : null,
     ...(derivedScopeVerdict ? { derived_scope_verdict: derivedScopeVerdict,
       frozen_build_scope_sha256: derivedEvidence.intent.frozen_build_scope_sha256 } : {}),
+    ...(inheritanceEvidence ? { inheritance_evidence: inheritanceEvidence } : {}),
     envelope: {
       path: envelopeFile, task_id: envelope.task_id, mode: envelope.mode,
       workspace: envelope.workspace, mutation: envelope.mutation,
@@ -1704,9 +1797,18 @@ function collectAgyBuild(token) {
   if (!task || task.executor !== 'agy-cli' || !inv || inv.status !== 'BUILD_EXEC_COMPLETED' ||
       inv.no_retry !== true || inv.task_token !== token || inv.task_id !== task.task_id ||
       inv.observed_conversation_id !== inv.conversation_id || inv.model_verified !== true ||
+      inv.events_truncated === true || inv.visible_response_truncated === true ||
       !inv.local_invocation_id || !inv.events_file || !fs.existsSync(inv.events_file) ||
-      sha256File(inv.events_file) !== inv.events_sha256) {
+      sha256File(inv.events_file) !== inv.events_sha256 ||
+      !verifyAgyEventStream(inv.events_file, inv, { requireResponseSha: true, requireNoTruncation: true })) {
     return fail('AGY_BUILD_EVIDENCE_INVALID', 'AGY Build evidence could not be verified', { task_token: token });
+  }
+  let inheritanceEvidence = null;
+  try {
+    inheritanceEvidence = collectInheritanceEvidence(token, task);
+  } catch (error) {
+    return fail(error.code || error.message || 'INHERITANCE_EVIDENCE_INVALID',
+      'Inherited artifact constraints could not be verified', { task_token: token });
   }
   const match = {
     path: inv.events_file,
@@ -1780,6 +1882,7 @@ function collectAgyBuild(token) {
           steps: inv.step_updates || []
         },
         ...(inv.frozen_build_scope_sha256 ? { frozen_build_scope_sha256: inv.frozen_build_scope_sha256, derived_scope_verdict: verdict } : {}),
+        ...(inheritanceEvidence ? { inheritance_evidence: inheritanceEvidence } : {}),
         approved_build_scope_sha256: inv.approved_write_scope_sha256,
         scope_diff_verdict: verdict,
         dispatch: dispatch ? { path: dispatchFile, ...dispatch } : null,
@@ -1853,23 +1956,15 @@ function collectAgyDirectAgent(token) {
     return fail('AGY_DIRECT_AGENT_EVIDENCE_INVALID', 'AGY Direct Agent evidence could not be verified', { task_token: token });
   }
   // Cross-check the persisted sanitized event stream to ensure unique init/result and no tool errors.
-  const events = parseJsonl(journal.events_file);
-  const inits = events.filter((ev) => ev.type === 'init');
-  const results = events.filter((ev) => ev.type === 'result');
-  const hasStepError = events.some((ev) => ev.type === 'step_update' && ev.is_error === true);
-  const hasMismatchConv = events.some((ev) => ev.conversation_id && ev.conversation_id !== journal.conversation_id);
-  const streamValid =
-    inits.length === 1 && results.length === 1 &&
-    inits[0].conversation_id === journal.conversation_id &&
-    inits[0].model === journal.observed_model &&
-    results[0].conversation_id === journal.conversation_id &&
-    results[0].is_error === false &&
-    /^success$/i.test(results[0].status || '') &&
-    results[0].response_sha256 === journal.response_sha256 &&
-    results[0].visible_response_truncated !== true &&
-    !hasStepError && !hasMismatchConv;
-  if (!streamValid) {
+  if (!verifyAgyEventStream(journal.events_file, journal, { requireResponseSha: true, requireNoTruncation: true })) {
     return fail('AGY_DIRECT_AGENT_STREAM_INVALID', 'AGY Direct Agent event stream failed verification', { task_token: token });
+  }
+  let inheritanceEvidence = null;
+  try {
+    inheritanceEvidence = collectInheritanceEvidence(token, task);
+  } catch (error) {
+    return fail(error.code || error.message || 'INHERITANCE_EVIDENCE_INVALID',
+      'Inherited artifact constraints could not be verified', { task_token: token });
   }
   const match = {
     path: journal.events_file,
@@ -1954,6 +2049,7 @@ function collectAgyDirectAgent(token) {
           path: journalFile,
           sha256: sha256File(journalFile)
         },
+        ...(inheritanceEvidence ? { inheritance_evidence: inheritanceEvidence } : {}),
         approved_build_scope_sha256: journal.approved_write_scope_sha256,
         scope_diff_verdict: journal.scope_diff_verdict,
         dispatch: { path: dispatchFile, ...dispatch },
@@ -2193,6 +2289,22 @@ function reviewTaskLocked(token, decision, noteText) {
         (!collection.approved_build_scope_sha256 ||
          collection.scope_diff_verdict?.status !== 'WITHIN_FROZEN_SCOPE')))) {
     return fail('AGY_BUILD_SCOPE_NOT_VERIFIED', 'Build changes exceeded approved scope or modified preexisting dirty files', { task_token: token });
+  }
+  if (decision === 'ACCEPTED' && collection.inheritance_evidence) {
+    const inh = collection.inheritance_evidence;
+    if (inh.source_evidence_immutable !== true ||
+        inh.completed_items_preserved !== true ||
+        inh.preexisting_user_dirty_preserved !== true ||
+        inh.status === 'REJECTED' ||
+        (inh.status === 'DEGRADED_INSUFFICIENT_EVIDENCE' &&
+         task.run_artifact_inheritance?.degradation_policy === 'FAIL_CLOSED_ON_INSUFFICIENT_EVIDENCE')) {
+      return fail('INHERITANCE_EVIDENCE_NOT_ACCEPTED',
+        'Inherited artifact constraints or source immutability were not preserved', {
+          task_token: token,
+          inheritance_status: inh.status,
+          degradation_reason: inh.degradation_reason || null
+        });
+    }
   }
   const marker = state.collection_commit || null;
   if (marker?.status === 'PREPARED') return fail('COLLECTION_COMMIT_PENDING', 'Collection commit is not complete', { task_token: token });
