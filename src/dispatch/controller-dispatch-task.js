@@ -27,6 +27,7 @@ const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=r
 const { DATA_ROOT: ROOT, CODE_ROOT, TRACE_ROOT, PROJECTS_ROOT } = require('../core/paths.js');
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
+const {readEffectiveAgyPlan,recoverAgyPublicPlan}=require('../core/agy-public-plan-recovery.js');
 const runInheritance=require('../transport/run-artifact-inheritance.js');
 const firstHook=require('../core/first-hook-profile.js');
 const {reviewedPlan,reviewedRevisionForBinding,reviewedPlanForStoppedArchive}=require('../core/reviewed-plan-evidence.js');
@@ -3198,7 +3199,7 @@ function freezeBuildScope(m,e,reviewSha,{root=ROOT,bootstrapHead=null}={}){
   if(e.executor==='agy-cli'){
    assert(!fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')),
     'DERIVED_SCOPE_BUILD_ALREADY_CLAIMED');
-   const journal=readMaybe(path.join(root,'state','agy-cli',m.task_token+'.plan.json'));
+   const journal=readEffectiveAgyPlan(root,m.task_token,m);
    assert(journal?.status==='COMPLETED'&&journal.submission_state==='SUBMITTED'&&
     agyContract.isValidUuid(journal.conversation_id)&&agyContract.isValidLocalInvocationId(journal.local_invocation_id)&&
     journal.plan_file&&fs.existsSync(journal.plan_file)&&shaFile(journal.plan_file)===journal.plan_sha256,
@@ -3351,7 +3352,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
    binding.task_token===m.task_token&&binding.plan_token===m.plan_token&&
    canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(normalizedWorkspace),
    'AGY_BUILD_BINDING_MISMATCH_NO_RETRY');
-  const journal=readMaybe(path.join(root,'state','agy-cli',m.task_token+'.plan.json'));
+  const journal=readEffectiveAgyPlan(root,m.task_token,m);
   const collectionFile=path.join(root,'collections',m.task_token+'.json');
   const reviewFile=path.join(root,'reviews',m.task_token+'.json');
   const stateRecord=readMaybe(path.join(root,'state',m.task_token+'.json'));
@@ -3540,7 +3541,7 @@ function verifySameConversationPlanInheritanceDelivery(root,m,e,binding,inherita
  if(!inheritanceCheck)return null;
  const planEvidences=(e.run_artifact_inheritance?.source_evidence||[]).filter(ev=>ev.kind==='plan');
  if(!planEvidences.length)return null;
- const planJournal=readMaybe(path.join(root,'state','agy-cli',m.task_token+'.plan.json'));
+ const planJournal=readEffectiveAgyPlan(root,m.task_token,m);
  assert(planJournal&&planJournal.executor==='agy-cli'&&planJournal.phase==='plan'&&
   planJournal.status==='COMPLETED'&&planJournal.submission_state==='SUBMITTED'&&
   planJournal.task_token===m.task_token&&planJournal.task_id===m.task_id&&
@@ -4072,6 +4073,14 @@ function routingAdvice(m,e){
 }
 async function main(argv){
  const [action,token]=argv;
+ if(action==='recover-agy-visible-plan'){
+  assert(TOKEN.test(token||'')&&argv.length===4&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
+   argv[3]==='CONTROLLER_CONFIRMED','USAGE: recover-agy-visible-plan TOKEN RESPONSE_SHA CONTROLLER_CONFIRMED');
+  const {m,e}=load(token);
+  return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:recover-agy-visible-plan',()=>
+   ({ok:true,token,...recoverAgyPublicPlan(ROOT,token,{...m,workspace:e.workspace},
+    readTaskBinding(ROOT,token),derivedScope.baseline,argv[2])}));
+ }
  if(action==='review-agy-plan-supplement'){
   assert(TOKEN.test(token||'')&&argv.length===8&&argv[7]==='CONTROLLER_CONFIRMED'&&
    [argv[2],argv[3],argv[4],argv[6]].every(x=>/^[A-F0-9]{64}$/.test(x||'')),
