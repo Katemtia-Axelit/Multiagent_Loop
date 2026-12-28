@@ -1823,10 +1823,20 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
     const result=results[0];
     const tokenMismatch=j.error_code==='AGY_RESPONSE_TOKEN_MISMATCH'&&j.exit_code===0&&
      result.status==='SUCCESS'&&result.is_error===false;
+    // Headless CLI can exit zero after explicitly auto-denying a command.
+    // This is stopped, unsuccessful work, eligible only for UNKNOWN archival.
+    // Require the CLI diagnostic and matching tool failure, with no result or
+    // derived visible projection. Never promote it to a Plan or a retry.
+    const headlessPermissionDenied=j.error_code==='AGY_EXIT_0'&&j.exit_code===0&&
+     j.failure_category==='UNKNOWN_OUTCOME'&&result.status==='SUCCESS'&&result.is_error===false&&
+     result.response_chars===0&&typeof j.sanitized_error==='string'&&
+     j.sanitized_error.includes('tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied')&&
+     events.filter(x=>x.type==='step_update'&&x.tool_name==='run_command'&&x.is_error===true).length===1&&
+     !events.some(x=>x.type==='visible_stream_projection')&&safePlanToken(j.plan_token)&&j.plan_token===m.plan_token;
     const terminalFailure=Number.isInteger(j.exit_code)&&j.exit_code>0&&
      result.status==='ERROR'&&result.is_error===true&&typeof result.error_message==='string'&&
      Number.isSafeInteger(j.step_count)&&j.step_count>=0;
-    if(!tokenMismatch){
+    if(!tokenMismatch&&!headlessPermissionDenied){
      if(!terminalFailure)return null;
      const classified=agyContract.classifyAgyFailure({exitCode:j.exit_code,
       errors:[{error_code:result.status,sanitized_message:result.error_message}],
@@ -1852,7 +1862,8 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
     }
   const baseline=derivedScope.baseline(e.workspace);
   if(baseline.head!==j.baseline_head||baseline.dirty.length!==0)return null;
-    return {kind:result.response_chars===0?'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN':'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN',conversation_id:j.conversation_id,
+    return {kind:headlessPermissionDenied?'STOPPED_AGY_PLAN_PERMISSION_DENIED_UNKNOWN':
+     result.response_chars===0?'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN':'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN',conversation_id:j.conversation_id,
    journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,baseline_head:baseline.head,
    delivery_outcome:'UNKNOWN',no_retry:true};
  }catch{return null}
