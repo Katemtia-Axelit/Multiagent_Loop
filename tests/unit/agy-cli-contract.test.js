@@ -953,3 +953,55 @@ test('opt-in inherited initial prompts allow bounded 24000 limit while keeping o
     prompt: tooLongInherited
   }), /AGY_PROMPT_EXCEEDS_BOUND/);
 });
+
+test('sanitizeVisibleResponse reports redaction status and safe step error classifier stays UNKNOWN on generic/unsafe inputs', () => {
+  const clean = c.sanitizeVisibleResponse('Clean visible response', 100);
+  assert.equal(clean.redacted, false);
+  assert.equal(clean.truncated, false);
+
+  const redacted = c.sanitizeVisibleResponse('Authorization: Bearer super_secret_token_999', 100);
+  assert.equal(redacted.redacted, true);
+  assert.equal(redacted.text.includes('super_secret_token_999'), false);
+
+  const genericErr = c.parseStreamJsonLine(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: CONV_ID,
+      step_index: 1,
+      step_type: 'tool',
+      tool_name: 'read_file',
+      state: 'ERROR',
+      is_error: true,
+      tool_info: { error: { type: 'failure', code: 'UNKNOWN' } }
+    }
+  }), { seq: 5 });
+  assert.equal(genericErr.error_classification, 'UNKNOWN');
+  assert.equal(genericErr.provider_reason_present, true);
+
+  const unsafePathErr = c.parseStreamJsonLine(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: CONV_ID,
+      step_index: 2,
+      step_type: 'tool',
+      tool_name: 'read_file',
+      state: 'ERROR',
+      is_error: true,
+      tool_info: { error: { type: 'C:\\secret\\path with spaces', code: 'invalid code' } }
+    }
+  }), { seq: 6 });
+  assert.equal(unsafePathErr.error_type, null);
+  assert.equal(unsafePathErr.error_code, null);
+  assert.equal(unsafePathErr.error_classification, 'UNKNOWN');
+  assert.equal(unsafePathErr.provider_reason_present, false);
+
+  // Tool error without agent_response deltas still marks anomaly non-recoverable.
+  const initEv = c.parseStreamJsonLine(JSON.stringify({ event: 'init', conversation_id: CONV_ID, init: { model: 'gemini-helium-high' } }), { seq: 1 });
+  const resEv = c.parseStreamJsonLine(JSON.stringify({ event: 'result', result: { conversation_id: CONV_ID, status: 'SUCCESS', response: 'Done\nPLAN_TOKEN: ' + PLAN_TOKEN } }), { seq: 7 });
+  const reduced = c.reduceStreamEvents([initEv, genericErr, resEv], { requestedModel: 'gemini-helium-high', planToken: PLAN_TOKEN, phase: 'plan' });
+  const anomaly = c.summarizeStreamAnomaly([initEv, genericErr, resEv], reduced);
+  assert.equal(anomaly.stream_ambiguous, true);
+  assert.equal(anomaly.recoverable_from_local_evidence, false);
+  assert.equal(anomaly.outcome_classification, 'TOOL_ERROR');
+  assert.equal(anomaly.first_tool_error.seq, 5);
+});

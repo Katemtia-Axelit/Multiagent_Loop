@@ -335,3 +335,149 @@ test('classifyRecoveredIntermediateEditToolError and verifyRecoveredAgyBuildEdit
   assert.equal(c.verifyRecoveredAgyBuildEditSidecarShape(sidecar, { ...inv, exit_code: 1 }, binding, task), false);
   assert.equal(c.verifyRecoveredAgyBuildEditSidecarShape({ ...sidecar, approved_artifact_fingerprints_sha256: '0'.repeat(64) }, inv, binding, task), false);
 });
+
+test('0200-shaped 1844-event stream preserves first tool error at seq 32 as UNKNOWN without leaking args/reasoning or promoting truncated result', () => {
+  const errorIndices = new Set([30]); // seq 1 is init, seq 2..31 are steps 1..30, seq 32 is step 31
+  while (errorIndices.size < 28) errorIndices.add(30 + errorIndices.size * 50);
+  const steps = Array.from({ length: 1842 }, (_, i) => {
+    const isErr = errorIndices.has(i);
+    return {
+      event: 'step_update',
+      step_update: {
+        conversation_id: conv,
+        step_index: i + 1,
+        step_type: 'tool',
+        tool_name: 'read_file',
+        state: isErr ? 'ERROR' : 'COMPLETED',
+        is_error: isErr,
+        args: { path: 'SECRET_ARG_MUST_NOT_SURVIVE' },
+        thinking: 'PRIVATE_0200_REASONING'
+      }
+    };
+  });
+  const longNoToken = 'Public analysis prefix.\n' + 'Z'.repeat(25110);
+  assert.equal(longNoToken.length, 25134);
+  const rawEvents = [
+    init,
+    ...steps,
+    { event: 'result', result: { conversation_id: conv, status: 'SUCCESS', response: longNoToken } }
+  ];
+  const parsed = rawEvents.map((e, i) => c.parseStreamJsonLine(JSON.stringify(e), { seq: i + 1 }));
+  assert.equal(parsed.length, 1844);
+  assert.equal(JSON.stringify(parsed).includes('SECRET_ARG_MUST_NOT_SURVIVE'), false);
+  assert.equal(JSON.stringify(parsed).includes('PRIVATE_0200_REASONING'), false);
+
+  const reduced = c.reduceStreamEvents(parsed, { requestedModel: model, planToken: token, phase: 'plan' });
+  assert.equal(reduced.response_chars, 25134);
+  assert.equal(reduced.response_length_verified, true);
+  assert.equal(reduced.response_sha256_verified, true);
+  assert.equal(reduced.visible_response_truncated, true);
+  assert.equal(reduced.plan_token_last_line, false);
+
+  const anomaly = c.summarizeStreamAnomaly(parsed, reduced, { eventsTruncated: false, eventsDroppedCount: 0 });
+  assert.equal(anomaly.stream_ambiguous, true);
+  assert.equal(anomaly.recoverable_from_local_evidence, false);
+  assert.equal(anomaly.outcome_classification, 'TOOL_ERROR');
+  assert.equal(anomaly.outcome_flags.tool_error, true);
+  assert.equal(anomaly.outcome_flags.projection_truncated, true);
+  assert.equal(anomaly.outcome_flags.response_integrity_ok, true);
+  assert.equal(anomaly.tool_error_count, 28);
+  assert.deepEqual(anomaly.first_tool_error, {
+    seq: 32,
+    step_index: 31,
+    step_type: 'tool',
+    tool_name: 'read_file',
+    state: 'ERROR',
+    error_stage: 'TOOL_EXECUTION',
+    error_type: null,
+    error_code: null,
+    error_classification: 'UNKNOWN',
+    provider_reason_present: false
+  });
+  assert.deepEqual(anomaly.tool_error_summary, {
+    total: 28,
+    repeated_tool_counts: { read_file: 28 },
+    by_classification: { UNKNOWN: 28 }
+  });
+  assert.ok(anomaly.reason_codes.includes('TOOL_STEP_ERROR'));
+  assert.ok(anomaly.reason_codes.includes('TRUNCATED_DISK_PROJECTION'));
+
+  const verdict = c.planTerminalProtocolVerdict(reduced, { model, phase: 'plan', planToken: token });
+  assert.equal(verdict.code, 'TRUNCATED_PROJECTION');
+  assert.equal(verdict.recoverable_from_local_evidence, false);
+  assert.equal(verdict.no_retry, true);
+});
+
+test('parseStreamJsonLine extracts safe structured tool error classification, detects provider digest mismatch, and isolates conversation/terminal failures', () => {
+  const safeErrStep = c.parseStreamJsonLine(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: conv,
+      step_index: 3,
+      step_type: 'tool_call',
+      tool_name: 'read_file',
+      state: 'ERROR',
+      is_error: true,
+      tool_info: {
+        error: {
+          type: 'RESOURCE_EXHAUSTED',
+          code: 'HTTP_429',
+          message: 'Bearer sk-secret1234567890abcdef'
+        },
+        args: { path: 'C:\\secret\\file.txt' }
+      }
+    }
+  }), { seq: 4 });
+  assert.equal(safeErrStep.error_stage, 'TOOL_EXECUTION');
+  assert.equal(safeErrStep.error_type, 'RESOURCE_EXHAUSTED');
+  assert.equal(safeErrStep.error_code, 'HTTP_429');
+  assert.equal(safeErrStep.error_classification, 'QUOTA_EXHAUSTED');
+  assert.equal(safeErrStep.provider_reason_present, true);
+  assert.equal(JSON.stringify(safeErrStep).includes('sk-secret1234567890abcdef'), false);
+  assert.equal(JSON.stringify(safeErrStep).includes('secret\\file.txt'), false);
+
+  const secretIdentifier = c.parseStreamJsonLine(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: conv, step_index: 4, step_type: 'tool_call',
+      tool_name: 'read_file', state: 'ERROR', is_error: true,
+      tool_info: { error: { type: 'sk-secret1234567890abcdef', code: 'ghp_0123456789abcdef' } }
+    }
+  }), { seq: 5 });
+  assert.equal(secretIdentifier.error_type, null);
+  assert.equal(secretIdentifier.error_code, null);
+  assert.equal(secretIdentifier.error_classification, 'UNKNOWN');
+  assert.equal(JSON.stringify(secretIdentifier).includes('secret1234567890abcdef'), false);
+
+  // Provider-reported length/hash mismatch on result fails integrity checks.
+  const tamperedResult = c.parseStreamJsonLine(JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: conv,
+      status: 'SUCCESS',
+      response: 'Plan body\n' + footer,
+      response_chars: 99999,
+      response_sha256: '0'.repeat(64)
+    }
+  }), { seq: 2 });
+  const mismatchReduced = c.reduceStreamEvents([
+    c.parseStreamJsonLine(JSON.stringify(init), { seq: 1 }),
+    tamperedResult
+  ], { requestedModel: model, planToken: token, phase: 'plan' });
+  assert.equal(mismatchReduced.result_is_error, true);
+  assert.equal(mismatchReduced.response_length_verified, false);
+  assert.equal(mismatchReduced.response_sha256_verified, false);
+  assert.ok(mismatchReduced.stream_anomaly_reasons.includes('PROVIDER_RESPONSE_INTEGRITY_MISMATCH'));
+
+  // Missing terminal result and conversation mismatch classify distinctly.
+  const noResult = c.reduceStreamEvents([
+    c.parseStreamJsonLine(JSON.stringify(init), { seq: 1 })
+  ], { requestedModel: model, planToken: token, phase: 'plan' });
+  assert.equal(c.summarizeStreamAnomaly([], noResult).outcome_classification, 'TERMINAL_INCOMPLETE');
+
+  const wrongConv = c.reduceStreamEvents([
+    c.parseStreamJsonLine(JSON.stringify(init), { seq: 1 }),
+    c.parseStreamJsonLine(JSON.stringify({ event: 'result', result: { conversation_id: other, status: 'SUCCESS', response: footer } }), { seq: 2 })
+  ], { requestedModel: model, planToken: token, phase: 'plan' });
+  assert.equal(c.summarizeStreamAnomaly([], wrongConv).outcome_classification, 'CONVERSATION_MISMATCH');
+});

@@ -640,17 +640,52 @@ function executeAgyRun({
         typeof reduced.visible_response === 'string' && reduced.visible_response.length > 0
         ? agyContract.sanitizeVisibleExcerpt(reduced.visible_response)
         : null;
-      if (reduced.visible_response_source === 'agent_response' && !reduced.result_is_error) {
+      const shouldPersistProjection = !eventsTruncated && !reduced.conversation_mismatch &&
+        typeof reduced.visible_response === 'string' && reduced.visible_response.length > 0 && (
+          (reduced.visible_response_source === 'agent_response' && !reduced.result_is_error) ||
+          (reduced.visible_response_source === 'result' && reduced.visible_response_truncated === true)
+        );
+      if (shouldPersistProjection) {
         const projection = agyContract.sanitizeVisibleResponse(reduced.visible_response, agyContract.MAX_VISIBLE_STREAM_CHARS);
+        const projectionSha256 = typeof projection.text === 'string' ? agyContract.sha256(projection.text) : null;
+        const lengthVerified = !projection.truncated && !projection.redacted &&
+          typeof projection.text === 'string' && projection.text.length === reduced.response_chars;
+        const sha256Verified = !projection.truncated && !projection.redacted &&
+          Boolean(projectionSha256 && reduced.response_sha256 && projectionSha256 === reduced.response_sha256);
+        const hasValidTerminalToken = phase === 'plan'
+          ? reduced.plan_token_last_line === true
+          : reduced.terminal_last_line_token === true;
+        const terminalVerifiable = Boolean(
+          !reduced.result_is_error &&
+          !reduced.conversation_mismatch &&
+          streamAnomaly.tool_error_count === 0 &&
+          agyContract.isValidUuid(reduced.conversation_id) &&
+          reduced.model_verified === true &&
+          !projection.truncated &&
+          !projection.redacted &&
+          lengthVerified &&
+          sha256Verified &&
+          hasValidTerminalToken
+        );
         persistSanitizedEvent({
           type: 'visible_stream_projection',
           conversation_id: reduced.conversation_id,
+          projection_source: reduced.visible_response_source,
+          projection_max_chars: agyContract.MAX_VISIBLE_STREAM_CHARS,
           response_sha256: reduced.response_sha256,
           response_chars: reduced.response_chars,
+          projection_chars: typeof projection.text === 'string' ? projection.text.length : 0,
+          projection_sha256: projectionSha256,
+          redacted: projection.redacted,
+          length_verified: lengthVerified,
+          sha256_verified: sha256Verified,
+          diagnostic_only: !terminalVerifiable,
+          terminal_verifiable: terminalVerifiable,
           visible_response_sanitized: projection.text,
           visible_response_truncated: projection.truncated
         });
-      } else if (streamAnomaly.stream_ambiguous && !eventsTruncated) {
+      }
+      if (streamAnomaly.stream_ambiguous && !eventsTruncated) {
         persistSanitizedEvent({
           type: 'visible_diagnostic_summary',
           conversation_id: reduced.conversation_id,
@@ -658,6 +693,11 @@ function executeAgyRun({
           visible_excerpt: visibleExcerpt
         });
       }
+      const finalStreamAnomaly = agyContract.summarizeStreamAnomaly(parsedEvents, reduced, {
+        eventsTruncated,
+        eventsDroppedCount,
+        firstTruncatedSeq
+      });
       closeEventsFd();
       resolve({
         local_invocation_id: localInvocationId,
@@ -676,7 +716,7 @@ function executeAgyRun({
         events_truncated: eventsTruncated,
         events_dropped_count: eventsDroppedCount,
         first_truncated_seq: firstTruncatedSeq,
-        stream_anomaly: streamAnomaly,
+        stream_anomaly: finalStreamAnomaly,
         visible_excerpt: visibleExcerpt,
         reduced
       });
