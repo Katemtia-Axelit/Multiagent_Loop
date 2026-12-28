@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const { DATA_ROOT } = require('../core/paths.js');
 const { formatAgentInstruction } = require('../core/cu-screen-policy.js');
 const { createStore } = require('../transport/cu-screen-policy-store.js');
+const { agyOriginalControllerRoute } = require('../core/dispatcher-notification-route.js');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ROLES = new Set(['main_controller', 'dispatcher', 'sub_controller', 'runner', 'worker', 'dot']);
@@ -664,6 +665,70 @@ function recordNativeRecipientReadback(messageId, threadId, turnId, recipientMes
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
+function isProductionDataRoot(dataRoot) {
+  const actual = path.resolve(dataRoot);
+  const production = path.resolve(DATA_ROOT);
+  return process.platform === 'win32' ? actual.toLowerCase() === production.toLowerCase() : actual === production;
+}
+
+function executeCodexQueue(dataRoot, filePath, current, adapterName, options = {}) {
+  const now = options.now || isoNow;
+  const lock = filePath + '.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return { ok: false, code: error?.code === 'EEXIST' ? 'MESSAGE_QUEUE_LOCKED_NO_SEND' : 'MESSAGE_QUEUE_LOCK_FAILED_NO_SEND',
+      message_id: current.message_id };
+  }
+  try {
+    const latest = readMessage(current.message_id, { dataRoot });
+    if (!latest.ok || latest.record.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT' ||
+        latest.record.identity_sha256 !== current.identity_sha256 ||
+        latest.record.final_body_sha256 !== current.final_body_sha256)
+      return { ok: false, code: 'MESSAGE_STATE_CHANGED_NO_SEND', message_id: current.message_id };
+    const intent = { ...latest.record, delivery_state: 'SEND_INTENT', no_retry: true,
+      send_intent_at: now(), send_adapter: adapterName,
+      recipient_received: false, recipient_processed: false };
+    writeRecord(filePath, intent);
+  } catch (error) {
+    return { ok: false, code: 'SEND_INTENT_WRITE_FAILED_NO_SEND', error_code: error?.code || 'WRITE_FAILED',
+      message_id: current.message_id };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+
+  let result;
+  try {
+    const run = options.runQueue || require('node:child_process').spawnSync;
+    result = run(options.codexPath || 'codex', ['queue', '--thread', current.target.id,
+      '--message', current.final_body, '--resume'], { encoding: 'utf8', timeout: 30000, windowsHide: true });
+  } catch (error) { result = { error, status: null, stdout: '', stderr: '' }; }
+  const code = result?.status === 0 && !result?.error ? 'QUEUE_ACCEPTED_UNVERIFIED' : 'SEND_OUTCOME_UNKNOWN_NO_RETRY';
+  const rawDiagnostic = result?.error?.message || result?.stderr || result?.stdout || '';
+  const diagnostic = safeDiagnostic(rawDiagnostic);
+  const detectedCode = String(result?.error?.code || diagnostic.match(/\b[A-Z][A-Z0-9_]{2,79}\b/)?.[0] ||
+    (result?.status === 0 ? '' : 'CODEX_QUEUE_NONZERO')).slice(0, 80) || null;
+  const resumeWarning = /failed resume|resume failed/i.test(String(result?.stderr || '') + String(result?.stdout || ''));
+  let final;
+  try {
+    const latest = readMessage(current.message_id, { dataRoot });
+    if (!latest.ok || latest.record.delivery_state !== 'SEND_INTENT')
+      return { ok: false, code: 'SEND_OUTCOME_UNKNOWN_NO_RETRY', message_id: current.message_id };
+    final = { ...latest.record, delivery_state: code, send_finished_at: now(),
+      send_exit_code: Number.isInteger(result?.status) ? result.status : null,
+      send_error_code: code === 'QUEUE_ACCEPTED_UNVERIFIED' ? null : detectedCode,
+      send_error_summary: code === 'QUEUE_ACCEPTED_UNVERIFIED' ? null : diagnostic || 'NO_DIAGNOSTIC_OUTPUT',
+      resume_warning: resumeWarning,
+      recipient_received: false, recipient_processed: false };
+    writeRecord(filePath, final);
+  } catch (error) {
+    return { ok: false, code: 'SEND_OUTCOME_UNKNOWN_NO_RETRY', error_code: error?.code || 'RECORD_UPDATE_FAILED',
+      message_id: current.message_id };
+  }
+  return { ok: code === 'QUEUE_ACCEPTED_UNVERIFIED', code, message_id: current.message_id,
+    thread_id: current.target.id, send_adapter: adapterName, exit_code: final.send_exit_code,
+    resume_warning: final.resume_warning, recipient_received: false, recipient_processed: false,
+    no_retry: true };
+}
+
 function queueMarker(messageId, options = {}) {
   const dataRoot = options.dataRoot || DATA_ROOT;
   const filePath = recordPath(dataRoot, messageId);
@@ -678,59 +743,157 @@ function queueMarker(messageId, options = {}) {
   if (current.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT')
     return { ok: false, code: 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY', message_id: messageId,
       delivery_state: current.delivery_state };
+  return executeCodexQueue(dataRoot, filePath, current, 'CODEX_QUEUE_MARKER_ONLY', options);
+}
 
-  const lock = filePath + '.lock';
+function queueAgyContinuation(messageId, options = {}) {
+  if (typeof messageId !== 'string' || !UUID.test(messageId)) return { ok: false, code: 'MESSAGE_ID_INVALID' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const current = loaded.record;
+  if (!nativeThreadTarget(current) || current.target?.role !== 'sub_controller')
+    return { ok: false, code: 'AGY_CONTINUATION_TARGET_INVALID_NO_SEND', message_id: messageId };
+  let details;
+  try { details = JSON.parse(current.original_body); } catch { details = null; }
+  const route = agyOriginalControllerRoute(current, details);
+  if (!route)
+    return { ok: false, code: 'AGY_CONTINUATION_IDENTITY_INVALID_NO_SEND', message_id: messageId };
+  if (current.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT')
+    return { ok: false, code: 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY', message_id: messageId,
+      delivery_state: current.delivery_state, recipient_received: current.recipient_received === true,
+      recipient_processed: current.recipient_processed === true };
+  if (options.offlineBlock === true ||
+      (options.offlineBlock !== false && process.env.CONTROLLER_LOOP_WAKE_OFFLINE === '1')) {
+    try {
+      const observation = { observed_at: (options.now || isoNow)(), stage: 'CODEX_QUEUE_NO_SEND',
+        code: 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND' };
+      const updated = { ...current,
+        transport_observations: [...(current.transport_observations || []), observation].slice(-10) };
+      delete updated.identity_bound;
+      writeRecord(filePath, updated);
+    } catch {}
+    return { ok: false, code: 'SYNTHETIC_TRANSPORT_BLOCKED_NO_SEND', stage: 'CODEX_QUEUE_NO_SEND',
+      message_id: messageId, thread_id: current.target.id, delivery_state: current.delivery_state,
+      recipient_received: false, recipient_processed: false, no_retry: true };
+  }
+  if (!isProductionDataRoot(dataRoot) && typeof options.runQueue !== 'function') {
+    return { ok: false, code: 'EXTERNAL_TRANSPORT_DISABLED_FOR_NONPRODUCTION_ROOT_NO_SEND',
+      message_id: messageId, thread_id: current.target.id, delivery_state: current.delivery_state,
+      recipient_received: false, recipient_processed: false, no_retry: true };
+  }
+  return executeCodexQueue(dataRoot, filePath, current, 'CODEX_QUEUE_ORIGINAL_CONTROLLER', options);
+}
+
+function recordQueueContinuationReadback(messageId, threadId, recipientTurnId, sourceEventId,
+  finalBodySha256, priorTurnId, options = {}) {
+  const evidenceIdValid = typeof sourceEventId === 'string' && /^[A-Za-z0-9._:-]{1,160}$/.test(sourceEventId);
+  const priorValid = priorTurnId === 'none' || UUID.test(priorTurnId || '');
+  if (!UUID.test(messageId || '') || !UUID.test(threadId || '') || !UUID.test(recipientTurnId || '') ||
+      !evidenceIdValid || !/^[A-F0-9]{64}$/.test(finalBodySha256 || '') || !priorValid)
+    return { ok: false, code: 'QUEUE_CONTINUATION_READBACK_ARGUMENT_INVALID_NO_WRITE' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const current = loaded.record;
+  if (!nativeThreadTarget(current) || current.target?.role !== 'sub_controller' ||
+      current.target.id !== threadId || current.send_adapter !== 'CODEX_QUEUE_ORIGINAL_CONTROLLER')
+    return { ok: false, code: 'QUEUE_CONTINUATION_READBACK_BINDING_MISMATCH_NO_WRITE' };
+  if (current.final_body_sha256 !== finalBodySha256)
+    return { ok: false, code: 'QUEUE_CONTINUATION_READBACK_BODY_MISMATCH_NO_WRITE' };
+  const newTurnObserved = priorTurnId !== 'none' && priorTurnId !== recipientTurnId;
+  const receipt = { source: 'CODEX_APP_READ_THREAD', source_event_id: sourceEventId,
+    target_thread_id: threadId, recipient_turn_id: recipientTurnId,
+    prior_turn_id: priorTurnId, new_turn_observed: newTurnObserved,
+    final_body_sha256: finalBodySha256, confirmation_basis: 'exact_message_text_readback',
+    received_at: (options.now || isoNow)() };
+  if (['NATIVE_RECIPIENT_READBACK_CONFIRMED', 'NATIVE_INGRESS_PROCESSED'].includes(current.delivery_state) &&
+      current.recipient_receipts?.length === 1) {
+    const existing = current.recipient_receipts[0];
+    const same = existing.source === receipt.source && existing.source_event_id === sourceEventId &&
+      existing.target_thread_id === threadId && existing.recipient_turn_id === recipientTurnId &&
+      existing.prior_turn_id === priorTurnId && existing.final_body_sha256 === finalBodySha256;
+    return same ? { ok: true, code: 'QUEUE_CONTINUATION_READBACK_ALREADY_RECORDED', message_id: messageId,
+      recipient_received: true, recipient_processed: current.recipient_processed === true } :
+      { ok: false, code: 'QUEUE_CONTINUATION_READBACK_CONFLICT_NO_WRITE' };
+  }
+  if (current.delivery_state !== 'QUEUE_ACCEPTED_UNVERIFIED' || current.recipient_receipts?.length)
+    return { ok: false, code: 'QUEUE_CONTINUATION_READBACK_STATE_MISMATCH_NO_WRITE' };
+  const lock = filePath + '.native-receipt.lock';
   let fd;
   try { fd = fs.openSync(lock, 'wx', 0o600); }
   catch (error) {
-    return { ok: false, code: error?.code === 'EEXIST' ? 'MESSAGE_QUEUE_LOCKED_NO_SEND' : 'MESSAGE_QUEUE_LOCK_FAILED_NO_SEND',
-      message_id: messageId };
+    return { ok: false, code: error?.code === 'EEXIST' ? 'QUEUE_CONTINUATION_READBACK_LOCKED_NO_WRITE' :
+      'QUEUE_CONTINUATION_READBACK_LOCK_FAILED_NO_WRITE' };
   }
   try {
     const latest = readMessage(messageId, { dataRoot });
-    if (!latest.ok || latest.record.delivery_state !== 'ACCEPTED_LOCAL_NOT_SENT' ||
-        latest.record.identity_sha256 !== current.identity_sha256)
-      return { ok: false, code: 'MESSAGE_STATE_CHANGED_NO_SEND', message_id: messageId };
-    const intent = { ...latest.record, delivery_state: 'SEND_INTENT', send_intent_at: isoNow(),
-      send_adapter: 'CODEX_QUEUE_MARKER_ONLY', recipient_received: false, recipient_processed: false };
-    writeRecord(filePath, intent);
+    if (!latest.ok || latest.record.delivery_state !== 'QUEUE_ACCEPTED_UNVERIFIED' ||
+        latest.record.identity_sha256 !== current.identity_sha256 ||
+        latest.record.final_body_sha256 !== finalBodySha256 || latest.record.recipient_receipts?.length)
+      return { ok: false, code: 'QUEUE_CONTINUATION_READBACK_STATE_CHANGED_NO_WRITE' };
+    const levels = { ...(latest.record.receipt_levels || receiptLevels()),
+      ...(newTurnObserved ? { L1_NEW_TURN: true } : {}), L3_EXACT_READBACK: true };
+    const toWrite = { ...latest.record, delivery_state: 'NATIVE_RECIPIENT_READBACK_CONFIRMED',
+      receipt_levels: levels, recipient_received: true, recipient_processed: false,
+      recipient_receipts: [receipt] };
+    delete toWrite.identity_bound;
+    writeRecord(filePath, toWrite);
+    return { ok: true, code: 'NATIVE_RECIPIENT_READBACK_CONFIRMED', message_id: messageId,
+      target_thread_id: threadId, recipient_turn_id: recipientTurnId,
+      receipt_levels: levels, recipient_received: true, recipient_processed: false };
   } catch (error) {
-    return { ok: false, code: 'SEND_INTENT_WRITE_FAILED_NO_SEND', error_code: error?.code || 'WRITE_FAILED',
-      message_id: messageId };
+    return { ok: false, code: 'QUEUE_CONTINUATION_READBACK_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
 
-  let result;
-  try {
-    const run = options.runQueue || require('node:child_process').spawnSync;
-    result = run(options.codexPath || 'codex', ['queue', '--thread', current.target.id,
-      '--message', current.final_body, '--resume'], { encoding: 'utf8', timeout: 30000, windowsHide: true });
-  } catch (error) { result = { error, status: null, stdout: '', stderr: '' }; }
-  const code = result?.status === 0 && !result?.error ? 'QUEUE_ACCEPTED_UNVERIFIED' : 'SEND_OUTCOME_UNKNOWN_NO_RETRY';
-  const rawDiagnostic = result?.error?.message || result?.stderr || result?.stdout || '';
-  const diagnostic = safeDiagnostic(rawDiagnostic);
-  const detectedCode = String(result?.error?.code || diagnostic.match(/\b[A-Z][A-Z0-9_]{2,79}\b/)?.[0] ||
-    (result?.status === 0 ? '' : 'CODEX_QUEUE_NONZERO')).slice(0, 80) || null;
-  let final;
+function recordQueueContinuationProcessed(messageId, recipientTurnId, processorTurnId, options = {}) {
+  if (!UUID.test(messageId || '') || !UUID.test(recipientTurnId || '') ||
+      !UUID.test(processorTurnId || '') || processorTurnId !== recipientTurnId)
+    return { ok: false, code: 'QUEUE_CONTINUATION_PROCESS_ARGUMENT_INVALID_NO_WRITE' };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const current = loaded.record;
+  if (current.send_adapter !== 'CODEX_QUEUE_ORIGINAL_CONTROLLER')
+    return { ok: false, code: 'QUEUE_CONTINUATION_PROCESS_BINDING_MISMATCH_NO_WRITE' };
+  if (current.delivery_state === 'NATIVE_INGRESS_PROCESSED' &&
+      current.native_ingress_processing?.processor_turn_id === processorTurnId)
+    return { ok: true, code: 'QUEUE_CONTINUATION_PROCESS_ALREADY_RECORDED', message_id: messageId,
+      recipient_received: true, recipient_processed: true };
+  if (current.delivery_state !== 'NATIVE_RECIPIENT_READBACK_CONFIRMED' || current.recipient_received !== true ||
+      current.recipient_processed !== false || current.recipient_receipts?.[0]?.recipient_turn_id !== recipientTurnId)
+    return { ok: false, code: 'QUEUE_CONTINUATION_PROCESS_BINDING_MISMATCH_NO_WRITE' };
+  const lock = filePath + '.native-receipt.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return { ok: false, code: error?.code === 'EEXIST' ? 'QUEUE_CONTINUATION_PROCESS_LOCKED_NO_WRITE' :
+      'QUEUE_CONTINUATION_PROCESS_LOCK_FAILED_NO_WRITE' };
+  }
   try {
     const latest = readMessage(messageId, { dataRoot });
-    if (!latest.ok || latest.record.delivery_state !== 'SEND_INTENT')
-      return { ok: false, code: 'SEND_OUTCOME_UNKNOWN_NO_RETRY', message_id: messageId };
-    final = { ...latest.record, delivery_state: code, send_finished_at: isoNow(),
-      send_exit_code: Number.isInteger(result?.status) ? result.status : null,
-      send_error_code: code === 'QUEUE_ACCEPTED_UNVERIFIED' ? null : detectedCode,
-      send_error_summary: code === 'QUEUE_ACCEPTED_UNVERIFIED' ? null : diagnostic || 'NO_DIAGNOSTIC_OUTPUT',
-      resume_warning: /failed resume|resume failed/i.test(String(result?.stderr || '') + String(result?.stdout || '')),
-      recipient_received: false, recipient_processed: false };
-    writeRecord(filePath, final);
+    if (!latest.ok || latest.record.delivery_state !== 'NATIVE_RECIPIENT_READBACK_CONFIRMED' ||
+        latest.record.recipient_receipts?.[0]?.recipient_turn_id !== recipientTurnId ||
+        latest.record.identity_sha256 !== current.identity_sha256)
+      return { ok: false, code: 'QUEUE_CONTINUATION_PROCESS_STATE_CHANGED_NO_WRITE' };
+    const toWrite = { ...latest.record, delivery_state: 'NATIVE_INGRESS_PROCESSED',
+      recipient_received: true, recipient_processed: true,
+      native_ingress_processing: { processor_turn_id: processorTurnId,
+        processed_at: (options.now || isoNow)(), evidence: 'recipient_turn_started_work' } };
+    delete toWrite.identity_bound;
+    writeRecord(filePath, toWrite);
+    return { ok: true, code: 'NATIVE_INGRESS_PROCESSED', message_id: messageId,
+      recipient_received: true, recipient_processed: true };
   } catch (error) {
-    return { ok: false, code: 'SEND_OUTCOME_UNKNOWN_NO_RETRY', error_code: error?.code || 'RECORD_UPDATE_FAILED',
-      message_id: messageId };
-  }
-  return { ok: code === 'QUEUE_ACCEPTED_UNVERIFIED', code, message_id: messageId,
-    thread_id: current.target.id, exit_code: final.send_exit_code, resume_warning: final.resume_warning,
-    recipient_received: false, recipient_processed: false };
+    return { ok: false, code: 'QUEUE_CONTINUATION_PROCESS_WRITE_FAILED', error_code: error?.code || 'WRITE_FAILED' };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
 module.exports = { validateEnvelope, ingestEnvelope, readMessage, nativeTargetObservation, beginNativeSend,
   recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeSendAccepted, recordNativeSendUnknown,
-  recordNativeRecipientReadback, recordNativeHandoffAck, queueMarker, recordPath };
+  recordNativeRecipientReadback, recordNativeHandoffAck, queueMarker, queueAgyContinuation,
+  recordQueueContinuationReadback, recordQueueContinuationProcessed, recordPath };

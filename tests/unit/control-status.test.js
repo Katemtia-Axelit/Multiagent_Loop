@@ -257,3 +257,95 @@ test('runtime service panel shows source-attestation evidence without claiming p
     fs.rmSync(codeRoot, { recursive: true, force: true });
   }
 });
+
+test('AGY original-controller continuation metadata projects four-stage delivery, evidence source, and blockers without leaking secrets', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'control-status-agy-cont-'));
+  const codeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'control-status-agy-code-'));
+  try {
+    fs.mkdirSync(path.join(codeRoot, 'src', 'dispatcher'), { recursive: true });
+    fs.mkdirSync(path.join(codeRoot, 'src', 'dispatch'), { recursive: true });
+    fs.writeFileSync(path.join(codeRoot, 'src', 'dispatcher', 'dispatcher-cli.js'), '');
+    fs.writeFileSync(path.join(codeRoot, 'src', 'dispatch', 'controller-dispatch-task.js'), '');
+    const msgId = 'a360d297-1c47-520b-9d2c-b902681fed58';
+    const invId = 'agy_inv_59c9f96c-de54-4e40-a5c7-e40f7954c306';
+    const convId = '78fd4745-df10-4597-9ec6-b49e5490259d';
+    const threadId = '01a2785c-625d-79a1-b728-68899efd09e7';
+    writeJson(root, `dispatcher/messages/${msgId}.json`, {
+      schema_version: 2,
+      message_id: msgId,
+      kind: 'system_event',
+      source: { role: 'runner', id: 'cursor-hook-wake-consumer' },
+      target: { role: 'sub_controller', id: threadId },
+      project_id: 'Multiagent_Loop',
+      task_id: 'DOT-INFRA-1252-AGY-TEST',
+      created_at: '2026-12-28T05:10:00.000Z',
+      received_at: '2026-12-28T05:10:00.000Z',
+      original_body: JSON.stringify({
+        schema_version: 1,
+        event_type: 'runner-phase-terminal',
+        executor: 'agy-cli',
+        task_id: 'DOT-INFRA-1252-AGY-TEST',
+        task_token: 'DOT_INFRA_1252_AGY_TEST',
+        phase: 'BuildComplete',
+        conversation_id: convId,
+        local_invocation_id: invId,
+        provider_generation_id: null,
+        target_thread_id: threadId,
+        target_thread_source: 'REGISTERED_TASK_BINDING',
+        receiver_status: 'AGY_CLI_BUILD_COMPLETE_CONFIRMED',
+        send_state: 'CONFIRMED',
+        evidence_source: 'agy-cli-build-invocation',
+        secret_prompt_marker: 'never leak secret body'
+      }),
+      original_body_sha256: 'A'.repeat(64),
+      final_body: 'never leak final body',
+      final_body_sha256: 'B'.repeat(64),
+      delivery_state: 'QUEUE_ACCEPTED_UNVERIFIED',
+      send_adapter: 'CODEX_QUEUE_ORIGINAL_CONTROLLER',
+      resume_warning: true,
+      recipient_received: false,
+      recipient_processed: false
+    });
+    writeJson(root, 'dispatches/DOT_INFRA_1252_AGY_TEST.json', {
+      task_id: 'DOT-INFRA-1252-AGY-TEST',
+      task_token: 'DOT_INFRA_1252_AGY_TEST',
+      status: 'SUBMITTED',
+      updated_at: '2026-12-28T05:09:00.000Z'
+    });
+
+    const status = await readControlStatus({
+      dataRoot: root, codeRoot, now: Date.parse('2026-12-28T05:10:30.000Z'), env: {},
+      mihomoStatusReader: async () => ({ state: 'UNKNOWN', reason: 'TEST_NO_MIHOMO' })
+    });
+    const ev = status.recent_events.items.find((i) => i.source === 'runner-phase-terminal');
+    assert.ok(ev);
+    assert.equal(ev.executor, 'agy-cli');
+    assert.equal(ev.phase, 'BuildComplete');
+    assert.equal(ev.local_invocation_id, invId);
+    assert.equal(ev.conversation_id, convId);
+    assert.equal(ev.target_thread_id, threadId);
+    assert.equal(ev.delivery_state, 'QUEUE_ACCEPTED_UNVERIFIED');
+    assert.equal(ev.send_adapter, 'CODEX_QUEUE_ORIGINAL_CONTROLLER');
+    assert.equal(ev.resume_warning, true);
+    assert.equal(ev.recipient_received, false);
+    assert.equal(ev.recipient_processed, false);
+    assert.equal(ev.evidence_source, 'agy-cli-build-invocation');
+    assert.ok(ev.blockers.includes('QUEUE_ACCEPTED_UNVERIFIED'));
+    assert.ok(ev.blockers.includes('CODEX_RESUME_WARNING'));
+    assert.equal(status.dispatcher.recipient_processing, 'UNKNOWN');
+    assert.equal(status.dispatcher.latest_continuation.delivery_state, 'QUEUE_ACCEPTED_UNVERIFIED');
+    assert.equal(status.dispatcher.latest_continuation.resume_warning, true);
+    assert.equal(status.dispatcher.latest_continuation.recipient_received, false);
+    assert.equal(status.dispatcher.latest_continuation.recipient_processed, false);
+    assert.equal(Object.hasOwn(status.dispatcher.latest_continuation, 'task_token'), false);
+    const slot = status.dynamic_slots.slots.find((s) => s.task_token === 'DOT_INFRA_1252_AGY_TEST');
+    assert.ok(slot?.continuation);
+    assert.equal(slot.continuation.phase, 'BuildComplete');
+    assert.equal(slot.continuation.evidence_source, 'agy-cli-build-invocation');
+    assert.equal(slot.continuation.delivery_state, 'QUEUE_ACCEPTED_UNVERIFIED');
+    assert.doesNotMatch(JSON.stringify(status), /never leak secret body|never leak final body/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(codeRoot, { recursive: true, force: true });
+  }
+});

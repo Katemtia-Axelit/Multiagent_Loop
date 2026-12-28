@@ -2,9 +2,11 @@
 'use strict';
 
 const fs = require('node:fs');
-const { ingestEnvelope, readMessage, queueMarker, beginNativeSend, recordNativeSendAccepted,
-  recordNativeSendUnknown, recordNativeRecipientReadback, nativeTargetObservation,
-  recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeHandoffAck } = require('./message-store.js');
+const { ingestEnvelope, readMessage, queueMarker, queueAgyContinuation,
+  recordQueueContinuationReadback, recordQueueContinuationProcessed, beginNativeSend,
+  recordNativeSendAccepted, recordNativeSendUnknown, recordNativeRecipientReadback,
+  nativeTargetObservation, recordNativeIngressReceipt, recordNativeIngressProcessed,
+  recordNativeHandoffAck } = require('./message-store.js');
 const { publishSystemEvent, reconcileSystemEvent } = require('./system-event-outbox.js');
 const { recordDotReadback, recordDotTaskReceiptReadback } = require('./recipient-receipt.js');
 const { preflightTaskHandoffRoute } = require('../core/dispatcher-notification-route.js');
@@ -53,6 +55,19 @@ function main(argv, options = {}) {
     return { ok: false, code: 'CLOSEOUT_USAGE' };
   }
   if (action === 'queue-marker' && value && !extra) return queueMarker(value);
+  if (action === 'queue-agy-continuation' && value && !extra)
+    return queueAgyContinuation(value, {
+      ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}),
+      ...(options.runQueue ? { runQueue: options.runQueue } : {}),
+      ...(options.codexPath ? { codexPath: options.codexPath } : {}),
+      ...(options.offlineBlock !== undefined ? { offlineBlock: options.offlineBlock } : {}),
+      ...(options.now ? { now: options.now } : {})
+    });
+  if (action === 'queue-continuation-readback' && value && extra && argv[3] && argv[4] && argv[5] && argv[6] && !argv[7])
+    return recordQueueContinuationReadback(value, extra, argv[3], argv[4], argv[5],
+      argv[6] === '-' ? 'none' : argv[6], options.dataRoot ? { dataRoot: options.dataRoot } : {});
+  if (action === 'queue-continuation-processed' && value && extra && argv[3] && !argv[4])
+    return recordQueueContinuationProcessed(value, extra, argv[3], options.dataRoot ? { dataRoot: options.dataRoot } : {});
   if (action === 'native-target-observed' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6])
     return nativeTargetObservation(value, extra, argv[3], argv[4], argv[5] === '-' ? undefined : argv[5]);
   if (action === 'native-ingress-receipt' && value && extra && argv[3] && argv[4] && argv[5] && argv[6] &&
@@ -93,6 +108,9 @@ function main(argv, options = {}) {
     'node src/dispatcher/dispatcher-cli.js turn-checkpoint MESSAGE_UUID CHECKPOINT_WITH_NATIVE_SNAPSHOT_JSON',
     'node src/dispatcher/dispatcher-cli.js inspect-turn-closeout MESSAGE_UUID NATIVE_READ_THREAD_SNAPSHOT_JSON SOURCE_EVENT_ID',
     'node src/dispatcher/dispatcher-cli.js queue-marker MESSAGE_UUID',
+    'node src/dispatcher/dispatcher-cli.js queue-agy-continuation MESSAGE_UUID',
+    'node src/dispatcher/dispatcher-cli.js queue-continuation-readback MESSAGE_UUID TARGET_THREAD_UUID RECIPIENT_TURN_UUID SOURCE_EVENT_ID FINAL_BODY_SHA256 PRIOR_TURN_UUID_OR_DASH',
+    'node src/dispatcher/dispatcher-cli.js queue-continuation-processed MESSAGE_UUID RECIPIENT_TURN_UUID PROCESSOR_TURN_UUID',
     'node src/dispatcher/dispatcher-cli.js native-target-observed MESSAGE_UUID TARGET_THREAD_UUID IDLE|ACTIVE|UNKNOWN EVIDENCE_ID LAST_TURN_UUID_OR_DASH',
     'node src/dispatcher/dispatcher-cli.js native-ingress-receipt MESSAGE_UUID SOURCE_THREAD_UUID TARGET_THREAD_UUID RECIPIENT_TURN_UUID SOURCE_EVENT_ID FINAL_BODY_SHA256 IDLE_NEW_TURN|ACTIVE_TURN PRIOR_TURN_UUID_OR_DASH',
     'node src/dispatcher/dispatcher-cli.js native-ingress-processed MESSAGE_UUID RECIPIENT_TURN_UUID PROCESSOR_TURN_UUID',
