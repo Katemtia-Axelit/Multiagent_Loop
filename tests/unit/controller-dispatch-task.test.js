@@ -68,6 +68,8 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
  // Logical controller identity compatibility + AGY controller -> Cursor Worker safe-boundary gates
  const ctrlRoot=fs.mkdtempSync(path.join(os.tmpdir(),'dispatch-ctrl-identity-'));
+ const priorMainWorkspace=process.env.CONTROLLER_LOOP_WS_MAIN;
+ process.env.CONTROLLER_LOOP_WS_MAIN=ctrlRoot;
  try{
   const codexThread='01a2785c-625d-79a1-b728-68899efd09e7';
   const agySession='78fd4745-df10-4597-9ec6-b49e5490259d';
@@ -78,6 +80,7 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
   const baseManifest={
    schema_version:1,
+   workspace:ctrlRoot,
    task_token:'DOT_INFRA_311_CTRL_DISPATCH_20261228',
    task_id:'DOT-INFRA-311-CTRL-DISPATCH-20261228',
    batch_id:'BATCH_INFRA_311_TEST_20261228',
@@ -255,5 +258,5 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   assert.strictEqual(savedIntent.origin_controller.session_id,codexThread);
   assert.strictEqual(savedIntent.status,'SEND_INTENT_NO_AUTO_RETRY');
   console.log(JSON.stringify({ok:true,controller_identity_tests:'PASSED'},null,2));
- }finally{fs.rmSync(ctrlRoot,{recursive:true,force:true})}
+ }finally{if(priorMainWorkspace===undefined)delete process.env.CONTROLLER_LOOP_WS_MAIN;else process.env.CONTROLLER_LOOP_WS_MAIN=priorMainWorkspace;fs.rmSync(ctrlRoot,{recursive:true,force:true})}
 })().catch(e=>{console.error(e.stack||e);process.exitCode=1});
