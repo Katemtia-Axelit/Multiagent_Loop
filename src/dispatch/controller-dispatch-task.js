@@ -579,6 +579,52 @@ function reviewedDirectAgentEvidence(root,m,e,lease){
    conversation_id:response.conversation_id,generation_id:response.generation_id,occupancy};
  }catch{return null}
 }
+// An ambiguous visible terminal is not a successful Direct Agent result. It
+// may only release its stopped slot while recording the actual scoped artifacts.
+function stoppedAgyDirectAgentEvidence(root,m,e,lease){
+ try{
+  const token=m.task_token,file=(dir)=>path.join(root,dir,token+'.json');
+  const task=file('tasks'),envelope=file('envelopes'),intentFile=file('state/dispatch-auto');
+  const runtimeFile=file('state/dispatch-auto-runtime'),stateFile=file('state');
+  const journalFile=path.join(root,'state','agy-cli',token+'.agent.json');
+  const eventsFile=path.join(root,'state','agy-cli',token+'.agent.events.jsonl');
+  const j=readMaybe(journalFile),state=readMaybe(stateFile),runtime=readMaybe(runtimeFile),intent=readMaybe(intentFile);
+  const envSha=shaFile(envelope),scopeSha=sha(JSON.stringify(e.write_scope));
+  if(e.executor!=='agy-cli'||e.mode!=='Agent'||e.mutation!=='ALLOW'||!['ACTIVE','UNKNOWN'].includes(lease.state)||lease.no_retry!==true||
+   lease.task_token!==token||lease.task_id!==m.task_id||canonicalWorkspacePath(lease.workspace_path)!==canonicalWorkspacePath(e.workspace)||
+   readTaskBinding(root,token)||state?.task_token!==token||(state.task_id&&state.task_id!==m.task_id)||state.state!=='NEEDS_CONTROLLER_DECISION'||
+   runtime?.task_token!==token||runtime.task_id!==m.task_id||runtime.status!=='DECISION_REQUIRED'||
+   runtime.runner_exit_code!==2||!runtime.runner_exited_at||runtime.no_retry!==true||runtime.envelope_sha256!==envSha||
+   intent?.task_token!==token||intent.task_id!==m.task_id||intent.executor!=='agy-cli'||intent.requested_mode!=='Agent'||
+   intent.status!=='SEND_INTENT_NO_AUTO_RETRY'||intent.envelope_sha256!==envSha||intent.worker_id!==lease.worker_id||
+   intent.workspace_id!==lease.workspace_id||intent.project_id!==lease.project_id||intent.controller_id!==lease.controller_id||
+   shaFile(task)!==envSha||fs.existsSync(file('dispatches'))||fs.existsSync(file('collections'))||
+   fs.existsSync(file('reviews'))||claimRows(root,token).length!==0||
+   fs.existsSync(path.join(root,'state','cursor-build-invocations',token+'.json')))return null;
+  const model=agyContract.resolveAgyProfile(e.model_profile).model;
+  if(j?.executor!=='agy-cli'||j.mode!=='Agent'||j.phase!=='agent'||j.task_id!==m.task_id||j.task_token!==token||
+   j.status!=='FAILED_UNKNOWN_NO_RETRY'||j.no_retry!==true||j.submission_state!=='UNKNOWN'||
+   j.error_code!=='AGY_EXIT_0'||j.exit_code!==0||j.failure_category!=='UNKNOWN_OUTCOME'||
+   j.sanitized_error!=='AGY_VISIBLE_STREAM_AMBIGUOUS Visible response stream could not be bound uniquely to the terminal result'||
+   j.model_verified!==true||j.requested_model!==model||j.observed_model!==model||!UUID.test(j.conversation_id||'')||
+   !agyContract.isValidLocalInvocationId(j.local_invocation_id)||j.events_file!==eventsFile||
+   j.events_truncated===true||j.visible_response_truncated===true||shaFile(eventsFile)!==j.events_sha256||
+   j.approved_write_scope_sha256!==scopeSha||intent.allowed_write_scope_sha256!==scopeSha||
+   j.scope_diff_verdict?.status!=='WITHIN_FROZEN_SCOPE'||j.baseline?.dirty?.length!==0)return null;
+  const events=fs.readFileSync(eventsFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
+  const init=events.filter(x=>x.type==='init'),result=events.filter(x=>x.type==='result');
+  if(init.length!==1||result.length!==1||init[0].model!==model||result[0].status!=='SUCCESS'||result[0].is_error!==false||
+   events.some(x=>x.conversation_id&&x.conversation_id!==j.conversation_id)||init[0].conversation_id!==j.conversation_id)return null;
+  const base=derivedScope.baseline(e.workspace),paths=base.dirty.map(x=>x.path).sort();
+  const recorded=[...(j.scope_diff_verdict.changed_paths||[])].sort(),allowed=new Set(e.write_scope);
+  if(base.head!==j.baseline.head||base.head!==j.scope_diff_verdict.base_head||paths.length===0||
+   JSON.stringify(paths)!==JSON.stringify(recorded)||paths.some(p=>!allowed.has(p)))return null;
+  return {kind:'STOPPED_AGY_DIRECT_AGENT_PARTIAL_UNKNOWN_NO_RETRY',task_id:m.task_id,task_token:token,
+   no_retry:true,delivery_outcome:'UNKNOWN',conversation_id:j.conversation_id,local_invocation_id:j.local_invocation_id,
+   observed_model:model,journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,
+   envelope_sha256:envSha,baseline_head:base.head,artifact_snapshot:base.dirty};
+ }catch{return null}
+}
 function reviewedAgyDirectAgentEvidence(root,m,e,lease){
  try{
   if(e.mode!=='Agent'||e.executor!=='agy-cli'||e.mutation!=='ALLOW'||
@@ -4010,7 +4056,8 @@ async function main(argv){
    const occupancy=probeOperatorArchiveOccupancy(ROOT,token);
    assert(occupancy.matching_task_process_count===0&&occupancy.shared_ui_lease_available===true,
     'STOPPED_DIRECT_AGENT_PROCESS_ACTIVE');
-   const proof=require('../core/stopped-direct-agent-evidence.js').proveStoppedDirectAgent({
+   const proof=e.executor==='agy-cli'?stoppedAgyDirectAgentEvidence(ROOT,m,e,lease):
+    require('../core/stopped-direct-agent-evidence.js').proveStoppedDirectAgent({
     root:ROOT,m,e,lease,expectedModel:knownHookModelId(e.model_profile),
     findTaskTranscript:require('../core/cursor-task-transcript.js').findTaskTranscript});
    return {...proof,occupancy};
@@ -4139,5 +4186,5 @@ module.exports={closedDirectAgentBatchMatches,directAgentTokenTail,directAgentRe
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
  inspectBindingScope,hookFor,knownHookModelId,
  resolveTaskToken,
- terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,stoppedAgyPlanEvidence,stoppedAgyRegistrationEvidence,explicitAgyBuildFiles,
+ terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,stoppedAgyPlanEvidence,stoppedAgyRegistrationEvidence,stoppedAgyDirectAgentEvidence,explicitAgyBuildFiles,
  preClickMenuRecoveryEvidence,acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification};

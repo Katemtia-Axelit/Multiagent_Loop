@@ -339,13 +339,15 @@ function releaseSlotLease(root, request, { now = () => new Date(), verifyDirectA
     const verified = verifyIdentity(root, request);
     if (!verified.ok) return verified;
     const lease = verified.lease;
-    if (lease.state === 'UNKNOWN') return { ok: false, code: 'POOL_UNKNOWN_LEASE_NO_AUTO_RELEASE', no_retry: true };
+    if (lease.state === 'UNKNOWN' && !(stoppedDirectAgent && verifyDirectAgent))
+      return { ok: false, code: 'POOL_UNKNOWN_LEASE_NO_AUTO_RELEASE', no_retry: true };
     const lock = readWorkspaceLock(root, lease.workspace_path);
     if (lock && (lock.worker_id !== lease.worker_id || lock.task_token !== lease.task_token))
       return { ok: false, code: 'WORKSPACE_WRITE_CONFLICT', no_retry: true };
     let receipt = null;
     if (verifyDirectAgent) {
-      if (lease.state !== 'ACTIVE' || lease.no_retry !== true || !lock || lock.lease_epoch !== lease.lease_epoch)
+      if (!(lease.state === 'ACTIVE' || (stoppedDirectAgent && lease.state === 'UNKNOWN')) ||
+          lease.no_retry !== true || !lock || lock.lease_epoch !== lease.lease_epoch)
         return { ok: false, code: 'DIRECT_AGENT_LEASE_NOT_PROVEN', no_retry: true };
       const proof = verifyDirectAgent(lease, lock);
       if (!proof) return { ok: false, code: 'DIRECT_AGENT_TERMINAL_NOT_PROVEN', no_retry: true };
