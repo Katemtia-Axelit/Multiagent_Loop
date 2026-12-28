@@ -48,6 +48,18 @@ function check(ok, code) {
   if (!ok) throw new Error(code);
 }
 
+function readJsonlMaybe(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return [];
+  try {
+    return fs.readFileSync(filePath, 'utf8')
+      .split(/\r?\n/)
+      .filter((line) => line.trim())
+      .map((line) => JSON.parse(line.replace(/^\uFEFF/, '')));
+  } catch {
+    return [];
+  }
+}
+
 function readJsonMaybe(filePath) {
   try {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -1402,6 +1414,22 @@ async function executeBuild({
       });
     }
 
+    const hasBuildPermissionDenied = /headless mode cannot prompt/i.test(runResult.stderr || '') ||
+      reduced.errors.some((err) => /headless mode cannot prompt|auto-denied|permission/i.test(err.sanitized_message || ''));
+    const rawEvents = readJsonlMaybe(runResult.events_file);
+    const rawIntermediateVerdict = agyContract.classifyRecoveredIntermediateToolError(rawEvents, reduced, {
+      expectedConversationId: binding.conversation_id,
+      expectedModel: buildSpec.model,
+      phase: 'build',
+      taskToken: e.task_token,
+      eventsTruncated: runResult.events_truncated === true,
+      eventsDroppedCount: runResult.events_dropped_count || 0
+    });
+    const intermediateToolErrorVerdict = hasBuildPermissionDenied && rawIntermediateVerdict.eligible
+      ? { ...rawIntermediateVerdict, eligible: false, code: 'PERMISSION_AUTO_DENIED',
+          recovered_tool_errors: [], rejected_reasons: ['PERMISSION_AUTO_DENIED'] }
+      : rawIntermediateVerdict;
+
     const failedRecord = {
       ...intent,
       status: 'BUILD_EXEC_UNCERTAIN_NO_RETRY',
@@ -1414,12 +1442,17 @@ async function executeBuild({
       model_verified: reduced.model_verified,
       usage_observed: reduced.usage_observed,
       usage: reduced.usage,
+      result_status: reduced.result_status ?? null,
+      response_sha256: reduced.response_sha256 ?? null,
+      response_chars: reduced.response_chars ?? 0,
+      terminal_last_line_token: reduced.terminal_last_line_token === true,
       events_file: runResult.events_file,
       events_sha256: runResult.events_sha256,
       events_truncated: runResult.events_truncated === true,
       events_dropped_count: runResult.events_dropped_count || 0,
       visible_response_truncated: reduced.visible_response_truncated === true,
       stream_anomaly: runResult.stream_anomaly || null,
+      intermediate_tool_error_verdict: intermediateToolErrorVerdict,
       step_count: reduced.step_count,
       scope_diff_verdict: diffVerdict,
       ...(inheritancePostCheck ? { inheritance_post_check: inheritancePostCheck } : {}),
