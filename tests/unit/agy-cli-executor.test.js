@@ -833,7 +833,7 @@ test('concurrent dual-slot AGY Plan and Build overlap without RUNTIME_ADMISSION_
     for (const result of [buildA, buildB]) {
       const parsed = JSON.parse(result.stdout.trim());
       assert.equal(parsed.terminal_wake.code, 'AGY_WAKE_SEQUENCE_MISMATCH_NO_SEND');
-      assert.equal(parsed.terminal_wake.no_retry, true);
+      assert.equal(parsed.terminal_wake.observed_count, 0);
     }
     assert.equal(runtimeQuiescence.inspect(root).active_agy_executions, 0);
 
