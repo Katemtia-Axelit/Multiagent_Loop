@@ -43,7 +43,10 @@ async function main(argv, deps = {}) {
   if (command === 'run') {
     const separator = argv.indexOf('--');
     if (separator !== 1 || !argv[2]) return { ok: false, code: 'USAGE', usage: USAGE };
-    const result = await scope.runDevelopmentCommand(argv[2], argv.slice(3), deps.runOptions);
+    const result = await scope.runDevelopmentCommand(argv[2], argv.slice(3), {
+      dataRoot,
+      ...(deps.runOptions || {})
+    });
     return { ...result, command_output: 'inherited; not captured in diagnostics' };
   }
 
