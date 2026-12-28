@@ -3305,8 +3305,9 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
     controller_id:poolLease.resource.controller_id,identity_sha256:poolLease.lease.identity_sha256}:{}),
    base_head:base?.head||null,runner_pid:process.pid,created_at:intentCreatedAt};
   const rawPlanText=fs.readFileSync(binding.build_plan_file,'utf8').trim();
-  const boundedPlanText=supplement?rawPlanText:
-   rawPlanText.length>6000?rawPlanText.slice(0,6000)+'\n[PLAN_TRUNCATED]':rawPlanText;
+  // The reviewed artifact is the complete contract. Never silently omit its
+  // later requirements; buildAgyArgs rejects an oversized command before intent.
+  const boundedPlanText=rawPlanText;
   const buildPrompt=[
    'TASK_TOKEN: '+m.task_token,
    'TASK_ID: '+m.task_id,

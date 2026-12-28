@@ -774,3 +774,13 @@ test('pure dynamic retirement evidence and transition plan fail closed on unknow
   assert.equal(pool.planDynamicResourceTransition({ registryRecord, config, request,
     action: 'UNSUPPORTED' }).code, 'DYNAMIC_TRANSITION_ACTION_INVALID');
 });
+
+test('reviewed Build accepts a full long Plan and refuses an oversized Windows command line', () => {
+  const args = { phase: 'build', model: 'gemini-4-neon-high', effort: 'high', conversationId: CONV_ID };
+  const full = 'a'.repeat(16682) + '\nFINAL_PLAN_REQUIREMENT';
+  assert.equal(c.buildAgyArgs({ ...args, prompt: full }).args.at(-1), full);
+  assert.throws(() => c.buildAgyArgs({ ...args, prompt: '"'.repeat(20000) }),
+    /AGY_BUILD_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND/);
+  assert.throws(() => c.buildAgyArgs({ ...args, prompt: 'a'.repeat(24001) }),
+    /AGY_PROMPT_EXCEEDS_BOUND/);
+});

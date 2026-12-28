@@ -123,7 +123,7 @@ if (mode === 'plan') {
   const planText = [
     'TASK_ID: ' + taskId,
     'TASK_TOKEN: ' + token,
-    ...(process.env.FAKE_AGY_SUPPLEMENT ? ['x'.repeat(6500), 'PLAN_END_SENTINEL'] : []),
+    ...(process.env.FAKE_AGY_SUPPLEMENT || process.env.FAKE_AGY_LONG_PLAN ? ['x'.repeat(6500), 'PLAN_END_SENTINEL'] : []),
     '\`\`\`build-scope-proposal-v1',
     JSON.stringify(proposal, null, 2),
     '\`\`\`',
@@ -134,6 +134,10 @@ if (mode === 'plan') {
 }
 
 if (mode === 'accept-edits') {
+  if (process.env.FAKE_AGY_LONG_PLAN && !prompt.includes('PLAN_END_SENTINEL')) {
+    process.stderr.write('AGY_STUB_FULL_PLAN_MISSING\\n');
+    process.exit(4);
+  }
   if (process.env.FAKE_AGY_SUPPLEMENT &&
       (!prompt.includes('PLAN_END_SENTINEL') || !prompt.includes('CONTROLLER REVIEW SUPPLEMENT') ||
        !prompt.includes('Keep the service default false'))) {
@@ -217,6 +221,7 @@ for (const supplemental of [false, true]) test(supplemental
      CONTROLLER_LOOP_WAKE_POST_COMMENT: '1',
      CONTROLLER_LOOP_WAKE_OFFLINE: '1',
      FAKE_AGY_SCENARIO: 'happy'
+     ,FAKE_AGY_LONG_PLAN: '1'
      ,...(supplemental ? { FAKE_AGY_SUPPLEMENT: '1' } : {})
    };
 
