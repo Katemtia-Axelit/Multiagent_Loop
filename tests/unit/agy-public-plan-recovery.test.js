@@ -308,3 +308,110 @@ test('0036 empty ambiguous tool-error classifies as metadata-only NO_USABLE_OUTP
   }));
   assert.throws(() => classifyAgyPublicOutput(root, dirToken, dirTask), /AGY_PARTIAL_HANDOFF_EVENTS_UNSAFE/);
 });
+
+test('verifyPublicPlan supports digest-verified 25134-char visible_stream_projection while rejecting 0200-like tool-error/diagnostic projections', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-public-plan-25k-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const token = 'DOT_INFRA_LONG_PLAN_25K_20261229';
+  const planToken = 'PLAN_LONG_25K_20261229';
+  const conv = '44444444-5555-4666-8777-888888888888';
+  const task = {
+    task_id: 'DOT-INFRA-LONG-25K',
+    task_token: token,
+    plan_token: planToken,
+    executor: 'agy-cli',
+    mode: 'Plan',
+    workspace: root,
+    prompt: 'test prompt',
+    model_profile: { model: 'Gemini Helium', reasoning: 'High', context: 'default', fast: false }
+  };
+  const body = `TASK_ID: ${task.task_id}\nTASK_TOKEN: ${token}\n` +
+    'M'.repeat(25040) +
+    `\nPLAN_TOKEN: ${planToken}`;
+  const eventsFile = path.join(root, 'state', 'agy-cli', token + '.plan.events.jsonl');
+  const journalFile = path.join(root, 'state', 'agy-cli', token + '.plan.json');
+  fs.mkdirSync(path.dirname(eventsFile), { recursive: true });
+  const eventsRaw = [
+    { type: 'init', conversation_id: conv, model: 'gemini-helium-high' },
+    { type: 'result', conversation_id: conv, status: 'SUCCESS', is_error: false,
+      visible_response_truncated: true, visible_response_sanitized: body.slice(0, 8000),
+      response_chars: body.length, response_sha256: sha(body) },
+    { type: 'visible_stream_projection', conversation_id: conv,
+      projection_source: 'result', response_chars: body.length, response_sha256: sha(body),
+      redacted: false, length_verified: true, sha256_verified: true,
+      diagnostic_only: false, terminal_verifiable: true,
+      visible_response_sanitized: body, visible_response_truncated: false },
+    { type: 'visible_diagnostic_summary', conversation_id: conv,
+      stream_anomaly: { reason_codes: ['TRUNCATED_DISK_PROJECTION'] },
+      visible_excerpt: { head: body.slice(0, 4000), tail: body.slice(-4000), truncated: true, original_chars: body.length } }
+  ].map(x => JSON.stringify(x)).join('\n') + '\n';
+  fs.writeFileSync(eventsFile, eventsRaw);
+  const journal = {
+    task_id: task.task_id, task_token: token, plan_token: planToken,
+    status: 'FAILED_UNKNOWN_NO_RETRY', error_code: 'AGY_RESPONSE_TOKEN_MISMATCH',
+    submission_state: 'UNKNOWN', no_retry: true, exit_code: 0, model_verified: true,
+    requested_model: 'gemini-helium-high', observed_model: 'gemini-helium-high',
+    conversation_id: conv, workspace: root,
+    local_invocation_id: 'agy_inv_44444444-5555-4666-8777-888888888888',
+    visible_response_truncated: true, events_truncated: false,
+    events_file: eventsFile, events_sha256: sha(eventsRaw)
+  };
+  fs.writeFileSync(journalFile, JSON.stringify(journal));
+
+  const verified = verifyPublicPlan(root, token, task, journal);
+  assert.equal(verified.body.length, body.length);
+  assert.equal(verified.sha256, sha(body));
+
+  // Diagnostic-only / redacted / tool-error streams must still fail verifyPublicPlan and classifyAgyPublicOutput.
+  const diagToken = 'DOT_INFRA_0200_SHAPE_20261229';
+  const diagTask = { ...task, task_id: 'DOT-INFRA-0200-SHAPE', task_token: diagToken };
+  const diagEventsFile = path.join(root, 'state', 'agy-cli', diagToken + '.plan.events.jsonl');
+  const diagBody = 'No token body\n' + 'D'.repeat(25120);
+  const diagEventsRaw = [
+    { type: 'init', conversation_id: conv, model: 'gemini-helium-high' },
+    { type: 'step_update', seq: 32, conversation_id: conv, step_index: 31, step_type: 'tool',
+      tool_name: 'read_file', state: 'ERROR', is_error: true, error_stage: 'TOOL_EXECUTION',
+      error_classification: 'UNKNOWN', provider_reason_present: false },
+    { type: 'result', conversation_id: conv, status: 'SUCCESS', is_error: false,
+      visible_response_truncated: true, visible_response_sanitized: diagBody.slice(0, 8000),
+      response_chars: diagBody.length, response_sha256: sha(diagBody) },
+    { type: 'visible_stream_projection', conversation_id: conv,
+      projection_source: 'result', response_chars: diagBody.length, response_sha256: sha(diagBody),
+      redacted: false, diagnostic_only: true, terminal_verifiable: false,
+      visible_response_sanitized: diagBody, visible_response_truncated: false },
+    { type: 'visible_diagnostic_summary', conversation_id: conv,
+      stream_anomaly: { stream_ambiguous: true, reason_codes: ['TOOL_STEP_ERROR', 'TRUNCATED_DISK_PROJECTION'] },
+      visible_excerpt: { head: diagBody.slice(0, 4000), tail: diagBody.slice(-4000), truncated: true } }
+  ].map(x => JSON.stringify(x)).join('\n') + '\n';
+  fs.writeFileSync(diagEventsFile, diagEventsRaw);
+  const diagJournal = {
+    ...journal, executor: 'agy-cli', phase: 'plan', mode: 'Plan',
+    task_id: diagTask.task_id, task_token: diagToken,
+    events_file: diagEventsFile, events_sha256: sha(diagEventsRaw)
+  };
+  fs.writeFileSync(path.join(root, 'state', 'agy-cli', diagToken + '.plan.json'), JSON.stringify(diagJournal));
+  assert.throws(() => verifyPublicPlan(root, diagToken, diagTask, diagJournal), /AGY_PUBLIC_PLAN_STREAM_INVALID/);
+  assert.throws(() => classifyAgyPublicOutput(root, diagToken, diagTask), /AGY_PARTIAL_HANDOFF_AMBIGUOUS_NONEMPTY_STREAM/);
+
+  // Empty stream with tool error preserves first_tool_error safely in NO_USABLE_OUTPUT.
+  const emptyErrToken = 'DOT_INFRA_EMPTY_ERR_20261229';
+  const emptyErrTask = { ...task, task_id: 'DOT-INFRA-EMPTY-ERR', task_token: emptyErrToken };
+  const emptyErrEventsFile = path.join(root, 'state', 'agy-cli', emptyErrToken + '.plan.events.jsonl');
+  const emptyErrRaw = [
+    { type: 'init', conversation_id: conv, model: 'gemini-helium-high' },
+    { type: 'step_update', seq: 32, conversation_id: conv, step_index: 31, step_type: 'tool',
+      tool_name: 'read_file', state: 'ERROR', is_error: true, error_stage: 'TOOL_EXECUTION',
+      error_classification: 'UNKNOWN', provider_reason_present: false },
+    { type: 'result', conversation_id: conv, status: 'SUCCESS', is_error: false, response_chars: 0 }
+  ].map(x => JSON.stringify(x)).join('\n') + '\n';
+  fs.writeFileSync(emptyErrEventsFile, emptyErrRaw);
+  fs.writeFileSync(path.join(root, 'state', 'agy-cli', emptyErrToken + '.plan.json'), JSON.stringify({
+    ...diagJournal, task_id: emptyErrTask.task_id, task_token: emptyErrToken,
+    visible_response_truncated: false, events_file: emptyErrEventsFile, events_sha256: sha(emptyErrRaw)
+  }));
+  const emptyClassified = classifyAgyPublicOutput(root, emptyErrToken, emptyErrTask);
+  assert.equal(emptyClassified.classification, PARTIAL_HANDOFF_CLASSIFICATIONS.NO_USABLE_OUTPUT);
+  assert.equal(emptyClassified.first_tool_error.seq, 32);
+  assert.equal(emptyClassified.first_tool_error.error_classification, 'UNKNOWN');
+  assert.deepEqual(emptyClassified.repeated_tool_counts, { read_file: 1 });
+});

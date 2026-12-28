@@ -146,12 +146,34 @@ function verifyPublicPlan(root, token, task, journal) {
     !events.some(e => (e.conversation_id && e.conversation_id !== journal.conversation_id) ||
       (e.type === 'step_update' && e.is_error === true)), 'AGY_PUBLIC_PLAN_STREAM_INVALID');
   const prefix = result.visible_response_sanitized, tail = summary.visible_excerpt?.tail;
-  check(typeof prefix === 'string' && typeof tail === 'string' && prefix.length > 0 &&
-    tail.length > 0 && result.response_chars <= 65536, 'AGY_PUBLIC_PLAN_PROJECTION_INVALID');
-  let overlap = Math.min(prefix.length, tail.length);
-  while (overlap && prefix.slice(-overlap) !== tail.slice(0, overlap)) overlap--;
-  const body = prefix + tail.slice(overlap);
-  check(overlap > 0 && body.length === result.response_chars && hash(body) === result.response_sha256 &&
+  let body = null;
+  if (typeof prefix === 'string' && typeof tail === 'string' && prefix.length > 0 &&
+      tail.length > 0 && result.response_chars <= 65536) {
+    let overlap = Math.min(prefix.length, tail.length);
+    while (overlap && prefix.slice(-overlap) !== tail.slice(0, overlap)) overlap--;
+    if (overlap > 0 && (prefix.length + tail.length - overlap) === result.response_chars) {
+      body = prefix + tail.slice(overlap);
+    }
+  }
+  if (body === null) {
+    const projections = events.filter(e => e.type === 'visible_stream_projection');
+    check(projections.length === 1, 'AGY_PUBLIC_PLAN_PROJECTION_INVALID');
+    const proj = projections[0];
+    check(proj.conversation_id === journal.conversation_id &&
+      proj.visible_response_truncated === false &&
+      proj.redacted !== true &&
+      proj.diagnostic_only !== true &&
+      proj.length_verified !== false &&
+      proj.sha256_verified !== false &&
+      proj.response_chars === result.response_chars &&
+      proj.response_sha256 === result.response_sha256 &&
+      result.response_chars <= 65536 &&
+      typeof proj.visible_response_sanitized === 'string' &&
+      proj.visible_response_sanitized.length === result.response_chars,
+    'AGY_PUBLIC_PLAN_PROJECTION_INVALID');
+    body = proj.visible_response_sanitized;
+  }
+  check(typeof body === 'string' && body.length === result.response_chars && hash(body) === result.response_sha256 &&
     tokenPattern.test(journal.plan_token || '') && (!task.plan_token || journal.plan_token === task.plan_token) &&
     body.trimEnd().split(/\r?\n/).at(-1) === 'PLAN_TOKEN: ' + journal.plan_token &&
     body.includes(task.task_id) && body.includes(token), 'AGY_PUBLIC_PLAN_HASH_OR_FOOTER_INVALID');
@@ -341,11 +363,23 @@ function classifyAgyPublicOutput(root, token, task, { maxExcerptChars = MAX_PART
   const stepErrors = events
     .filter(e => e.type === 'step_update' && e.is_error === true)
     .map(e => ({
+      seq: Number.isInteger(e.seq) ? e.seq : null,
       step_index: Number.isInteger(e.step_index) ? e.step_index : null,
       step_type: typeof e.step_type === 'string' ? e.step_type : null,
       tool_name: typeof e.tool_name === 'string' ? e.tool_name : null,
-      state: typeof e.state === 'string' ? e.state : null
+      state: typeof e.state === 'string' ? e.state : null,
+      error_stage: typeof e.error_stage === 'string' ? e.error_stage : 'UNKNOWN',
+      error_type: typeof e.error_type === 'string' ? e.error_type : null,
+      error_code: typeof e.error_code === 'string' ? e.error_code : null,
+      error_classification: typeof e.error_classification === 'string' ? e.error_classification : 'UNKNOWN',
+      provider_reason_present: e.provider_reason_present === true
     }));
+  const firstToolError = stepErrors.length > 0 ? stepErrors[0] : null;
+  const repeatedToolCounts = {};
+  for (const se of stepErrors) {
+    const key = se.tool_name || 'UNKNOWN_TOOL';
+    repeatedToolCounts[key] = (repeatedToolCounts[key] || 0) + 1;
+  }
   const toolErrorNames = [...new Set(stepErrors.map(s => s.tool_name).filter(Boolean))];
   const summaryReasons = Array.isArray(summary?.stream_anomaly?.reason_codes)
     ? summary.stream_anomaly.reason_codes.filter(r => typeof r === 'string' && r.trim())
@@ -417,6 +451,8 @@ function classifyAgyPublicOutput(root, token, task, { maxExcerptChars = MAX_PART
       excerpt_chars: 0,
       tool_error_count: stepErrors.length,
       tool_error_names: toolErrorNames,
+      first_tool_error: firstToolError,
+      repeated_tool_counts: repeatedToolCounts,
       error_code: journal.error_code || null,
       failure_category: journal.failure_category || null,
       reason_codes: reasonCodes,

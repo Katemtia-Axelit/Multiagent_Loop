@@ -3132,3 +3132,173 @@ test('AGY Build edit recovery and collector reject changed artifacts, active wri
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('AGY driver retains bounded 25134-char projection, safe seq32 UNKNOWN first_tool_error, redaction, >65536 bound, and MAX_EVENTS_FILE_BYTES truncation offline', async () => {
+  const agyDriver = require('../../src/driver/agy-cli-driver.js');
+  const base = fs.mkdtempSync(path.join(realTmpDir(), 'agy-stream-0200-'));
+  const repo = makeSyntheticRepo(base, 'ws-0200');
+  const conv = '55555555-6666-4777-8888-999999999999';
+
+  const writeScenarioStub = (fileName, scriptBody) => {
+    const p = path.join(base, fileName);
+    fs.writeFileSync(p, `'use strict';\n${scriptBody}\n`, 'utf8');
+    return p;
+  };
+
+  try {
+    // 1. 0200-shaped run: 1844 events, 28 read_file/ERROR starting at seq 32, 25134-char response with no terminal token.
+    const root0200 = path.join(base, 'root-0200');
+    const token0200 = 'DOT_AGY_SYNTH_0200_20261229';
+    const plan0200 = 'PLAN_AGY_SYNTH_0200_20261229';
+    const stub0200 = writeScenarioStub('stub-0200.js', `
+const conv = ${JSON.stringify(conv)};
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: conv, init: { model: 'gemini-helium-high', thinking: 'PRIVATE_0200_INIT' } }) + '\\n');
+const errIndices = new Set([30]);
+while (errIndices.size < 28) errIndices.add(30 + errIndices.size * 50);
+for (let i = 0; i < 1842; i++) {
+  const isErr = errIndices.has(i);
+  process.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: conv, step_index: i + 1, step_type: 'tool',
+      tool_name: 'read_file', state: isErr ? 'ERROR' : 'COMPLETED', is_error: isErr,
+      args: { path: 'SECRET_TOOL_ARG' }, thinking: 'PRIVATE_0200_STEP'
+    }
+  }) + '\\n');
+}
+const body = 'Public 0200 analysis.\\n' + 'A'.repeat(25112);
+process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: conv, status: 'SUCCESS', response: body } }) + '\\n');
+`);
+    const res0200 = await agyDriver.executeAgyRun({
+      root: root0200, taskToken: token0200, phase: 'plan', workspace: repo,
+      model: 'gemini-helium-high', effort: 'high',
+      prompt: `TASK_TOKEN: ${token0200}\nPLAN_TOKEN: ${plan0200}`, planToken: plan0200,
+      localInvocationId: agyContract.newLocalInvocationId(), agyExe: stub0200
+    });
+    assert.equal(res0200.exit_code, 0);
+    assert.equal(res0200.events_truncated, false);
+    assert.equal(res0200.reduced.response_chars, 25134);
+    assert.equal(res0200.stream_anomaly.tool_error_count, 28);
+    assert.equal(res0200.stream_anomaly.outcome_classification, 'TOOL_ERROR');
+    assert.equal(res0200.stream_anomaly.recoverable_from_local_evidence, false);
+    assert.equal(res0200.stream_anomaly.first_tool_error.seq, 32);
+    assert.equal(res0200.stream_anomaly.first_tool_error.tool_name, 'read_file');
+    assert.equal(res0200.stream_anomaly.first_tool_error.error_stage, 'TOOL_EXECUTION');
+    assert.equal(res0200.stream_anomaly.first_tool_error.error_classification, 'UNKNOWN');
+    assert.equal(res0200.stream_anomaly.first_tool_error.provider_reason_present, false);
+    assert.deepEqual(res0200.stream_anomaly.tool_error_summary.repeated_tool_counts, { read_file: 28 });
+
+    const lines0200 = fs.readFileSync(res0200.events_file, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+    assert.equal(fs.readFileSync(res0200.events_file, 'utf8').includes('SECRET_TOOL_ARG'), false);
+    assert.equal(fs.readFileSync(res0200.events_file, 'utf8').includes('PRIVATE_0200'), false);
+    const proj0200 = lines0200.find((l) => l.type === 'visible_stream_projection');
+    assert.ok(proj0200);
+    assert.equal(proj0200.projection_chars, 25134);
+    assert.equal(proj0200.visible_response_truncated, false);
+    assert.equal(proj0200.redacted, false);
+    assert.equal(proj0200.length_verified, true);
+    assert.equal(proj0200.sha256_verified, true);
+    assert.equal(proj0200.diagnostic_only, true);
+    assert.equal(proj0200.terminal_verifiable, false);
+
+    // 2. Clean 25134-char Plan with valid PLAN_TOKEN last line sets terminal_verifiable=true.
+    const rootClean = path.join(base, 'root-clean');
+    const tokenClean = 'DOT_AGY_SYNTH_CLEAN25K_20261229';
+    const planClean = 'PLAN_AGY_SYNTH_CLEAN25K_20261229';
+    const stubClean = writeScenarioStub('stub-clean.js', `
+const conv = ${JSON.stringify(conv)};
+const planTok = ${JSON.stringify(planClean)};
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: conv, init: { model: 'gemini-helium-high' } }) + '\\n');
+const body = 'Clean Plan\\n' + 'C'.repeat(25123 - ('\\nPLAN_TOKEN: ' + planTok).length) + '\\nPLAN_TOKEN: ' + planTok;
+process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: conv, status: 'SUCCESS', response: body } }) + '\\n');
+`);
+    const resClean = await agyDriver.executeAgyRun({
+      root: rootClean, taskToken: tokenClean, phase: 'plan', workspace: repo,
+      model: 'gemini-helium-high', effort: 'high',
+      prompt: `TASK_TOKEN: ${tokenClean}\nPLAN_TOKEN: ${planClean}`, planToken: planClean,
+      localInvocationId: agyContract.newLocalInvocationId(), agyExe: stubClean
+    });
+    const projClean = fs.readFileSync(resClean.events_file, 'utf8').trim().split(/\r?\n/).map(JSON.parse)
+      .find((l) => l.type === 'visible_stream_projection');
+    assert.ok(projClean);
+    assert.equal(projClean.terminal_verifiable, true);
+    assert.equal(projClean.diagnostic_only, false);
+    assert.equal(projClean.length_verified, true);
+    assert.equal(projClean.sha256_verified, true);
+
+    // 3. Secret-bearing and >65536 responses fail verification honestly without secret leakage.
+    const rootRedacted = path.join(base, 'root-redacted');
+    const tokenRedacted = 'DOT_AGY_SYNTH_REDACT_20261229';
+    const stubRedacted = writeScenarioStub('stub-redact.js', `
+const conv = ${JSON.stringify(conv)};
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: conv, init: { model: 'gemini-helium-high' } }) + '\\n');
+const body = 'Secret: Bearer sk-secret1234567890abcdef\\n' + 'R'.repeat(9000) + '\\nPLAN_TOKEN: ${planClean}';
+process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: conv, status: 'SUCCESS', response: body } }) + '\\n');
+`);
+    const resRedacted = await agyDriver.executeAgyRun({
+      root: rootRedacted, taskToken: tokenRedacted, phase: 'plan', workspace: repo,
+      model: 'gemini-helium-high', effort: 'high',
+      prompt: `TASK_TOKEN: ${tokenRedacted}\nPLAN_TOKEN: ${planClean}`, planToken: planClean,
+      localInvocationId: agyContract.newLocalInvocationId(), agyExe: stubRedacted
+    });
+    assert.equal(fs.readFileSync(resRedacted.events_file, 'utf8').includes('sk-secret1234567890abcdef'), false);
+    const projRedacted = fs.readFileSync(resRedacted.events_file, 'utf8').trim().split(/\r?\n/).map(JSON.parse)
+      .find((l) => l.type === 'visible_stream_projection');
+    assert.equal(projRedacted.redacted, true);
+    assert.equal(projRedacted.sha256_verified, false);
+    assert.equal(projRedacted.terminal_verifiable, false);
+    assert.equal(projRedacted.diagnostic_only, true);
+
+    const rootOver = path.join(base, 'root-over64k');
+    const tokenOver = 'DOT_AGY_SYNTH_OVER64K_20261229';
+    const stubOver = writeScenarioStub('stub-over.js', `
+const conv = ${JSON.stringify(conv)};
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: conv, init: { model: 'gemini-helium-high' } }) + '\\n');
+process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: conv, status: 'SUCCESS', response: 'O'.repeat(70000) + '\\nPLAN_TOKEN: ${planClean}' } }) + '\\n');
+`);
+    const resOver = await agyDriver.executeAgyRun({
+      root: rootOver, taskToken: tokenOver, phase: 'plan', workspace: repo,
+      model: 'gemini-helium-high', effort: 'high',
+      prompt: `TASK_TOKEN: ${tokenOver}\nPLAN_TOKEN: ${planClean}`, planToken: planClean,
+      localInvocationId: agyContract.newLocalInvocationId(), agyExe: stubOver
+    });
+    const projOver = fs.readFileSync(resOver.events_file, 'utf8').trim().split(/\r?\n/).map(JSON.parse)
+      .find((l) => l.type === 'visible_stream_projection');
+    assert.equal(projOver.visible_response_truncated, true);
+    assert.equal(projOver.projection_chars, agyContract.MAX_VISIBLE_STREAM_CHARS);
+    assert.equal(projOver.terminal_verifiable, false);
+    assert.equal(projOver.diagnostic_only, true);
+
+    // 4. MAX_EVENTS_FILE_BYTES (4 MB) truncation boundary marks events_truncated without exceeding file cap.
+    const rootCap = path.join(base, 'root-cap');
+    const tokenCap = 'DOT_AGY_SYNTH_CAP_20261229';
+    const stubCap = writeScenarioStub('stub-cap.js', `
+const conv = ${JSON.stringify(conv)};
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: conv, init: { model: 'gemini-helium-high' } }) + '\\n');
+for (let i = 0; i < 19000; i++) {
+  process.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: conv, step_index: i + 1, step_type: 'tool',
+      tool_name: 'read_file', state: 'COMPLETED', path: 'src/' + 'x'.repeat(100) + '.js'
+    }
+  }) + '\\n');
+}
+process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: conv, status: 'SUCCESS', response: 'Done\\nPLAN_TOKEN: ${planClean}' } }) + '\\n');
+`);
+    const resCap = await agyDriver.executeAgyRun({
+      root: rootCap, taskToken: tokenCap, phase: 'plan', workspace: repo,
+      model: 'gemini-helium-high', effort: 'high',
+      prompt: `TASK_TOKEN: ${tokenCap}\nPLAN_TOKEN: ${planClean}`, planToken: planClean,
+      localInvocationId: agyContract.newLocalInvocationId(), agyExe: stubCap
+    });
+    assert.equal(resCap.events_truncated, true);
+    assert.ok(resCap.events_dropped_count >= 1);
+    assert.ok(Number.isInteger(resCap.first_truncated_seq));
+    assert.equal(resCap.stream_anomaly.events_truncated, true);
+    assert.equal(resCap.stream_anomaly.outcome_classification, 'EVENTS_TRUNCATED');
+    assert.ok(fs.statSync(resCap.events_file).size <= agyContract.MAX_EVENTS_FILE_BYTES);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

@@ -474,13 +474,14 @@ function redactVisibleText(value) {
 
 function sanitizeVisibleResponse(value, maxLen = MAX_VISIBLE_RESPONSE_EVENT_CHARS) {
   if (typeof value !== 'string') {
-    return { text: null, truncated: false };
+    return { text: null, truncated: false, redacted: false };
   }
   const redacted = redactVisibleText(value);
   const truncated = redacted.length > maxLen;
   return {
     text: truncated ? redacted.slice(0, maxLen) : redacted,
-    truncated
+    truncated,
+    redacted: redacted !== value
   };
 }
 
@@ -713,6 +714,65 @@ function sanitizeUsage(rawUsage) {
   return { usage_observed: true, usage: clean };
 }
 
+// Provider identifiers are untrusted and may contain credentials.
+const SAFE_STEP_ERROR_IDENTIFIERS = new Set([
+  'RESOURCE_EXHAUSTED', 'PERMISSION_DENIED', 'UNAUTHENTICATED', 'UNAVAILABLE',
+  'DEADLINE_EXCEEDED', 'NOT_FOUND', 'INVALID_ARGUMENT', 'FAILED_PRECONDITION',
+  'CANCELLED', 'INTERNAL', 'HTTP_401', 'HTTP_403', 'HTTP_429', 'HTTP_500', 'HTTP_503'
+]);
+const GENERIC_STEP_ERROR_IDENT_RE = /^(?:error|err|fail|failed|failure|unknown|tool_error)$/i;
+
+function safeStepErrorIdent(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  const normalized = trimmed.toUpperCase();
+  return SAFE_STEP_ERROR_IDENTIFIERS.has(normalized) ? normalized : null;
+}
+
+/**
+ * Extract only strictly allowlisted, non-sensitive error metadata for failed
+ * `step_update` events. Never reads tool arguments, file contents, private
+ * reasoning, or free-form error text; falls back to `UNKNOWN` when the
+ * provider omits a provable structured reason.
+ */
+function extractSafeStepToolError(stepObj, stepType, isError) {
+  if (!isError) return null;
+  const errorStage = /^(?:tool|tool_call)$/i.test(stepType || '')
+    ? 'TOOL_EXECUTION'
+    : /^agent_response$/i.test(stepType || '')
+      ? 'RESPONSE_STREAM'
+      : (stepType ? 'STEP_' + stepType.toUpperCase().replace(/[^A-Z0-9_]/g, '_').slice(0, 32) : 'UNKNOWN');
+  const rawErr = (stepObj.tool_info && typeof stepObj.tool_info === 'object' && !Array.isArray(stepObj.tool_info)
+    ? stepObj.tool_info.error
+    : null) ?? stepObj.error ?? null;
+  let errorType = null;
+  let errorCode = null;
+  if (rawErr && typeof rawErr === 'object' && !Array.isArray(rawErr)) {
+    errorType = safeStepErrorIdent(rawErr.type);
+    errorCode = safeStepErrorIdent(rawErr.code);
+  }
+  const genericReasonPresent = rawErr && typeof rawErr === 'object' &&
+    [rawErr.type, rawErr.code].some(v => typeof v === 'string' && GENERIC_STEP_ERROR_IDENT_RE.test(v.trim()));
+  const providerReasonPresent = Boolean(errorType || errorCode || genericReasonPresent);
+  let errorClassification = 'UNKNOWN';
+  if (providerReasonPresent) {
+    const known = classifyErrorText(errorCode || '', errorType || '');
+    if (known !== 'UNKNOWN_OUTCOME') {
+      errorClassification = known;
+    } else if ((errorCode && !GENERIC_STEP_ERROR_IDENT_RE.test(errorCode)) ||
+        (errorType && !GENERIC_STEP_ERROR_IDENT_RE.test(errorType))) {
+      errorClassification = 'PROVIDER_REPORTED';
+    }
+  }
+  return {
+    error_stage: errorStage,
+    error_type: errorType,
+    error_code: errorCode,
+    error_classification: errorClassification,
+    provider_reason_present: providerReasonPresent
+  };
+}
+
 /**
  * Parse one `stream-json` line into a strictly allowlisted, reasoning-free record.
  * Grounded in observed AGY CLI events: `init`, `step_update`, `result`, `error`.
@@ -776,6 +836,7 @@ function parseStreamJsonLine(line, { workspace = null, seq = 0, nowIso = () => n
       : null;
     const targetPath = normalizeTargetPathRel(stepObj.target_path || stepObj.path || stepObj.file_path || null, workspace);
     const isError = stepObj.is_error === true || Boolean(stepObj.tool_info?.error) || /fail|error/i.test(state || '');
+    const safeToolError = extractSafeStepToolError(stepObj, stepType, isError);
     // Only the documented visible response field is eligible. Never project
     // other step payloads, tool arguments, or reasoning fields.
     const delta = /^agent_response$/i.test(stepType || '') && typeof stepObj.text_delta === 'string'
@@ -791,6 +852,7 @@ function parseStreamJsonLine(line, { workspace = null, seq = 0, nowIso = () => n
       state,
       target_path_rel: targetPath,
       is_error: isError,
+      ...(safeToolError || {}),
       _visible_delta: delta === null ? null : delta.slice(0, MAX_VISIBLE_STREAM_CHARS),
       visible_delta_truncated: delta !== null && delta.length > MAX_VISIBLE_STREAM_CHARS
     };
@@ -805,6 +867,12 @@ function parseStreamJsonLine(line, { workspace = null, seq = 0, nowIso = () => n
       : (resObj.is_error === true ? 'ERROR' : 'UNKNOWN');
     const isSuccess = resObj.is_error !== true && /^success$/i.test(status);
     const responseText = typeof resObj.response === 'string' ? resObj.response : null;
+    const computedSha = responseText !== null ? sha256(responseText) : null;
+    const computedChars = responseText !== null ? responseText.length : 0;
+    const providerLengthMismatch = Number.isInteger(resObj.response_chars) && responseText !== null &&
+      resObj.response_chars !== computedChars;
+    const providerDigestMismatch = typeof resObj.response_sha256 === 'string' && responseText !== null &&
+      resObj.response_sha256.trim().toUpperCase() !== computedSha;
     const durationSeconds = typeof resObj.duration_seconds === 'number' && Number.isFinite(resObj.duration_seconds)
       ? resObj.duration_seconds
       : null;
@@ -826,8 +894,10 @@ function parseStreamJsonLine(line, { workspace = null, seq = 0, nowIso = () => n
       provider_generation_id: providerGen,
       duration_seconds: durationSeconds,
       num_turns: numTurns,
-      response_sha256: responseText !== null ? sha256(responseText) : null,
-      response_chars: responseText !== null ? responseText.length : 0,
+      response_sha256: computedSha,
+      response_chars: computedChars,
+      ...(providerLengthMismatch ? { provider_length_mismatch: true } : {}),
+      ...(providerDigestMismatch ? { provider_digest_mismatch: true } : {}),
       visible_response_sanitized: visibleProjection.text,
       visible_response_truncated: visibleProjection.truncated,
       usage_observed,
@@ -896,6 +966,7 @@ function reduceStreamEvents(parsedEvents, {
   let resultCount = 0;
   let initialized = false;
   let visibleSource = 'result';
+  let providerResponseMismatch = false;
 
   for (const ev of parsedEvents || []) {
     if (!ev || typeof ev !== 'object') continue;
@@ -956,11 +1027,23 @@ function reduceStreamEvents(parsedEvents, {
         tool_name: ev.tool_name,
         state: ev.state,
         target_path_rel: ev.target_path_rel,
-        is_error: ev.is_error === true
+        is_error: ev.is_error === true,
+        ...(ev.is_error === true ? {
+          error_stage: ev.error_stage ?? 'UNKNOWN',
+          error_type: ev.error_type ?? null,
+          error_code: ev.error_code ?? null,
+          error_classification: ev.error_classification ?? 'UNKNOWN',
+          provider_reason_present: ev.provider_reason_present === true
+        } : {})
       });
     } else if (ev.type === 'result') {
       resultCount++;
       if (resultCount > 1) { streamInvalid = true; streamInvalidReasons.add('MULTIPLE_RESULTS'); }
+      if (ev.provider_length_mismatch || ev.provider_digest_mismatch) {
+        providerResponseMismatch = true;
+        streamInvalid = true;
+        streamInvalidReasons.add('PROVIDER_RESPONSE_INTEGRITY_MISMATCH');
+      }
       if (ev.conversation_id && conversationId && ev.conversation_id !== conversationId) {
         conversationMismatch = true;
         streamInvalidReasons.add('CONVERSATION_MISMATCH');
@@ -1042,9 +1125,20 @@ function reduceStreamEvents(parsedEvents, {
   const terminalLastLineToken = Boolean(taskToken && lastLine === 'TASK_TOKEN: ' + taskToken);
   const planTokenLastLine = Boolean(planToken && lastLine === 'PLAN_TOKEN: ' + planToken);
   const modelVerified = Boolean(observedModel && requestedModel && observedModel === requestedModel);
-  const visibleResponseComplete = Boolean(
+  const responseLengthVerified = Boolean(
     typeof visibleResponse === 'string' &&
     visibleResponse.length === responseChars &&
+    !providerResponseMismatch
+  );
+  const responseSha256Verified = Boolean(
+    typeof visibleResponse === 'string' &&
+    responseSha256 &&
+    sha256(visibleResponse) === responseSha256 &&
+    !providerResponseMismatch
+  );
+  const visibleResponseComplete = Boolean(
+    responseLengthVerified &&
+    responseSha256Verified &&
     !visibleResponseTruncated &&
     !streamInvalid
   );
@@ -1067,6 +1161,8 @@ function reduceStreamEvents(parsedEvents, {
     visible_response_source: visibleSource,
     visible_response_truncated: visibleResponseTruncated,
     visible_response_complete: visibleResponseComplete,
+    response_length_verified: responseLengthVerified,
+    response_sha256_verified: responseSha256Verified,
     stream_anomaly_reasons: [...streamInvalidReasons].sort(),
     response_sha256: responseSha256,
     response_chars: responseChars,
@@ -1089,7 +1185,8 @@ function summarizeStreamAnomaly(parsedEvents, reduced, {
   firstTruncatedSeq = null
 } = {}) {
   const steps = Array.isArray(reduced?.step_updates) ? reduced.step_updates : [];
-  const toolErrorCount = steps.filter((s) => s && s.is_error === true).length;
+  const errorSteps = steps.filter((s) => s && s.is_error === true);
+  const toolErrorCount = errorSteps.length;
   const agentResponseStepCount = steps.filter((s) => s && /^agent_response$/i.test(s.step_type || '')).length;
   const resultCount = Array.isArray(parsedEvents)
     ? parsedEvents.filter((ev) => ev && ev.type === 'result').length
@@ -1097,6 +1194,9 @@ function summarizeStreamAnomaly(parsedEvents, reduced, {
   const reasons = new Set(Array.isArray(reduced?.stream_anomaly_reasons) ? reduced.stream_anomaly_reasons : []);
   if (reduced?.visible_response_truncated === true) reasons.add('TRUNCATED_DISK_PROJECTION');
   if (eventsTruncated === true) reasons.add('TRUNCATED_EVENTS_FILE');
+  if (toolErrorCount > 0 && !reasons.has('TOOL_STEP_ERROR_WITH_STREAM_DELTAS')) {
+    reasons.add('TOOL_STEP_ERROR');
+  }
   if (Array.isArray(reduced?.errors)) {
     for (const err of reduced.errors) {
       if (err && typeof err.error_code === 'string' && err.error_code.trim()) {
@@ -1104,18 +1204,77 @@ function summarizeStreamAnomaly(parsedEvents, reduced, {
       }
     }
   }
+  const firstRaw = errorSteps[0] || null;
+  const firstToolError = firstRaw ? {
+    seq: Number.isInteger(firstRaw.seq) ? firstRaw.seq : null,
+    step_index: Number.isInteger(firstRaw.step_index) ? firstRaw.step_index : null,
+    step_type: firstRaw.step_type ?? null,
+    tool_name: firstRaw.tool_name ?? null,
+    state: firstRaw.state ?? null,
+    error_stage: firstRaw.error_stage ?? 'UNKNOWN',
+    error_type: firstRaw.error_type ?? null,
+    error_code: firstRaw.error_code ?? null,
+    error_classification: firstRaw.error_classification ?? 'UNKNOWN',
+    provider_reason_present: firstRaw.provider_reason_present === true
+  } : null;
+  const repeatedToolCounts = {};
+  const byClassification = {};
+  for (const errStep of errorSteps) {
+    const toolKey = typeof errStep.tool_name === 'string' && errStep.tool_name ? errStep.tool_name : 'UNKNOWN_TOOL';
+    const classKey = typeof errStep.error_classification === 'string' && errStep.error_classification
+      ? errStep.error_classification
+      : 'UNKNOWN';
+    repeatedToolCounts[toolKey] = (repeatedToolCounts[toolKey] || 0) + 1;
+    byClassification[classKey] = (byClassification[classKey] || 0) + 1;
+  }
+  const terminalIncomplete = Boolean(
+    reduced?.result_status === null ||
+    reduced?.result_status === undefined ||
+    !/^success$/i.test(String(reduced?.result_status || '')) ||
+    reduced?.result_is_error === true ||
+    reasons.has('MISSING_TERMINAL_RESULT') ||
+    reasons.has('FINAL_RESPONSE_STEP_AMBIGUOUS')
+  );
+  const outcomeFlags = {
+    conversation_mismatch: reduced?.conversation_mismatch === true,
+    events_truncated: eventsTruncated === true,
+    projection_truncated: reduced?.visible_response_truncated === true,
+    tool_error: toolErrorCount > 0,
+    terminal_incomplete: terminalIncomplete,
+    response_integrity_ok: reduced?.response_length_verified === true && reduced?.response_sha256_verified === true
+  };
+  const outcomeClassification = outcomeFlags.conversation_mismatch
+    ? 'CONVERSATION_MISMATCH'
+    : outcomeFlags.events_truncated
+      ? 'EVENTS_TRUNCATED'
+      : outcomeFlags.tool_error
+        ? 'TOOL_ERROR'
+        : outcomeFlags.terminal_incomplete
+          ? 'TERMINAL_INCOMPLETE'
+          : outcomeFlags.projection_truncated
+            ? 'PROJECTION_TRUNCATED'
+            : 'SUCCESS';
   const streamAmbiguous = Boolean(
     reduced?.result_is_error === true ||
     reduced?.conversation_mismatch === true ||
     reduced?.visible_response_truncated === true ||
     eventsTruncated === true ||
+    toolErrorCount > 0 ||
     reasons.size > 0
   );
   return {
     stream_ambiguous: streamAmbiguous,
     reason_codes: [...reasons].sort(),
+    outcome_classification: outcomeClassification,
+    outcome_flags: outcomeFlags,
     step_count: Number.isInteger(reduced?.step_count) ? reduced.step_count : steps.length,
     tool_error_count: toolErrorCount,
+    first_tool_error: firstToolError,
+    tool_error_summary: {
+      total: toolErrorCount,
+      repeated_tool_counts: repeatedToolCounts,
+      by_classification: byClassification
+    },
     agent_response_step_count: agentResponseStepCount,
     result_count: resultCount,
     result_status: reduced?.result_status ?? null,
@@ -1126,7 +1285,7 @@ function summarizeStreamAnomaly(parsedEvents, reduced, {
     events_truncated: eventsTruncated === true,
     events_dropped_count: Number.isInteger(eventsDroppedCount) && eventsDroppedCount >= 0 ? eventsDroppedCount : 0,
     first_truncated_seq: Number.isInteger(firstTruncatedSeq) ? firstTruncatedSeq : null,
-    recoverable_from_local_evidence: !streamAmbiguous && reduced?.result_is_error === false
+    recoverable_from_local_evidence: !streamAmbiguous && reduced?.result_is_error === false && toolErrorCount === 0
   };
 }
 
