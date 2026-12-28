@@ -919,10 +919,52 @@ function registerDynamicWorkspace(root, request, { confirmation, expectedRevisio
     const reg = registry.readDynamicRegistry(root);
     if (reg.issues.length) return reject('DYNAMIC_REGISTRY_UNHEALTHY', { issues: reg.issues });
 
+    const hasInputCaps = input.capabilities !== undefined;
+    const hasResourceCaps = given.capabilities !== undefined;
+    const validateCaps = (caps) => {
+      try {
+        return pool.validateCapabilities(caps);
+      } catch {
+        return null;
+      }
+    };
+    const capKey = (caps) => {
+      const valid = validateCaps(caps);
+      return valid ? JSON.stringify([...valid.executors].sort()) : null;
+    };
+    const sameCapabilities = (a, b) => {
+      if (a === undefined && b === undefined) return true;
+      if (a === undefined || b === undefined) return false;
+      const ka = capKey(a);
+      const kb = capKey(b);
+      return ka !== null && kb !== null && ka === kb;
+    };
+
+    if (input.executor !== undefined && input.executor !== 'agy-cli')
+      return reject('DYNAMIC_WORKSPACE_EXECUTOR_INVALID');
+    if (given.executor !== undefined && given.executor !== 'agy-cli')
+      return reject('DYNAMIC_RESOURCE_EXECUTOR_INVALID');
+
+    let capabilities;
+    if (hasInputCaps || hasResourceCaps) {
+      const inputCaps = hasInputCaps ? validateCaps(input.capabilities) : undefined;
+      if (hasInputCaps && !inputCaps) return reject('DYNAMIC_WORKSPACE_CAPABILITIES_INVALID');
+      const resourceCaps = hasResourceCaps ? validateCaps(given.capabilities) : undefined;
+      if (hasResourceCaps && !resourceCaps) return reject('DYNAMIC_WORKSPACE_CAPABILITIES_INVALID');
+      if (hasInputCaps && hasResourceCaps && capKey(inputCaps) !== capKey(resourceCaps))
+        return reject('DYNAMIC_WORKSPACE_CAPABILITIES_MISMATCH');
+      const chosen = hasInputCaps ? inputCaps : resourceCaps;
+      if (!chosen.executors.includes('agy-cli'))
+        return reject('DYNAMIC_WORKSPACE_CAPABILITIES_INVALID');
+      capabilities = { executors: [...chosen.executors] };
+    }
+
     const resource = { executor: 'agy-cli', status: 'REGISTERED',
       workspace_id: input.id, workspace_path: input.path };
     for (const field of DYNAMIC_CONTROLLER_FIELDS) if (given[field] !== undefined) resource[field] = given[field];
-    const sameResource = (a, b) => Object.keys({ ...a, ...b }).every(k => (a[k] ?? null) === (b[k] ?? null));
+    if (capabilities !== undefined) resource.capabilities = { executors: [...capabilities.executors] };
+    const sameResource = (a, b) => Object.keys({ ...a, ...b }).every(k =>
+      k === 'capabilities' ? sameCapabilities(a[k], b[k]) : (a[k] ?? null) === (b[k] ?? null));
     const has = (map, id) => typeof id === 'string' && Object.prototype.hasOwnProperty.call(map, id);
 
     // Identical re-registration is an idempotent no-op (retry-safe, no write).
@@ -930,7 +972,7 @@ function registerDynamicWorkspace(root, request, { confirmation, expectedRevisio
     if (existing && typeof input.path === 'string' &&
         registry.normWin(existing.path) === registry.normWin(input.path)) {
       const prior = reg.resources.find(r => r && r.workspace_id === input.id);
-      if (prior && sameResource(prior, resource))
+      if (prior && sameCapabilities(existing.capabilities, capabilities) && sameResource(prior, resource))
         return { ok: true, code: 'DYNAMIC_WORKSPACE_ALREADY_REGISTERED', no_op: true, revision: reg.revision };
     }
     if (reg.revision !== expectedRevision)
@@ -941,6 +983,7 @@ function registerDynamicWorkspace(root, request, { confirmation, expectedRevisio
       purpose: typeof input.purpose === 'string' ? input.purpose.slice(0, 160) : null,
       registered_at: now().toISOString(),
       registered_by: String(input.registered_by || 'operator').slice(0, 80) };
+    if (capabilities !== undefined) entry.capabilities = { executors: [...capabilities.executors] };
     const taken = new Set();
     for (const id of Object.keys(reg.workspaces)) {
       taken.add(registry.normWin(reg.workspaces[id].path));
