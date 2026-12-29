@@ -22,6 +22,9 @@ const crypto = require('node:crypto');
 const cp = require('node:child_process');
 
 const { CODE_ROOT } = require('../core/paths.js');
+const isolatedHookBinding = require('../core/isolated-hook-binding.js');
+const { verifyPinnedRuntime } = require('../core/registered-hook-runtime.js');
+const workspaceRegistry = require('../core/workspace-registry.js');
 const {
   validateControllerIdentity,
   controllerIdentityEqual
@@ -653,7 +656,13 @@ async function dispatchIsolatedDeputyTask({
   maxDecisionAgeMs = DEFAULT_MAX_DECISION_AGE_MS,
   runRunnerFn = null,
   receiptWaitTimeoutMs = DEFAULT_RECEIPT_WAIT_TIMEOUT_MS,
-  receiptPollIntervalMs = DEFAULT_RECEIPT_POLL_INTERVAL_MS
+  receiptPollIntervalMs = DEFAULT_RECEIPT_POLL_INTERVAL_MS,
+  codeRoot = CODE_ROOT,
+  hookAdapter = null,
+  trustedRepo = undefined,
+  verifyPinnedRuntimeFn = verifyPinnedRuntime,
+  requirePinnedRuntime = false,
+  productionRoot = undefined
 } = {}) {
   if (execute !== true) {
     return { ok: false, code: 'ISOLATED_ADAPTER_OPT_IN_REQUIRED_NO_SEND', no_retry: true };
@@ -809,6 +818,61 @@ async function dispatchIsolatedDeputyTask({
     return {
       ok: false,
       code: 'ISOLATED_DEPUTY_MANIFEST_HASH_MISMATCH_NO_SEND',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+
+  try {
+    const registeredRoot = workspaceRegistry.workspacePath('multiagent-loop');
+    const directAdapter = hookAdapter || path.join(codeRoot, 'src', 'watchers', 'cursor-lifecycle-hook.js');
+    const registeredAdapter = registeredRoot
+      ? path.join(registeredRoot, 'src', 'watchers', 'cursor-lifecycle-hook.js')
+      : null;
+    let selectedAdapter = directAdapter;
+    if (registeredAdapter &&
+        isolatedHookBinding.normPlatformPath(registeredAdapter) !==
+        isolatedHookBinding.normPlatformPath(directAdapter)) {
+      try {
+        const hooksJson = JSON.parse(fs.readFileSync(path.join(route.target_workspace, '.cursor', 'hooks.json'), 'utf8'));
+        const firstCmd = hooksJson?.hooks?.afterAgentResponse?.[0]?.command;
+        const parsedCmd = isolatedHookBinding.parseHookCommand(firstCmd, route.target_workspace);
+        if (parsedCmd && isolatedHookBinding.normPlatformPath(parsedCmd.targetPath) ===
+            isolatedHookBinding.normPlatformPath(registeredAdapter)) {
+          selectedAdapter = registeredAdapter;
+        }
+      } catch {}
+    }
+    isolatedHookBinding.verifyWorkspaceIsolatedHookConfig(
+      route.target_workspace,
+      selectedAdapter,
+      {
+        dataRoot: isolatedRoot,
+        workspace: route.target_workspace,
+        taskToken: route.task_token
+      },
+      productionRoot ? { productionRoot } : {}
+    );
+    const sameRoot = isolatedHookBinding.normPlatformPath(selectedAdapter) ===
+      isolatedHookBinding.normPlatformPath(path.join(codeRoot, 'src', 'watchers', 'cursor-lifecycle-hook.js'));
+    if (!sameRoot || requirePinnedRuntime) {
+      const commit = cp.execFileSync('git', ['-C', codeRoot, 'rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 10000
+      }).trim();
+      verifyPinnedRuntimeFn(
+        codeRoot,
+        commit,
+        selectedAdapter,
+        trustedRepo !== undefined ? trustedRepo : registeredRoot
+      );
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      code: extractSafeErrorCode(error, 'ISOLATED_HOOK_NOT_REGISTERED_NO_SEND'),
+      stage: 'HOOK_REGISTRATION_INVALID_NO_SEND',
       message_id: messageId,
       no_retry: true
     };

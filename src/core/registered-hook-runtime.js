@@ -10,7 +10,27 @@ function verifyPinnedRuntime(root, commit, installedAdapter,
   trustedRepo = require('./workspace-registry.js').workspacePath('multiagent-loop')) {
   if (typeof root !== 'string' || !path.isAbsolute(root) ||
       !/^[a-f0-9]{40}$/i.test(commit || '') ||
-      path.resolve(root).toLowerCase() !== fs.realpathSync(root).toLowerCase()) throw Error('HOOK_RUNTIME_IDENTITY_INVALID');
+      typeof installedAdapter !== 'string' || !path.isAbsolute(installedAdapter) ||
+      typeof trustedRepo !== 'string' || !path.isAbsolute(trustedRepo)) {
+    throw Error('HOOK_RUNTIME_IDENTITY_INVALID');
+  }
+  let rootReal, trustedReal;
+  try {
+    const rootStat = fs.lstatSync(root);
+    const trustedStat = fs.lstatSync(trustedRepo);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() ||
+        !trustedStat.isDirectory() || trustedStat.isSymbolicLink()) {
+      throw Error('HOOK_RUNTIME_IDENTITY_INVALID');
+    }
+    rootReal = fs.realpathSync(root);
+    trustedReal = fs.realpathSync(trustedRepo);
+  } catch {
+    throw Error('HOOK_RUNTIME_IDENTITY_INVALID');
+  }
+  if (path.resolve(root).toLowerCase() !== rootReal.toLowerCase() ||
+      path.resolve(trustedRepo).toLowerCase() !== trustedReal.toLowerCase()) {
+    throw Error('HOOK_RUNTIME_IDENTITY_INVALID');
+  }
   const git = args => cp.execFileSync('git', ['-C', root, ...args], {
     encoding: 'utf8', windowsHide: true, timeout: 10000
   }).trim();
@@ -28,7 +48,8 @@ function verifyPinnedRuntime(root, commit, installedAdapter,
     if (!stat.isFile() || stat.isSymbolicLink()) throw Error('HOOK_RUNTIME_FILE_INVALID');
     return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').toUpperCase();
   };
-  if (digest(adapter) !== digest(installedAdapter)) throw Error('HOOK_RUNTIME_ADAPTER_MISMATCH');
-  return { consumer, consumer_sha256: digest(consumer) };
+  const installedDigest = digest(installedAdapter);
+  if (digest(adapter) !== installedDigest) throw Error('HOOK_RUNTIME_ADAPTER_MISMATCH');
+  return { consumer, consumer_sha256: digest(consumer), adapter_sha256: installedDigest };
 }
 module.exports = { verifyPinnedRuntime };

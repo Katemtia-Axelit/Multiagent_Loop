@@ -7,6 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
+const { CODE_ROOT } = require('../../src/core/paths.js');
+const isolatedBinding = require('../../src/core/isolated-hook-binding.js');
 const {
   ingestIsolatedDeputyRequest,
   readIsolatedDeputyDispatch,
@@ -232,6 +234,20 @@ function makeFixture(workspace, overrides = {}) {
   };
 }
 
+function registerIsolatedHooks(workspace, taskToken, dataRoot = workspace, adapterPath = path.join(CODE_ROOT, 'src', 'watchers', 'cursor-lifecycle-hook.js')) {
+  const hooksDir = path.join(workspace, '.cursor');
+  fs.mkdirSync(hooksDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(hooksDir, 'hooks.json'),
+    JSON.stringify(isolatedBinding.buildIsolatedHookConfig(adapterPath, {
+      dataRoot,
+      workspace,
+      taskToken
+    }), null, 2) + '\n',
+    'utf8'
+  );
+}
+
 function withIsolatedRootAndWorkspace(fn) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'iso-deputy-unit-')));
   const priorWs = process.env.CONTROLLER_LOOP_WS_MAIN;
@@ -248,6 +264,7 @@ function withIsolatedRootAndWorkspace(fn) {
 test('positive isolated AGY Gemini deputy dispatch binds Runner transcript & DOM receipts without HANDOVER_COMMITTED', async () => {
   await withIsolatedRootAndWorkspace(async (root) => {
     const fx = makeFixture(root);
+    registerIsolatedHooks(root, fx.request.task_token);
     const accepted = ingestIsolatedDeputyRequest(fx.request, { dataRoot: root, now: NOW_FN });
     assert.equal(accepted.ok, true);
     assert.equal(accepted.code, 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT');
@@ -316,6 +333,7 @@ test('positive isolated AGY Gemini deputy dispatch binds Runner transcript & DOM
       plan_token: 'DOT_INFRA_311_ISO_DOM_PLAN_20261229_02',
       request_id: 'DOT_ISO_REQ_20261229_0002'
     });
+    registerIsolatedHooks(root, fxDom.request.task_token);
     const acceptedDom = ingestIsolatedDeputyRequest(fxDom.request, { dataRoot: root, now: NOW_FN });
     const resDom = await dispatchIsolatedDeputyTask({
       messageId: acceptedDom.message_id,
@@ -440,6 +458,7 @@ test('symlink/junction alias to production DATA_ROOT and non-production junction
 test('negative admission, identity, hash, quota, boundary, stale decision, and store-only receipt checks', async () => {
   await withIsolatedRootAndWorkspace(async (root) => {
     const fx = makeFixture(root);
+    registerIsolatedHooks(root, fx.request.task_token);
     const accepted = ingestIsolatedDeputyRequest(fx.request, { dataRoot: root, now: NOW_FN });
     assert.equal(accepted.ok, true);
 
@@ -721,6 +740,7 @@ test('preflight failure stops before INTENT; duplicate send, Runner error, recei
   await withIsolatedRootAndWorkspace(async (root) => {
     // 1. Preflight failure leaves record in ISOLATED_DEPUTY_ACCEPTED_NOT_SENT and never calls run
     const fxPre = makeFixture(root);
+    registerIsolatedHooks(root, fxPre.request.task_token);
     const accPre = ingestIsolatedDeputyRequest(fxPre.request, { dataRoot: root, now: NOW_FN });
     const actionsPre = [];
     const preFail = await dispatchIsolatedDeputyTask({
@@ -804,6 +824,7 @@ test('preflight failure stops before INTENT; duplicate send, Runner error, recei
       plan_token: 'DOT_INFRA_311_ISO_MISMATCH_PLAN_20261229',
       request_id: 'DOT_ISO_REQ_20261229_0003'
     });
+    registerIsolatedHooks(root, fxMis.request.task_token);
     const accMis = ingestIsolatedDeputyRequest(fxMis.request, { dataRoot: root, now: NOW_FN });
     const misRes = await dispatchIsolatedDeputyTask({
       messageId: accMis.message_id,
@@ -881,6 +902,7 @@ test('preflight failure stops before INTENT; duplicate send, Runner error, recei
       plan_token: 'DOT_INFRA_311_ISO_MISSING_PLAN_20261229',
       request_id: 'DOT_ISO_REQ_20261229_0005'
     });
+    registerIsolatedHooks(root, fxMiss.request.task_token);
     const accMiss = ingestIsolatedDeputyRequest(fxMiss.request, { dataRoot: root, now: NOW_FN });
     const missRes = await dispatchIsolatedDeputyTask({
       messageId: accMiss.message_id,
@@ -956,6 +978,7 @@ test('controller-dispatch-task isolated-deputy-dispatch CLI entry enforces opt-i
     assert.equal(badKey.code, 'ISOLATED_DEPUTY_INPUT_KEY_INVALID_NO_SEND');
 
     // 4. Positive opt-in via --execute (with execute omitted) binds receipt
+    registerIsolatedHooks(root, fx.request.task_token);
     fs.writeFileSync(inputFile, JSON.stringify(basePayload), 'utf8');
     let runnerCalls = 0;
     const okRes = await dispatchTaskCliMain(['isolated-deputy-dispatch', inputFile, '--execute'], {
@@ -1297,5 +1320,80 @@ test('production HANDOVER_COMMITTED and RESET_VERIFIED_RETURN gates remain uncha
     });
     assert.equal(badReturn.ok, false);
     assert.equal(badReturn.code, 'CODEX_WEEKLY_QUOTA_NOT_RESET_NO_RETURN');
+  });
+});
+
+test('dispatchIsolatedDeputyTask fails closed before preflight/INTENT when isolated GUI hook registration is missing, stale, production, or unpinned', async () => {
+  await withIsolatedRootAndWorkspace(async (root) => {
+    const fx = makeFixture(root, {
+      task_token: 'DOT_INFRA_311_HOOK_PRE_20261230_09',
+      task_id: 'DOT-INFRA-311-HOOK-PRE-20261230-09',
+      plan_token: 'DOT_INFRA_311_HOOK_PRE_PLAN_20261230_09',
+      request_id: 'DOT_ISO_REQ_20261230_0009'
+    });
+    const accepted = ingestIsolatedDeputyRequest(fx.request, { dataRoot: root, now: NOW_FN });
+    assert.equal(accepted.ok, true);
+
+    const assertBlockedBeforePreflight = async (expectedCode, extraOpts = {}) => {
+      const res = await dispatchIsolatedDeputyTask({
+        messageId: accepted.message_id,
+        dataRoot: root,
+        manifest: fx.manifest,
+        promptBody: fx.body,
+        switchEvidence: fx.switchEvidence,
+        execute: true,
+        now: NOW_FN,
+        runRunnerFn: () => { throw new Error('must not run preflight or dispatch when hook registration is invalid'); },
+        ...extraOpts
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.code, expectedCode);
+      assert.equal(res.stage, 'HOOK_REGISTRATION_INVALID_NO_SEND');
+      assert.equal(res.no_retry, true);
+      assert.equal(
+        readIsolatedDeputyDispatch(accepted.message_id, { dataRoot: root }).record.delivery_state,
+        'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT'
+      );
+    };
+
+    // 1. Missing .cursor/hooks.json
+    await assertBlockedBeforePreflight('WAKE_HOOK_CONFIG_UNAVAILABLE');
+
+    // 2. Un-isolated production hook command
+    const adapterPath = path.join(CODE_ROOT, 'src', 'watchers', 'cursor-lifecycle-hook.js');
+    fs.mkdirSync(path.join(root, '.cursor'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.cursor', 'hooks.json'), JSON.stringify({
+      version: 1,
+      hooks: {
+        afterAgentResponse: [{ command: `node "${adapterPath}"`, timeout: 720 }],
+        stop: [{ command: `node "${adapterPath}"`, timeout: 720 }],
+        sessionEnd: [{ command: `node "${adapterPath}"`, timeout: 720 }]
+      }
+    }), 'utf8');
+    await assertBlockedBeforePreflight('ISOLATED_HOOK_LAUNCH_ARGS_REQUIRED_NO_SEND');
+
+    // 3. Production DATA_ROOT in isolated hook command
+    const prodRoot = path.join(os.homedir(), '.cursor', 'controller-loop');
+    const prodCmd = `node "${adapterPath}" --isolated-data-root "${prodRoot}" --isolated-workspace "${root}" --isolated-task-token "${fx.request.task_token}"`;
+    fs.writeFileSync(path.join(root, '.cursor', 'hooks.json'), JSON.stringify({
+      version: 1,
+      hooks: {
+        afterAgentResponse: [{ command: prodCmd, timeout: 720 }],
+        stop: [{ command: prodCmd, timeout: 720 }],
+        sessionEnd: [{ command: prodCmd, timeout: 720 }]
+      }
+    }), 'utf8');
+    await assertBlockedBeforePreflight('ISOLATED_HOOK_PRODUCTION_ROOT_FORBIDDEN_NO_SEND');
+
+    // 4. Stale task_token in isolated hook command
+    registerIsolatedHooks(root, 'DOT_STALE_TASK_TOKEN_20261230_00');
+    await assertBlockedBeforePreflight('ISOLATED_HOOK_CONFIG_MISMATCH_NO_SEND');
+
+    // 5. Pinned runtime failure when requirePinnedRuntime is true
+    registerIsolatedHooks(root, fx.request.task_token);
+    await assertBlockedBeforePreflight('HOOK_RUNTIME_NOT_RELEASED', {
+      requirePinnedRuntime: true,
+      verifyPinnedRuntimeFn: () => { throw Error('HOOK_RUNTIME_NOT_RELEASED'); }
+    });
   });
 });

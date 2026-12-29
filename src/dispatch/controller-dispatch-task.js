@@ -60,6 +60,7 @@ const poolStore=require('../core/worker-pool-store.js');
 const poolContract=require('../core/worker-resource-pool.js');
 const targetContract=require('../core/worker-resource-target.js');
 const registry=require('../core/workspace-registry.js');
+const isolatedHookBinding=require('../core/isolated-hook-binding.js');
 const {observedBuildDeviationEvidence,verifyReviewedBuildSettlement}=require('../core/reviewed-build-evidence.js');
 const {activeBindingPath,taskBindingPath,forceArchivePath,readActiveBinding,readTaskBinding,
  readActiveBindingForTask,writeTaskBinding,writeActiveBinding,
@@ -791,13 +792,26 @@ function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date(),probeUs
 }
 function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new Date(),
   ensureWindowFn=ensurePoolWorkspaceWindow,observeTargetFn=observePoolTargetIdentity,
-  probeUsageFn=agyDriver.probeUsage,agyExe=null,preverifiedQuotaAuth=null}={}){
+  probeUsageFn=agyDriver.probeUsage,agyExe=null,preverifiedQuotaAuth=null,
+  codeRoot=CODE_ROOT,trustedRepo=undefined,verifyPinnedRuntimeFn=undefined,productionRoot=undefined}={}){
  let auth=null;
  try{auth=assertControllerDispatchAuthorized(root,m,e,{now,probeUsageFn,agyExe,preverifiedQuotaAuth});}
  catch(error){
   const code=/^[A-Z0-9_]{1,80}$/.test(error?.code||error?.message||'')?String(error.code||error.message):'CONTROLLER_IDENTITY_PREFLIGHT_REJECTED';
   recordPreflightAttempt(m,{result:'BLOCKED',code,diagnostic:{code}},{root,now});
   throw error;
+ }
+ if(m?.isolated_deputy_dispatch!==undefined){
+  try{
+   verifyWakeHook(path.resolve(e.workspace),codeRoot,{
+    isolatedCallback:{dataRoot:root,workspace:path.resolve(e.workspace),taskToken:m.task_token},
+    trustedRepo,verifyPinnedRuntimeFn,productionRoot
+   });
+  }catch(error){
+   const code=/^[A-Z0-9_]{1,80}$/.test(error?.code||error?.message||'')?String(error.code||error.message):'ISOLATED_HOOK_NOT_REGISTERED_NO_SEND';
+   recordPreflightAttempt(m,{result:'BLOCKED',code,diagnostic:{code}},{root,now});
+   throw error;
+  }
  }
  const stage=prepareFn(m,e,{root});
  let inheritanceCheck=stage.inheritance_verification||null;
@@ -1509,13 +1523,14 @@ function selectExecutorForNewTask(root,m,e){
 function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWakeBinding,
  startWorkerFn=startSendWorker,observeTargetFn=observePoolTargetIdentity,
  ensureWindowFn=ensurePoolWorkspaceWindow,now=()=>new Date(),
- probeUsageFn=agyDriver.probeUsage,agyExe=null}={}){
+ probeUsageFn=agyDriver.probeUsage,agyExe=null,
+ codeRoot=CODE_ROOT,trustedRepo=undefined,verifyPinnedRuntimeFn=undefined,productionRoot=undefined}={}){
  // The official primary runner takes the same admission lease for preflight.
  // Do that first, then reacquire admission only for the durable intent. Holding
  // the lease around preflight deadlocks by contract: the child sees EEXIST.
  const isAgy=e.executor==='agy-cli';
  const auth=assertControllerDispatchAuthorized(root,m,e,{now,probeUsageFn,agyExe});
- const ready=preflightFn(m,e,{root,now,
+ const ready=preflightFn(m,e,{root,now,codeRoot,trustedRepo,verifyPinnedRuntimeFn,productionRoot,
   ...(auth?.quota_gate?{preverifiedQuotaAuth:auth,probeUsageFn,agyExe}:{})});
  const query=poolQuery(e,m);
  const resource=selectPoolResource(root,query);
@@ -1575,7 +1590,7 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
   try{
    if(e.mode==='Plan'){
     if(isAgy)prepareAgyPlanBinding(m,e,{root});
-    else prepareBindingFn(m,e,{root});
+    else prepareBindingFn(m,e,{root,codeRoot,trustedRepo,verifyPinnedRuntimeFn,productionRoot,observeTargetFn});
    }else if(isAgy&&e.mode==='Agent'){
     // Direct Agent does not create a Plan binding; verify the workspace git
     // baseline before recording the durable send intent.
@@ -3338,7 +3353,7 @@ function recipientReceiptMatches(root,taskToken,phase,claim,binding,workspace,mo
   receipt.receiver_send_method===claim.receiver_send_method&&receipt.receiver_focus_was_changed===false;
  return valid?receipt:null;
 }
-function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
+function verifyWakeHook(workspace,codeRoot=CODE_ROOT,options={}){
  const hooksFile=path.join(workspace,'.cursor','hooks.json');
  let config;
  try{config=JSON.parse(fs.readFileSync(hooksFile,'utf8'))}catch{fail('WAKE_HOOK_CONFIG_UNAVAILABLE')}
@@ -3346,6 +3361,43 @@ function verifyWakeHook(workspace,codeRoot=CODE_ROOT){
  const consumer=path.join(codeRoot,'src','watchers','cursor-hook-wake-consumer.js');
  const registeredRoot=registry.workspacePath('multiagent-loop');
  const adapterAt=root=>path.join(root,'src','watchers','cursor-lifecycle-hook.js');
+ if(options.isolatedCallback){
+  const iso=options.isolatedCallback;
+  isolatedHookBinding.assertIsolatedHookDataRoot(iso.dataRoot,{productionRoot:options.productionRoot});
+  const isoCommandTarget=x=>{
+   if(!Number.isInteger(x?.timeout)||x.timeout<720||typeof x.command!=='string')return null;
+   return isolatedHookBinding.parseHookCommand(x.command,workspace)?.targetPath||null;
+  };
+  const direct=Array.isArray(entries)&&entries.some(x=>isoCommandTarget(x)?.toLowerCase()===adapterAt(codeRoot).toLowerCase());
+  const hookRoot=direct?codeRoot:(registeredRoot||codeRoot);
+  const hookAdapter=adapterAt(hookRoot);
+  isolatedHookBinding.verifyWorkspaceIsolatedHookConfig(workspace,hookAdapter,{
+   dataRoot:iso.dataRoot,
+   workspace:iso.workspace||workspace,
+   taskToken:iso.taskToken,
+   registrationSha256:iso.registrationSha256||null
+  },{productionRoot:options.productionRoot});
+  const receiver=path.join(codeRoot,'tools','probes','codex-uia-event-waker-once.ps1');
+  for(const file of [consumer,hookAdapter,receiver]){
+   const st=fs.lstatSync(file);
+   assert(st.isFile()&&!st.isSymbolicLink(),'WAKE_RECEIVER_UNAVAILABLE');
+  }
+  const lifecycle=require('../core/registered-hook-runtime.js');
+  const commit=cp.execFileSync('git',['-C',codeRoot,'rev-parse','HEAD'],
+   {encoding:'utf8',windowsHide:true,timeout:10000}).trim();
+  const verifyFn=options.verifyPinnedRuntimeFn||lifecycle.verifyPinnedRuntime;
+  const verified=options.trustedRepo!==undefined
+   ?verifyFn(codeRoot,commit,hookAdapter,options.trustedRepo)
+   :verifyFn(codeRoot,commit,hookAdapter);
+  assert(verified.consumer===consumer,'HOOK_RUNTIME_CONSUMER_MISMATCH');
+  const adapterSha=shaFile(hookAdapter);
+  const consumerSha=shaFile(consumer);
+  assert(verified.consumer_sha256===consumerSha,'HOOK_RUNTIME_CONSUMER_MISMATCH');
+  return {hooks_file:hooksFile,consumer,hook_adapter:hookAdapter,receiver,
+   adapter_sha256:adapterSha,consumer_sha256:consumerSha,
+   runtime_root:path.resolve(codeRoot),runtime_commit:commit,
+   runtime_consumer_sha256:verified.consumer_sha256};
+ }
  const commandTarget=x=>{
   if(!Number.isInteger(x?.timeout)||x.timeout<720||typeof x.command!=='string')return null;
   const match=x.command.match(/^(?:node|node\.exe)\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/i);
@@ -3900,18 +3952,29 @@ function settledPredecessorForVerification(root,prior,m,e){
  return {...prior,state:'ARMED'};
 }
 function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CODE_ROOT,now=()=>new Date(),
- workspaceIdForFn=workspaceIdFor,cursorPlansDirectory=path.join(os.homedir(),'.cursor','plans')}={}){
+ workspaceIdForFn=workspaceIdFor,cursorPlansDirectory=path.join(os.homedir(),'.cursor','plans'),
+ trustedRepo=undefined,verifyPinnedRuntimeFn=undefined,productionRoot=undefined,
+ observeTargetFn=observePoolTargetIdentity}={}){
  assert(e.mode==='Plan','WAKE_BINDING_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
+ const isIsolatedDeputy=m.isolated_deputy_dispatch!==undefined;
  const hasCodexThreadId=m.codex_thread_id!==undefined;
  const hasCodexThreadTitle=m.codex_thread_title!==undefined;
  assert(hasCodexThreadId===hasCodexThreadTitle&&(!hasCodexThreadId||
   (UUID.test(m.codex_thread_id)&&typeof m.codex_thread_title==='string'&&
    m.codex_thread_title.trim().length>0&&m.codex_thread_title.length<=180)),
   'INVALID_CODEX_WAKE_TARGET_OVERRIDE');
+ if(isIsolatedDeputy){
+  assert(poolEnabled(root),'ISOLATED_HOOK_POOL_REQUIRED_NO_SEND');
+  assert(hasCodexThreadId,'AGY_CONTROLLER_REQUIRES_ORIGINAL_CODEX_TARGET');
+  isolatedHookBinding.assertIsolatedHookDataRoot(root,{productionRoot});
+ }
  const wakeDisposition=codexWakeDisposition(m,hasCodexThreadId);
  const normalizedWorkspace=path.resolve(workspace);
- const hook=verifyWakeHook(normalizedWorkspace,codeRoot);
+ const hook=verifyWakeHook(normalizedWorkspace,codeRoot,isIsolatedDeputy?{
+  isolatedCallback:{dataRoot:root,workspace:normalizedWorkspace,taskToken:m.task_token},
+  trustedRepo,verifyPinnedRuntimeFn,productionRoot
+ }:{});
  const bindingFile=activeBindingFileForTask(root,m.task_token);
   const prior=activePredecessorBinding(root,m,e)||activePoolScopeBinding(root,m,e);
  const fresh=!prior&&poolEnabled(root)&&hasCodexThreadId&&!m.resolves_prior_task_token;
@@ -3919,7 +3982,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  if(fresh){
   const resource=selectPoolResource(root,e);
   assert(resource,'FRESH_REGISTERED_RESOURCE_REQUIRED');
-  observePoolTargetIdentity(root,e,resource,{requireFresh:true});
+  observeTargetFn(root,e,resource,{requireFresh:true});
   assert(!readTaskBinding(root,m.task_token)&&
    !fs.existsSync(path.join(root,'state','dispatch-auto',m.task_token+'.json'))&&
    !fs.existsSync(path.join(root,'dispatches',m.task_token+'.json')),'FRESH_TASK_ALREADY_USED_NO_RETRY');
@@ -3984,13 +4047,58 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
    prior_task_resolution_token:m.resolves_prior_task_token||null
   }};
  // The caller owns the slot during binding preparation. Never acquire it twice.
- if(poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
+ const leaseInfo=poolEnabled(root)?assertPoolLease(root,e,{requireActive:true}):null;
+ if(isIsolatedDeputy){
+  const isoReg=isolatedHookBinding.writeIsolatedHookRegistration(root,{
+   schema_version:1,
+   mode:'ISOLATED_CALLBACK',
+   state:'REGISTERED',
+   no_retry:true,
+   data_root:path.resolve(root),
+   workspace:normalizedWorkspace,
+   task_id:m.task_id,
+   task_token:m.task_token,
+   plan_token:m.plan_token,
+   codex_thread_id:codexThreadId,
+   controller_identity:e.controller_identity,
+   origin_controller:e.origin_controller,
+   isolated_deputy_dispatch:{
+    ...m.isolated_deputy_dispatch,
+    production_handover_committed:false
+   },
+   worker_id:leaseInfo.lease.worker_id,
+   controller_id:leaseInfo.lease.controller_id,
+   identity_sha256:leaseInfo.lease.identity_sha256,
+   lease_epoch:leaseInfo.lease.lease_epoch,
+   ...(leaseInfo.lease.browser_key?{browser_key:leaseInfo.lease.browser_key}:{}),
+   ...(leaseInfo.lease.target_key?{target_key:leaseInfo.lease.target_key}:{}),
+   ...(leaseInfo.lease.window_id?{window_id:leaseInfo.lease.window_id}:{}),
+   ...(leaseInfo.lease.cdp_page_id?{cdp_page_id:leaseInfo.lease.cdp_page_id}:{}),
+   hook_adapter:hook.hook_adapter,
+   adapter_sha256:hook.adapter_sha256,
+   hooks_file:hook.hooks_file,
+   consumer:hook.consumer,
+   consumer_sha256:hook.consumer_sha256,
+   runtime_root:hook.runtime_root,
+   runtime_commit:hook.runtime_commit,
+   runtime_consumer_sha256:hook.runtime_consumer_sha256,
+   registered_at:now().toISOString()
+  },{productionRoot});
+  next.isolated_callback_registration_sha256=isoReg.registration_sha256;
+  next.preflight.consumer_sha256=hook.consumer_sha256;
+  next.preflight.isolated_callback_registration_file=isoReg.file;
+  next.preflight.isolated_callback_registration_sha256=isoReg.registration_sha256;
+ }
  fs.mkdirSync(path.dirname(bindingFile),{recursive:true});
  if(prior&&prior.state!=='SETTLED'&&['TERMINAL_BUILD_FAILURE_MODEL_MISMATCH_SETTLED','REVIEWED_TERMINAL_BUILD_MODEL_DEVIATION_SETTLED','PRE_SUBMIT_DISPATCH_FAILURE_SETTLED_NO_REPLAY']
     .includes(priorDisposition))archiveSettledBinding(root,prior);
  writeBindingForTask(root,next,{expectedSha:fresh?bindingDigest(null):bindingRotationTargetSha(root,prior,m.task_token)});
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
-  expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition};
+  expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition,
+  ...(isIsolatedDeputy?{
+   isolated_callback_registration_file:next.preflight.isolated_callback_registration_file,
+   isolated_callback_registration_sha256:next.isolated_callback_registration_sha256
+  }:{})};
 }
 function derivedPlanEvidence(root,m,e,binding){
  const manual=readMaybe(path.join(root,'state','cursor-wake-manual-receipts',m.task_token+'.json'));
@@ -5009,6 +5117,12 @@ async function main(argv,options={}){
    execute:optInExecute,
    ...(options.now?{now:options.now}:{}),
    ...(options.runRunnerFn?{runRunnerFn:options.runRunnerFn}:{}),
+   ...(options.codeRoot?{codeRoot:options.codeRoot}:{}),
+   ...(options.hookAdapter?{hookAdapter:options.hookAdapter}:{}),
+   ...(options.trustedRepo!==undefined?{trustedRepo:options.trustedRepo}:{}),
+   ...(options.verifyPinnedRuntimeFn?{verifyPinnedRuntimeFn:options.verifyPinnedRuntimeFn}:{}),
+   ...(options.requirePinnedRuntime!==undefined?{requirePinnedRuntime:options.requirePinnedRuntime}:{}),
+   ...(options.productionRoot!==undefined?{productionRoot:options.productionRoot}:{}),
    ...(waitPick.value!==undefined?{receiptWaitTimeoutMs:waitPick.value}:{}),
    ...(pollPick.value!==undefined?{receiptPollIntervalMs:pollPick.value}:{})
   });

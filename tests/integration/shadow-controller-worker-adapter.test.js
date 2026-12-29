@@ -9,6 +9,10 @@ const cp = require('node:child_process');
 const crypto = require('node:crypto');
 
 const { CODE_ROOT } = require('../../src/core/paths.js');
+const isolatedBinding = require('../../src/core/isolated-hook-binding.js');
+const poolStore = require('../../src/core/worker-pool-store.js');
+const hookAdapter = require('../../src/watchers/cursor-lifecycle-hook.js');
+const hookConsumer = require('../../src/watchers/cursor-hook-wake-consumer.js');
 const {
   computeRunnerManifestSha256,
   computeIsolatedDeputyRequestSha256,
@@ -122,7 +126,7 @@ function buildScenario(workspace, overrides = {}) {
     batch_title: 'Isolated AGY deputy integration verification batch',
     create_batch_if_missing: true,
     purpose: 'Verify end-to-end isolated AGY deputy dispatch through CLI, store, adapter, and controller-dispatch-task.',
-    model_profile: { model: 'GPT-6.2 Astra', context: '272K', reasoning: 'High', fast: false },
+    model_profile: { model: 'GPT-6.1 Sol', context: '272K', reasoning: 'Medium', fast: false },
     mutation: 'READ_ONLY',
     allowed_write_files: [],
     deliverables: ['Evidence-only Historical Handoff'],
@@ -193,12 +197,50 @@ function buildScenario(workspace, overrides = {}) {
   return { nowIso, obsIso, origin, deputy, switchEvidence, manifest, body, request };
 }
 
-test('end-to-end isolated CLI + store + adapter + controller-dispatch-task preserves HANDOVER_COMMITTED gate', async () => {
+function makeSyntheticRuntimeRepo(t) {
+  const repo = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'iso-intg-rt-')));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const watchersDir = path.join(repo, 'src', 'watchers');
+  const probesDir = path.join(repo, 'tools', 'probes');
+  fs.mkdirSync(watchersDir, { recursive: true });
+  fs.mkdirSync(probesDir, { recursive: true });
+  const adapter = path.join(watchersDir, 'cursor-lifecycle-hook.js');
+  const consumer = path.join(watchersDir, 'cursor-hook-wake-consumer.js');
+  const waker = path.join(probesDir, 'codex-uia-event-waker-once.ps1');
+  fs.writeFileSync(adapter, fs.readFileSync(path.join(CODE_ROOT, 'src', 'watchers', 'cursor-lifecycle-hook.js')));
+  fs.writeFileSync(consumer, fs.readFileSync(path.join(CODE_ROOT, 'src', 'watchers', 'cursor-hook-wake-consumer.js')));
+  fs.writeFileSync(waker, '# synthetic waker fixture\n', 'utf8');
+  const git = (...args) => cp.execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'core.autocrlf', 'false');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'released');
+  const commit = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/master', commit);
+  return { repo, commit, adapter, consumer };
+}
+
+function registerIsolatedHooks(workspace, taskToken, dataRoot = workspace, adapterPath = path.join(CODE_ROOT, 'src', 'watchers', 'cursor-lifecycle-hook.js')) {
+  fs.mkdirSync(path.join(workspace, '.cursor'), { recursive: true });
+  fs.writeFileSync(
+    path.join(workspace, '.cursor', 'hooks.json'),
+    JSON.stringify(isolatedBinding.buildIsolatedHookConfig(adapterPath, {
+      dataRoot,
+      workspace,
+      taskToken
+    }), null, 2) + '\n',
+    'utf8'
+  );
+}
+
+test('end-to-end isolated CLI + store + adapter + controller-dispatch-task preserves HANDOVER_COMMITTED gate', async (t) => {
   const isoRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'iso-deputy-intg-')));
+  const rt = makeSyntheticRuntimeRepo(t);
   const priorWs = process.env.CONTROLLER_LOOP_WS_MAIN;
   process.env.CONTROLLER_LOOP_WS_MAIN = isoRoot;
   try {
     const sc = buildScenario(isoRoot);
+    registerIsolatedHooks(isoRoot, sc.manifest.task_token, isoRoot, rt.adapter);
     const cliPath = path.join(CODE_ROOT, 'src', 'dispatcher', 'dispatcher-cli.js');
     const runCli = (...args) => {
       const argv = [cliPath, ...args];
@@ -297,6 +339,10 @@ test('end-to-end isolated CLI + store + adapter + controller-dispatch-task prese
       switchEvidence: sc.switchEvidence,
       execute: true,
       now: nowFn,
+      codeRoot: rt.repo,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      requirePinnedRuntime: true,
       runRunnerFn: ({ action, token, dataRoot, manifest, envelopeSha256 }) => {
         const parsedM = parseManifest(JSON.stringify(manifest), token);
         const generatedE = contract(parsedM, sc.body, { root: dataRoot });
@@ -309,6 +355,8 @@ test('end-to-end isolated CLI + store + adapter + controller-dispatch-task prese
           return Object.assign({ ok: true }, preflight(parsedM, generatedE, {
             root: dataRoot,
             now: nowFn,
+            codeRoot: rt.repo,
+            trustedRepo: rt.repo,
             prepareFn: (_m, _e, opts) => {
               const envFile = path.join(opts.root, 'envelopes', token + '.json');
               fs.mkdirSync(path.dirname(envFile), { recursive: true });
@@ -464,6 +512,7 @@ test('concurrent isolated-deputy-intent CLI invocations allow exactly 1 intent a
 
 test('controller-dispatch-task isolated-deputy-dispatch CLI subprocess enforces no-send, production gate, wall-time entry, and duplicate rejection', async (t) => {
   const isoRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'iso-deputy-entry-')));
+  const rt = makeSyntheticRuntimeRepo(t);
   const priorWs = process.env.CONTROLLER_LOOP_WS_MAIN;
   process.env.CONTROLLER_LOOP_WS_MAIN = isoRoot;
   try {
@@ -474,6 +523,7 @@ test('controller-dispatch-task isolated-deputy-dispatch CLI subprocess enforces 
       request_id: 'DOT_ISO_ENTRY_REQ_20261229_02',
       batch_id: 'BATCH_INFRA_311_ENTRY_20261229'
     });
+    registerIsolatedHooks(isoRoot, sc.manifest.task_token, isoRoot, rt.adapter);
     const dispatcherCli = path.join(CODE_ROOT, 'src', 'dispatcher', 'dispatcher-cli.js');
     const taskCli = path.join(CODE_ROOT, 'src', 'dispatch', 'controller-dispatch-task.js');
     const reqFile = path.join(isoRoot, 'entry-req.json');
@@ -559,12 +609,18 @@ test('controller-dispatch-task isolated-deputy-dispatch CLI subprocess enforces 
     fs.writeFileSync(inputFile, JSON.stringify({ ...payload, execute: true }, null, 2), 'utf8');
     const entryRes = await dispatchTaskCliMain(['isolated-deputy-dispatch', inputFile], {
       dataRoot: isoRoot,
+      codeRoot: rt.repo,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      requirePinnedRuntime: true,
       runRunnerFn: ({ action, token, dataRoot, manifest, envelopeSha256 }) => {
         const parsedM = parseManifest(JSON.stringify(manifest), token);
         const generatedE = contract(parsedM, sc.body, { root: dataRoot });
         if (action === 'preflight') {
           return Object.assign({ ok: true }, preflight(parsedM, generatedE, {
             root: dataRoot,
+            codeRoot: rt.repo,
+            trustedRepo: rt.repo,
             prepareFn: (_m, _e, opts) => {
               const envFile = path.join(opts.root, 'envelopes', token + '.json');
               fs.mkdirSync(path.dirname(envFile), { recursive: true });
@@ -674,5 +730,229 @@ test('legacy shadow-deputy-* store-only commands remain backward-compatible and 
     assert.equal(rec.code, 'SHADOW_RECEIPT_CONFIRMED');
   } finally {
     fs.rmSync(isoRoot, { recursive: true, force: true });
+  }
+});
+
+test('end-to-end isolated GUI callback registration reaches isolated consumer without CONTROLLER_LOOP_ROOT and rejects invalid/stale/production callbacks', async (t) => {
+  const isoRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'iso-cb-intg-')));
+  const wsDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'iso-cb-ws-')));
+  const rt = makeSyntheticRuntimeRepo(t);
+  const plansDir = path.join(isoRoot, 'plans');
+  fs.mkdirSync(plansDir, { recursive: true });
+  const priorWs = process.env.CONTROLLER_LOOP_WS_MAIN;
+  process.env.CONTROLLER_LOOP_WS_MAIN = wsDir;
+  try {
+    const { preparePlanWakeBinding } = require('../../src/dispatch/controller-dispatch-task.js');
+    const sc = buildScenario(wsDir, {
+      task_token: 'DOT_INFRA_311_CB_INTG_20261230_01',
+      task_id: 'DOT-INFRA-311-CB-INTG-20261230-01',
+      plan_token: 'DOT_INFRA_311_CB_INTG_PLAN_20261230',
+      request_id: 'DOT_ISO_CB_REQ_20261230_01',
+      batch_id: 'BATCH_INFRA_311_CB_20261230'
+    });
+    const planManifest = {
+      ...sc.manifest,
+      mode: 'Plan',
+      plan_token: sc.request.plan_token,
+      isolated_deputy_dispatch: {
+        schema_version: 1,
+        mode: 'ISOLATED_DEPUTY_DISPATCH',
+        message_id: '22222222-3333-4444-8555-666666666666',
+        request_id: sc.request.request_id,
+        task_id: sc.request.task_id,
+        task_token: sc.request.task_token,
+        plan_token: sc.request.plan_token,
+        decision_sha256: sc.request.decision_sha256
+      }
+    };
+    const parsedM = parseManifest(JSON.stringify(planManifest), planManifest.task_token);
+    const generatedE = contract(parsedM, sc.body, { root: isoRoot });
+
+    // Configure isolated worker pool and active lease
+    fs.mkdirSync(path.dirname(poolStore.configPath(isoRoot)), { recursive: true });
+    fs.writeFileSync(poolStore.configPath(isoRoot), JSON.stringify({
+      schema_version: 1,
+      capacity: 1,
+      resources: [{
+        worker_id: 'main-cursor-1',
+        project_id: 'Multiagent_Loop',
+        workspace_id: 'main',
+        workspace_path: wsDir,
+        controller_id: ORIGIN_SESSION,
+        executor: 'cursor',
+        browser_key: 'edge-main',
+        target_key: 'cursor-main',
+        slot_id: 'slot-1',
+        cdp_host: '127.0.0.1',
+        cdp_port: 9222,
+        profile_path: null
+      }]
+    }, null, 2) + '\n', 'utf8');
+    const acquired = poolStore.acquireSlotLease(isoRoot, {
+      worker_id: 'main-cursor-1',
+      project_id: 'Multiagent_Loop',
+      workspace_id: 'main',
+      workspace_path: wsDir,
+      controller_id: ORIGIN_SESSION,
+      executor: 'cursor',
+      task_id: parsedM.task_id,
+      task_token: parsedM.task_token,
+      owner: 'integration-test'
+    });
+    assert.equal(acquired.ok, true);
+
+    registerIsolatedHooks(wsDir, parsedM.task_token, isoRoot, rt.adapter);
+    const prepared = preparePlanWakeBinding(parsedM, generatedE, {
+      root: isoRoot,
+      workspace: wsDir,
+      codeRoot: rt.repo,
+      trustedRepo: rt.repo,
+      cursorPlansDirectory: plansDir,
+      observeTargetFn: () => ({
+        worker_id: 'main-cursor-1',
+        window_id: 'win-1',
+        cdp_page_id: 'page-1',
+        browser_key: 'edge-main',
+        target_key: 'cursor-main',
+        workspace_path: wsDir,
+        executor: 'cursor',
+        identity_observed: true
+      })
+    });
+    assert.equal(prepared.listener_verified, true);
+    assert.ok(prepared.isolated_callback_registration_sha256);
+
+    // Simulate Cursor GUI hook invocation without CONTROLLER_LOOP_ROOT in env
+    const unsetEnv = { ...process.env };
+    delete unsetEnv.CONTROLLER_LOOP_ROOT;
+    const stopEv = {
+      hook_event_name: 'stop',
+      conversation_id: CONV_UUID,
+      generation_id: '33333333-4444-4555-8666-777788889999',
+      status: 'completed',
+      timestamp: new Date(Date.now() + 1000).toISOString(),
+      model: 'gpt-6.1-sol-medium',
+      workspace_roots: [wsDir]
+    };
+    const hookRouteStop = hookAdapter.route(stopEv, {
+      isolatedArgs: {
+        mode: 'ISOLATED',
+        dataRoot: isoRoot,
+        workspace: wsDir,
+        taskToken: parsedM.task_token,
+        registrationSha256: prepared.isolated_callback_registration_sha256
+      },
+      installedAdapter: rt.adapter,
+      trustedRepo: rt.repo
+    });
+    // Task binding conversation_id is null before PlanReady event, so terminal stop is rejected until session binds
+    assert.equal(hookRouteStop.status, 'TERMINAL_CONVERSATION_MISMATCH');
+
+    const responseEv = {
+      hook_event_name: 'afterAgentResponse',
+      conversation_id: CONV_UUID,
+      generation_id: '44444444-5555-4666-8777-888899990000',
+      timestamp: new Date(Date.now() + 2000).toISOString(),
+      model: 'gpt-6.1-sol-medium',
+      workspace_roots: [wsDir]
+    };
+    const handled = hookAdapter.route(responseEv, {
+      isolatedArgs: {
+        mode: 'ISOLATED',
+        dataRoot: isoRoot,
+        workspace: wsDir,
+        taskToken: parsedM.task_token,
+        registrationSha256: prepared.isolated_callback_registration_sha256
+      },
+      installedAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      runConsumer: (ev, opts) => {
+        const res = hookConsumer.consume(ev, {
+          validateOnly: true,
+          dataRoot: opts.dataRoot,
+          isolatedArgs: opts.isolatedArgs,
+          consumerPath: opts.consumerPath,
+          installedAdapter: rt.adapter,
+          trustedRepo: rt.repo
+        });
+        return { status: 0, stdout: JSON.stringify(res) + '\n' };
+      }
+    });
+    assert.equal(handled.status, 'WAKE_CONSUMER_HANDLED');
+    assert.equal(JSON.parse(handled.stdout).status, 'VALIDATED_NO_SEND');
+    assert.equal(JSON.parse(handled.stdout).task_token, parsedM.task_token);
+
+    // Consumer rejects wrong workspace / settled lease / production root with no_retry: true
+    const prodRoot = path.join(os.homedir(), '.cursor', 'controller-loop');
+    const prodReject = hookConsumer.consume(responseEv, {
+      validateOnly: true,
+      dataRoot: prodRoot,
+      isolatedArgs: {
+        mode: 'ISOLATED',
+        dataRoot: prodRoot,
+        workspace: wsDir,
+        taskToken: parsedM.task_token,
+        registrationSha256: prepared.isolated_callback_registration_sha256
+      },
+      consumerPath: rt.consumer,
+      installedAdapter: rt.adapter,
+      trustedRepo: rt.repo
+    });
+    assert.equal(prodReject.status, 'ISOLATED_HOOK_PRODUCTION_ROOT_FORBIDDEN_NO_SEND');
+    assert.equal(prodReject.no_retry, true);
+
+    const settled = poolStore.settleTaskSlot(isoRoot, {
+      worker_id: 'main-cursor-1',
+      project_id: 'Multiagent_Loop',
+      workspace_id: 'main',
+      workspace_path: wsDir,
+      controller_id: ORIGIN_SESSION,
+      task_id: parsedM.task_id,
+      task_token: parsedM.task_token
+    }, { archive: { disposition: 'TEST_SETTLED', state: 'SETTLED' } });
+    assert.equal(settled.ok, true);
+
+    const staleReject = hookConsumer.consume(responseEv, {
+      validateOnly: true,
+      dataRoot: isoRoot,
+      isolatedArgs: {
+        mode: 'ISOLATED',
+        dataRoot: isoRoot,
+        workspace: wsDir,
+        taskToken: parsedM.task_token,
+        registrationSha256: prepared.isolated_callback_registration_sha256
+      },
+      consumerPath: rt.consumer,
+      installedAdapter: rt.adapter,
+      trustedRepo: rt.repo
+    });
+    assert.equal(staleReject.status, 'ISOLATED_HOOK_TASK_BINDING_MISMATCH_NO_SEND');
+    assert.equal(staleReject.no_retry, true);
+
+    // Wrong workspace on event fails before ingress/claim/wake
+    const wrongWsReject = hookConsumer.consume({
+      ...responseEv,
+      workspace_roots: [isoRoot]
+    }, {
+      validateOnly: true,
+      dataRoot: isoRoot,
+      isolatedArgs: {
+        mode: 'ISOLATED',
+        dataRoot: isoRoot,
+        workspace: wsDir,
+        taskToken: parsedM.task_token,
+        registrationSha256: prepared.isolated_callback_registration_sha256
+      },
+      consumerPath: rt.consumer,
+      installedAdapter: rt.adapter,
+      trustedRepo: rt.repo
+    });
+    assert.equal(wrongWsReject.status, 'ISOLATED_HOOK_WORKSPACE_MISMATCH_NO_SEND');
+    assert.equal(wrongWsReject.no_retry, true);
+  } finally {
+    if (priorWs === undefined) delete process.env.CONTROLLER_LOOP_WS_MAIN;
+    else process.env.CONTROLLER_LOOP_WS_MAIN = priorWs;
+    fs.rmSync(isoRoot, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
   }
 });
