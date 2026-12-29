@@ -95,6 +95,12 @@ test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
   assert.equal(permissionProof([...permissionEvents,{type:'visible_stream_projection'}]),null);
   assert.equal(permissionProof(permissionEvents.map(x=>x.type==='result'?{...x,response_chars:12}:x)),null);
   assert.equal(permissionProof(permissionEvents,{...permissionJournal,no_retry:false}),null);
+  const readEvents=permissionEvents.map(x=>x.type==='step_update'?{...x,tool_name:'read_file'}:x);
+  const readJournal={...permissionJournal,sanitized_error:'agy: no output produced — a tool required the "read_file" permission that headless mode cannot prompt for, so it was auto-denied.'};
+  assert.equal(permissionProof(readEvents,readJournal)?.kind,'STOPPED_AGY_PLAN_PERMISSION_DENIED_UNKNOWN');
+  assert.equal(permissionProof(permissionEvents,readJournal),null);
+  assert.equal(permissionProof([...readEvents,{...readEvents[1],tool_name:'run_command'}],readJournal),null);
+  assert.equal(permissionProof(readEvents,{...readJournal,sanitized_error:'permission denied'}),null);
   // A bounded public projection can be archived as partial evidence only.
   const ambiguousResult={type:'result',conversation_id:conv,status:'SUCCESS',is_error:false,
    response_chars:20000,visible_response_sanitized:'Public plan prefix',visible_response_truncated:true,
