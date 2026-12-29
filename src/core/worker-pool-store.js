@@ -742,7 +742,8 @@ function archivedPlanOnlyLeaseEvidence(root, lease, binding, record) {
       lifecycle.runtime_status !== 'RECEIPT_CONFIRMED' || lifecycle.runner_exit_code !== 0 ||
       lifecycle.receipt_status !== 'SUBMITTED' || lifecycle.claim_count !== 1 ||
       lifecycle.claims?.length !== 1 || lifecycle.claims[0]?.phase !== 'PlanReady' ||
-      lifecycle.claims[0]?.status !== 'WAKE_CONFIRMED' || lifecycle.claims[0]?.no_retry !== true)
+      !['WAKE_CONFIRMED','EXPECTED_GENERATION_PLAN_TOKEN_NOT_FINAL_LINE'].includes(lifecycle.claims[0]?.status) ||
+      lifecycle.claims[0]?.no_retry !== true)
     return false;
   const token = lease.task_token;
   if (fs.existsSync(path.join(root, 'state', 'cursor-build-invocations', token + '.json'))) return false;
@@ -773,9 +774,20 @@ function archivedPlanOnlyLeaseEvidence(root, lease, binding, record) {
       if (claim?.task_token === token) claims.push(claim);
     }
     const claim = claims[0];
-    return claims.length === 1 && claim.task_id === lease.task_id &&
+    const bound=claims.length === 1 && claim.task_id === lease.task_id &&
       pool.normalizeWorkspace(claim.workspace) === pool.normalizeWorkspace(lease.workspace_path) &&
-      claim.phase === 'PlanReady' && claim.status === 'WAKE_CONFIRMED' && claim.no_retry === true;
+      claim.phase === 'PlanReady' && claim.status === lifecycle.claims[0].status && claim.no_retry === true;
+    if (!bound) return false;
+    if (claim.status === 'WAKE_CONFIRMED') return true;
+    // Re-prove the archive-only native Plan evidence. A failed wake is never
+    // converted into a confirmed wake, and a changed proof cannot release a slot.
+    const saved=record.reviewed_plan_terminal_evidence;
+    if (saved?.wake_outcome !== 'NOT_SENT' || saved.disposition !== 'ARCHIVE_ONLY_UNKNOWN_NO_RETRY') return false;
+    const m=readJsonMaybe(path.join(root,'dispatch-plans',token+'.json'));
+    const e=readJsonMaybe(path.join(root,'envelopes',token+'.json'));
+    if (m?.task_id !== lease.task_id || m.task_token !== token || e?.task_token !== token) return false;
+    const live=require('./reviewed-plan-evidence.js').reviewedPlanForStoppedArchive({root,m,e,binding});
+    return JSON.stringify(live) === JSON.stringify(saved);
   } catch { return false; }
 }
 
