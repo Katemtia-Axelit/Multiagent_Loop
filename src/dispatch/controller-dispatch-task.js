@@ -2537,11 +2537,16 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
     // This is stopped, unsuccessful work, eligible only for UNKNOWN archival.
     // Require the CLI diagnostic and matching tool failure, with no result or
     // derived visible projection. Never promote it to a Plan or a retry.
+    // Only a matching, explicit headless denial and a single corresponding tool
+    // error can establish this stopped, empty invocation for archival.
+    const deniedTools=[['command','run_command'],['read_file','read_file']].filter(([permission])=>
+     typeof j.sanitized_error==='string'&&j.sanitized_error.includes(
+      'tool required the "'+permission+'" permission that headless mode cannot prompt for, so it was auto-denied'));
+    const toolErrors=events.filter(x=>x.type==='step_update'&&x.is_error===true);
     const headlessPermissionDenied=j.error_code==='AGY_EXIT_0'&&j.exit_code===0&&
      j.failure_category==='UNKNOWN_OUTCOME'&&result.status==='SUCCESS'&&result.is_error===false&&
-     result.response_chars===0&&typeof j.sanitized_error==='string'&&
-     j.sanitized_error.includes('tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied')&&
-     events.filter(x=>x.type==='step_update'&&x.tool_name==='run_command'&&x.is_error===true).length===1&&
+     result.response_chars===0&&deniedTools.length===1&&toolErrors.length===1&&
+     toolErrors[0].tool_name===deniedTools[0][1]&&
      !events.some(x=>x.type==='visible_stream_projection')&&safePlanToken(j.plan_token)&&j.plan_token===m.plan_token;
     const terminalFailure=Number.isInteger(j.exit_code)&&j.exit_code>0&&
      result.status==='ERROR'&&result.is_error===true&&typeof result.error_message==='string'&&
