@@ -1032,7 +1032,11 @@ function stoppedAgyDirectAgentEvidence(root,m,e,lease){
   if(j?.executor!=='agy-cli'||j.mode!=='Agent'||j.phase!=='agent'||j.task_id!==m.task_id||j.task_token!==token||
    j.status!=='FAILED_UNKNOWN_NO_RETRY'||j.no_retry!==true||j.submission_state!=='UNKNOWN'||
    j.error_code!=='AGY_EXIT_0'||j.exit_code!==0||j.failure_category!=='UNKNOWN_OUTCOME'||
-   j.sanitized_error!=='AGY_VISIBLE_STREAM_AMBIGUOUS Visible response stream could not be bound uniquely to the terminal result'||
+   typeof j.sanitized_error!=='string'||!(j.sanitized_error==='AGY_VISIBLE_STREAM_AMBIGUOUS Visible response stream could not be bound uniquely to the terminal result'||
+    j.sanitized_error.includes(' | AGY_VISIBLE_STREAM_AMBIGUOUS '))||
+   j.worker_id!==lease.worker_id||j.pool_identity_sha256!==lease.identity_sha256||
+   canonicalWorkspacePath(j.workspace)!==canonicalWorkspacePath(e.workspace)||!j.completed_at||
+   j.baseline_sha256!==sha(JSON.stringify(j.baseline))||
    j.model_verified!==true||j.requested_model!==model||j.observed_model!==model||!UUID.test(j.conversation_id||'')||
    !agyContract.isValidLocalInvocationId(j.local_invocation_id)||j.events_file!==eventsFile||
    j.events_truncated===true||j.visible_response_truncated===true||shaFile(eventsFile)!==j.events_sha256||
@@ -1044,9 +1048,17 @@ function stoppedAgyDirectAgentEvidence(root,m,e,lease){
    events.some(x=>x.conversation_id&&x.conversation_id!==j.conversation_id)||init[0].conversation_id!==j.conversation_id)return null;
   const base=derivedScope.baseline(e.workspace),paths=base.dirty.map(x=>x.path).sort();
   const recorded=[...(j.scope_diff_verdict.changed_paths||[])].sort(),allowed=new Set(e.write_scope);
-  if(base.head!==j.baseline.head||base.head!==j.scope_diff_verdict.base_head||paths.length===0||
+  if(base.head!==j.baseline.head||base.head!==j.scope_diff_verdict.base_head||
    JSON.stringify(paths)!==JSON.stringify(recorded)||paths.some(p=>!allowed.has(p)))return null;
-  return {kind:'STOPPED_AGY_DIRECT_AGENT_PARTIAL_UNKNOWN_NO_RETRY',task_id:m.task_id,task_token:token,
+  // Zero changes are evidence of a stopped failed attempt only when the raw
+  // stream independently confirms the tool failure and empty terminal.
+  if(paths.length===0){
+   const errors=events.filter(x=>x.type==='step_update'&&x.step_type==='tool'&&x.state==='ERROR');
+   if(base.dirty.length!==0||j.baseline.dirty.length!==0||!errors.length||
+    result[0].response_chars!==0||j.stream_anomaly?.outcome_flags?.tool_error!==true||
+    !j.stream_anomaly?.reason_codes?.includes('AGY_VISIBLE_STREAM_AMBIGUOUS'))return null;
+  }
+  return {kind:paths.length?'STOPPED_AGY_DIRECT_AGENT_PARTIAL_UNKNOWN_NO_RETRY':'STOPPED_AGY_DIRECT_AGENT_CLEAN_UNKNOWN_NO_RETRY',task_id:m.task_id,task_token:token,
    no_retry:true,delivery_outcome:'UNKNOWN',conversation_id:j.conversation_id,local_invocation_id:j.local_invocation_id,
    observed_model:model,journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,
    envelope_sha256:envSha,baseline_head:base.head,artifact_snapshot:base.dirty};
@@ -5342,7 +5354,7 @@ async function main(argv,options={}){
     require('../core/stopped-direct-agent-evidence.js').proveStoppedDirectAgent({
     root:ROOT,m,e,lease,expectedModel:knownHookModelId(e.model_profile),
     findTaskTranscript:require('../core/cursor-task-transcript.js').findTaskTranscript});
-   return {...proof,occupancy};
+   return proof?{...proof,occupancy}:null;
   };
   if(!releasing){
    const lease=poolStore.readLease(ROOT,resource.worker_id);

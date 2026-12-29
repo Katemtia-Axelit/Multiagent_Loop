@@ -17,7 +17,7 @@ test('stopped AGY direct Agent preserves exact partial files and unknown outcome
   const m={task_id:id,task_token:token},e={...m,executor:'agy-cli',mode:'Agent',mutation:'ALLOW',workspace,
    model_profile:{model:'Gemini Hydrogen',reasoning:'High',fast:false,context:'default'},write_scope:['partial.txt']};
   const lease={state:'UNKNOWN',no_retry:true,task_id:id,task_token:token,workspace_path:workspace,
-   worker_id:'test-worker',workspace_id:'test-workspace',project_id:'test-project',controller_id:'test-controller'};
+   worker_id:'test-worker',workspace_id:'test-workspace',project_id:'test-project',controller_id:'test-controller',identity_sha256:'TEST-POOL-IDENTITY'};
   const env=put(['envelopes',token+'.json'],e);put(['tasks',token+'.json'],e);const envSha=hash(fs.readFileSync(env));
   const scope=hash(JSON.stringify(e.write_scope));
   put(['state',token+'.json'],{task_token:token,state:'NEEDS_CONTROLLER_DECISION'});
@@ -35,11 +35,27 @@ test('stopped AGY direct Agent preserves exact partial files and unknown outcome
    sanitized_error:'AGY_VISIBLE_STREAM_AMBIGUOUS Visible response stream could not be bound uniquely to the terminal result',
    model_verified:true,requested_model:model,observed_model:model,conversation_id:conv,
    local_invocation_id:'agy_inv_d3820789-dd8e-4702-9eb7-0e74a481bf74',events_file:eventsFile,events_sha256:hash(events),
+   worker_id:lease.worker_id,pool_identity_sha256:lease.identity_sha256,workspace,
+   completed_at:'2026-12-27T00:00:00Z',baseline_sha256:hash(JSON.stringify({head,dirty:[]})),
    approved_write_scope_sha256:scope,baseline:{head,dirty:[]},scope_diff_verdict:{status:'WITHIN_FROZEN_SCOPE',
     base_head:head,changed_paths:['partial.txt']}};
   put(['state','agy-cli',token+'.agent.json'],journal);
   assert.equal(prove(root,m,e,lease)?.kind,'STOPPED_AGY_DIRECT_AGENT_PARTIAL_UNKNOWN_NO_RETRY');
   assert.equal(prove(root,m,e,{...lease,task_id:'OTHER'}),null);
   fs.writeFileSync(path.join(workspace,'unexpected.txt'),'outside');assert.equal(prove(root,m,e,lease),null);
+  fs.unlinkSync(path.join(workspace,'unexpected.txt'));fs.unlinkSync(path.join(workspace,'partial.txt'));
+  journal.scope_diff_verdict.changed_paths=[];
+  const failedEvents=[{type:'init',model,conversation_id:conv},
+   {type:'step_update',step_type:'tool',tool_name:'read_file',state:'ERROR',conversation_id:conv},
+   {type:'result',status:'SUCCESS',is_error:false,response_chars:0,conversation_id:conv}].map(JSON.stringify).join('\n')+'\n';
+  fs.writeFileSync(eventsFile,failedEvents);journal.events_sha256=hash(failedEvents);
+  journal.sanitized_error='headless permission denied | '+journal.sanitized_error;
+  journal.stream_anomaly={outcome_flags:{tool_error:true},reason_codes:['AGY_VISIBLE_STREAM_AMBIGUOUS']};
+  const save=()=>put(['state','agy-cli',token+'.agent.json'],journal);save();
+  assert.equal(prove(root,m,e,lease)?.kind,'STOPPED_AGY_DIRECT_AGENT_CLEAN_UNKNOWN_NO_RETRY');
+  assert.equal(prove(root,m,e,{...lease,identity_sha256:'OTHER'}),null);
+  journal.baseline.head='wrong';save();assert.equal(prove(root,m,e,lease),null);
+  journal.baseline.head=head; journal.stream_anomaly.outcome_flags.tool_error=false;save();
+  assert.equal(prove(root,m,e,lease),null);
  }finally{fs.rmSync(dir,{recursive:true,force:true})}
 });
