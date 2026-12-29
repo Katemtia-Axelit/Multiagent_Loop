@@ -8,7 +8,8 @@ const { ingestEnvelope, readMessage, queueMarker, queueAgyContinuation,
   nativeTargetObservation, recordNativeIngressReceipt, recordNativeIngressProcessed,
   recordNativeHandoffAck, readControllerControlState, commitControllerHandover, commitControllerReturn,
   sendAgyControllerContinuation, recordAgyControllerContinuationReadback,
-  recordAgyControllerContinuationProcessed } = require('./message-store.js');
+  recordAgyControllerContinuationProcessed, ingestShadowDeputyRequest,
+  recordShadowDeputyReceipt } = require('./message-store.js');
 const { publishSystemEvent, reconcileSystemEvent } = require('./system-event-outbox.js');
 const { recordDotReadback, recordDotTaskReceiptReadback } = require('./recipient-receipt.js');
 const { preflightTaskHandoffRoute } = require('../core/dispatcher-notification-route.js');
@@ -157,6 +158,24 @@ function main(argv, options = {}) {
     return recordAgyControllerContinuationProcessed(value, extra, argv[3],
       options.dataRoot ? { dataRoot: options.dataRoot } : {});
   }
+  if (action === 'shadow-deputy-request' && value && !extra) {
+    let input;
+    try { input = JSON.parse(fs.readFileSync(value, 'utf8')); }
+    catch { return { ok: false, code: 'SHADOW_REQUEST_INPUT_INVALID', no_retry: true }; }
+    return ingestShadowDeputyRequest(input, {
+      ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}),
+      ...(options.now ? { now: options.now } : {})
+    });
+  }
+  if (action === 'shadow-deputy-receipt' && value && extra && !argv[3]) {
+    let ack;
+    try { ack = JSON.parse(fs.readFileSync(extra, 'utf8')); }
+    catch { return { ok: false, code: 'SHADOW_RECEIPT_INPUT_INVALID', no_retry: true }; }
+    return recordShadowDeputyReceipt(value, ack, {
+      ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}),
+      ...(options.now ? { now: options.now } : {})
+    });
+  }
   return { ok: false, code: 'USAGE', usage: [
     'node src/dispatcher/dispatcher-cli.js ingest ENVELOPE_JSON_PATH',
     '  task_handoff ingest first verifies the registered project/task PR receipt route; failure means no message is stored',
@@ -188,7 +207,9 @@ function main(argv, options = {}) {
     'node src/dispatcher/dispatcher-cli.js commit-controller-return COMMIT_INPUT_JSON_PATH',
     'node src/dispatcher/dispatcher-cli.js agy-controller-continuation MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js agy-controller-continuation-readback MESSAGE_UUID SESSION_UUID RESPONSE_ID SOURCE_EVENT_ID FINAL_BODY_SHA256',
-    'node src/dispatcher/dispatcher-cli.js agy-controller-continuation-processed MESSAGE_UUID RESPONSE_ID PROCESSOR_ID'
+    'node src/dispatcher/dispatcher-cli.js agy-controller-continuation-processed MESSAGE_UUID RESPONSE_ID PROCESSOR_ID',
+    'node src/dispatcher/dispatcher-cli.js shadow-deputy-request REQUEST_JSON_PATH',
+    'node src/dispatcher/dispatcher-cli.js shadow-deputy-receipt MESSAGE_UUID ACK_JSON_PATH'
   ] };
 }
 

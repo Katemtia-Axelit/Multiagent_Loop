@@ -202,6 +202,17 @@ function identityDigest(envelope) {
   return hash(JSON.stringify(identity));
 }
 
+function writeRecordExclusive(filePath, record) {
+  const temp = filePath + '.' + process.pid + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    try { fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n', 'utf8'); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    // Publish the complete record without replacing a concurrent first writer.
+    fs.linkSync(temp, filePath);
+  } finally { try { fs.unlinkSync(temp); } catch {} }
+}
+
 function writeRecord(filePath, record) {
   const temp = filePath + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
   const fd = fs.openSync(temp, 'wx', 0o600);
@@ -1495,9 +1506,326 @@ function recordAgyControllerContinuationProcessed(messageId, responseId, process
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
+function canonicalIdentityDigest(record, messageId) {
+  const envelope = {
+    message_id: messageId,
+    kind: record.kind,
+    source: record.source,
+    target: record.target,
+    project_id: record.project_id || null,
+    task_id: record.task_id || null,
+    run_id: record.run_id || null,
+    ...(record.reply_to_message_id ? { reply_to_message_id: record.reply_to_message_id } : {}),
+    ...(record.controller_identity ? { controller_identity: canonicalControllerIdentity(record.controller_identity) } : {}),
+    ...(record.origin_controller ? { origin_controller: canonicalControllerIdentity(record.origin_controller) } : {})
+  };
+  return identityDigest(envelope);
+}
+
+function isShadowRecord(record, messageId) {
+  return Boolean(record && typeof record === 'object' && !Array.isArray(record) &&
+    record.schema_version === 2 && record.message_id === messageId &&
+    record.shadow_route?.schema_version === 1 &&
+    ['SHADOW_ACCEPTED_LOCAL_NOT_SENT', 'SHADOW_RECEIPT_CONFIRMED'].includes(record.delivery_state));
+}
+
+function validateShadowRequest(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request))
+    return { ok: false, code: 'SHADOW_REQUEST_INVALID_NO_WRITE', no_send: true };
+  if (request.schema_version !== 1) return { ok: false, code: 'SHADOW_SCHEMA_INVALID_NO_WRITE', no_send: true };
+  if (request.task_id !== 'DOT-INFRA-311-SHADOW-DISPATCH-20261229-1900')
+    return { ok: false, code: 'SHADOW_TASK_ID_MISMATCH_NO_WRITE', no_send: true };
+  if (request.task_token !== 'DOT_INFRA_311_SHADOW_DISPATCH_20261229_1900')
+    return { ok: false, code: 'SHADOW_TASK_TOKEN_MISMATCH_NO_WRITE', no_send: true };
+  if (request.plan_token !== 'DOT_INFRA_311_SHADOW_PLAN_20261229_1900')
+    return { ok: false, code: 'SHADOW_PLAN_TOKEN_MISMATCH_NO_WRITE', no_send: true };
+  if (typeof request.request_id !== 'string' || !/^[A-Z0-9_]{12,110}$/.test(request.request_id))
+    return { ok: false, code: 'SHADOW_REQUEST_ID_INVALID_NO_WRITE', no_send: true };
+  if (!UUID.test(request.session_id || ''))
+    return { ok: false, code: 'SHADOW_SESSION_ID_INVALID_NO_WRITE', no_send: true };
+  if (typeof request.body !== 'string' || !request.body.length || request.body.includes('\u0000'))
+    return { ok: false, code: 'SHADOW_BODY_INVALID_NO_WRITE', no_send: true };
+  const bodySha256 = hash(request.body);
+  if (request.body_sha256 !== bodySha256 || !/^[A-F0-9]{64}$/.test(request.body_sha256 || ''))
+    return { ok: false, code: 'SHADOW_BODY_SHA256_MISMATCH_NO_WRITE', no_send: true };
+  const controllerCheck = validateControllerIdentity(request.observed_controller, {
+    requireExecutionControl: true,
+    requireSessionId: true
+  });
+  if (!controllerCheck.ok || controllerCheck.normalized.client_kind !== 'codex' ||
+      controllerCheck.normalized.session_id !== request.session_id)
+    return { ok: false, code: 'SHADOW_CONTROLLER_IDENTITY_INVALID_NO_WRITE', no_send: true };
+  if (request.request_sha256 !== hash(JSON.stringify([
+    request.task_token, request.task_id, request.request_id, request.session_id, bodySha256,
+    JSON.stringify(controllerCheck.normalized)
+  ])))
+    return { ok: false, code: 'SHADOW_REQUEST_SHA256_MISMATCH_NO_WRITE', no_send: true };
+  return { ok: true, bodySha256, controller: controllerCheck.normalized };
+}
+
+function ingestShadowDeputyRequest(request, options = {}) {
+  const checked = validateShadowRequest(request);
+  if (!checked.ok) return checked;
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const now = options.now || isoNow;
+  const messageId = (() => {
+    const hex = hash(JSON.stringify([
+      request.task_token, request.request_id, request.session_id, checked.bodySha256
+    ])).slice(0, 32).toLowerCase();
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  })();
+  const requestIdentitySha256 = hash(JSON.stringify({
+    task_token: request.task_token,
+    task_id: request.task_id,
+    request_id: request.request_id,
+    session_id: request.session_id,
+    observed_controller: checked.controller,
+    body_sha256: checked.bodySha256
+  }));
+  const decision = {
+    body_sha256: checked.bodySha256,
+    decision: 'SHADOW_ACCEPTED_LOCAL_NOT_SENT',
+    message_id: messageId,
+    no_auto_send: true,
+    no_retry: true,
+    production_handover_committed: false,
+    recipient_processed: false,
+    recipient_received: false,
+    request_id: request.request_id,
+    session_id: request.session_id,
+    task_id: request.task_id,
+    task_token: request.task_token
+  };
+  const anchoredAck = JSON.stringify(decision);
+  const decisionSha256 = hash(anchoredAck);
+  const finalBody = request.body + '\n\nSHADOW_DECISION ' + anchoredAck;
+  const filePath = recordPath(dataRoot, messageId);
+  const record = {
+    schema_version: 2,
+    message_id: messageId,
+    kind: 'system_event',
+    source: { role: 'dot', id: 'main-controller' },
+    target: { role: 'sub_controller', id: request.session_id },
+    project_id: 'Multiagent_Loop',
+    task_id: request.task_id,
+    run_id: request.request_id,
+    created_at: now(),
+    received_at: now(),
+    original_body: request.body,
+    original_body_sha256: checked.bodySha256,
+    identity_sha256: null,
+    system_information: null,
+    receipt_levels: receiptLevels(),
+    final_body: finalBody,
+    final_body_sha256: hash(finalBody),
+    delivery_state: 'SHADOW_ACCEPTED_LOCAL_NOT_SENT',
+    recipient_received: false,
+    recipient_processed: false,
+    no_auto_send: true,
+    no_retry: true,
+    shadow_route: {
+      schema_version: 1,
+      task_id: request.task_id,
+      task_token: request.task_token,
+      plan_token: request.plan_token,
+      request_id: request.request_id,
+      request_sha256: request.request_sha256,
+      request_identity_sha256: requestIdentitySha256,
+      session_id: request.session_id,
+      actor_session_id: request.session_id,
+      observed_controller: checked.controller,
+      body_sha256: checked.bodySha256,
+      decision_sha256: decisionSha256,
+      anchored_ack: anchoredAck,
+      structured_decision: decision,
+      no_send: true,
+      production_handover_committed: false
+    }
+  };
+  const envelopeIdentitySha256 = canonicalIdentityDigest(record, messageId);
+  record.identity_sha256 = envelopeIdentitySha256;
+  if (!fs.existsSync(filePath)) {
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      writeRecordExclusive(filePath, record);
+      return { ok: true, code: 'SHADOW_ACCEPTED_LOCAL_NOT_SENT', message_id: messageId,
+        identity_sha256: envelopeIdentitySha256, request_identity_sha256: requestIdentitySha256,
+        decision_sha256: decisionSha256,
+        original_body_sha256: checked.bodySha256, final_body_sha256: record.final_body_sha256,
+        no_auto_send: true, no_retry: true, recipient_received: false, recipient_processed: false,
+        production_handover_committed: false };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return { ok: false, code: 'SHADOW_RECORD_WRITE_FAILED_NO_WRITE',
+        error_code: error?.code || 'WRITE_FAILED', message_id: messageId, no_send: true };
+      // Another writer published first. Verify its exact identity below.
+    }
+  }
+  {
+    let existing;
+    try { existing = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { existing = null; }
+    if (!isShadowRecord(existing, messageId))
+      return { ok: false, code: 'SHADOW_REQUEST_CONFLICT_NO_RETRY', message_id: messageId, no_send: true };
+    const route = existing.shadow_route;
+    const same = existing.message_id === messageId &&
+      existing.identity_sha256 === envelopeIdentitySha256 &&
+      existing.identity_sha256 === canonicalIdentityDigest(existing, messageId) &&
+      existing.original_body_sha256 === checked.bodySha256 &&
+      existing.final_body_sha256 === record.final_body_sha256 &&
+      existing.final_body === finalBody &&
+      existing.task_id === request.task_id &&
+      existing.run_id === request.request_id &&
+      existing.target?.id === request.session_id &&
+      existing.no_auto_send === true && existing.no_retry === true &&
+      existing.recipient_processed === false &&
+      route.request_identity_sha256 === requestIdentitySha256 &&
+      route.request_sha256 === request.request_sha256 &&
+      route.task_id === request.task_id &&
+      route.task_token === request.task_token &&
+      route.request_id === request.request_id &&
+      route.plan_token === request.plan_token &&
+      route.session_id === request.session_id &&
+      route.body_sha256 === checked.bodySha256 &&
+      route.decision_sha256 === decisionSha256 &&
+      route.anchored_ack === anchoredAck &&
+      JSON.stringify(route.structured_decision) === anchoredAck &&
+      route.no_send === true && route.production_handover_committed === false &&
+      controllerIdentityEqual(route.observed_controller, checked.controller);
+    return same ?
+      { ok: true, code: 'SHADOW_REQUEST_ALREADY_ACCEPTED_NO_SEND', message_id: messageId,
+        identity_sha256: envelopeIdentitySha256, request_identity_sha256: requestIdentitySha256,
+        decision_sha256: decisionSha256,
+        original_body_sha256: checked.bodySha256, final_body_sha256: existing.final_body_sha256,
+        delivery_state: existing.delivery_state, no_auto_send: true, no_retry: true,
+        recipient_received: existing.recipient_received, recipient_processed: existing.recipient_processed,
+        production_handover_committed: false } :
+      { ok: false, code: 'SHADOW_REQUEST_CONFLICT_NO_RETRY', message_id: messageId, no_send: true };
+  }
+}
+
+function validateShadowReceipt(messageId, ack, record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record) ||
+      !isShadowRecord(record, messageId) || !ack || typeof ack !== 'object' || Array.isArray(ack))
+    return { ok: false, code: 'SHADOW_RECEIPT_BINDING_MISMATCH_NO_WRITE', no_retry: true };
+  if (!UUID.test(ack.session_id || '') || !UUID.test(ack.turn_id || '') ||
+      !/^[A-Za-z0-9._:-]{1,160}$/.test(ack.source_event_id || '') ||
+      !/^[A-F0-9]{64}$/.test(ack.body_sha256 || '') ||
+      !/^[A-F0-9]{64}$/.test(ack.decision_sha256 || ''))
+    return { ok: false, code: 'SHADOW_RECEIPT_ARGUMENT_INVALID_NO_WRITE', no_retry: true };
+  const route = record.shadow_route;
+  if (record.identity_sha256 !== canonicalIdentityDigest(record, messageId) ||
+      hash(record.original_body) !== record.original_body_sha256 ||
+      hash(record.final_body) !== record.final_body_sha256 ||
+      record.no_auto_send !== true || record.no_retry !== true ||
+      record.recipient_processed !== false ||
+      route.no_send !== true || route.production_handover_committed !== false ||
+      route.session_id !== ack.session_id || route.actor_session_id !== ack.session_id ||
+      route.body_sha256 !== ack.body_sha256 || record.original_body_sha256 !== ack.body_sha256 ||
+      route.decision_sha256 !== ack.decision_sha256 ||
+      record.final_body_sha256 !== hash(record.original_body + '\n\nSHADOW_DECISION ' + route.anchored_ack) ||
+      route.decision_sha256 !== hash(route.anchored_ack) ||
+      typeof route.anchored_ack !== 'string' || !record.final_body.includes(route.anchored_ack) ||
+      typeof ack.anchored_ack !== 'string' || ack.anchored_ack !== route.anchored_ack ||
+      !record.final_body.includes(ack.anchored_ack) ||
+      !ack.structured_decision || typeof ack.structured_decision !== 'object' ||
+      JSON.stringify(ack.structured_decision) !== route.anchored_ack ||
+      (ack.decision_line !== undefined && ack.decision_line !== ack.anchored_ack) ||
+      ack.turn_id === ack.session_id)
+    return { ok: false, code: 'SHADOW_RECEIPT_BINDING_MISMATCH_NO_WRITE', no_retry: true };
+  return { ok: true, route };
+}
+
+function recordShadowDeputyReceipt(messageId, ack, options = {}) {
+  if (!UUID.test(messageId || ''))
+    return { ok: false, code: 'SHADOW_RECEIPT_MESSAGE_ID_INVALID_NO_WRITE', no_retry: true };
+  const dataRoot = options.dataRoot || DATA_ROOT;
+  const filePath = recordPath(dataRoot, messageId);
+  const loaded = readMessage(messageId, { dataRoot });
+  if (!loaded.ok) return loaded.ok ? loaded : { ...loaded, no_retry: true };
+  const checked = validateShadowReceipt(messageId, ack, loaded.record);
+  if (!checked.ok) return checked;
+  const current = loaded.record;
+  const receipt = {
+    receipt_id: hash(JSON.stringify([messageId, ack.session_id, ack.body_sha256,
+      ack.decision_sha256, ack.turn_id, ack.source_event_id, 'SHADOW_DEPUTY_ACK'])),
+    source: 'SHADOW_DEPUTY_ACK',
+    confirmed_by: 'restricted_deputy',
+    confirmation_basis: 'exact_body_hash_and_anchored_structured_decision_line',
+    source_event_id: ack.source_event_id,
+    turn_id: ack.turn_id,
+    session_id: ack.session_id,
+    body_sha256: ack.body_sha256,
+    decision_sha256: ack.decision_sha256,
+    anchored_ack_sha256: hash(ack.anchored_ack),
+    recorded_at: (options.now || isoNow)()
+  };
+  if (current.delivery_state === 'SHADOW_RECEIPT_CONFIRMED' && current.recipient_receipts?.length === 1) {
+    const existing = current.recipient_receipts[0];
+    const same = existing.receipt_id === receipt.receipt_id &&
+      existing.source === receipt.source && existing.confirmed_by === receipt.confirmed_by &&
+      existing.source_event_id === receipt.source_event_id && existing.turn_id === receipt.turn_id &&
+      existing.session_id === receipt.session_id && existing.body_sha256 === receipt.body_sha256 &&
+      existing.decision_sha256 === receipt.decision_sha256 &&
+      existing.anchored_ack_sha256 === receipt.anchored_ack_sha256;
+    return same ?
+      { ok: true, code: 'SHADOW_RECEIPT_ALREADY_CONFIRMED', message_id: messageId,
+        receipt_id: existing.receipt_id, recipient_received: true, recipient_processed: false,
+        production_handover_committed: false } :
+      { ok: false, code: 'SHADOW_RECEIPT_CONFLICT_NO_WRITE', message_id: messageId, no_retry: true };
+  }
+  if (current.delivery_state !== 'SHADOW_ACCEPTED_LOCAL_NOT_SENT' || current.recipient_receipts?.length ||
+      current.recipient_received !== false)
+    return { ok: false, code: 'SHADOW_RECEIPT_STATE_MISMATCH_NO_WRITE', message_id: messageId, no_retry: true };
+  const lock = filePath + '.shadow-receipt.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return { ok: false, code: error?.code === 'EEXIST' ? 'SHADOW_RECEIPT_LOCKED_NO_WRITE' :
+      'SHADOW_RECEIPT_LOCK_FAILED_NO_WRITE', message_id: messageId, no_retry: true };
+  }
+  try {
+    const latest = readMessage(messageId, { dataRoot });
+    if (!latest.ok) return { ok: false, code: 'SHADOW_RECEIPT_STATE_CHANGED_NO_WRITE', message_id: messageId, no_retry: true };
+    const latestChecked = validateShadowReceipt(messageId, ack, latest.record);
+    if (!latestChecked.ok) return latestChecked;
+    if (latest.record.identity_sha256 !== current.identity_sha256 ||
+        latest.record.final_body_sha256 !== current.final_body_sha256)
+      return { ok: false, code: 'SHADOW_RECEIPT_STATE_CHANGED_NO_WRITE', message_id: messageId, no_retry: true };
+    if (latest.record.delivery_state === 'SHADOW_RECEIPT_CONFIRMED' &&
+        latest.record.recipient_receipts?.length === 1) {
+      const existing = latest.record.recipient_receipts[0];
+      const same = existing.receipt_id === receipt.receipt_id &&
+        existing.source_event_id === receipt.source_event_id && existing.turn_id === receipt.turn_id &&
+        existing.session_id === receipt.session_id && existing.body_sha256 === receipt.body_sha256 &&
+        existing.decision_sha256 === receipt.decision_sha256 &&
+        existing.anchored_ack_sha256 === receipt.anchored_ack_sha256;
+      return same ?
+        { ok: true, code: 'SHADOW_RECEIPT_ALREADY_CONFIRMED', message_id: messageId,
+          receipt_id: existing.receipt_id, recipient_received: true, recipient_processed: false,
+          production_handover_committed: false } :
+        { ok: false, code: 'SHADOW_RECEIPT_CONFLICT_NO_WRITE', message_id: messageId, no_retry: true };
+    }
+    if (latest.record.delivery_state !== 'SHADOW_ACCEPTED_LOCAL_NOT_SENT' ||
+        latest.record.recipient_receipts?.length || latest.record.recipient_received !== false)
+      return { ok: false, code: 'SHADOW_RECEIPT_STATE_CHANGED_NO_WRITE', message_id: messageId, no_retry: true };
+    writeRecord(filePath, { ...latest.record, delivery_state: 'SHADOW_RECEIPT_CONFIRMED',
+      receipt_levels: { L0_TOOL_ACCEPTED: false, L1_NEW_TURN: false,
+        L2_ANCHORED_ACK: true, L3_EXACT_READBACK: true },
+      recipient_received: true, recipient_processed: false, no_auto_send: true, no_retry: true,
+      shadow_route: { ...latest.record.shadow_route, production_handover_committed: false },
+      recipient_receipts: [receipt] });
+    return { ok: true, code: 'SHADOW_RECEIPT_CONFIRMED', message_id: messageId,
+      receipt_id: receipt.receipt_id, recipient_received: true, recipient_processed: false,
+      production_handover_committed: false };
+  } catch (error) {
+    return { ok: false, code: 'SHADOW_RECEIPT_WRITE_FAILED_NO_WRITE', error_code: error?.code || 'WRITE_FAILED',
+      message_id: messageId, no_retry: true };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
 module.exports = { validateEnvelope, ingestEnvelope, readMessage, nativeTargetObservation, beginNativeSend,
   recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeSendAccepted, recordNativeSendUnknown,
   recordNativeRecipientReadback, recordNativeHandoffAck, queueMarker, queueAgyContinuation,
   recordQueueContinuationReadback, recordQueueContinuationProcessed, recordPath,
   controllerControlPath, readControllerControlState, commitControllerHandover, commitControllerReturn,
-  sendAgyControllerContinuation, recordAgyControllerContinuationReadback, recordAgyControllerContinuationProcessed };
+  sendAgyControllerContinuation, recordAgyControllerContinuationReadback, recordAgyControllerContinuationProcessed,
+  ingestShadowDeputyRequest, recordShadowDeputyReceipt };

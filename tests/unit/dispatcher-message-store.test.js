@@ -8,7 +8,8 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const { ingestEnvelope, readMessage, beginNativeSend, recordNativeSendAccepted,
   recordNativeSendUnknown, recordNativeRecipientReadback, nativeTargetObservation,
-  recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeHandoffAck } =
+  recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeHandoffAck,
+  ingestShadowDeputyRequest, recordShadowDeputyReceipt } =
   require('../../src/dispatcher/message-store.js');
 const { queueMarker } = require('../../src/dispatcher/message-store.js');
 const { publishSystemEvent } = require('../../src/dispatcher/system-event-outbox.js');
@@ -1857,5 +1858,310 @@ test('AGY Gemini controller continuation binds identity, enforces SEND_INTENT be
       runAgyCli: () => { throw new Error('must not spawn after return'); }
     }).code, 'AGY_CONTROLLER_NOT_ACTIVE_OWNER_NO_SEND');
     assert.equal(readMsg(afterReturnEnv.message_id, { dataRoot: root }).record.delivery_state, 'ACCEPTED_LOCAL_NOT_SENT');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+const crypto = require('node:crypto');
+const sha256 = value => crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
+const SHADOW_SESSION = 'aaaa1111-2222-4333-8444-555566667777';
+const SHADOW_TURN = 'bbbb1111-2222-4333-8444-555566667777';
+const SHADOW_NOW = '2026-12-29T12:05:00.000Z';
+
+function shadowRequest(overrides = {}) {
+  const body = 'Restricted deputy request body for shadow store-only route.\nNo external send permitted.';
+  const base = {
+    schema_version: 1,
+    task_id: 'DOT-INFRA-311-SHADOW-DISPATCH-20261229-1900',
+    task_token: 'DOT_INFRA_311_SHADOW_DISPATCH_20261229_1900',
+    plan_token: 'DOT_INFRA_311_SHADOW_PLAN_20261229_1900',
+    request_id: 'DOT_SHADOW_REQ_20261229_0001',
+    session_id: SHADOW_SESSION,
+    body,
+    body_sha256: sha256(body),
+    observed_controller: {
+      logical_controller_id: 'ctrl:Multiagent_Loop:origin',
+      client_kind: 'codex',
+      session_id: SHADOW_SESSION,
+      controller_class: 'PROJECT_CONTROLLER',
+      role_mode: 'EXECUTION_CONTROL'
+    }
+  };
+  const merged = { ...base, ...overrides };
+  if (overrides.body !== undefined && overrides.body_sha256 === undefined)
+    merged.body_sha256 = sha256(overrides.body);
+  merged.request_sha256 = sha256(JSON.stringify([
+    merged.task_token, merged.task_id, merged.request_id, merged.session_id, merged.body_sha256,
+    JSON.stringify(merged.observed_controller)
+  ]));
+  return merged;
+}
+
+function shadowAck(record) {
+  const route = record.shadow_route;
+  return {
+    session_id: route.session_id,
+    body_sha256: route.body_sha256,
+    anchored_ack: route.anchored_ack,
+    decision_sha256: route.decision_sha256,
+    structured_decision: route.structured_decision,
+    decision_line: route.anchored_ack,
+    source_event_id: 'shadow-event-cli-1',
+    turn_id: SHADOW_TURN
+  };
+}
+
+function messageFiles(root) {
+  const dir = path.join(root, 'dispatcher', 'messages');
+  return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+}
+
+test('shadow deputy request and receipt bind exact identity/hash/ACK, stay store-only, and deduplicate replays', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-shadow-positive-'));
+  try {
+    const request = shadowRequest();
+    const now = () => SHADOW_NOW;
+    const accepted = ingestShadowDeputyRequest(request, { dataRoot: root, now });
+    assert.equal(accepted.ok, true);
+    assert.equal(accepted.code, 'SHADOW_ACCEPTED_LOCAL_NOT_SENT');
+    assert.equal(accepted.no_auto_send, true);
+    assert.equal(accepted.no_retry, true);
+    assert.equal(accepted.recipient_received, false);
+    assert.equal(accepted.recipient_processed, false);
+    assert.equal(accepted.production_handover_committed, false);
+    assert.match(accepted.message_id, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
+    const stored = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(stored.delivery_state, 'SHADOW_ACCEPTED_LOCAL_NOT_SENT');
+    assert.equal(stored.original_body_sha256, request.body_sha256);
+    assert.deepEqual(stored.receipt_levels, { L0_TOOL_ACCEPTED: false, L1_NEW_TURN: false,
+      L2_ANCHORED_ACK: false, L3_EXACT_READBACK: false });
+    assert.equal(stored.shadow_route.anchored_ack,
+      `{"body_sha256":"${request.body_sha256}","decision":"SHADOW_ACCEPTED_LOCAL_NOT_SENT","message_id":"${accepted.message_id}",` +
+      `"no_auto_send":true,"no_retry":true,"production_handover_committed":false,"recipient_processed":false,` +
+      `"recipient_received":false,"request_id":"${request.request_id}","session_id":"${SHADOW_SESSION}",` +
+      `"task_id":"${request.task_id}","task_token":"${request.task_token}"}`);
+    assert.equal(stored.final_body, request.body + '\n\nSHADOW_DECISION ' + stored.shadow_route.anchored_ack);
+    assert.equal(stored.final_body_sha256, sha256(stored.final_body));
+    assert.equal(stored.shadow_route.decision_sha256, sha256(stored.shadow_route.anchored_ack));
+    assert.equal(stored.send_adapter, undefined);
+    assert.equal(stored.send_intent_at, undefined);
+    assert.equal(stored.native_transport, undefined);
+    assert.equal(stored.shadow_route.production_handover_committed, false);
+
+    const replay = ingestShadowDeputyRequest(request, { dataRoot: root, now });
+    assert.equal(replay.code, 'SHADOW_REQUEST_ALREADY_ACCEPTED_NO_SEND');
+    assert.equal(replay.message_id, accepted.message_id);
+
+    const ack = shadowAck(stored);
+    const receipt = recordShadowDeputyReceipt(accepted.message_id, ack, { dataRoot: root, now });
+    assert.equal(receipt.ok, true);
+    assert.equal(receipt.code, 'SHADOW_RECEIPT_CONFIRMED');
+    assert.equal(receipt.recipient_received, true);
+    assert.equal(receipt.recipient_processed, false);
+    assert.equal(receipt.production_handover_committed, false);
+    const afterReceipt = readMessage(accepted.message_id, { dataRoot: root }).record;
+    assert.equal(afterReceipt.delivery_state, 'SHADOW_RECEIPT_CONFIRMED');
+    assert.equal(afterReceipt.receipt_levels.L0_TOOL_ACCEPTED, false);
+    assert.equal(afterReceipt.receipt_levels.L1_NEW_TURN, false);
+    assert.equal(afterReceipt.receipt_levels.L2_ANCHORED_ACK, true);
+    assert.equal(afterReceipt.receipt_levels.L3_EXACT_READBACK, true);
+    assert.equal(afterReceipt.recipient_received, true);
+    assert.equal(afterReceipt.recipient_processed, false);
+    assert.equal(afterReceipt.no_auto_send, true);
+    assert.equal(afterReceipt.no_retry, true);
+    assert.equal(afterReceipt.shadow_route.production_handover_committed, false);
+    assert.equal(afterReceipt.recipient_receipts.length, 1);
+    assert.equal(afterReceipt.recipient_receipts[0].source, 'SHADOW_DEPUTY_ACK');
+    assert.equal(afterReceipt.recipient_receipts[0].confirmed_by, 'restricted_deputy');
+    assert.equal(afterReceipt.recipient_receipts[0].confirmation_basis,
+      'exact_body_hash_and_anchored_structured_decision_line');
+
+    const receiptReplay = recordShadowDeputyReceipt(accepted.message_id, ack, { dataRoot: root, now });
+    assert.equal(receiptReplay.code, 'SHADOW_RECEIPT_ALREADY_CONFIRMED');
+    assert.equal(receiptReplay.receipt_id, receipt.receipt_id);
+    assert.equal(readMessage(accepted.message_id, { dataRoot: root }).record.recipient_receipts.length, 1);
+
+    assert.equal(fs.existsSync(path.join(root, 'dispatcher', 'controller-control')), false);
+    assert.equal(fs.existsSync(path.join(root, 'dispatcher', 'handover-commits')), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('shadow deputy request and receipt CLI commands use dataRoot without body, ACK, or hashes in argv', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-shadow-cli-'));
+  try {
+    const { main } = require('../../src/dispatcher/dispatcher-cli.js');
+    const cliPath = path.resolve(__dirname, '../../src/dispatcher/dispatcher-cli.js');
+    const run = (...args) => {
+      const argv = [cliPath, ...args];
+      const result = cp.spawnSync(process.execPath, argv, {
+        encoding: 'utf8', env: { ...process.env, CONTROLLER_LOOP_ROOT: root }
+      });
+      return { ...result, argv, value: JSON.parse(result.stdout) };
+    };
+    const request = shadowRequest();
+    const requestPath = path.join(root, 'shadow-request.json');
+    fs.writeFileSync(requestPath, JSON.stringify(request), 'utf8');
+    const accept = run('shadow-deputy-request', requestPath);
+    assert.equal(accept.status, 0);
+    assert.equal(accept.value.code, 'SHADOW_ACCEPTED_LOCAL_NOT_SENT');
+    assert.equal(accept.argv.includes(request.body), false);
+    assert.equal(accept.argv.includes(request.body_sha256), false);
+    const stored = readMessage(accept.value.message_id, { dataRoot: root }).record;
+    const ack = shadowAck(stored);
+    const ackPath = path.join(root, 'shadow-ack.json');
+    fs.writeFileSync(ackPath, JSON.stringify(ack), 'utf8');
+    const receipt = run('shadow-deputy-receipt', accept.value.message_id, ackPath);
+    assert.equal(receipt.status, 0);
+    assert.equal(receipt.value.code, 'SHADOW_RECEIPT_CONFIRMED');
+    assert.equal(receipt.value.recipient_received, true);
+    assert.equal(receipt.value.recipient_processed, false);
+    assert.equal(receipt.argv.includes(ack.anchored_ack), false);
+    assert.equal(receipt.argv.includes(ack.decision_sha256), false);
+
+    assert.equal(main(['shadow-deputy-request', requestPath], { dataRoot: root }).code,
+      'SHADOW_REQUEST_ALREADY_ACCEPTED_NO_SEND');
+    assert.equal(main(['shadow-deputy-receipt', accept.value.message_id, ackPath], { dataRoot: root }).code,
+      'SHADOW_RECEIPT_ALREADY_CONFIRMED');
+    fs.writeFileSync(requestPath, '{not json', 'utf8');
+    fs.writeFileSync(ackPath, '{not json', 'utf8');
+    assert.equal(main(['shadow-deputy-request', requestPath], { dataRoot: root }).code, 'SHADOW_REQUEST_INPUT_INVALID');
+    assert.equal(main(['shadow-deputy-receipt', accept.value.message_id, ackPath], { dataRoot: root }).code,
+      'SHADOW_RECEIPT_INPUT_INVALID');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('shadow deputy API fails closed on identity, hash, ACK, state and replay conflicts without writing', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-shadow-negative-'));
+  try {
+    const request = shadowRequest();
+    const now = () => SHADOW_NOW;
+    const badRequests = [
+      ['task_id', { ...request, task_id: 'DOT-INFRA-311-OTHER-20261229-1900' }, 'SHADOW_TASK_ID_MISMATCH_NO_WRITE'],
+      ['task_token', { ...request, task_token: 'DOT_INFRA_311_OTHER_20261229_1900' }, 'SHADOW_TASK_TOKEN_MISMATCH_NO_WRITE'],
+      ['plan_token', { ...request, plan_token: 'DOT_INFRA_311_OTHER_PLAN' }, 'SHADOW_PLAN_TOKEN_MISMATCH_NO_WRITE'],
+      ['request_id', { ...request, request_id: 'SHORT' }, 'SHADOW_REQUEST_ID_INVALID_NO_WRITE'],
+      ['session_id', { ...request, session_id: 'not-a-uuid' }, 'SHADOW_SESSION_ID_INVALID_NO_WRITE'],
+      ['body_sha256', { ...request, body_sha256: sha256('mutated body') }, 'SHADOW_BODY_SHA256_MISMATCH_NO_WRITE'],
+      ['request_sha256', { ...request, request_sha256: sha256('mutated request') },
+        'SHADOW_REQUEST_SHA256_MISMATCH_NO_WRITE'],
+      ['mutated body', { ...request, body: request.body + ' MUTATED' }, 'SHADOW_BODY_SHA256_MISMATCH_NO_WRITE'],
+      ['anonymous controller', { ...request, observed_controller: null },
+        'SHADOW_CONTROLLER_IDENTITY_INVALID_NO_WRITE'],
+      ['AGY Claude controller', { ...request, observed_controller: {
+        logical_controller_id: 'ctrl:Multiagent_Loop:origin',
+        client_kind: 'agy-cli', model: 'claude-sonnet-4.5',
+        session_id: SHADOW_SESSION, role_mode: 'CONSULTATION_ONLY'
+      } }, 'SHADOW_CONTROLLER_IDENTITY_INVALID_NO_WRITE'],
+      ['controller session mismatch', { ...request, observed_controller: {
+        ...request.observed_controller, session_id: SHADOW_TURN
+      } }, 'SHADOW_CONTROLLER_IDENTITY_INVALID_NO_WRITE']
+    ];
+    for (const [label, bad, expected] of badRequests) {
+      const res = ingestShadowDeputyRequest(bad, { dataRoot: root, now });
+      assert.equal(res.ok, false, label);
+      assert.equal(res.code, expected, label);
+      assert.equal(res.no_send, true, label);
+    }
+    assert.deepEqual(messageFiles(root), []);
+
+    const accepted = ingestShadowDeputyRequest(request, { dataRoot: root, now });
+    const messageId = accepted.message_id;
+    const stored = readMessage(messageId, { dataRoot: root }).record;
+    const ack = shadowAck(stored);
+    const receiptBefore = fs.readFileSync(path.join(root, 'dispatcher', 'messages', messageId + '.json'), 'utf8');
+
+    // Duplicate request_id under a different session derives a different identity; no conflict write.
+    const otherSession = shadowRequest({ session_id: SHADOW_TURN, observed_controller: {
+      ...request.observed_controller, session_id: SHADOW_TURN
+    } });
+    assert.equal(ingestShadowDeputyRequest(otherSession, { dataRoot: root, now }).ok, true);
+    const filesBeforeConflict = messageFiles(root).sort();
+
+    // A different body under the same identity cannot be represented by a valid
+    // request (body_sha256 would differ), so simulate an on-disk binding conflict
+    // with the exact derived message id and check the existing record stays intact.
+    const conflictPath = path.join(root, 'dispatcher', 'messages', messageId + '.json');
+    const conflictStored = JSON.parse(fs.readFileSync(conflictPath, 'utf8'));
+    conflictStored.shadow_route.plan_token = 'DOT_INFRA_311_TAMPERED_PLAN';
+    fs.writeFileSync(conflictPath, JSON.stringify(conflictStored), 'utf8');
+    assert.equal(ingestShadowDeputyRequest(request, { dataRoot: root, now }).code,
+      'SHADOW_REQUEST_CONFLICT_NO_RETRY');
+    assert.deepEqual(messageFiles(root).sort(), filesBeforeConflict);
+    fs.writeFileSync(conflictPath, receiptBefore, 'utf8');
+
+    const badAcks = [
+      ['wrong session', { ...ack, session_id: SHADOW_TURN }],
+      ['wrong body hash', { ...ack, body_sha256: sha256('other') }],
+      ['wrong decision hash', { ...ack, decision_sha256: sha256('other') }]
+    ];
+    for (const [label, badAck] of badAcks) {
+      const res = recordShadowDeputyReceipt(messageId, badAck, { dataRoot: root, now });
+      assert.equal(res.ok, false, label);
+      assert.match(res.code, /_NO_WRITE$/, label);
+      assert.equal(res.no_retry, true, label);
+    }
+    const receiptLevelChecks = [
+      ['wrong anchored ACK', { ...ack, anchored_ack: ack.anchored_ack + ' ' },
+        'SHADOW_RECEIPT_BINDING_MISMATCH_NO_WRITE'],
+      ['tampered structured decision', { ...ack, structured_decision: {
+        ...ack.structured_decision, production_handover_committed: true
+      } }, 'SHADOW_RECEIPT_BINDING_MISMATCH_NO_WRITE'],
+      ['tampered decision_line', { ...ack, decision_line: '{}' },
+        'SHADOW_RECEIPT_BINDING_MISMATCH_NO_WRITE'],
+      ['wrong source event', { ...ack, source_event_id: 'bad/event id!' },
+        'SHADOW_RECEIPT_ARGUMENT_INVALID_NO_WRITE'],
+      ['wrong turn', { ...ack, turn_id: SHADOW_SESSION },
+        'SHADOW_RECEIPT_BINDING_MISMATCH_NO_WRITE']
+    ];
+    for (const [label, badAck, expected] of receiptLevelChecks) {
+      const res = recordShadowDeputyReceipt(messageId, badAck, { dataRoot: root, now });
+      assert.equal(res.ok, false, label);
+      assert.equal(res.code, expected, label);
+      assert.equal(res.no_retry, true, label);
+    }
+    assert.equal(recordShadowDeputyReceipt('99999999-9999-4999-8999-999999999999', ack,
+      { dataRoot: root, now }).code, 'MESSAGE_NOT_FOUND');
+    const prodEnvelope = fixture(root, {
+      message_id: '31100001-0000-4000-8000-000000000099',
+      controller_identity: request.observed_controller
+    });
+    assert.equal(ingestEnvelope(prodEnvelope, { dataRoot: root, now }).code, 'ACCEPTED_LOCAL_NOT_SENT');
+    const prodReceipt = recordShadowDeputyReceipt(prodEnvelope.message_id, ack, { dataRoot: root, now });
+    assert.equal(prodReceipt.ok, false);
+    assert.equal(prodReceipt.code, 'SHADOW_RECEIPT_BINDING_MISMATCH_NO_WRITE');
+    assert.equal(fs.readFileSync(path.join(root, 'dispatcher', 'messages', messageId + '.json'), 'utf8'),
+      receiptBefore);
+
+    const confirmed = recordShadowDeputyReceipt(messageId, ack, { dataRoot: root, now });
+    assert.equal(confirmed.code, 'SHADOW_RECEIPT_CONFIRMED');
+    assert.equal(recordShadowDeputyReceipt(messageId, { ...ack, turn_id: SHADOW_TURN,
+      source_event_id: 'shadow-event-cli-2' }, { dataRoot: root, now }).code,
+    'SHADOW_RECEIPT_CONFLICT_NO_WRITE');
+    assert.equal(readMessage(messageId, { dataRoot: root }).record.recipient_receipts.length, 1);
+    assert.equal(fs.existsSync(path.join(root, 'dispatcher', 'controller-control')), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test('concurrent shadow requests publish once and preserve an existing receipt', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-shadow-race-'));
+  try {
+    const request = shadowRequest();
+    const modulePath = require.resolve('../../src/dispatcher/message-store.js');
+    const run = require('node:util').promisify(cp.execFile);
+    const code = `const {ingestShadowDeputyRequest}=require(process.argv[1]);
+      console.log(JSON.stringify(ingestShadowDeputyRequest(JSON.parse(process.argv[3]),
+        {dataRoot:process.argv[2],now:()=>${JSON.stringify(SHADOW_NOW)}})));`;
+    const results = await Promise.all(Array.from({ length: 8 }, async () => {
+      const { stdout } = await run(process.execPath, ['-e', code, modulePath, root, JSON.stringify(request)]);
+      return JSON.parse(stdout);
+    }));
+    assert.equal(results.filter(x => x.code === 'SHADOW_ACCEPTED_LOCAL_NOT_SENT').length, 1);
+    assert.equal(results.filter(x => x.code === 'SHADOW_REQUEST_ALREADY_ACCEPTED_NO_SEND').length, 7);
+    assert.equal(new Set(results.map(x => x.message_id)).size, 1);
+    const id = results[0].message_id;
+    const ack = shadowAck(readMessage(id, { dataRoot: root }).record);
+    assert.equal(recordShadowDeputyReceipt(id, ack, { dataRoot: root }).code, 'SHADOW_RECEIPT_CONFIRMED');
+    assert.equal(ingestShadowDeputyRequest(request, { dataRoot: root }).code, 'SHADOW_REQUEST_ALREADY_ACCEPTED_NO_SEND');
+    assert.equal(readMessage(id, { dataRoot: root }).record.delivery_state, 'SHADOW_RECEIPT_CONFIRMED');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
