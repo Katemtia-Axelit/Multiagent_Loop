@@ -752,3 +752,366 @@ test('EVALUATE_ORDINARY_WORKER_DISPATCH enforces Gemini-only execution, denies C
   assert.equal(unsupportedDenied.allow, false);
   assert.equal(unsupportedDenied.code, 'AGY_MODEL_GROUP_UNSUPPORTED');
 });
+
+test('real legacy unscoped v1 record + observed 95.88%/83.52% Gemini usage preserves UNKNOWN, never infers scope, and enforces active negatives & ordering', () => {
+  const legacyRecord = {
+    schema_version: 1,
+    executor: 'agy-cli',
+    status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE',
+    error_code: 'AGY_QUOTA_EXHAUSTED',
+    source_task_token: 'DOT_INFRA_LEGACY_SAMPLE_20261227_01',
+    source_submission_state: 'UNKNOWN',
+    model: 'Claude Opus 5.5',
+    observed_at: '2026-12-27T18:11:32.373Z',
+    sanitized_message: '5-hour third-party usage limit reached. Resets in 4h26m43s.'
+  };
+  const legacySnapshot = JSON.stringify(legacyRecord);
+
+  const freshGeminiObs = (nowIso) => ([
+    { source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'gemini', window: 'weekly', observed_at: nowIso, remaining_pct: 95.88, exhausted: false },
+    { source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'gemini', window: '5h', observed_at: nowIso, remaining_pct: 83.52, exhausted: false }
+  ]);
+
+  // 1ms before 22:38:15.373Z: fresh 95.88%/83.52% usage must NOT establish scope or bypass the legacy block
+  const preResetIso = '2026-12-27T22:38:15.372Z';
+  const beforeReset = evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    requestedModel: 'gemini-helium-high',
+    observations: freshGeminiObs(preResetIso),
+    agyQuotaStatus: legacyRecord,
+    now: () => new Date(preResetIso)
+  });
+  assert.equal(beforeReset.allow, false);
+  assert.equal(beforeReset.code, 'AGY_GEMINI_5H_QUOTA_UNAVAILABLE_OR_UNKNOWN');
+  assert.equal(beforeReset.five_hour.scope_decision.code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+  assert.equal(beforeReset.five_hour.scope_decision.quota_scope, 'SHARED_OR_UNKNOWN');
+
+  // At exact reset 22:38:15.373Z: verified countdown retires the quota block; original record & UNKNOWN state remain untouched
+  const atResetIso = '2026-12-27T22:38:15.373Z';
+  const atReset = evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    requestedModel: 'gemini-helium-high',
+    observations: freshGeminiObs(atResetIso),
+    agyQuotaStatus: legacyRecord,
+    now: () => new Date(atResetIso)
+  });
+  assert.equal(atReset.allow, true);
+  assert.equal(atReset.code, 'AGY_GEMINI_WORKER_DISPATCH_ALLOWED');
+  assert.equal(atReset.weekly_remaining_pct, 95.88);
+  assert.equal(atReset.five_hour_observation.remaining_pct, 83.52);
+  assert.equal(JSON.stringify(legacyRecord), legacySnapshot);
+  assert.equal(legacyRecord.source_submission_state, 'UNKNOWN');
+
+  // Genuinely unknown unbounded legacy record (no countdown/expiry) remains blocked even after reset time
+  const unknownUnbounded = {
+    ...legacyRecord,
+    sanitized_message: '5-hour usage limit reached.'
+  };
+  const unboundedDenied = evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    requestedModel: 'gemini-helium-high',
+    observations: freshGeminiObs(atResetIso),
+    agyQuotaStatus: unknownUnbounded,
+    now: () => new Date(atResetIso)
+  });
+  assert.equal(unboundedDenied.allow, false);
+  assert.equal(unboundedDenied.code, 'AGY_GEMINI_5H_QUOTA_UNAVAILABLE_OR_UNKNOWN');
+  assert.equal(unboundedDenied.five_hour.scope_decision.code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
+
+  // Active same-provider (gemini) exhaustion blocks even with fresh 95.88%/83.52%
+  const activeSameProvider = evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    requestedModel: 'gemini-4-hydrogen-high',
+    observations: freshGeminiObs(atResetIso),
+    agyQuotaStatus: {
+      schema_version: 2,
+      executor: 'agy-cli',
+      status: 'EXHAUSTED',
+      failure_category: 'QUOTA_EXHAUSTED',
+      overage_policy: 'DENY_PAID_OVERAGE',
+      scope: 'PROVIDER_GROUP',
+      model_group: 'gemini',
+      model: 'gemini-helium-high',
+      groups: [{
+        status: 'EXHAUSTED',
+        failure_category: 'QUOTA_EXHAUSTED',
+        overage_policy: 'DENY_PAID_OVERAGE',
+        scope: 'PROVIDER_GROUP',
+        model_group: 'gemini',
+        model: 'gemini-helium-high',
+        expires_at: '2026-12-27T23:30:00.000Z'
+      }]
+    },
+    now: () => new Date(atResetIso)
+  });
+  assert.equal(activeSameProvider.allow, false);
+  assert.equal(activeSameProvider.code, 'AGY_GEMINI_5H_QUOTA_UNAVAILABLE_OR_UNKNOWN');
+  assert.equal(activeSameProvider.five_hour.scope_decision.code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+
+  // Ordering & expiry: expired shared + active claude-third-party allows Gemini; active shared + expired claude blocks Gemini
+  const expiredSharedActiveClaude = {
+    schema_version: 2,
+    executor: 'agy-cli',
+    status: 'EXHAUSTED',
+    failure_category: 'QUOTA_EXHAUSTED',
+    overage_policy: 'DENY_PAID_OVERAGE',
+    scope: 'PROVIDER_GROUP',
+    model_group: 'claude-third-party',
+    model: 'claude-opus-5-5-medium',
+    groups: [
+      {
+        status: 'EXHAUSTED',
+        failure_category: 'QUOTA_EXHAUSTED',
+        overage_policy: 'DENY_PAID_OVERAGE',
+        scope: 'SHARED_OR_UNKNOWN',
+        model_group: 'SHARED_OR_UNKNOWN',
+        model: null,
+        expires_at: '2026-12-27T22:38:15.373Z'
+      },
+      {
+        status: 'EXHAUSTED',
+        failure_category: 'QUOTA_EXHAUSTED',
+        overage_policy: 'DENY_PAID_OVERAGE',
+        scope: 'PROVIDER_GROUP',
+        model_group: 'claude-third-party',
+        model: 'claude-opus-5-5-medium',
+        expires_at: '2026-12-28T01:00:00.000Z'
+      }
+    ]
+  };
+  assert.equal(evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    requestedModel: 'gemini-4-hydrogen-high',
+    observations: freshGeminiObs(atResetIso),
+    agyQuotaStatus: expiredSharedActiveClaude,
+    now: () => new Date(atResetIso)
+  }).allow, true);
+
+  const activeSharedExpiredClaude = {
+    ...expiredSharedActiveClaude,
+    scope: 'SHARED_OR_UNKNOWN',
+    model_group: 'SHARED_OR_UNKNOWN',
+    model: null,
+    groups: [
+      { ...expiredSharedActiveClaude.groups[1], expires_at: '2026-12-27T22:00:00.000Z' },
+      { ...expiredSharedActiveClaude.groups[0], expires_at: '2026-12-28T01:00:00.000Z' }
+    ]
+  };
+  assert.equal(evaluateControllerAction({
+    action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
+    requestedModel: 'gemini-4-hydrogen-high',
+    observations: freshGeminiObs(atResetIso),
+    agyQuotaStatus: activeSharedExpiredClaude,
+    now: () => new Date(atResetIso)
+  }).allow, false);
+});
+
+test('ordinary AGY Plan preflight and Build invokeBuildOnce enforce the same scoped policy, Gemini weekly >50%, and usable 5h offline', async () => {
+  const crypto = require('node:crypto');
+  const controllerDispatch = require('../../src/dispatch/controller-dispatch-task.js');
+  const agyRunner = require('../../src/driver/agy-primary-task-runner.js');
+  const { writeTaskBinding } = require('../../src/core/cursor-wake-binding-store.js');
+  const { workspacePath } = require('../../src/core/workspace-registry.js');
+
+  const sha = (value) => crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-plan-build-gate-'));
+  try {
+    const taskToken = 'DOT_INFRA_AGY_GATE_TEST_20261230_0001';
+    const planToken = 'DOT_INFRA_AGY_GATE_PLAN_20261230_0001';
+    const taskId = 'DOT-INFRA-AGY-GATE-TEST-20261230-0001';
+    const workspace = workspacePath('multiagent-loop');
+
+    const manifest = {
+      schema_version: 1,
+      task_token: taskToken,
+      task_id: taskId,
+      batch_id: 'BATCH_GATE_20261230',
+      purpose: 'Verify ordinary AGY Plan and Build quota gate parity offline.',
+      executor: 'agy-cli',
+      mode: 'Plan',
+      mutation: 'READ_ONLY',
+      allowed_write_files: [],
+      build_mutation: 'ALLOW',
+      build_allowed_write_files: ['src/core/agy-cli-contract.js'],
+      plan_model_profile: { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false },
+      build_model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+      deliverables: ['Plan', 'Build'],
+      max_tool_calls: 10,
+      max_debug_cycles: 1,
+      workspace,
+      plan_token: planToken
+    };
+    const body = 'Inspect and verify the ordinary AGY Plan and Build quota gate strictly offline without touching any shared runtime state or external messaging channels. Keep everything deterministic and synthetic.';
+    const envelope = controllerDispatch.contract(manifest, body, { root });
+
+    const planFile = path.join(root, 'state', 'agy-plans', `${taskToken}.plan.md`);
+    fs.mkdirSync(path.dirname(planFile), { recursive: true });
+    fs.writeFileSync(planFile, `TASK_TOKEN: ${taskToken}\nPlan ok.\nPLAN_TOKEN: ${planToken}\n`, 'utf8');
+    const planSha = sha(fs.readFileSync(planFile));
+
+    const reviewFile = path.join(root, 'reviews', `${taskToken}.json`);
+    fs.mkdirSync(path.dirname(reviewFile), { recursive: true });
+    fs.writeFileSync(reviewFile, JSON.stringify({
+      schema_version: 1, task_token: taskToken, task_id: taskId, decision: 'ACCEPTED'
+    }, null, 2) + '\n', 'utf8');
+    const reviewSha = sha(fs.readFileSync(reviewFile));
+
+    const binding = {
+      schema_version: 1,
+      executor: 'agy-cli',
+      state: 'ARMED',
+      no_retry: true,
+      phase: 'BuildComplete',
+      task_id: taskId,
+      task_token: taskToken,
+      plan_token: planToken,
+      expected_workspace: path.resolve(workspace),
+      expected_model: 'gemini-4-hydrogen-high',
+      plan_expected_model: 'gemini-helium-high',
+      build_expected_model: 'gemini-4-hydrogen-high',
+      conversation_id: AGY_UUID,
+      plan_local_invocation_id: 'agy_inv_11111111-2222-4333-8444-555555555555',
+      plan_provider_generation_id: null,
+      plans_directory: path.dirname(planFile),
+      build_plan_file: planFile,
+      build_plan_sha256: planSha,
+      plan_review_sha256: reviewSha
+    };
+    writeTaskBinding(root, binding, { skipCompatPointer: true });
+
+    const quotaPath = agyRunner.quotaStatusPath(root);
+    const writeQuota = (obj) => {
+      fs.mkdirSync(path.dirname(quotaPath), { recursive: true });
+      fs.writeFileSync(quotaPath, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+    };
+    const makeProbe = (weeklyPct, fiveHourPct, nowIso) => () => ({
+      ok: true,
+      status: 'OBSERVED',
+      source: 'AGY_CLI_USAGE_JSON',
+      observed_at: nowIso,
+      observations: [
+        { source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'gemini', window: 'weekly', observed_at: nowIso, remaining_pct: weeklyPct, exhausted: weeklyPct <= 0 },
+        { source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'gemini', window: '5h', observed_at: nowIso, remaining_pct: fiveHourPct, exhausted: fiveHourPct <= 0 }
+      ]
+    });
+
+    const intentFile = path.join(root, 'state', 'agy-build-invocations', `${taskToken}.json`);
+    const nowAt = (iso) => () => new Date(iso);
+    const stubPrepare = () => ({ stage: 'VALIDATED', sha256: 'A'.repeat(64) });
+    const stubInvoke = () => ({ stage: 'PREFLIGHT', code: 'READY_FOR_AGY_CLI_DISPATCH', sha256: 'A'.repeat(64), report: {} });
+
+    // 1. Weekly <= 50% (50%) denies both Plan preflight and Build invokeBuildOnce before writing build intent
+    await assert.rejects(
+      () => Promise.resolve().then(() => controllerDispatch.preflight(manifest, envelope, {
+        root, now: nowAt(NOW_ISO), prepareFn: stubPrepare, invokeFn: stubInvoke, probeUsageFn: makeProbe(50, 83.52, NOW_ISO)
+      })),
+      /AGY_GEMINI_WEEKLY_RESERVE_PROTECTED/
+    );
+    await assert.rejects(
+      () => controllerDispatch.invokeBuildOnce(manifest, envelope, {
+        root, workspace, now: nowAt(NOW_ISO), probeUsageFn: makeProbe(50, 83.52, NOW_ISO)
+      }),
+      /AGY_GEMINI_WEEKLY_RESERVE_PROTECTED/
+    );
+    assert.equal(fs.existsSync(intentFile), false);
+
+    // 2. Usable 5h missing/exhausted (0%) denies both Plan and Build
+    await assert.rejects(
+      () => Promise.resolve().then(() => controllerDispatch.preflight(manifest, envelope, {
+        root, now: nowAt(NOW_ISO), prepareFn: stubPrepare, invokeFn: stubInvoke, probeUsageFn: makeProbe(95.88, 0, NOW_ISO)
+      })),
+      /AGY_GEMINI_5H_QUOTA_EXHAUSTED/
+    );
+    await assert.rejects(
+      () => controllerDispatch.invokeBuildOnce(manifest, envelope, {
+        root, workspace, now: nowAt(NOW_ISO), probeUsageFn: makeProbe(95.88, 0, NOW_ISO)
+      }),
+      /AGY_GEMINI_5H_QUOTA_EXHAUSTED/
+    );
+    assert.equal(fs.existsSync(intentFile), false);
+
+    // 3. Pre-expiry legacy v1 record in quota-status.json blocks both Plan and Build even with 95.88% / 83.52%
+    const preResetIso = '2026-12-27T22:38:15.372Z';
+    const legacyV1 = {
+      schema_version: 1,
+      executor: 'agy-cli',
+      status: 'EXHAUSTED',
+      failure_category: 'QUOTA_EXHAUSTED',
+      overage_policy: 'DENY_PAID_OVERAGE',
+      error_code: 'AGY_QUOTA_EXHAUSTED',
+      source_task_token: 'DOT_INFRA_LEGACY_SAMPLE_20261227_01',
+      source_submission_state: 'UNKNOWN',
+      model: 'claude-opus-5-5-medium',
+      observed_at: '2026-12-27T18:11:32.373Z',
+      sanitized_message: '5-hour third-party usage limit reached. Resets in 4h26m43s.'
+    };
+    writeQuota(legacyV1);
+    await assert.rejects(
+      () => Promise.resolve().then(() => controllerDispatch.preflight(manifest, envelope, {
+        root, now: nowAt(preResetIso), prepareFn: stubPrepare, invokeFn: stubInvoke, probeUsageFn: makeProbe(95.88, 83.52, preResetIso)
+      })),
+      /AGY_GEMINI_5H_QUOTA_UNAVAILABLE_OR_UNKNOWN/
+    );
+    await assert.rejects(
+      () => controllerDispatch.invokeBuildOnce(manifest, envelope, {
+        root, workspace, now: nowAt(preResetIso), probeUsageFn: makeProbe(95.88, 83.52, preResetIso)
+      }),
+      /AGY_GEMINI_5H_QUOTA_UNAVAILABLE_OR_UNKNOWN/
+    );
+    assert.equal(fs.existsSync(intentFile), false);
+
+    // 4. Direct executeBuild defense-in-depth also blocks pre-reset without spawning agy
+    fs.mkdirSync(path.dirname(intentFile), { recursive: true });
+    const directIntent = {
+      schema_version: 1,
+      executor: 'agy-cli',
+      task_id: taskId,
+      task_token: taskToken,
+      plan_token: planToken,
+      status: 'BUILD_EXEC_INTENT_NO_RETRY',
+      no_retry: true,
+      conversation_id: AGY_UUID,
+      local_invocation_id: 'agy_inv_22222222-2222-4333-8444-555555555555'
+    };
+    fs.writeFileSync(intentFile, JSON.stringify(directIntent, null, 2) + '\n', 'utf8');
+    await assert.rejects(
+      () => agyRunner.executeBuild({
+        root,
+        e: envelope,
+        binding,
+        intentFile,
+        intent: directIntent,
+        approvedFiles: [],
+        base: null,
+        buildPrompt: 'Execute reviewed Plan.',
+        agyExe: path.join(root, 'nonexistent-agy-exe'),
+        now: nowAt(preResetIso)
+      }),
+      /AGY_QUOTA_EXHAUSTED_NO_RETRY/
+    );
+    const blockedIntent = JSON.parse(fs.readFileSync(intentFile, 'utf8'));
+    assert.equal(blockedIntent.submission_state, 'NOT_SUBMITTED');
+    assert.equal(blockedIntent.failure_category, 'QUOTA_EXHAUSTED');
+    assert.equal(blockedIntent.no_retry, true);
+
+    // 5. After exact reset 22:38:15.373Z with 95.88%/83.52%, Plan preflight & Build gate authorization succeed and quota-status.json remains unmutated
+    const atResetIso = '2026-12-27T22:38:15.373Z';
+    const ready = controllerDispatch.preflight(manifest, envelope, {
+      root, now: nowAt(atResetIso), prepareFn: stubPrepare, invokeFn: stubInvoke, probeUsageFn: makeProbe(95.88, 83.52, atResetIso)
+    });
+    assert.equal(ready.stage, 'PREFLIGHT');
+    assert.equal(ready.quota_gate.weekly_remaining_pct, 95.88);
+    assert.equal(ready.quota_gate.five_hour_remaining_pct, 83.52);
+    const buildGateAuth = controllerDispatch.assertControllerDispatchAuthorized(root, manifest, envelope, {
+      now: nowAt(atResetIso), probeUsageFn: makeProbe(95.88, 83.52, atResetIso)
+    });
+    assert.equal(buildGateAuth.authorized, true);
+    assert.equal(buildGateAuth.quota_gate.build_model, 'gemini-4-hydrogen-high');
+    assert.equal(buildGateAuth.quota_gate.weekly_remaining_pct, 95.88);
+    assert.equal(JSON.parse(fs.readFileSync(quotaPath, 'utf8')).source_submission_state, 'UNKNOWN');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

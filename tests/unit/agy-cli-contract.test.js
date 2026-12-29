@@ -25,19 +25,41 @@ test('unscoped v1 countdown expires only the shared restriction at its original 
   const legacy = { schema_version: 1, executor: 'agy-cli', status: 'EXHAUSTED',
     failure_category: 'QUOTA_EXHAUSTED', overage_policy: 'DENY_PAID_OVERAGE',
     error_code: 'AGY_QUOTA_EXHAUSTED', source_task_token: TASK_TOKEN,
+    source_submission_state: 'UNKNOWN',
     model: 'claude-opus-5-5-medium', observed_at: '2026-12-27T18:11:32.373Z',
     sanitized_message: '5-hour third-party usage limit reached. Resets in 4h26m43s.' };
+  const legacySnapshot = JSON.stringify(legacy);
   const decision = (record, model, time) => c.quotaScopeAllows(model, record, { now: () => new Date(time) });
+  for (const variant of [legacy, { ...legacy, model: 'Claude Opus 5.5' }]) {
+    for (const model of ['claude-sonnet-5-5-medium', 'gemini-4-neon-high', 'gemini-helium-high']) {
+      const before = decision(variant, model, '2026-12-27T22:38:15.372Z');
+      assert.equal(before.allow, false);
+      assert.equal(before.quota_scope, c.QUOTA_SCOPE_SHARED);
+      const atReset = decision(variant, model, '2026-12-27T22:38:15.373Z');
+      assert.equal(atReset.allow, true);
+      assert.equal(atReset.code, 'QUOTA_EVIDENCE_EXPIRED_NO_ACTIVE_EXHAUSTION');
+      assert.equal(atReset.quota_scope, c.QUOTA_SCOPE_SHARED);
+      assert.equal(atReset.quota_group, c.QUOTA_SCOPE_SHARED);
+    }
+  }
+  assert.equal(JSON.stringify(legacy), legacySnapshot);
   for (const model of ['claude-sonnet-5-5-medium', 'gemini-4-neon-high']) {
-    assert.equal(decision(legacy, model, '2026-12-27T22:38:15.372Z').allow, false);
-    assert.equal(decision(legacy, model, '2026-12-27T22:38:15.373Z').allow, true);
     for (const change of [{ scope: 'invalid' }, { model_group: 'claude-third-party' },
       { executor: 'other' }, { sanitized_message: '5-hour limit reached.' },
       { sanitized_message: 'Resets in 4h26m43s. Resets in 2h00m00s.' },
-      { observed_at: 'invalid' }, { reset_at: 'invalid' }]) {
-      assert.equal(decision({ ...legacy, ...change }, model, '2026-12-27T23:00:00Z').allow, false);
+      { observed_at: 'invalid' }, { reset_at: 'invalid' },
+      { expires_at: '2026-12-27T22:38:15.373Z' }, { expires_at: '2026-12-27T23:00:00.000Z' }]) {
+      assert.equal(decision({ ...legacy, ...change }, model, '2026-12-27T23:59:59.000Z').allow, false);
     }
   }
+  assert.equal(c.quotaLegacyEvidenceConsistent({
+    ...legacy, scope: c.QUOTA_SCOPE_PROVIDER_GROUP, model_group: 'claude-third-party',
+    expires_at: '2026-12-27T22:38:15.373Z'
+  }), true);
+  assert.equal(c.quotaLegacyEvidenceConsistent({
+    ...legacy, scope: c.QUOTA_SCOPE_PROVIDER_GROUP, model_group: 'claude-third-party',
+    expires_at: '2026-12-27T23:00:00.000Z'
+  }), false);
 });
 
 test('user AGY profiles map to the locally listed CLI IDs without broadening effort or context', () => {
@@ -505,12 +527,18 @@ test('multi-group quota evidence respects actual expiry and fails closed on miss
   const claudeExpired = status([entry('claude-opus-5-5-medium', past), entry('gemini-helium-high')]);
   assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', claudeExpired, { now }).allow, true);
   assert.equal(c.quotaScopeAllows('gemini-4-neon-low', claudeExpired, { now }).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  // Unlisted/unknown requested model fails closed whenever any active v2 restriction exists.
+  const unknownOnActiveV2 = c.quotaScopeAllows('unlisted-model', claudeExpired, { now });
+  assert.equal(unknownOnActiveV2.allow, false);
+  assert.equal(unknownOnActiveV2.code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
   // Reverse order: expired Gemini, unexpired Claude.
   const geminiExpired = status([entry('gemini-helium-high', past), entry('claude-opus-5-5-medium')]);
   assert.equal(c.quotaScopeAllows('gemini-4-neon-low', geminiExpired, { now }).allow, true);
   assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', geminiExpired, { now }).code, 'QUOTA_EXHAUSTED_SAME_PROVIDER_GROUP');
+  assert.equal(c.quotaScopeAllows('unlisted-model', geminiExpired, { now }).code, 'QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE');
   // All expired means no active exhaustion; no reset time is invented.
   assert.equal(c.quotaScopeAllows('claude-sonnet-5-5-medium', status([entry('claude-opus-5-5-medium', past)]), { now }).allow, true);
+  assert.equal(c.quotaScopeAllows('unlisted-model', status([entry('claude-opus-5-5-medium', past)]), { now }).allow, true);
 
   // Legacy single-record read compatibility (no schema_version/groups) requires valid scope and matching group.
   const legacy = { status: 'EXHAUSTED', failure_category: 'QUOTA_EXHAUSTED',
