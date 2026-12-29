@@ -8,6 +8,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const { CODE_ROOT } = require('../../src/core/paths.js');
+const agyContract = require('../../src/core/agy-cli-contract.js');
 const isolatedBinding = require('../../src/core/isolated-hook-binding.js');
 const {
   ingestIsolatedDeputyRequest,
@@ -19,7 +20,8 @@ const {
   commitControllerReturn,
   computeRunnerManifestSha256,
   computeIsolatedDeputyRequestSha256,
-  computeIsolatedDecisionSha256
+  computeIsolatedDecisionSha256,
+  computeIsolatedDecisionBindingSha256
 } = require('../../src/dispatcher/message-store.js');
 const {
   assertIsolatedDataRoot,
@@ -43,6 +45,23 @@ const CONV_UUID = '99aa1122-3344-4555-8666-777788889999';
 const NOW_ISO = '2026-12-29T22:00:00.000Z';
 const OBS_ISO = '2026-12-29T21:58:00.000Z';
 const NOW_FN = () => new Date(NOW_ISO);
+
+test('caller evidence cannot replace missing public AGY files', async () => {
+  await withIsolatedRootAndWorkspace(async (root) => {
+    const fx = makeFixture(root);
+    assert.ok(fx.publicAgy.journal);
+    fs.unlinkSync(path.join(root, 'state', 'agy-cli', fx.request.task_token + '.agent.json'));
+    const journalResult = ingestIsolatedDeputyRequest(fx.request, {
+      dataRoot: root, now: NOW_FN, publicAgyJournal: fx.publicAgy.journal
+    });
+    assert.equal(journalResult.ok, false);
+    assert.equal(journalResult.no_send, true);
+    fs.unlinkSync(path.join(root, 'state', 'agy-cli', fx.request.task_token + '.agent.events.jsonl'));
+    const result = ingestFixtureRequest(fx, root);
+    assert.equal(result.ok, false);
+    assert.equal(result.no_send, true);
+  });
+});
 
 function makeControllers() {
   const origin = {
@@ -168,7 +187,7 @@ function makeFixture(workspace, overrides = {}) {
   const bodySha256 = sha256(body);
   const runnerManifestSha256 = overrides.runner_manifest_sha256 || computeRunnerManifestSha256(manifest);
   const structuredDecision = Object.prototype.hasOwnProperty.call(overrides, 'structured_decision')
-    ? overrides.structured_decision
+    ? JSON.parse(JSON.stringify(overrides.structured_decision))
     : {
         schema_version: 1,
         kind: 'ISOLATED_DEPUTY_DECISION',
@@ -196,10 +215,26 @@ function makeFixture(workspace, overrides = {}) {
           logical_controller_id: effectiveDeputy.logical_controller_id,
           session_id: effectiveDeputy.session_id,
           model: effectiveDeputy.model,
+          conversation_id: CONV_UUID,
           local_invocation_id: 'agy_inv_78fd4745-df10-4597-9ec6-b49e5490259d',
           observed_at: decisionIssuedAt
         }
       };
+  const agy = overrides.publicAgy === false
+    ? null
+    : (() => {
+      const sp = structuredDecision?.agy_session_proof;
+      if (!sp) return null;
+      const subject = { ...structuredDecision, agy_session_proof: {
+        ...sp,
+        response_sha256: 'B'.repeat(64),
+        events_sha256: 'A'.repeat(64)
+      } };
+      const built = makePublicAgyEvidence({ decision: subject, declaredDecisionSha256: computeIsolatedDecisionSha256(subject), dataRoot: workspace, mutation: overrides.publicAgyMutation });
+      sp.response_sha256 = built.journal.response_sha256;
+      sp.events_sha256 = built.journal.events_sha256;
+      return { ...built, evidence: { ...built.evidence, visible_response: built.response }, publicAgyResponse: built.response, declaredDecisionSha256: computeIsolatedDecisionSha256(subject), responseSha: built.journal.response_sha256 };
+    })();
   const decisionSha256 = overrides.decision_sha256 ||
     computeIsolatedDecisionSha256(structuredDecision) ||
     sha256(JSON.stringify({ kind: 'ISOLATED_DEPUTY_DECISION', task_token: taskToken }));
@@ -230,10 +265,124 @@ function makeFixture(workspace, overrides = {}) {
     structuredDecision,
     manifest,
     body,
-    request: mergedRequest
+    request: mergedRequest,
+    publicAgy: agy
   };
 }
 
+function makePublicAgyEvidence({ decision, declaredDecisionSha256, dataRoot, mutation = null }) {
+  const taskId = decision.task_id;
+  const taskToken = decision.task_token;
+  const sp = decision.agy_session_proof;
+  const journalFile = path.join(dataRoot, 'state', 'agy-cli', taskToken + '.agent.json');
+  const eventsFile = path.join(dataRoot, 'state', 'agy-cli', taskToken + '.agent.events.jsonl');
+  const response = (
+    'TASK_ID: ' + taskId + '\n' +
+    'DECLARED_DECISION_SHA256: ' + declaredDecisionSha256 + '\n' +
+    'DECLARED_BINDING_SHA256: ' + computeIsolatedDecisionBindingSha256(decision) + '\n' +
+    'ISOLATED_DEPUTY_DECISION ' + JSON.stringify(decision) + '\n' +
+    'TASK_TOKEN: ' + taskToken
+  );
+  const init = agyContract.parseStreamJsonLine(JSON.stringify({
+    type: 'init',
+    timestamp: OBS_ISO,
+    conversation_id: sp.conversation_id,
+    model: decision.deputy_controller.model,
+    cli_version: '1.0'
+  }), { seq: 1, nowIso: () => OBS_ISO });
+  const result = agyContract.parseStreamJsonLine(JSON.stringify({
+    type: 'result',
+    timestamp: OBS_ISO,
+    conversation_id: sp.conversation_id,
+    status: 'SUCCESS',
+    is_error: false,
+    response,
+    response_sha256: sha256(response),
+    response_chars: response.length,
+    visible_response_sanitized: response,
+    visible_response_truncated: false
+  }), { seq: 2, nowIso: () => OBS_ISO });
+  const diskEvents = [init, result].map((event) => {
+    const copy = { ...event };
+    delete copy._visible_response;
+    return copy;
+  });
+  const eventsText = diskEvents.map((event) => JSON.stringify(event)).join('\n') + '\n';
+  const responseSha = sha256(response);
+  const eventsSha = sha256(eventsText);
+  const journal = {
+    executor: 'agy-cli',
+    phase: 'agent',
+    mode: 'Agent',
+    task_token: taskToken,
+    task_id: taskId,
+    status: 'COMPLETED',
+    submission_state: 'SUBMITTED',
+    no_retry: true,
+    exit_code: 0,
+    model_verified: true,
+    requested_model: decision.deputy_controller.model,
+    observed_model: decision.deputy_controller.model,
+    local_invocation_id: sp.local_invocation_id,
+    conversation_id: sp.conversation_id,
+    events_truncated: false,
+    events_dropped_count: 0,
+    visible_response_truncated: false,
+    visible_response_complete: true,
+    response_sha256: responseSha,
+    response_chars: response.length,
+    events_sha256: eventsSha,
+    events_file: eventsFile,
+    schema_version: 1,
+    started_at: OBS_ISO,
+    journal_file: journalFile,
+    runner_pid: null,
+    completed_at: OBS_ISO
+  };
+  const journalText = JSON.stringify(journal, null, 2) + '\n';
+  const evidence = {
+    kind: 'PUBLIC_AGY_DECISION_EVIDENCE',
+    schema_version: 1,
+    terminal_verifiable: true,
+    truncated: false,
+    redacted: false,
+    diagnostic_only: false,
+    length_verified: true,
+    sha256_verified: true,
+    model_verified: true,
+    visible_response_truncated: false,
+    events_truncated: false,
+    events_dropped_count: 0,
+    exit_code: 0,
+    status: 'COMPLETED',
+    submission_state: 'SUBMITTED',
+    no_retry: true,
+    executor: 'agy-cli',
+    phase: 'agent',
+    mode: 'Agent',
+    task_token: taskToken,
+    task_id: taskId,
+    conversation_id: sp.conversation_id,
+    local_invocation_id: sp.local_invocation_id,
+    requested_model: decision.deputy_controller.model,
+    observed_model: decision.deputy_controller.model,
+    response_sha256: responseSha,
+    response_chars: response.length,
+    events_sha256: eventsSha,
+    events: mutation ? mutation({ diskEvents, journal }) || diskEvents : diskEvents,
+    journal_file: journalFile,
+    events_file: eventsFile,
+    journal_sha256: sha256(journalText),
+    visible_response: response,
+    observed_at: OBS_ISO
+  };
+  const agyDir = path.join(dataRoot, 'state', 'agy-cli');
+  fs.mkdirSync(agyDir, { recursive: true });
+  const mutated = mutation ? mutation({ diskEvents, journal }) : null;
+  fs.writeFileSync(journalFile, mutated?.journal ? JSON.stringify(mutated.journal, null, 2) + '\n' : journalText);
+  fs.writeFileSync(eventsFile, eventsText);
+  return { evidence, journal, response, eventsText, diskEvents };
+}
 function registerIsolatedHooks(workspace, taskToken, dataRoot = workspace, adapterPath = path.join(CODE_ROOT, 'src', 'watchers', 'cursor-lifecycle-hook.js')) {
   const hooksDir = path.join(workspace, '.cursor');
   fs.mkdirSync(hooksDir, { recursive: true });
@@ -248,6 +397,17 @@ function registerIsolatedHooks(workspace, taskToken, dataRoot = workspace, adapt
   );
 }
 
+function ingestFixtureRequest(fx, root, overrides = {}) {
+  return ingestIsolatedDeputyRequest(fx.request, {
+    dataRoot: root,
+    now: NOW_FN,
+    ...(fx.publicAgy ? {
+      publicAgyResponse: fx.publicAgy.publicAgyResponse,
+      publicAgyEvidence: fx.publicAgy.evidence
+    } : {}),
+    ...overrides
+  });
+}
 function withIsolatedRootAndWorkspace(fn) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'iso-deputy-unit-')));
   const priorWs = process.env.CONTROLLER_LOOP_WS_MAIN;
@@ -265,13 +425,13 @@ test('positive isolated AGY Gemini deputy dispatch binds Runner transcript & DOM
   await withIsolatedRootAndWorkspace(async (root) => {
     const fx = makeFixture(root);
     registerIsolatedHooks(root, fx.request.task_token);
-    const accepted = ingestIsolatedDeputyRequest(fx.request, { dataRoot: root, now: NOW_FN });
+    const accepted = ingestFixtureRequest(fx, root);
     assert.equal(accepted.ok, true);
     assert.equal(accepted.code, 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT');
     assert.equal(accepted.production_handover_committed, false);
     assert.equal(accepted.no_retry, true);
 
-    const replay = ingestIsolatedDeputyRequest(fx.request, { dataRoot: root, now: NOW_FN });
+    const replay = ingestFixtureRequest(fx, root);
     assert.equal(replay.ok, true);
     assert.equal(replay.code, 'ISOLATED_DEPUTY_ALREADY_ACCEPTED_NO_SEND');
     assert.equal(replay.message_id, accepted.message_id);
@@ -334,7 +494,7 @@ test('positive isolated AGY Gemini deputy dispatch binds Runner transcript & DOM
       request_id: 'DOT_ISO_REQ_20261229_0002'
     });
     registerIsolatedHooks(root, fxDom.request.task_token);
-    const acceptedDom = ingestIsolatedDeputyRequest(fxDom.request, { dataRoot: root, now: NOW_FN });
+    const acceptedDom = ingestFixtureRequest(fxDom, root);
     const resDom = await dispatchIsolatedDeputyTask({
       messageId: acceptedDom.message_id,
       dataRoot: root,
@@ -458,8 +618,10 @@ test('symlink/junction alias to production DATA_ROOT and non-production junction
 test('negative admission, identity, hash, quota, boundary, stale decision, and store-only receipt checks', async () => {
   await withIsolatedRootAndWorkspace(async (root) => {
     const fx = makeFixture(root);
+    const publicFiles = [fx.publicAgy.evidence.journal_file, fx.publicAgy.evidence.events_file]
+      .map(file => [file, fs.readFileSync(file)]);
     registerIsolatedHooks(root, fx.request.task_token);
-    const accepted = ingestIsolatedDeputyRequest(fx.request, { dataRoot: root, now: NOW_FN });
+    const accepted = ingestFixtureRequest(fx, root);
     assert.equal(accepted.ok, true);
 
     // 1. execute !== true refused
@@ -484,7 +646,7 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
       role_mode: 'EXECUTION_CONTROL',
       model: 'claude-opus-5-5-medium'
     };
-    const claudeFx = makeFixture(root, { deputy_controller: claudeDeputy });
+    const claudeFx = makeFixture(root, { deputy_controller: claudeDeputy, publicAgy: false });
     assert.equal(
       ingestIsolatedDeputyRequest(claudeFx.request, { dataRoot: root, now: NOW_FN }).code,
       'AGY_CLAUDE_CONSULTATION_ONLY_NO_CONTROL'
@@ -495,7 +657,7 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         switchEvidence: fx.switchEvidence,
         dataRoot: root,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
       }).code,
       'AGY_CLAUDE_CONSULTATION_ONLY_NO_CONTROL'
     );
@@ -553,14 +715,20 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
       ['body sha mismatch', { ...fx.request, body_sha256: sha256('tampered') }, 'ISOLATED_DEPUTY_BODY_SHA256_MISMATCH_NO_WRITE'],
       ['request sha mismatch', { ...fx.request, request_sha256: sha256('tampered') }, 'ISOLATED_DEPUTY_REQUEST_SHA256_MISMATCH_NO_WRITE'],
       ['stale decision at ingest', makeFixture(root, {
+        task_token: 'DOT_INFRA_311_ISO_STALE_20261230_01',
+        task_id: 'DOT-INFRA-311-ISO-STALE-20261230-01',
         decision_issued_at: '2026-12-29T21:00:00.000Z'
       }).request, 'ISOLATED_DEPUTY_DECISION_STALE_NO_SEND'],
       ['future decision at ingest', makeFixture(root, {
+        task_token: 'DOT_INFRA_311_ISO_FUTURE_20261230_01',
+        task_id: 'DOT-INFRA-311-ISO-FUTURE-20261230-01',
         decision_issued_at: '2026-12-29T22:10:00.000Z'
       }).request, 'ISOLATED_DEPUTY_DECISION_FUTURE_NO_SEND']
     ];
+    // The invalid fixtures reuse the token; restore the accepted fixture's disk evidence.
+    for (const [file, bytes] of publicFiles) fs.writeFileSync(file, bytes);
     for (const [label, badReq, expectedCode] of badRequests) {
-      const res = ingestIsolatedDeputyRequest(badReq, { dataRoot: root, now: NOW_FN });
+      const res = ingestIsolatedDeputyRequest(badReq, { dataRoot: root, now: NOW_FN, ...(fx.publicAgy ? { publicAgyResponse: fx.publicAgy.publicAgyResponse, publicAgyEvidence: fx.publicAgy.evidence } : {}) });
       assert.equal(res.ok, false, label);
       assert.equal(res.code, expectedCode, label);
     }
@@ -570,6 +738,8 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
       messageId: accepted.message_id,
       dataRoot: root,
       manifest: { ...fx.manifest, purpose: 'Tampered manifest purpose after ingest.' },
+      publicAgyResponse: fx.publicAgy.publicAgyResponse,
+      publicAgyEvidence: fx.publicAgy.evidence,
       promptBody: fx.body,
       switchEvidence: fx.switchEvidence,
       execute: true,
@@ -584,6 +754,10 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
       dataRoot: root,
       manifest: fx.manifest,
       promptBody: fx.body + ' TAMPERED',
+      publicAgyResponse: fx.publicAgy.publicAgyResponse,
+      publicAgyEvidence: fx.publicAgy.evidence,
+      publicAgyResponse: fx.publicAgy.publicAgyResponse,
+      publicAgyEvidence: fx.publicAgy.evidence,
       switchEvidence: fx.switchEvidence,
       execute: true,
       now: NOW_FN,
@@ -607,7 +781,9 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         },
         dataRoot: root,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
+        publicAgyResponse: fx.publicAgy.publicAgyResponse,
+        publicAgyEvidence: fx.publicAgy.evidence
       }).code,
       'ISOLATED_DEPUTY_CONTRADICTORY_ORIGIN_STATE_NO_SEND'
     );
@@ -620,7 +796,9 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         },
         dataRoot: root,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
+        publicAgyResponse: fx.publicAgy.publicAgyResponse,
+        publicAgyEvidence: fx.publicAgy.evidence
       }).code,
       'ISOLATED_DEPUTY_ORIGIN_OBSERVATION_STALE_NO_SEND'
     );
@@ -633,7 +811,9 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         },
         dataRoot: root,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
+        publicAgyResponse: fx.publicAgy.publicAgyResponse,
+        publicAgyEvidence: fx.publicAgy.evidence
       }).code,
       'ISOLATED_DEPUTY_ORIGIN_IDENTITY_MISMATCH_NO_SEND'
     );
@@ -646,7 +826,9 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         },
         dataRoot: root,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
+        publicAgyResponse: fx.publicAgy.publicAgyResponse,
+        publicAgyEvidence: fx.publicAgy.evidence
       }).code,
       'ISOLATED_DEPUTY_ORIGIN_PROOF_REQUIRED_NO_SEND'
     );
@@ -655,7 +837,9 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         request: fx.request,
         switchEvidence: fx.switchEvidence,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
+        publicAgyResponse: fx.publicAgy.publicAgyResponse,
+        publicAgyEvidence: fx.publicAgy.evidence
       }).code,
       'ISOLATED_DATA_ROOT_REQUIRED_NO_SEND'
     );
@@ -665,7 +849,9 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         switchEvidence: makeSwitchEvidence({ origin: fx.origin, dataRoot: root, targetWorkspace: root, weeklyPct: 45, fiveHourPct: 80 }),
         dataRoot: root,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
+        publicAgyResponse: fx.publicAgy.publicAgyResponse,
+        publicAgyEvidence: fx.publicAgy.evidence
       }).code,
       'AGY_GEMINI_WEEKLY_RESERVE_PROTECTED'
     );
@@ -675,7 +861,9 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         switchEvidence: makeSwitchEvidence({ origin: fx.origin, dataRoot: root, targetWorkspace: root, weeklyPct: 60, fiveHourPct: 0 }),
         dataRoot: root,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
+        publicAgyResponse: fx.publicAgy.publicAgyResponse,
+        publicAgyEvidence: fx.publicAgy.evidence
       }).code,
       'AGY_GEMINI_5H_QUOTA_EXHAUSTED'
     );
@@ -685,7 +873,9 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         switchEvidence: { ...fx.switchEvidence, observations: [] },
         dataRoot: root,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
+        publicAgyResponse: fx.publicAgy.publicAgyResponse,
+        publicAgyEvidence: fx.publicAgy.evidence
       }).code,
       'AGY_GEMINI_WEEKLY_QUOTA_UNKNOWN_OR_STALE'
     );
@@ -701,7 +891,9 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         switchEvidence: fx.switchEvidence,
         dataRoot: root,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
+        publicAgyResponse: fx.publicAgy.publicAgyResponse,
+        publicAgyEvidence: fx.publicAgy.evidence
       }).code,
       'ISOLATED_DEPUTY_CONTROL_STATE_CONFLICT_NO_SEND'
     );
@@ -741,7 +933,7 @@ test('preflight failure stops before INTENT; duplicate send, Runner error, recei
     // 1. Preflight failure leaves record in ISOLATED_DEPUTY_ACCEPTED_NOT_SENT and never calls run
     const fxPre = makeFixture(root);
     registerIsolatedHooks(root, fxPre.request.task_token);
-    const accPre = ingestIsolatedDeputyRequest(fxPre.request, { dataRoot: root, now: NOW_FN });
+    const accPre = ingestFixtureRequest(fxPre, root);
     const actionsPre = [];
     const preFail = await dispatchIsolatedDeputyTask({
       messageId: accPre.message_id,
@@ -825,7 +1017,7 @@ test('preflight failure stops before INTENT; duplicate send, Runner error, recei
       request_id: 'DOT_ISO_REQ_20261229_0003'
     });
     registerIsolatedHooks(root, fxMis.request.task_token);
-    const accMis = ingestIsolatedDeputyRequest(fxMis.request, { dataRoot: root, now: NOW_FN });
+    const accMis = ingestFixtureRequest(fxMis, root);
     const misRes = await dispatchIsolatedDeputyTask({
       messageId: accMis.message_id,
       dataRoot: root,
@@ -868,7 +1060,7 @@ test('preflight failure stops before INTENT; duplicate send, Runner error, recei
       plan_token: 'DOT_INFRA_311_ISO_INTENT_PLAN_20261229_04',
       request_id: 'DOT_ISO_REQ_20261229_0004'
     });
-    const accInt = ingestIsolatedDeputyRequest(fxInt.request, { dataRoot: root, now: NOW_FN });
+    const accInt = ingestFixtureRequest(fxInt, root);
     const startedIntent = beginIsolatedDeputyDispatch(accInt.message_id, {
       dataRoot: root,
       now: NOW_FN,
@@ -890,6 +1082,8 @@ test('preflight failure stops before INTENT; duplicate send, Runner error, recei
       switchEvidence: fxInt.switchEvidence,
       execute: true,
       now: NOW_FN,
+      publicAgyResponse: fxInt.publicAgy.publicAgyResponse,
+      publicAgyEvidence: fxInt.publicAgy.evidence,
       runRunnerFn: () => { throw new Error('must not run after intent'); }
     });
     assert.equal(dupAfterIntent.ok, false);
@@ -903,7 +1097,7 @@ test('preflight failure stops before INTENT; duplicate send, Runner error, recei
       request_id: 'DOT_ISO_REQ_20261229_0005'
     });
     registerIsolatedHooks(root, fxMiss.request.task_token);
-    const accMiss = ingestIsolatedDeputyRequest(fxMiss.request, { dataRoot: root, now: NOW_FN });
+    const accMiss = ingestFixtureRequest(fxMiss, root);
     const missRes = await dispatchIsolatedDeputyTask({
       messageId: accMiss.message_id,
       dataRoot: root,
@@ -933,7 +1127,7 @@ test('controller-dispatch-task isolated-deputy-dispatch CLI entry enforces opt-i
       plan_token: 'DOT_INFRA_311_ISO_CLI_PLAN_20261229_06',
       request_id: 'DOT_ISO_REQ_20261229_0006'
     });
-    const accepted = ingestIsolatedDeputyRequest(fx.request, { dataRoot: root, now: NOW_FN });
+    const accepted = ingestFixtureRequest(fx, root);
     assert.equal(accepted.ok, true);
 
     const inputFile = path.join(root, 'cli-dispatch-input.json');
@@ -1031,7 +1225,7 @@ test('negative isolated target/lease quiescence checks reject active leases, wor
       plan_token: 'DOT_INFRA_311_ISO_LEASE_PLAN_20261229_07',
       request_id: 'DOT_ISO_REQ_20261229_0007'
     });
-    const accepted = ingestIsolatedDeputyRequest(fx.request, { dataRoot: root, now: NOW_FN });
+    const accepted = ingestFixtureRequest(fx, root);
     assert.equal(accepted.ok, true);
 
     // 1. Active pool lease on targetWorkspace blocks admission and dispatch before Runner
@@ -1075,7 +1269,9 @@ test('negative isolated target/lease quiescence checks reject active leases, wor
       verifyIsolatedTargetQuiescence({
         dataRoot: root,
         targetWorkspace: root,
-        now: NOW_FN
+        now: NOW_FN,
+        publicAgyResponse: fx.publicAgy.publicAgyResponse,
+        publicAgyEvidence: fx.publicAgy.evidence
       }).code,
       'ISOLATED_TARGET_WORKSPACE_LOCKED_NO_SEND'
     );
@@ -1331,7 +1527,7 @@ test('dispatchIsolatedDeputyTask fails closed before preflight/INTENT when isola
       plan_token: 'DOT_INFRA_311_HOOK_PRE_PLAN_20261230_09',
       request_id: 'DOT_ISO_REQ_20261230_0009'
     });
-    const accepted = ingestIsolatedDeputyRequest(fx.request, { dataRoot: root, now: NOW_FN });
+    const accepted = ingestFixtureRequest(fx, root);
     assert.equal(accepted.ok, true);
 
     const assertBlockedBeforePreflight = async (expectedCode, extraOpts = {}) => {
@@ -1395,5 +1591,55 @@ test('dispatchIsolatedDeputyTask fails closed before preflight/INTENT when isola
       requirePinnedRuntime: true,
       verifyPinnedRuntimeFn: () => { throw Error('HOOK_RUNTIME_NOT_RELEASED'); }
     });
+  });
+});
+
+test('public AGY decision binding: valid disk journal accepted without verified flag; missing, truncated, or non-public evidence fails closed', async () => {
+  await withIsolatedRootAndWorkspace(async (root) => {
+    const missingVerifiedFx = makeFixture(root, {
+      task_token: 'DOT_INFRA_311_ISO_PUB_20261230_01',
+      task_id: 'DOT-INFRA-311-ISO-PUB-20261230-01',
+      request_id: 'DOT_ISO_REQ_20261230_0101'
+    });
+    delete missingVerifiedFx.structuredDecision.agy_session_proof.verified;
+    missingVerifiedFx.request.decision_sha256 = computeIsolatedDecisionSha256(missingVerifiedFx.structuredDecision);
+    missingVerifiedFx.request.request_sha256 = computeIsolatedDeputyRequestSha256(missingVerifiedFx.request);
+    const accepted = ingestIsolatedDeputyRequest(missingVerifiedFx.request, { dataRoot: root, now: NOW_FN });
+    assert.equal(accepted.ok, true);
+    assert.equal(accepted.code, 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT');
+
+    const assertFailClosed = (result) => {
+      assert.equal(result.ok, false);
+      assert.equal(result.no_send, true);
+    };
+
+    const missingFx = makeFixture(root, {
+      task_token: 'DOT_INFRA_311_ISO_PUB_20261230_02',
+      task_id: 'DOT-INFRA-311-ISO-PUB-20261230-02',
+      request_id: 'DOT_ISO_REQ_20261230_0102'
+    });
+    fs.unlinkSync(path.join(root, 'state', 'agy-cli', missingFx.request.task_token + '.agent.json'));
+    assertFailClosed(ingestIsolatedDeputyRequest(missingFx.request, { dataRoot: root, now: NOW_FN }));
+
+    const truncatedFx = makeFixture(root, {
+      task_token: 'DOT_INFRA_311_ISO_PUB_20261230_03',
+      task_id: 'DOT-INFRA-311-ISO-PUB-20261230-03',
+      request_id: 'DOT_ISO_REQ_20261230_0103'
+    });
+    const truncatedEventsFile = path.join(root, 'state', 'agy-cli', truncatedFx.request.task_token + '.agent.events.jsonl');
+    const truncatedLines = fs.readFileSync(truncatedEventsFile, 'utf8').split(/\r?\n/).filter((line) => line.trim().length > 0);
+    fs.writeFileSync(truncatedEventsFile, truncatedLines[0] + '\n', 'utf8');
+    assertFailClosed(ingestIsolatedDeputyRequest(truncatedFx.request, { dataRoot: root, now: NOW_FN }));
+
+    const nonPublicFx = makeFixture(root, {
+      task_token: 'DOT_INFRA_311_ISO_PUB_20261230_04',
+      task_id: 'DOT-INFRA-311-ISO-PUB-20261230-04',
+      request_id: 'DOT_ISO_REQ_20261230_0104'
+    });
+    const nonPublicJournalFile = path.join(root, 'state', 'agy-cli', nonPublicFx.request.task_token + '.agent.json');
+    const nonPublicJournal = JSON.parse(fs.readFileSync(nonPublicJournalFile, 'utf8'));
+    nonPublicJournal.redacted = true;
+    fs.writeFileSync(nonPublicJournalFile, JSON.stringify(nonPublicJournal, null, 2) + '\n', 'utf8');
+    assertFailClosed(ingestIsolatedDeputyRequest(nonPublicFx.request, { dataRoot: root, now: NOW_FN }));
   });
 });

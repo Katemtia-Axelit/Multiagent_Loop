@@ -379,7 +379,10 @@ function verifyIsolatedDeputyAdmission({
   workerId = null,
   now = () => new Date(),
   maxDecisionAgeMs = DEFAULT_MAX_DECISION_AGE_MS,
-  maxFutureSkewMs = DEFAULT_MAX_FUTURE_SKEW_MS
+  maxFutureSkewMs = DEFAULT_MAX_FUTURE_SKEW_MS,
+  publicAgyEvidence = undefined,
+  publicAgyJournal = undefined,
+  publicEvidenceFilter = undefined
 } = {}) {
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
       request.mode !== 'ISOLATED_DEPUTY_DISPATCH') {
@@ -434,6 +437,10 @@ function verifyIsolatedDeputyAdmission({
     now,
     maxDecisionAgeMs,
     maxFutureSkewMs,
+    dataRoot,
+    ...(publicAgyEvidence !== undefined ? { publicAgyEvidence } : {}),
+    ...(publicAgyJournal !== undefined ? { publicAgyJournal } : {}),
+    ...(publicEvidenceFilter !== undefined ? { publicEvidenceFilter } : {}),
     checkFreshness: true
   });
   if (!decisionCheck.ok) {
@@ -662,7 +669,10 @@ async function dispatchIsolatedDeputyTask({
   trustedRepo = undefined,
   verifyPinnedRuntimeFn = verifyPinnedRuntime,
   requirePinnedRuntime = false,
-  productionRoot = undefined
+  productionRoot = undefined,
+  publicAgyEvidence = undefined,
+  publicAgyJournal = undefined,
+  publicEvidenceFilter = undefined
 } = {}) {
   if (execute !== true) {
     return { ok: false, code: 'ISOLATED_ADAPTER_OPT_IN_REQUIRED_NO_SEND', no_retry: true };
@@ -685,7 +695,13 @@ async function dispatchIsolatedDeputyTask({
     return { ok: false, code: 'ISOLATED_DEPUTY_BODY_INVALID_NO_SEND', no_retry: true };
   }
 
-  const loaded = readIsolatedDeputyDispatch(messageId, { dataRoot: isolatedRoot });
+  const loaded = readIsolatedDeputyDispatch(messageId, {
+    dataRoot: isolatedRoot,
+    now,
+    ...(publicAgyEvidence !== undefined ? { publicAgyEvidence } : {}),
+    ...(publicAgyJournal !== undefined ? { publicAgyJournal } : {}),
+    ...(publicEvidenceFilter !== undefined ? { publicEvidenceFilter } : {})
+  });
   if (!loaded.ok) return { ...loaded, no_retry: true };
   const record = loaded.record;
   const route = record.isolated_deputy_route;
@@ -752,7 +768,10 @@ async function dispatchIsolatedDeputyTask({
     targetWorkspace: route.target_workspace,
     workerId: manifest.worker_id || null,
     now,
-    maxDecisionAgeMs
+    maxDecisionAgeMs,
+    ...(publicAgyEvidence !== undefined ? { publicAgyEvidence } : {}),
+    ...(publicAgyJournal !== undefined ? { publicAgyJournal } : {}),
+    ...(publicEvidenceFilter !== undefined ? { publicEvidenceFilter } : {})
   });
   if (!admission.ok) return { ...admission, message_id: messageId };
 
@@ -967,7 +986,10 @@ async function dispatchIsolatedDeputyTask({
     dataRoot: isolatedRoot,
     now,
     maxDecisionAgeMs,
-    authSnapshot
+    authSnapshot,
+    ...(publicAgyEvidence !== undefined ? { publicAgyEvidence } : {}),
+    ...(publicAgyJournal !== undefined ? { publicAgyJournal } : {}),
+    ...(publicEvidenceFilter !== undefined ? { publicEvidenceFilter } : {})
   });
   if (!intentRes.ok) {
     return {

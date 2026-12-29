@@ -1829,6 +1829,10 @@ const SHA256_RE = /^[A-F0-9]{64}$/;
 const AGY_INVOCATION_RE = /^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ISOLATED_MAX_DECISION_AGE_MS = 5 * 60 * 1000;
 const ISOLATED_MAX_FUTURE_SKEW_MS = 60 * 1000;
+const ISOLATED_PUBLIC_DECISION_MAX_EVIDENCE_BYTES = 4 * 1024 * 1024;
+const ISOLATED_PUBLIC_DECISION_MAX_RESPONSE_CHARS = agyContract.MAX_VISIBLE_RESPONSE_EVENT_CHARS;
+const OBSERVED_FALLBACK = '1970-01-01T00:00:00.000Z';
+
 const DEFAULT_PRODUCTION_DATA_ROOT = path.join(os.homedir(), '.cursor', 'controller-loop');
 
 function normPlatformPath(value) {
@@ -1943,6 +1947,587 @@ function computeIsolatedDecisionSha256(decision) {
   return hash(JSON.stringify(canonicalJsonValue(copy)));
 }
 
+function readPublicEvidenceBytes(filePath, code) {
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (error) {
+    throw Error(error?.code === 'ENOENT' ? code + '_MISSING' : code + '_UNREADABLE');
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 ||
+      stat.size > ISOLATED_PUBLIC_DECISION_MAX_EVIDENCE_BYTES) {
+    throw Error(code + '_UNSAFE');
+  }
+  return fs.readFileSync(filePath);
+}
+
+function readPublicEvidenceJson(bytes, code) {
+  try {
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error(code + '_INVALID');
+    return parsed;
+  } catch {
+    throw Error(code + '_INVALID_JSON');
+  }
+}
+
+// Hash of the authorization-critical decision excluding proof hashes that
+// depend on the public response itself (avoids circular response digests) and
+// the caller-supplied `verified` flag (never trusted as evidence).
+function computeIsolatedDecisionBindingSha256(decision) {
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision)) return null;
+  const copy = { ...decision };
+  if (copy.origin_controller !== undefined) {
+    const normOrigin = canonicalControllerIdentity(copy.origin_controller);
+    if (normOrigin) copy.origin_controller = normOrigin;
+  }
+  if (copy.deputy_controller !== undefined) {
+    const normDeputy = canonicalControllerIdentity(copy.deputy_controller);
+    if (normDeputy) copy.deputy_controller = normDeputy;
+  }
+  if (copy.controller_identity !== undefined) {
+    const normCtrl = canonicalControllerIdentity(copy.controller_identity);
+    if (normCtrl) copy.controller_identity = normCtrl;
+  }
+  if (copy.agy_session_proof && typeof copy.agy_session_proof === 'object' &&
+      !Array.isArray(copy.agy_session_proof)) {
+    const sp = { ...copy.agy_session_proof };
+    delete sp.response_sha256;
+    delete sp.events_sha256;
+    delete sp.verified;
+    copy.agy_session_proof = sp;
+  }
+  return hash(JSON.stringify(canonicalJsonValue(copy)));
+}
+
+function normalizePublicDecisionEvidenceFilter(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { invalid: true };
+  const allowed = new Set([
+    'task_token', 'task_id', 'conversation_id', 'local_invocation_id',
+    'requested_model', 'observed_model', 'response_sha256',
+    'events_sha256', 'response_chars', 'structured_decision_sha256',
+    'decision_sha256'
+  ]);
+  const filter = {};
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) return { invalid: true };
+    const value = raw[key];
+    if (value === undefined || value === null || value === '') continue;
+    if (typeof value !== 'string') return { invalid: true };
+    filter[key] = key === 'response_sha256' || key === 'events_sha256' ||
+      key === 'structured_decision_sha256' || key === 'decision_sha256'
+      ? value.toUpperCase()
+      : value;
+  }
+  return filter;
+}
+
+function matchesPublicDecisionEvidenceFilter(filter, evidence) {
+  if (!filter) return true;
+  const normalized = {
+    task_token: evidence.task_token,
+    task_id: evidence.task_id,
+    conversation_id: evidence.conversation_id,
+    local_invocation_id: evidence.local_invocation_id,
+    requested_model: evidence.requested_model,
+    observed_model: evidence.observed_model,
+    response_sha256: evidence.response_sha256,
+    events_sha256: evidence.events_sha256,
+    response_chars: String(evidence.response_chars),
+    structured_decision_sha256: evidence.structured_decision_sha256,
+    decision_sha256: evidence.decision_sha256
+  };
+  return Object.entries(filter).every(([key, value]) => normalized[key] === value);
+}
+
+function parsePublicDecisionResponse(text, { taskToken, taskId, decisionSha256, bindingSha256 = null }) {
+  if (typeof text !== 'string' || text.length === 0 ||
+      text.length > ISOLATED_PUBLIC_DECISION_MAX_RESPONSE_CHARS ||
+      !agyContract.scanSecretPatterns(text).ok ||
+      !text.includes(taskId) || !text.includes(taskToken) ||
+      !text.includes('ISOLATED_DEPUTY_DECISION ')) {
+    return null;
+  }
+  if (!SHA256_RE.test(decisionSha256 || '')) return null;
+  let decisionPayload = null;
+  for (const line of text.split(/\r?\n/)) {
+    const marker = 'ISOLATED_DEPUTY_DECISION ';
+    const idx = line.indexOf(marker);
+    if (idx < 0) continue;
+    try {
+      const parsed = JSON.parse(line.slice(idx + marker.length).trim());
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+          (bindingSha256 !== null && bindingSha256 !== undefined
+            ? computeIsolatedDecisionBindingSha256(parsed) === bindingSha256
+            : computeIsolatedDecisionSha256(parsed) === decisionSha256)) {
+        if (decisionPayload) return null;
+        decisionPayload = parsed;
+      }
+    } catch {}
+  }
+  if (!decisionPayload) return null;
+  return {
+    decision_payload: decisionPayload,
+    declared_decision_sha256: decisionSha256,
+    declared_binding_sha256: bindingSha256,
+    conversation_id: decisionPayload.agy_session_proof?.conversation_id ?? null,
+    local_invocation_id: decisionPayload.agy_session_proof?.local_invocation_id ?? null,
+    model: decisionPayload.deputy_controller?.model ?? null
+  };
+}
+function resolvePublicAgyResultResponse(parsedEvents, { responseSha256, responseChars }) {
+  let rawResultText = null;
+  const resultEvents = [];
+  for (const [index, line] of parsedEvents.rawLines.entries()) {
+    const value = JSON.parse(line.replace(/^\uFEFF/, ''));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('INVALID_EVENT');
+    if (value.type !== 'result') continue;
+    const normalized = parsedEvents.events[index];
+    if (!normalized || normalized.type !== 'result') throw Error('INVALID_EVENT');
+    resultEvents.push(normalized);
+    let resultText = typeof normalized._visible_response === 'string' ? normalized._visible_response : null;
+    if (resultText === null && typeof value.visible_response_sanitized === 'string' &&
+        typeof value.response_sha256 === 'string' &&
+        value.visible_response_truncated !== true && value.redacted !== true &&
+        value.diagnostic_only !== true &&
+        hash(value.visible_response_sanitized) === value.response_sha256) {
+      resultText = value.visible_response_sanitized;
+    }
+    normalized._visible_response = resultText;
+    if (normalized.response_sha256 === null) {
+      normalized.response_sha256 = typeof value.response_sha256 === 'string'
+        ? value.response_sha256.toUpperCase() : null;
+      normalized.response_chars = Number.isInteger(value.response_chars)
+        ? value.response_chars : 0;
+    }
+    if (rawResultText !== null) throw Error('MULTIPLE_RESPONSES');
+    rawResultText = resultText;
+  }
+  if (resultEvents.length !== 1 || typeof rawResultText !== 'string' || rawResultText.length === 0 ||
+      rawResultText.length > ISOLATED_PUBLIC_DECISION_MAX_RESPONSE_CHARS ||
+      rawResultText.length !== responseChars || hash(rawResultText) !== responseSha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_RESPONSE_HASH_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const projected = agyContract.sanitizeVisibleResponse(rawResultText);
+  if (projected.truncated || projected.text !== rawResultText || resultEvents[0].visible_response_truncated === true) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_RESPONSE_TRUNCATED_NO_WRITE', no_send: true };
+  }
+  return {
+    ok: true,
+    response: rawResultText,
+    events: parsedEvents.events,
+    resultEvents,
+    responseSha256,
+    responseChars: rawResultText.length
+  };
+}
+
+function parsePublicAgyEventsLines(rawLines) {
+  const events = [];
+  for (const [index, line] of rawLines.entries()) {
+    const value = JSON.parse(line.replace(/^\uFEFF/, ''));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('INVALID_EVENT');
+    const normalized = agyContract.parseStreamJsonLine(line, { seq: index + 1, nowIso: () => OBSERVED_FALLBACK });
+    if (!normalized || normalized.type === 'error') throw Error('INVALID_EVENT');
+    events.push(normalized || value);
+  }
+  return { rawLines, events };
+}
+
+// Independently verify an AGY public invocation/journal against its bounded
+// public event stream. Never trusts caller-supplied `agy_session_proof.verified`.
+function verifyIsolatedPublicAgyJournal({
+  dataRoot,
+  response: expectedResponse = null,
+  journal = null,
+  taskToken,
+  taskId,
+  conversationId,
+  localInvocationId,
+  expectedModel: expectedModelArg = null,
+  responseSha256,
+  eventsSha256 = null,
+  decisionSha256,
+  bindDecisionSha256 = decisionSha256,
+  maxAgeMs = ISOLATED_MAX_DECISION_AGE_MS,
+  maxFutureSkewMs = ISOLATED_MAX_FUTURE_SKEW_MS,
+  observedAt = null,
+  now
+}) {
+  if (!dataRoot || !taskToken || !taskId || !conversationId || !localInvocationId ||
+      !expectedModelArg && !decisionSha256 || !SHA256_RE.test(responseSha256 || '') ||
+      !SHA256_RE.test(decisionSha256 || '') ||
+      !agyContract.isValidUuid(conversationId) ||
+      !agyContract.isValidLocalInvocationId(localInvocationId)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_REQUIRED_NO_WRITE', no_send: true };
+  }
+  if (eventsSha256 !== null && eventsSha256 !== undefined && !SHA256_RE.test(eventsSha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_REQUIRED_NO_WRITE', no_send: true };
+  }
+  const rootCheck = checkIsolatedDataRoot(dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_send: true };
+  const root = rootCheck.resolved;
+  const journalFile = path.join(root, 'state', 'agy-cli', taskToken + '.agent.json');
+  let journalBytes = null;
+  if (journal === null) {
+    try {
+      journalBytes = readPublicEvidenceBytes(journalFile, 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL');
+      journal = readPublicEvidenceJson(journalBytes, 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL');
+    } catch (error) {
+      return { ok: false, code: error.message, no_send: true };
+    }
+  } else if (!journal || typeof journal !== 'object' || Array.isArray(journal)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL_MISMATCH_NO_WRITE', no_send: true };
+  } else {
+    try {
+      journalBytes = readPublicEvidenceBytes(journalFile, 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL');
+    } catch (error) {
+      return { ok: false, code: error.message, no_send: true };
+    }
+  }
+  const expectedModel = expectedModelArg || null;
+  if (journal.redacted === true || journal.diagnostic_only === true ||
+      journal.executor !== 'agy-cli' || journal.phase !== 'agent' || journal.mode !== 'Agent' ||
+      journal.task_token !== taskToken || journal.task_id !== taskId ||
+      journal.status !== 'COMPLETED' || journal.submission_state !== 'SUBMITTED' ||
+      journal.no_retry !== true || journal.exit_code !== 0 ||
+      journal.model_verified !== true || journal.requested_model !== expectedModel ||
+      journal.observed_model !== expectedModel || journal.local_invocation_id !== localInvocationId ||
+      journal.conversation_id !== conversationId ||
+      journal.events_truncated === true || (journal.events_dropped_count || 0) !== 0 ||
+      journal.visible_response_truncated === true || journal.visible_response_complete !== true ||
+      journal.response_sha256 !== responseSha256 ||
+      !Number.isSafeInteger(journal.response_chars) || journal.response_chars <= 0 ||
+      !SHA256_RE.test(journal.events_sha256 || '') ||
+      typeof journal.events_file !== 'string' || journal.events_file.trim() === '' ||
+      (eventsSha256 !== null && eventsSha256 !== undefined && journal.events_sha256 !== eventsSha256)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const eventsFile = path.join(root, 'state', 'agy-cli', taskToken + '.agent.events.jsonl');
+  if (normPlatformPath(journal.events_file) !== normPlatformPath(eventsFile) ||
+      (journal.journal_file !== undefined && normPlatformPath(journal.journal_file) !== normPlatformPath(journalFile))) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_NON_PUBLIC_EVENTS_NO_WRITE', no_send: true };
+  }
+  let eventsBytes;
+  try {
+    eventsBytes = readPublicEvidenceBytes(eventsFile, 'ISOLATED_DEPUTY_PUBLIC_AGY_EVENTS');
+  } catch (error) {
+    return { ok: false, code: error.message, no_send: true };
+  }
+  if (journalBytes !== null) {
+    let onDiskJournal;
+    try {
+      onDiskJournal = readPublicEvidenceJson(journalBytes, 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL');
+    } catch (error) {
+      return { ok: false, code: error.message, no_send: true };
+    }
+    if (JSON.stringify(canonicalJsonValue(onDiskJournal)) !== JSON.stringify(canonicalJsonValue(journal))) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL_MISMATCH_NO_WRITE', no_send: true };
+    }
+  }
+  if (hash(eventsBytes) !== journal.events_sha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVENTS_CHANGED_NO_WRITE', no_send: true };
+  }
+  const rawLines = eventsBytes.toString('utf8').split(/\r?\n/).filter((line) => line.trim().length > 0);
+  let parsedEvents;
+  let responseResult;
+  try {
+    parsedEvents = parsePublicAgyEventsLines(rawLines);
+    responseResult = resolvePublicAgyResultResponse(parsedEvents, {
+      responseSha256,
+      responseChars: journal.response_chars
+    });
+  } catch {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVENTS_INVALID_NO_WRITE', no_send: true };
+  }
+  if (!responseResult.ok) return responseResult;
+  const parsed = parsedEvents.events;
+  const reduced = agyContract.reduceStreamEvents(parsed, {
+    requestedModel: expectedModel,
+    taskToken,
+    phase: 'agent'
+  });
+  const resultEvents = parsed.filter((event) => event.type === 'result');
+  const initEvents = parsed.filter((event) => event.type === 'init');
+  if (initEvents.length !== 1 || resultEvents.length !== 1 ||
+      reduced.result_status !== 'SUCCESS' || reduced.result_is_error === true ||
+      reduced.conversation_mismatch === true || reduced.conversation_id !== conversationId ||
+      reduced.observed_model !== expectedModel || reduced.model_verified !== true ||
+      reduced.visible_response_complete !== true || reduced.response_length_verified !== true ||
+      reduced.response_sha256_verified !== true ||
+      reduced.response_sha256 !== responseSha256 ||
+      reduced.response_chars !== journal.response_chars ||
+      reduced.terminal_last_line_token !== true || reduced.stream_anomaly_reasons.length > 0 ||
+      reduced.errors.length > 0 ||
+      reduced.step_updates.some((step) => step.is_error === true) ||
+      parsed.some((event) => event.conversation_id && event.conversation_id !== conversationId)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_STREAM_INVALID_NO_WRITE', no_send: true };
+  }
+  const response = responseResult.response;
+  if (expectedResponse !== null && expectedResponse !== undefined && typeof expectedResponse === 'string' && expectedResponse !== responseResult.response) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_RESPONSE_HASH_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const boundDecision = parsePublicDecisionResponse(response, { taskToken, taskId, decisionSha256, bindingSha256: bindDecisionSha256 });
+
+  if (!boundDecision || boundDecision.conversation_id !== conversationId ||
+      boundDecision.local_invocation_id !== localInvocationId ||
+      boundDecision.model !== expectedModel) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_DECISION_NOT_BOUND_NO_WRITE', no_send: true };
+  }
+  const decisionPayload = boundDecision.decision_payload;
+  const spObservedMs = typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
+  const nowMs = now === undefined ? null : parseNowMs(now);
+  const journalObservedMs = Date.parse(journal.completed_at || journal.finished_at || journal.observed_at || '');
+  if (now !== undefined && Number.isFinite(spObservedMs) && (nowMs === null || !Number.isFinite(nowMs))) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_TIMESTAMP_INVALID_NO_WRITE', no_send: true };
+  }
+  if (Number.isFinite(spObservedMs) && Number.isFinite(journalObservedMs) &&
+      Math.abs(spObservedMs - journalObservedMs) > 1000) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_OBSERVATION_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (nowMs !== null && Number.isFinite(nowMs)) {
+    if ((Number.isFinite(spObservedMs) && spObservedMs > nowMs + maxFutureSkewMs) ||
+        (Number.isFinite(journalObservedMs) && journalObservedMs > nowMs + maxFutureSkewMs)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_FUTURE_NO_WRITE', no_send: true };
+    }
+    if (Number.isFinite(spObservedMs) && nowMs - spObservedMs > maxAgeMs) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_STALE_NO_WRITE', no_send: true };
+    }
+  }
+  return {
+    ok: true,
+    task_token: taskToken,
+    task_id: taskId,
+    requested_model: expectedModel,
+    response: responseResult.response,
+    journal_file: journalFile,
+    journal_sha256: journalBytes ? hash(journalBytes) : (journal.journal_sha256 || null),
+    events_file: eventsFile,
+    events_sha256: journal.events_sha256,
+    response_sha256: responseSha256,
+    response_chars: journal.response_chars,
+    structured_decision_sha256: decisionSha256,
+    conversation_id: conversationId,
+    local_invocation_id: localInvocationId,
+    observed_model: expectedModel,
+    observed_at: Number.isFinite(journalObservedMs) ? new Date(journalObservedMs).toISOString() : null,
+    decision_payload: decisionPayload
+  };
+}
+
+// Verify externally produced public AGY journal/events/response evidence
+// without reading private data roots or trusting caller-supplied `verified`.
+function verifyIsolatedPublicEvidenceObject({
+  evidence,
+  response: expectedResponse = null,
+  dataRoot,
+  taskToken,
+  taskId,
+  conversationId,
+  localInvocationId,
+  expectedModel,
+  responseSha256,
+  eventsSha256 = null,
+  decisionSha256,
+  bindDecisionSha256 = decisionSha256,
+  maxAgeMs = ISOLATED_MAX_DECISION_AGE_MS,
+  maxFutureSkewMs = ISOLATED_MAX_FUTURE_SKEW_MS,
+  observedAt = null,
+  now
+}) {
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence) ||
+      evidence.verified === false || evidence.kind !== 'PUBLIC_AGY_DECISION_EVIDENCE' ||
+      evidence.schema_version !== 1 || evidence.terminal_verifiable !== true ||
+      evidence.truncated === true || evidence.redacted === true ||
+      evidence.diagnostic_only === true || evidence.length_verified !== true ||
+      evidence.sha256_verified !== true || evidence.model_verified !== true ||
+      evidence.visible_response_truncated === true || evidence.events_truncated === true ||
+      (evidence.events_dropped_count || 0) !== 0 ||
+      evidence.exit_code !== 0 || evidence.status !== 'COMPLETED' ||
+      evidence.submission_state !== 'SUBMITTED' || evidence.no_retry !== true ||
+      evidence.executor !== 'agy-cli' || evidence.phase !== 'agent' || evidence.mode !== 'Agent' ||
+      evidence.task_token !== taskToken || evidence.task_id !== taskId ||
+      evidence.conversation_id !== conversationId ||
+      evidence.local_invocation_id !== localInvocationId ||
+      evidence.requested_model !== expectedModel || evidence.observed_model !== expectedModel ||
+      evidence.response_sha256 !== responseSha256 ||
+      (!SHA256_RE.test(responseSha256 || '') || !SHA256_RE.test(decisionSha256 || '')) ||
+      (eventsSha256 !== null && eventsSha256 !== undefined && evidence.events_sha256 !== eventsSha256) ||
+      !SHA256_RE.test(evidence.events_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const rootCheck = dataRoot ? checkIsolatedDataRoot(dataRoot) : null;
+  if (!rootCheck || !rootCheck.ok) {
+    return { ok: false, code: rootCheck ? rootCheck.code : 'ISOLATED_DATA_ROOT_REQUIRED_NO_SEND', no_send: true };
+  }
+  if (!Array.isArray(evidence.events) || evidence.events.length === 0 ||
+      (evidence.journal_file !== undefined && normPlatformPath(evidence.journal_file) !==
+        normPlatformPath(path.join(rootCheck.resolved, 'state', 'agy-cli', taskToken + '.agent.json'))) ||
+      (evidence.events_file !== undefined && normPlatformPath(evidence.events_file) !==
+        normPlatformPath(path.join(rootCheck.resolved, 'state', 'agy-cli', taskToken + '.agent.events.jsonl')))) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const rawResponse = evidence.visible_response;
+
+  if (expectedResponse !== null && expectedResponse !== undefined && typeof expectedResponse === 'string' && expectedResponse !== rawResponse) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_RESPONSE_HASH_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const boundDecision = parsePublicDecisionResponse(rawResponse, { taskToken, taskId, decisionSha256, bindingSha256: bindDecisionSha256 });
+  if (!boundDecision || boundDecision.conversation_id !== conversationId ||
+      boundDecision.local_invocation_id !== localInvocationId ||
+      boundDecision.model !== expectedModel ||
+      ((Number.isSafeInteger(evidence.response_chars) ? evidence.response_chars : null) !== rawResponse.length) ||
+      hash(rawResponse) !== responseSha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_RESPONSE_HASH_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (Array.isArray(evidence.events) && evidence.events.length > 0) {
+    let parsedEvents;
+    let responseResult;
+    try {
+      const eventLines = evidence.events.map((event) => JSON.stringify(event));
+      parsedEvents = parsePublicAgyEventsLines(eventLines);
+      responseResult = resolvePublicAgyResultResponse(parsedEvents, {
+        responseSha256,
+        responseChars: rawResponse.length
+      });
+    } catch {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVENTS_INVALID_NO_WRITE', no_send: true };
+    }
+    if (!responseResult.ok) return responseResult;
+    const eventsBytes = Buffer.from(evidence.events.map((event) => JSON.stringify(event)).join('\n') + '\n', 'utf8');
+    if (hash(eventsBytes) !== evidence.events_sha256) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVENTS_CHANGED_NO_WRITE', no_send: true };
+    }
+    const reduced = agyContract.reduceStreamEvents(parsedEvents.events, {
+      requestedModel: expectedModel,
+      taskToken,
+      phase: 'agent'
+    });
+    if (reduced.result_status !== 'SUCCESS' || reduced.result_is_error === true ||
+        reduced.conversation_mismatch === true || reduced.conversation_id !== conversationId ||
+        reduced.observed_model !== expectedModel || reduced.model_verified !== true ||
+        reduced.visible_response_complete !== true || reduced.response_sha256 !== responseSha256 ||
+        reduced.response_chars !== rawResponse.length || reduced.terminal_last_line_token !== true) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_STREAM_INVALID_NO_WRITE', no_send: true };
+    }
+  }
+  const decisionPayload = boundDecision.decision_payload;
+  const spObservedMs = typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
+  const nowMs = now === undefined ? null : parseNowMs(now);
+  const evObservedMs = typeof evidence.observed_at === 'string' ? Date.parse(evidence.observed_at) : NaN;
+  if (Number.isFinite(spObservedMs) && Number.isFinite(evObservedMs) &&
+      Math.abs(spObservedMs - evObservedMs) > 1000) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_OBSERVATION_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (nowMs !== null && Number.isFinite(nowMs)) {
+    if ((Number.isFinite(spObservedMs) && spObservedMs > nowMs + maxFutureSkewMs) ||
+        (Number.isFinite(evObservedMs) && evObservedMs > nowMs + maxFutureSkewMs)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_FUTURE_NO_WRITE', no_send: true };
+    }
+    if (Number.isFinite(spObservedMs) && nowMs - spObservedMs > maxAgeMs) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_STALE_NO_WRITE', no_send: true };
+    }
+  }
+  return {
+    ok: true,
+    task_token: taskToken,
+    task_id: taskId,
+    requested_model: expectedModel,
+    journal_sha256: evidence.journal_sha256 || null,
+    events_sha256: evidence.events_sha256,
+    response_sha256: responseSha256,
+    response_chars: rawResponse.length,
+    structured_decision_sha256: decisionSha256,
+    conversation_id: conversationId,
+    local_invocation_id: localInvocationId,
+    observed_model: expectedModel,
+    observed_at: Number.isFinite(evObservedMs) ? new Date(evObservedMs).toISOString() : null,
+    decision_payload: decisionPayload
+  };
+}
+
+function resolveIsolatedPublicDecisionEvidence({
+  decision,
+  context,
+  dataRoot,
+  options = {}
+}) {
+  const sp = decision.agy_session_proof;
+
+  const filter = normalizePublicDecisionEvidenceFilter(options.publicEvidenceFilter);
+  if (filter?.invalid) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_FILTER_INVALID_NO_WRITE', no_send: true };
+  }
+  const deputy = canonicalControllerIdentity(context.deputy_controller);
+  const expectedModel = agyContract.ALLOWED_MODELS[deputy?.model]?.model;
+  const expectedSpModel = sp?.model === expectedModel || sp?.model === deputy?.model
+    ? expectedModel
+    : null;
+  if (!expectedSpModel) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const shared = {
+    dataRoot,
+    response: options.publicAgyResponse,
+    taskToken: context.task_token,
+    taskId: context.task_id,
+    conversationId: sp.conversation_id,
+    localInvocationId: sp.local_invocation_id,
+    expectedModel,
+    responseSha256: sp.response_sha256,
+    eventsSha256: sp.events_sha256 ?? null,
+    decisionSha256: context.decision_sha256,
+    bindDecisionSha256: computeIsolatedDecisionBindingSha256(decision),
+    maxAgeMs: options.maxDecisionAgeMs ?? ISOLATED_MAX_DECISION_AGE_MS,
+    maxFutureSkewMs: options.maxFutureSkewMs ?? ISOLATED_MAX_FUTURE_SKEW_MS,
+    observedAt: sp.observed_at,
+    now: options.now
+  };
+  let checked;
+  if (options.publicAgyEvidence !== undefined && options.publicAgyEvidence !== null) {
+    checked = verifyIsolatedPublicEvidenceObject({ ...shared, evidence: options.publicAgyEvidence });
+    if (checked.ok) {
+      const disk = verifyIsolatedPublicAgyJournal(shared);
+      if (!disk.ok || disk.response_sha256 !== checked.response_sha256 ||
+          disk.events_sha256 !== checked.events_sha256 ||
+          (checked.journal_sha256 && disk.journal_sha256 !== checked.journal_sha256)) {
+        return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_CONFLICT_NO_WRITE', no_send: true };
+      }
+    }
+    if (checked.ok && filter && !matchesPublicDecisionEvidenceFilter(filter, checked)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+    }
+    if (checked.ok && options.publicAgyJournal !== undefined && options.publicAgyJournal !== null) {
+      const journalChecked = verifyIsolatedPublicAgyJournal({ ...shared, journal: options.publicAgyJournal });
+      if (!journalChecked.ok || journalChecked.response_sha256 !== checked.response_sha256 ||
+          journalChecked.events_sha256 !== checked.events_sha256 ||
+          journalChecked.structured_decision_sha256 !== checked.structured_decision_sha256) {
+        return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_CONFLICT_NO_WRITE', no_send: true };
+      }
+    }
+    return checked;
+  }
+  if (options.publicAgyJournal !== undefined && options.publicAgyJournal !== null) {
+    checked = verifyIsolatedPublicAgyJournal({ ...shared, journal: options.publicAgyJournal });
+    if (checked.ok && filter && !matchesPublicDecisionEvidenceFilter(filter, checked)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+    }
+    return checked;
+  }
+  if (typeof dataRoot === 'string' && dataRoot.trim() &&
+      checkIsolatedDataRoot(dataRoot).ok &&
+      agyContract.isValidUuid(shared.conversationId) &&
+      agyContract.isValidLocalInvocationId(shared.localInvocationId)) {
+    checked = verifyIsolatedPublicAgyJournal(shared);
+    if (checked.ok && filter && !matchesPublicDecisionEvidenceFilter(filter, checked)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+    }
+    return checked;
+  }
+  return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_REQUIRED_NO_WRITE', no_send: true };
+}
+
 function validateStructuredIsolatedDecision(decision, context, options = {}) {
   if (!decision || typeof decision !== 'object' || Array.isArray(decision)) {
     return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_REQUIRED_NO_WRITE', no_send: true };
@@ -1992,7 +2577,7 @@ function validateStructuredIsolatedDecision(decision, context, options = {}) {
     return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_TIMESTAMP_INVALID_NO_WRITE', no_send: true };
   }
   const sp = decision.agy_session_proof;
-  if (!sp || typeof sp !== 'object' || Array.isArray(sp) || sp.verified !== true) {
+  if (!sp || typeof sp !== 'object' || Array.isArray(sp)) {
     return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_UNVERIFIED_NO_WRITE', no_send: true };
   }
   if (typeof sp.source !== 'string' || !sp.source.trim()) {
@@ -2004,15 +2589,20 @@ function validateStructuredIsolatedDecision(decision, context, options = {}) {
       (sp.model !== deputy.model && sp.model !== modelSpec.model)) {
     return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_MISMATCH_NO_WRITE', no_send: true };
   }
-  if (sp.local_invocation_id !== undefined && !AGY_INVOCATION_RE.test(sp.local_invocation_id || '')) {
+  if (!AGY_INVOCATION_RE.test(sp.local_invocation_id || '')) {
     return { ok: false, code: 'ISOLATED_DEPUTY_AGY_INVOCATION_INVALID_NO_WRITE', no_send: true };
   }
-  if (sp.events_sha256 !== undefined && !SHA256_RE.test(sp.events_sha256 || '')) {
+  if (!SHA256_RE.test(sp.events_sha256 || '')) {
     return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_HASH_INVALID_NO_WRITE', no_send: true };
   }
-  if (sp.response_sha256 !== undefined && !SHA256_RE.test(sp.response_sha256 || '')) {
+  if (!SHA256_RE.test(sp.response_sha256 || '')) {
     return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_HASH_INVALID_NO_WRITE', no_send: true };
   }
+  const computedSha = computeIsolatedDecisionSha256(decision);
+  if (!SHA256_RE.test(context.decision_sha256 || '') || computedSha !== context.decision_sha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_SHA256_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const bindingSha256 = computeIsolatedDecisionBindingSha256(decision);
   const spObservedMs = typeof sp.observed_at === 'string' ? Date.parse(sp.observed_at) : NaN;
   if (!Number.isFinite(spObservedMs)) {
     return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_TIMESTAMP_INVALID_NO_WRITE', no_send: true };
@@ -2034,11 +2624,29 @@ function validateStructuredIsolatedDecision(decision, context, options = {}) {
       return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_STALE_NO_SEND', no_send: true };
     }
   }
-  const computedSha = computeIsolatedDecisionSha256(decision);
-  if (!SHA256_RE.test(context.decision_sha256 || '') || computedSha !== context.decision_sha256) {
-    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_SHA256_MISMATCH_NO_WRITE', no_send: true };
+  const verifiedEvidence = resolveIsolatedPublicDecisionEvidence({
+    decision,
+    context: { ...context, decision_sha256: computedSha },
+    dataRoot: options.dataRoot,
+    options
+  });
+  if (!verifiedEvidence.ok) return verifiedEvidence;
+  if (verifiedEvidence.task_token !== context.task_token ||
+      verifiedEvidence.task_id !== context.task_id ||
+      (verifiedEvidence.conversation_id !== undefined && verifiedEvidence.conversation_id !== sp.conversation_id) ||
+      (verifiedEvidence.local_invocation_id !== undefined && verifiedEvidence.local_invocation_id !== sp.local_invocation_id) ||
+      (verifiedEvidence.requested_model !== undefined && verifiedEvidence.requested_model !== modelSpec.model) ||
+      (verifiedEvidence.observed_model !== undefined && verifiedEvidence.observed_model !== modelSpec.model) ||
+      verifiedEvidence.response_sha256 !== sp.response_sha256 ||
+      (sp.events_sha256 !== undefined && verifiedEvidence.events_sha256 !== sp.events_sha256)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
   }
-  return { ok: true, decision_sha256: computedSha, session_proof: sp };
+  if (verifiedEvidence.decision_payload &&
+      computeIsolatedDecisionBindingSha256(verifiedEvidence.decision_payload) !==
+      computeIsolatedDecisionBindingSha256(decision)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_DECISION_NOT_BOUND_NO_WRITE', no_send: true };
+  }
+  return { ok: true, decision_sha256: computedSha, session_proof: sp, public_evidence: verifiedEvidence };
 }
 
 function computeIsolatedDeputyRequestSha256(request) {
@@ -2076,7 +2684,7 @@ function parseNowMs(nowOption) {
   return Date.now();
 }
 
-function isIsolatedDeputyRecord(record, messageId) {
+function isIsolatedDeputyRecord(record, messageId, options = {}) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
   const route = record.isolated_deputy_route;
   if (record.schema_version !== 2 || record.message_id !== messageId) return false;
@@ -2108,7 +2716,7 @@ function isIsolatedDeputyRecord(record, messageId) {
     decision_issued_at: route.decision_issued_at,
     origin_controller: route.origin_controller,
     deputy_controller: route.deputy_controller
-  }, { checkFreshness: false });
+  }, { checkFreshness: false, ...options });
   if (!decCheck.ok) return false;
   return true;
 }
@@ -2205,14 +2813,19 @@ function validateIsolatedDeputyRequest(request, options = {}) {
     now: options.now,
     maxDecisionAgeMs: options.maxDecisionAgeMs,
     maxFutureSkewMs: options.maxFutureSkewMs,
-    checkFreshness: true
+    checkFreshness: true,
+    ...(options.dataRoot !== undefined ? { dataRoot: options.dataRoot } : {}),
+    ...(options.publicAgyResponse !== undefined ? { publicAgyResponse: options.publicAgyResponse } : {}),
+    ...(options.publicAgyEvidence !== undefined ? { publicAgyEvidence: options.publicAgyEvidence } : {}),
+    ...(options.publicAgyJournal !== undefined ? { publicAgyJournal: options.publicAgyJournal } : {}),
+    ...(options.publicEvidenceFilter !== undefined ? { publicEvidenceFilter: options.publicEvidenceFilter } : {})
   });
-  if (!decisionCheck.ok) {
-    return decisionCheck;
-  }
   const expectedReqSha = computeIsolatedDeputyRequestSha256(request);
   if (!SHA256_RE.test(request.request_sha256 || '') || request.request_sha256 !== expectedReqSha) {
     return { ok: false, code: 'ISOLATED_DEPUTY_REQUEST_SHA256_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (!decisionCheck.ok) {
+    return decisionCheck;
   }
   return {
     ok: true,
@@ -2230,9 +2843,15 @@ function ingestIsolatedDeputyRequest(request, options = {}) {
   const now = options.now || isoNow;
   const checked = validateIsolatedDeputyRequest(request, {
     now,
-    maxDecisionAgeMs: options.maxDecisionAgeMs
+    maxDecisionAgeMs: options.maxDecisionAgeMs,
+    ...(options.publicAgyResponse !== undefined ? { publicAgyResponse: options.publicAgyResponse } : {}),
+    ...(options.publicAgyEvidence !== undefined ? { publicAgyEvidence: options.publicAgyEvidence } : {}),
+    ...(options.publicAgyJournal !== undefined ? { publicAgyJournal: options.publicAgyJournal } : {}),
+    ...(options.publicEvidenceFilter !== undefined ? { publicEvidenceFilter: options.publicEvidenceFilter } : {}),
+    dataRoot
   });
   if (!checked.ok) return checked;
+
 
   const messageId = (() => {
     const hex = hash(JSON.stringify([
@@ -2357,7 +2976,8 @@ function ingestIsolatedDeputyRequest(request, options = {}) {
   }
   let existing;
   try { existing = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { existing = null; }
-  if (!isIsolatedDeputyRecord(existing, messageId)) {
+
+  if (!isIsolatedDeputyRecord(existing, messageId, { dataRoot })) {
     return { ok: false, code: 'ISOLATED_DEPUTY_CONFLICT_NO_RETRY', message_id: messageId, no_send: true };
   }
   const route = existing.isolated_deputy_route;
@@ -2398,6 +3018,13 @@ function ingestIsolatedDeputyRequest(request, options = {}) {
 function readIsolatedDeputyDispatch(messageId, options = {}) {
   const rootCheck = checkIsolatedDataRoot(options.dataRoot);
   if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_retry: true };
+  const publicOptions = {
+    dataRoot: rootCheck.resolved,
+    ...(options.publicAgyResponse !== undefined ? { publicAgyResponse: options.publicAgyResponse } : {}),
+    ...(options.publicAgyEvidence !== undefined ? { publicAgyEvidence: options.publicAgyEvidence } : {}),
+    ...(options.publicAgyJournal !== undefined ? { publicAgyJournal: options.publicAgyJournal } : {}),
+    ...(options.publicEvidenceFilter !== undefined ? { publicEvidenceFilter: options.publicEvidenceFilter } : {})
+  };
   if (typeof messageId !== 'string' || !UUID.test(messageId)) {
     return { ok: false, code: 'MESSAGE_ID_INVALID', no_retry: true };
   }
@@ -2408,7 +3035,7 @@ function readIsolatedDeputyDispatch(messageId, options = {}) {
       return { ok: false, code: 'ISOLATED_DEPUTY_RECORD_UNSAFE_NO_RETRY', no_retry: true };
     }
     const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!isIsolatedDeputyRecord(record, messageId)) {
+    if (!isIsolatedDeputyRecord(record, messageId, { dataRoot: rootCheck.resolved, ...publicOptions })) {
       return { ok: false, code: 'ISOLATED_DEPUTY_RECORD_INVALID_NO_RETRY', no_retry: true };
     }
     return { ok: true, code: 'ISOLATED_DEPUTY_DISPATCH_READ', record, file_path: filePath };
@@ -2508,9 +3135,14 @@ function beginIsolatedDeputyDispatch(messageId, options = {}) {
       origin_controller: route.origin_controller,
       deputy_controller: route.deputy_controller
     }, {
+      dataRoot,
       now: options.now,
       maxDecisionAgeMs: options.maxDecisionAgeMs,
       maxFutureSkewMs: options.maxFutureSkewMs,
+      ...(options.publicAgyResponse !== undefined ? { publicAgyResponse: options.publicAgyResponse } : {}),
+      ...(options.publicAgyEvidence !== undefined ? { publicAgyEvidence: options.publicAgyEvidence } : {}),
+      ...(options.publicAgyJournal !== undefined ? { publicAgyJournal: options.publicAgyJournal } : {}),
+      ...(options.publicEvidenceFilter !== undefined ? { publicEvidenceFilter: options.publicEvidenceFilter } : {}),
       checkFreshness: true
     });
     if (!decCheck.ok) {
@@ -2841,6 +3473,9 @@ module.exports = { validateEnvelope, ingestEnvelope, readMessage, nativeTargetOb
   sendAgyControllerContinuation, recordAgyControllerContinuationReadback, recordAgyControllerContinuationProcessed,
   ingestShadowDeputyRequest, recordShadowDeputyReceipt,
   checkIsolatedDataRoot, computeRunnerManifestSha256, computeIsolatedDeputyRequestSha256,
-  computeIsolatedDecisionSha256, validateStructuredIsolatedDecision,
+  computeIsolatedDecisionSha256, computeIsolatedDecisionBindingSha256,
+  parsePublicDecisionResponse, resolvePublicAgyResultResponse,
+  validateStructuredIsolatedDecision,
+  verifyIsolatedPublicAgyJournal, verifyIsolatedPublicEvidenceObject,
   ingestIsolatedDeputyRequest, readIsolatedDeputyDispatch, beginIsolatedDeputyDispatch,
   recordIsolatedDeputyDispatchResult, recordIsolatedDeputyDispatchUnknown };
