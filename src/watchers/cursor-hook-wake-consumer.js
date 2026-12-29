@@ -13,6 +13,7 @@ const firstHook=require('../core/first-hook-profile.js');
 const {readActiveBinding,readTaskBinding}=require('../core/cursor-wake-binding-store.js');
 const poolStore=require('../core/worker-pool-store.js');
 const continuationContract=require('../core/wake-continuation-contract.js');
+const isolatedBinding=require('../core/isolated-hook-binding.js');
 
 const TOKEN=/^[A-Z0-9_]{12,110}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -166,7 +167,10 @@ function parseEvent(raw){
   return value;
 }
 function loadBindingForEvent(root,event,options={}){
-  if(!fs.existsSync(poolStore.configPath(root)))return {binding:loadBinding(root),pool_isolated:false};
+  if(!fs.existsSync(poolStore.configPath(root))){
+    if(options.isolatedArgs||options.isolated===true)return {binding:null,pool_isolated:true,ambiguous:false};
+    return {binding:loadBinding(root),pool_isolated:false};
+  }
   const leases=poolStore.readLeases(root);
   const workspace=normalizeWorkspace(event?.workspace_roots?.length===1?event.workspace_roots[0]:'');
   const candidates=leases.filter(l=>(['RESERVED','ACTIVE'].includes(l.state)||
@@ -268,7 +272,8 @@ function sameClaimIdentity(claim,binding,event){
     priorEvent?.conversation_id===event.conversation_id&&priorEvent?.generation_id===event.generation_id&&
     priorEvent?.model===event.model&&Array.isArray(priorEvent?.workspace_roots)&&
     priorEvent.workspace_roots.length===1&&
-    normalizeWorkspace(priorEvent.workspace_roots[0])===normalizeWorkspace(binding.expected_workspace);
+    normalizeWorkspace(priorEvent.workspace_roots[0])===normalizeWorkspace(binding.expected_workspace)&&
+    (!claim?.isolated_callback||claim.isolated_callback.registration_sha256===binding?.preflight?.isolated_callback_registration_sha256);
 }
 function isProvenPlanMissingNoSend(claim,binding,event,waker){
   if(!sameClaimIdentity(claim,binding,event)||claim.no_retry!==true||
@@ -331,6 +336,7 @@ function validateLatePlanEvidence(claim,waker,options={}){
     exit_code:typeof result.status==='number'?result.status:null};
 }
 function retryProvenNoSendClaim(claimFile,binding,event,options={}){
+  const isIsolated=Boolean(options.isolatedArgs||options.isolated===true);
   const root=options.dataRoot||DATA_ROOT;
   const lockFile=claimFile+'.late-plan-retry.lock';
   let lockFd;
@@ -377,7 +383,16 @@ function retryProvenNoSendClaim(claimFile,binding,event,options={}){
     if(transitionError)return transitionError;
     let result;
     try{result=(options.runClaimFn||runClaim)(claimFile,{wakerPath:waker,dataRoot:root,
-      enforceSendBoundary:true,traceRoot:options.traceRoot,
+      enforceSendBoundary:true,
+      ...(isIsolated?{
+        isolatedArgs:options.isolatedArgs,
+        consumerPath:options.consumerPath,
+        installedAdapter:options.installedAdapter,
+        trustedRepo:options.trustedRepo,
+        verifyPinnedRuntimeFn:options.verifyPinnedRuntimeFn,
+        productionRoot:options.productionRoot,
+        requireHooksConfig:options.requireHooksConfig
+      }:{}),traceRoot:options.traceRoot,
       ...(options.runClaimOptions||{})});}
     catch(error){
       result={...retrying,status:'RECEIVER_LAUNCH_FAILED_NO_RETRY',
@@ -524,14 +539,97 @@ function receiverFailureDetails(claim,waker,receiver,result,launchError=null){
       .some(x=>x.length>RECEIVER_FAILURE_TEXT_MAX)};
   return details;
 }
+function safeIsolatedErrorCode(error,fallback='ISOLATED_HOOK_IDENTITY_REJECTED_NO_SEND'){
+  return String(error?.code||error?.message||fallback).replace(/[^A-Z0-9_]/gi,'').slice(0,64)||fallback;
+}
+function validateIsolatedConsumer(event,options={}){
+  const iso=options.isolatedArgs;
+  if(!iso||iso.mode!=='ISOLATED')throw Object.assign(new Error('ISOLATED_HOOK_ARGS_INCOMPLETE_NO_SEND'),{code:'ISOLATED_HOOK_ARGS_INCOMPLETE_NO_SEND',no_retry:true});
+  const validated=isolatedBinding.validateIsolatedHookContext({
+    dataRoot:iso.dataRoot,
+    workspace:iso.workspace,
+    taskToken:iso.taskToken,
+    registrationSha256:iso.registrationSha256||null,
+    event,
+    consumerPath:options.consumerPath||__filename,
+    installedAdapter:options.installedAdapter,
+    trustedRepo:options.trustedRepo,
+    verifyPinnedRuntimeFn:options.verifyPinnedRuntimeFn,
+    productionRoot:options.productionRoot,
+    requireHooksConfig:options.requireHooksConfig!==false
+  });
+  if(options.dataRoot&&isolatedBinding.normPlatformPath(options.dataRoot)!==isolatedBinding.normPlatformPath(validated.dataRoot)){
+    throw Object.assign(new Error('ISOLATED_HOOK_DATA_ROOT_MISMATCH_NO_SEND'),{code:'ISOLATED_HOOK_DATA_ROOT_MISMATCH_NO_SEND',no_retry:true});
+  }
+  return validated;
+}
 function runClaim(claimFile,options={}){
   const claim=readJson(claimFile);
   if(claim.status!=='WAKE_RECEIVER_RUNNING_NO_RETRY'||claim.no_retry!==true||
       !claim.binding||!claim.event)throw Error('CLAIM_NOT_RUNNABLE_NO_RETRY');
-  if(options.enforceSendBoundary===true&&options.dataRoot){
+  const isIsolatedClaim=Boolean(claim.isolated_callback||options.isolatedArgs||options.isolated===true);
+  if(isIsolatedClaim){
+    if(!options.dataRoot){
+      const refused={...claim,status:'ISOLATED_HOOK_DATA_ROOT_REQUIRED_NO_SEND',
+        receiver_status:'ISOLATED_HOOK_DATA_ROOT_REQUIRED_NO_SEND',
+        receiver_exit_code:null,receiver_ok:false,receiver_send_attempted:false,
+        receiver_send_method:null,completed_at:new Date().toISOString()};
+      updateJson(claimFile,refused);
+      return refused;
+    }
+    try{
+      isolatedBinding.assertIsolatedHookDataRoot(options.dataRoot,{productionRoot:options.productionRoot});
+    }catch(error){
+      const code=safeIsolatedErrorCode(error,'ISOLATED_HOOK_DATA_ROOT_INVALID_NO_SEND');
+      const refused={...claim,status:code,receiver_status:code,
+        receiver_exit_code:null,receiver_ok:false,receiver_send_attempted:false,
+        receiver_send_method:null,completed_at:new Date().toISOString()};
+      updateJson(claimFile,refused);
+      return refused;
+    }
+  }
+  if((options.enforceSendBoundary===true&&options.dataRoot)||isIsolatedClaim){
     let boundaryFailure=null;
     try{
       boundaryFailure=runtimeQuiescence.withAdmission(options.dataRoot,'cursor-hook-send-boundary',()=>{
+        if(isIsolatedClaim){
+          const isoClaim=claim.isolated_callback;
+          if(!isoClaim||!isoClaim.workspace||!isoClaim.task_token||!isoClaim.registration_sha256){
+            return 'ISOLATED_HOOK_CLAIM_IDENTITY_INVALID_NO_SEND';
+          }
+          if(options.isolatedArgs){
+            const argIso=options.isolatedArgs;
+            if(argIso.mode!=='ISOLATED'||
+               isolatedBinding.normPlatformPath(argIso.dataRoot)!==isolatedBinding.normPlatformPath(options.dataRoot)||
+               isolatedBinding.normalizeWorkspace(argIso.workspace)!==isolatedBinding.normalizeWorkspace(isoClaim.workspace)||
+               argIso.taskToken!==isoClaim.task_token||
+               (argIso.registrationSha256&&argIso.registrationSha256!==isoClaim.registration_sha256)){
+              return 'ISOLATED_HOOK_CLAIM_IDENTITY_MISMATCH_NO_SEND';
+            }
+          }
+          let validated;
+          try{
+            validated=isolatedBinding.validateIsolatedHookContext({
+              dataRoot:options.dataRoot,
+              workspace:isoClaim.workspace,
+              taskToken:isoClaim.task_token,
+              registrationSha256:isoClaim.registration_sha256,
+              event:claim.event,
+              consumerPath:options.consumerPath||__filename,
+              installedAdapter:options.installedAdapter,
+              trustedRepo:options.trustedRepo,
+              verifyPinnedRuntimeFn:options.verifyPinnedRuntimeFn,
+              productionRoot:options.productionRoot,
+              requireHooksConfig:options.requireHooksConfig!==false
+            });
+          }catch(error){
+            return safeIsolatedErrorCode(error,'ISOLATED_HOOK_BOUNDARY_MISMATCH_NO_SEND');
+          }
+          if(validated.lease.lease_epoch!==isoClaim.lease_epoch||
+             validated.registration.consumer_sha256!==isoClaim.consumer_sha256){
+            return 'ISOLATED_HOOK_LEASE_MISMATCH_NO_SEND';
+          }
+        }
         const selected=loadBindingForEvent(options.dataRoot,claim.event,options);
         const currentBinding=selected.binding;
         if(!currentBinding||validate(claim.event,currentBinding).status!=='MATCHED_EVENT'||
@@ -747,9 +845,25 @@ function recordHookIngress(root,event,reason,binding,now=()=>new Date()){
 function prepareConsumeTransition(raw,options={}){
   const root=options.dataRoot||DATA_ROOT;
   const event=parseEvent(raw);
+  const isIsolated=Boolean(options.isolatedArgs||options.isolated===true);
+  let validatedIsolated=null;
+  if(isIsolated){
+    try{
+      validatedIsolated=validateIsolatedConsumer(event,options);
+    }catch(error){
+      const code=safeIsolatedErrorCode(error,'ISOLATED_HOOK_IDENTITY_REJECTED_NO_SEND');
+      return {kind:'DONE',result:{status:code,error_code:code,no_retry:true}};
+    }
+    if(!options.dataRoot)return prepareConsumeTransition(raw,{...options,dataRoot:validatedIsolated.dataRoot});
+  }
   const hookEntry=recordHookIngress(root,event,event.hook_event_name==='afterAgentResponse'?'HOOK_ENTRY_AFTER_AGENT_RESPONSE':'HOOK_ENTRY_IGNORED',null,options.now);
   const selected=loadBindingForEvent(root,event,options);
   const binding=selected.binding;
+  if(validatedIsolated&&(!binding||!selected.lease||
+     binding.task_token!==validatedIsolated.registration.task_token||
+     selected.lease.lease_epoch!==validatedIsolated.lease.lease_epoch)){
+    return {kind:'DONE',result:{status:'ISOLATED_HOOK_TASK_BINDING_MISMATCH_NO_SEND',no_retry:true}};
+  }
   if(!binding){
     if(event.hook_event_name!=='afterAgentResponse')return {kind:'DONE',result:{status:'IGNORED_EVENT',hook_entry_recorded:hookEntry.recorded}};
     const reason=selected.pool_isolated?
@@ -817,6 +931,18 @@ function prepareConsumeTransition(raw,options={}){
      ...(selected.lease.target_key?{target_key:selected.lease.target_key}:{}),
      ...(selected.lease.window_id?{window_id:selected.lease.window_id}:{}),
      ...(selected.lease.cdp_page_id?{cdp_page_id:selected.lease.cdp_page_id}:{})}:{}),
+    ...(validatedIsolated?{isolated_callback:{
+      schema_version:1,
+      data_root:validatedIsolated.dataRoot,
+      workspace:validatedIsolated.workspace,
+      task_token:validatedIsolated.registration.task_token,
+      registration_sha256:validatedIsolated.registration.registration_sha256,
+      lease_epoch:validatedIsolated.lease.lease_epoch,
+      runtime_root:validatedIsolated.registration.runtime_root,
+      runtime_commit:validatedIsolated.registration.runtime_commit,
+      consumer:validatedIsolated.registration.consumer,
+      consumer_sha256:validatedIsolated.registration.consumer_sha256
+    }}:{}),
     binding,event:safeEvent,claimed_at:(options.now||(()=>new Date()))().toISOString(),
     safe_no_send_retry_count:0,no_retry:true};
   try{writeExclusive(claims,claim)}catch(error){
@@ -833,6 +959,19 @@ function prepareConsumeTransition(raw,options={}){
   return {kind:'RUN_CLAIM',claims,claim,binding,event,waker};
 }
 function consume(raw,options={}){
+  const isIsolated=Boolean(options.isolatedArgs||options.isolated===true);
+  if(isIsolated){
+    let event;
+    try{event=parseEvent(raw);}catch{return {status:'HOOK_EVENT_INVALID_NO_SEND',no_retry:true};}
+    let validated;
+    try{
+      validated=validateIsolatedConsumer(event,options);
+    }catch(error){
+      const code=safeIsolatedErrorCode(error,'ISOLATED_HOOK_IDENTITY_REJECTED_NO_SEND');
+      return {status:code,error_code:code,no_retry:true};
+    }
+    options={...options,dataRoot:validated.dataRoot};
+  }
   const root=options.dataRoot||DATA_ROOT;
   let transition;
   if(options.validateOnly){
@@ -855,6 +994,15 @@ function consume(raw,options={}){
       wakerPath:waker,
       dataRoot:root,
       enforceSendBoundary:true,
+      ...(isIsolated?{
+        isolatedArgs:options.isolatedArgs,
+        consumerPath:options.consumerPath,
+        installedAdapter:options.installedAdapter,
+        trustedRepo:options.trustedRepo,
+        verifyPinnedRuntimeFn:options.verifyPinnedRuntimeFn,
+        productionRoot:options.productionRoot,
+        requireHooksConfig:options.requireHooksConfig
+      }:{}),
       ...(options.runClaimOptions||{})
     });
     return {status:result.status,task_token:binding.task_token,
@@ -872,19 +1020,26 @@ function consume(raw,options={}){
 
 if(require.main===module){
   try{
+    const isolatedArgs=isolatedBinding.parseIsolatedHookArgs(process.argv.slice(2),process.env,{
+      allowFlags:['--validate-only','--run-claim']
+    });
     if(process.argv[2]==='--run-claim'){
-      const result=runClaim(process.argv[3]);
+      const result=runClaim(process.argv[3],isolatedArgs.mode==='ISOLATED'
+        ?{dataRoot:isolatedArgs.dataRoot,isolatedArgs,enforceSendBoundary:true}:{});
       process.stdout.write(JSON.stringify({status:result.status,task_token:result.task_token,
         phase:result.phase,conversation_id:result.conversation_id,
         generation_id:result.generation_id,receiver_status:result.receiver_status,
         receiver_exit_code:result.receiver_exit_code})+'\n');
     }else{
       const raw=fs.readFileSync(0,'utf8');
-      const result=consume(raw,{validateOnly:process.argv.includes('--validate-only')});
+      const result=consume(raw,{validateOnly:process.argv.includes('--validate-only'),
+        ...(isolatedArgs.mode==='ISOLATED'?{dataRoot:isolatedArgs.dataRoot,isolatedArgs}:{})});
       process.stdout.write(JSON.stringify(result)+'\n');
     }
   }catch(error){
-    process.stdout.write(JSON.stringify({status:'HOOK_CONSUMER_ERROR_NO_SEND',
+    const errCode=String(error?.code||error?.message||'').startsWith('ISOLATED_HOOK_')
+      ?safeIsolatedErrorCode(error):'HOOK_CONSUMER_ERROR_NO_SEND';
+    process.stdout.write(JSON.stringify({status:errCode,no_retry:true,
       error:String(error?.message||error).slice(0,300)})+'\n');
     process.exitCode=1;
   }

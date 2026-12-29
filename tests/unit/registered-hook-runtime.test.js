@@ -28,7 +28,13 @@ test('registered hook accepts only a clean exact runtime with the installed adap
   git('update-ref', 'refs/remotes/origin/master', commit);
   assert.equal(path.resolve(git('rev-parse', '--show-toplevel')).toLowerCase(), path.resolve(root).toLowerCase());
   assert.equal(git('status', '--porcelain', '--untracked-files=normal'), '');
-  assert.equal(verifyPinnedRuntime(root, commit, installed, root).consumer, consumer);
+  const verified = verifyPinnedRuntime(root, commit, installed, root);
+  assert.equal(verified.consumer, consumer);
+  assert.match(verified.consumer_sha256, /^[A-F0-9]{64}$/);
+  assert.match(verified.adapter_sha256, /^[A-F0-9]{64}$/);
+  assert.throws(() => verifyPinnedRuntime('relative/path', commit, installed, root), /HOOK_RUNTIME_IDENTITY_INVALID/);
+  assert.throws(() => verifyPinnedRuntime(root, commit, installed, 'relative/trusted'), /HOOK_RUNTIME_IDENTITY_INVALID/);
+  assert.throws(() => verifyPinnedRuntime(path.join(root, 'missing'), commit, installed, root), /HOOK_RUNTIME_IDENTITY_INVALID/);
   assert.throws(() => verifyPinnedRuntime(root, '0'.repeat(40), installed, root), /HOOK_RUNTIME_VERSION_MISMATCH/);
   fs.writeFileSync(installed, 'foreign');
   assert.throws(() => verifyPinnedRuntime(root, commit, installed, root), /HOOK_RUNTIME_ADAPTER_MISMATCH/);

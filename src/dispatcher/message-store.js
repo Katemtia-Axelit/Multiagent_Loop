@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DATA_ROOT } = require('../core/paths.js');
@@ -1822,10 +1823,1659 @@ function recordShadowDeputyReceipt(messageId, ack, options = {}) {
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
+const TOKEN_RE = /^[A-Z0-9_]{12,110}$/;
+const TASK_ID_RE = /^[A-Z0-9-]{10,110}$/;
+const SHA256_RE = /^[A-F0-9]{64}$/;
+const AGY_INVOCATION_RE = /^agy_inv_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ISOLATED_MAX_DECISION_AGE_MS = 5 * 60 * 1000;
+const ISOLATED_MAX_FUTURE_SKEW_MS = 60 * 1000;
+const ISOLATED_PUBLIC_DECISION_MAX_EVIDENCE_BYTES = 4 * 1024 * 1024;
+const ISOLATED_PUBLIC_DECISION_MAX_RESPONSE_CHARS = agyContract.MAX_VISIBLE_RESPONSE_EVENT_CHARS;
+const OBSERVED_FALLBACK = '1970-01-01T00:00:00.000Z';
+
+const DEFAULT_PRODUCTION_DATA_ROOT = path.join(os.homedir(), '.cursor', 'controller-loop');
+
+function normPlatformPath(value) {
+  const resolved = path.resolve(String(value || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function resolveExistingPrefixRealpath(target) {
+  const abs = path.resolve(String(target || ''));
+  const parts = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      return parts.length ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      parts.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isSameOrDescendantPath(candidate, base) {
+  const rel = path.relative(normPlatformPath(base), normPlatformPath(candidate));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function checkIsolatedDataRoot(dataRoot) {
+  if (typeof dataRoot !== 'string' || !dataRoot.trim()) {
+    return { ok: false, code: 'ISOLATED_DATA_ROOT_REQUIRED_NO_SEND' };
+  }
+  const resolved = path.resolve(dataRoot);
+  const prodLiteral = DEFAULT_PRODUCTION_DATA_ROOT;
+  const prodReal = resolveExistingPrefixRealpath(prodLiteral);
+  const actualReal = resolveExistingPrefixRealpath(resolved);
+  if (isSameOrDescendantPath(resolved, prodLiteral) ||
+      isSameOrDescendantPath(resolved, prodReal) ||
+      isSameOrDescendantPath(actualReal, prodLiteral) ||
+      isSameOrDescendantPath(actualReal, prodReal)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PRODUCTION_ROOT_FORBIDDEN_NO_SEND' };
+  }
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink()) {
+      let targetReal = null;
+      try {
+        targetReal = fs.realpathSync.native(resolved);
+      } catch {
+        try {
+          const rawTarget = fs.readlinkSync(resolved);
+          targetReal = resolveExistingPrefixRealpath(path.resolve(path.dirname(resolved), rawTarget));
+        } catch {}
+      }
+      if (targetReal && (
+          isSameOrDescendantPath(targetReal, prodLiteral) ||
+          isSameOrDescendantPath(targetReal, prodReal))) {
+        return { ok: false, code: 'ISOLATED_DEPUTY_PRODUCTION_ROOT_FORBIDDEN_NO_SEND' };
+      }
+      return { ok: false, code: 'ISOLATED_DATA_ROOT_SYMLINK_FORBIDDEN_NO_SEND' };
+    }
+    if (!st.isDirectory()) {
+      return { ok: false, code: 'ISOLATED_DATA_ROOT_NOT_DIRECTORY_NO_SEND' };
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      return { ok: false, code: 'ISOLATED_DATA_ROOT_UNSAFE_NO_SEND' };
+    }
+  }
+  return { ok: true, code: 'ISOLATED_DATA_ROOT_VALID', resolved: actualReal };
+}
+
+function canonicalJsonValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalJsonValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) out[key] = canonicalJsonValue(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function computeRunnerManifestSha256(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return null;
+  const copy = { ...manifest };
+  delete copy.isolated_deputy_dispatch;
+  if (copy.controller_identity !== undefined) {
+    const normCtrl = canonicalControllerIdentity(copy.controller_identity);
+    if (normCtrl) copy.controller_identity = normCtrl;
+  }
+  return hash(JSON.stringify(canonicalJsonValue(copy)));
+}
+
+function computeIsolatedDecisionSha256(decision) {
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision)) return null;
+  const copy = { ...decision };
+  if (copy.origin_controller !== undefined) {
+    const normOrigin = canonicalControllerIdentity(copy.origin_controller);
+    if (normOrigin) copy.origin_controller = normOrigin;
+  }
+  if (copy.deputy_controller !== undefined) {
+    const normDeputy = canonicalControllerIdentity(copy.deputy_controller);
+    if (normDeputy) copy.deputy_controller = normDeputy;
+  }
+  if (copy.controller_identity !== undefined) {
+    const normCtrl = canonicalControllerIdentity(copy.controller_identity);
+    if (normCtrl) copy.controller_identity = normCtrl;
+  }
+  return hash(JSON.stringify(canonicalJsonValue(copy)));
+}
+
+function readPublicEvidenceBytes(filePath, code) {
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (error) {
+    throw Error(error?.code === 'ENOENT' ? code + '_MISSING' : code + '_UNREADABLE');
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 ||
+      stat.size > ISOLATED_PUBLIC_DECISION_MAX_EVIDENCE_BYTES) {
+    throw Error(code + '_UNSAFE');
+  }
+  return fs.readFileSync(filePath);
+}
+
+function readPublicEvidenceJson(bytes, code) {
+  try {
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error(code + '_INVALID');
+    return parsed;
+  } catch {
+    throw Error(code + '_INVALID_JSON');
+  }
+}
+
+// Hash of the authorization-critical decision excluding proof hashes that
+// depend on the public response itself (avoids circular response digests) and
+// the caller-supplied `verified` flag (never trusted as evidence).
+function computeIsolatedDecisionBindingSha256(decision) {
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision)) return null;
+  const copy = { ...decision };
+  if (copy.origin_controller !== undefined) {
+    const normOrigin = canonicalControllerIdentity(copy.origin_controller);
+    if (normOrigin) copy.origin_controller = normOrigin;
+  }
+  if (copy.deputy_controller !== undefined) {
+    const normDeputy = canonicalControllerIdentity(copy.deputy_controller);
+    if (normDeputy) copy.deputy_controller = normDeputy;
+  }
+  if (copy.controller_identity !== undefined) {
+    const normCtrl = canonicalControllerIdentity(copy.controller_identity);
+    if (normCtrl) copy.controller_identity = normCtrl;
+  }
+  if (copy.agy_session_proof && typeof copy.agy_session_proof === 'object' &&
+      !Array.isArray(copy.agy_session_proof)) {
+    const sp = { ...copy.agy_session_proof };
+    delete sp.response_sha256;
+    delete sp.events_sha256;
+    delete sp.verified;
+    copy.agy_session_proof = sp;
+  }
+  return hash(JSON.stringify(canonicalJsonValue(copy)));
+}
+
+function normalizePublicDecisionEvidenceFilter(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { invalid: true };
+  const allowed = new Set([
+    'task_token', 'task_id', 'conversation_id', 'local_invocation_id',
+    'requested_model', 'observed_model', 'response_sha256',
+    'events_sha256', 'response_chars', 'structured_decision_sha256',
+    'decision_sha256'
+  ]);
+  const filter = {};
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) return { invalid: true };
+    const value = raw[key];
+    if (value === undefined || value === null || value === '') continue;
+    if (typeof value !== 'string') return { invalid: true };
+    filter[key] = key === 'response_sha256' || key === 'events_sha256' ||
+      key === 'structured_decision_sha256' || key === 'decision_sha256'
+      ? value.toUpperCase()
+      : value;
+  }
+  return filter;
+}
+
+function matchesPublicDecisionEvidenceFilter(filter, evidence) {
+  if (!filter) return true;
+  const normalized = {
+    task_token: evidence.task_token,
+    task_id: evidence.task_id,
+    conversation_id: evidence.conversation_id,
+    local_invocation_id: evidence.local_invocation_id,
+    requested_model: evidence.requested_model,
+    observed_model: evidence.observed_model,
+    response_sha256: evidence.response_sha256,
+    events_sha256: evidence.events_sha256,
+    response_chars: String(evidence.response_chars),
+    structured_decision_sha256: evidence.structured_decision_sha256,
+    decision_sha256: evidence.decision_sha256
+  };
+  return Object.entries(filter).every(([key, value]) => normalized[key] === value);
+}
+
+function parsePublicDecisionResponse(text, { taskToken, taskId, decisionSha256, bindingSha256 = null }) {
+  if (typeof text !== 'string' || text.length === 0 ||
+      text.length > ISOLATED_PUBLIC_DECISION_MAX_RESPONSE_CHARS ||
+      !agyContract.scanSecretPatterns(text).ok ||
+      !text.includes(taskId) || !text.includes(taskToken) ||
+      !text.includes('ISOLATED_DEPUTY_DECISION ')) {
+    return null;
+  }
+  if (!SHA256_RE.test(decisionSha256 || '')) return null;
+  let decisionPayload = null;
+  for (const line of text.split(/\r?\n/)) {
+    const marker = 'ISOLATED_DEPUTY_DECISION ';
+    const idx = line.indexOf(marker);
+    if (idx < 0) continue;
+    try {
+      const parsed = JSON.parse(line.slice(idx + marker.length).trim());
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+          (bindingSha256 !== null && bindingSha256 !== undefined
+            ? computeIsolatedDecisionBindingSha256(parsed) === bindingSha256
+            : computeIsolatedDecisionSha256(parsed) === decisionSha256)) {
+        if (decisionPayload) return null;
+        decisionPayload = parsed;
+      }
+    } catch {}
+  }
+  if (!decisionPayload) return null;
+  return {
+    decision_payload: decisionPayload,
+    declared_decision_sha256: decisionSha256,
+    declared_binding_sha256: bindingSha256,
+    conversation_id: decisionPayload.agy_session_proof?.conversation_id ?? null,
+    local_invocation_id: decisionPayload.agy_session_proof?.local_invocation_id ?? null,
+    model: decisionPayload.deputy_controller?.model ?? null
+  };
+}
+function resolvePublicAgyResultResponse(parsedEvents, { responseSha256, responseChars }) {
+  let rawResultText = null;
+  const resultEvents = [];
+  for (const [index, line] of parsedEvents.rawLines.entries()) {
+    const value = JSON.parse(line.replace(/^\uFEFF/, ''));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('INVALID_EVENT');
+    if (value.type !== 'result') continue;
+    const normalized = parsedEvents.events[index];
+    if (!normalized || normalized.type !== 'result') throw Error('INVALID_EVENT');
+    resultEvents.push(normalized);
+    let resultText = typeof normalized._visible_response === 'string' ? normalized._visible_response : null;
+    if (resultText === null && typeof value.visible_response_sanitized === 'string' &&
+        typeof value.response_sha256 === 'string' &&
+        value.visible_response_truncated !== true && value.redacted !== true &&
+        value.diagnostic_only !== true &&
+        hash(value.visible_response_sanitized) === value.response_sha256) {
+      resultText = value.visible_response_sanitized;
+    }
+    normalized._visible_response = resultText;
+    if (normalized.response_sha256 === null) {
+      normalized.response_sha256 = typeof value.response_sha256 === 'string'
+        ? value.response_sha256.toUpperCase() : null;
+      normalized.response_chars = Number.isInteger(value.response_chars)
+        ? value.response_chars : 0;
+    }
+    if (rawResultText !== null) throw Error('MULTIPLE_RESPONSES');
+    rawResultText = resultText;
+  }
+  if (resultEvents.length !== 1 || typeof rawResultText !== 'string' || rawResultText.length === 0 ||
+      rawResultText.length > ISOLATED_PUBLIC_DECISION_MAX_RESPONSE_CHARS ||
+      rawResultText.length !== responseChars || hash(rawResultText) !== responseSha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_RESPONSE_HASH_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const projected = agyContract.sanitizeVisibleResponse(rawResultText);
+  if (projected.truncated || projected.text !== rawResultText || resultEvents[0].visible_response_truncated === true) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_RESPONSE_TRUNCATED_NO_WRITE', no_send: true };
+  }
+  return {
+    ok: true,
+    response: rawResultText,
+    events: parsedEvents.events,
+    resultEvents,
+    responseSha256,
+    responseChars: rawResultText.length
+  };
+}
+
+function parsePublicAgyEventsLines(rawLines) {
+  const events = [];
+  for (const [index, line] of rawLines.entries()) {
+    const value = JSON.parse(line.replace(/^\uFEFF/, ''));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('INVALID_EVENT');
+    const normalized = agyContract.parseStreamJsonLine(line, { seq: index + 1, nowIso: () => OBSERVED_FALLBACK });
+    if (!normalized || normalized.type === 'error') throw Error('INVALID_EVENT');
+    events.push(normalized || value);
+  }
+  return { rawLines, events };
+}
+
+// Independently verify an AGY public invocation/journal against its bounded
+// public event stream. Never trusts caller-supplied `agy_session_proof.verified`.
+function verifyIsolatedPublicAgyJournal({
+  dataRoot,
+  response: expectedResponse = null,
+  journal = null,
+  taskToken,
+  taskId,
+  conversationId,
+  localInvocationId,
+  expectedModel: expectedModelArg = null,
+  responseSha256,
+  eventsSha256 = null,
+  decisionSha256,
+  bindDecisionSha256 = decisionSha256,
+  maxAgeMs = ISOLATED_MAX_DECISION_AGE_MS,
+  maxFutureSkewMs = ISOLATED_MAX_FUTURE_SKEW_MS,
+  observedAt = null,
+  now
+}) {
+  if (!dataRoot || !taskToken || !taskId || !conversationId || !localInvocationId ||
+      !expectedModelArg && !decisionSha256 || !SHA256_RE.test(responseSha256 || '') ||
+      !SHA256_RE.test(decisionSha256 || '') ||
+      !agyContract.isValidUuid(conversationId) ||
+      !agyContract.isValidLocalInvocationId(localInvocationId)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_REQUIRED_NO_WRITE', no_send: true };
+  }
+  if (eventsSha256 !== null && eventsSha256 !== undefined && !SHA256_RE.test(eventsSha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_REQUIRED_NO_WRITE', no_send: true };
+  }
+  const rootCheck = checkIsolatedDataRoot(dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_send: true };
+  const root = rootCheck.resolved;
+  const journalFile = path.join(root, 'state', 'agy-cli', taskToken + '.agent.json');
+  let journalBytes = null;
+  if (journal === null) {
+    try {
+      journalBytes = readPublicEvidenceBytes(journalFile, 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL');
+      journal = readPublicEvidenceJson(journalBytes, 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL');
+    } catch (error) {
+      return { ok: false, code: error.message, no_send: true };
+    }
+  } else if (!journal || typeof journal !== 'object' || Array.isArray(journal)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL_MISMATCH_NO_WRITE', no_send: true };
+  } else {
+    try {
+      journalBytes = readPublicEvidenceBytes(journalFile, 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL');
+    } catch (error) {
+      return { ok: false, code: error.message, no_send: true };
+    }
+  }
+  const expectedModel = expectedModelArg || null;
+  if (journal.redacted === true || journal.diagnostic_only === true ||
+      journal.executor !== 'agy-cli' || journal.phase !== 'agent' || journal.mode !== 'Agent' ||
+      journal.task_token !== taskToken || journal.task_id !== taskId ||
+      journal.status !== 'COMPLETED' || journal.submission_state !== 'SUBMITTED' ||
+      journal.no_retry !== true || journal.exit_code !== 0 ||
+      journal.model_verified !== true || journal.requested_model !== expectedModel ||
+      journal.observed_model !== expectedModel || journal.local_invocation_id !== localInvocationId ||
+      journal.conversation_id !== conversationId ||
+      journal.events_truncated === true || (journal.events_dropped_count || 0) !== 0 ||
+      journal.visible_response_truncated === true || journal.visible_response_complete !== true ||
+      journal.response_sha256 !== responseSha256 ||
+      !Number.isSafeInteger(journal.response_chars) || journal.response_chars <= 0 ||
+      !SHA256_RE.test(journal.events_sha256 || '') ||
+      typeof journal.events_file !== 'string' || journal.events_file.trim() === '' ||
+      (eventsSha256 !== null && eventsSha256 !== undefined && journal.events_sha256 !== eventsSha256)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const eventsFile = path.join(root, 'state', 'agy-cli', taskToken + '.agent.events.jsonl');
+  if (normPlatformPath(journal.events_file) !== normPlatformPath(eventsFile) ||
+      (journal.journal_file !== undefined && normPlatformPath(journal.journal_file) !== normPlatformPath(journalFile))) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_NON_PUBLIC_EVENTS_NO_WRITE', no_send: true };
+  }
+  let eventsBytes;
+  try {
+    eventsBytes = readPublicEvidenceBytes(eventsFile, 'ISOLATED_DEPUTY_PUBLIC_AGY_EVENTS');
+  } catch (error) {
+    return { ok: false, code: error.message, no_send: true };
+  }
+  if (journalBytes !== null) {
+    let onDiskJournal;
+    try {
+      onDiskJournal = readPublicEvidenceJson(journalBytes, 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL');
+    } catch (error) {
+      return { ok: false, code: error.message, no_send: true };
+    }
+    if (JSON.stringify(canonicalJsonValue(onDiskJournal)) !== JSON.stringify(canonicalJsonValue(journal))) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_JOURNAL_MISMATCH_NO_WRITE', no_send: true };
+    }
+  }
+  if (hash(eventsBytes) !== journal.events_sha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVENTS_CHANGED_NO_WRITE', no_send: true };
+  }
+  const rawLines = eventsBytes.toString('utf8').split(/\r?\n/).filter((line) => line.trim().length > 0);
+  let parsedEvents;
+  let responseResult;
+  try {
+    parsedEvents = parsePublicAgyEventsLines(rawLines);
+    responseResult = resolvePublicAgyResultResponse(parsedEvents, {
+      responseSha256,
+      responseChars: journal.response_chars
+    });
+  } catch {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVENTS_INVALID_NO_WRITE', no_send: true };
+  }
+  if (!responseResult.ok) return responseResult;
+  const parsed = parsedEvents.events;
+  const reduced = agyContract.reduceStreamEvents(parsed, {
+    requestedModel: expectedModel,
+    taskToken,
+    phase: 'agent'
+  });
+  const resultEvents = parsed.filter((event) => event.type === 'result');
+  const initEvents = parsed.filter((event) => event.type === 'init');
+  if (initEvents.length !== 1 || resultEvents.length !== 1 ||
+      reduced.result_status !== 'SUCCESS' || reduced.result_is_error === true ||
+      reduced.conversation_mismatch === true || reduced.conversation_id !== conversationId ||
+      reduced.observed_model !== expectedModel || reduced.model_verified !== true ||
+      reduced.visible_response_complete !== true || reduced.response_length_verified !== true ||
+      reduced.response_sha256_verified !== true ||
+      reduced.response_sha256 !== responseSha256 ||
+      reduced.response_chars !== journal.response_chars ||
+      reduced.terminal_last_line_token !== true || reduced.stream_anomaly_reasons.length > 0 ||
+      reduced.errors.length > 0 ||
+      reduced.step_updates.some((step) => step.is_error === true) ||
+      parsed.some((event) => event.conversation_id && event.conversation_id !== conversationId)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_STREAM_INVALID_NO_WRITE', no_send: true };
+  }
+  const response = responseResult.response;
+  if (expectedResponse !== null && expectedResponse !== undefined && typeof expectedResponse === 'string' && expectedResponse !== responseResult.response) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_RESPONSE_HASH_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const boundDecision = parsePublicDecisionResponse(response, { taskToken, taskId, decisionSha256, bindingSha256: bindDecisionSha256 });
+
+  if (!boundDecision || boundDecision.conversation_id !== conversationId ||
+      boundDecision.local_invocation_id !== localInvocationId ||
+      boundDecision.model !== expectedModel) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_DECISION_NOT_BOUND_NO_WRITE', no_send: true };
+  }
+  const decisionPayload = boundDecision.decision_payload;
+  const spObservedMs = typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
+  const nowMs = now === undefined ? null : parseNowMs(now);
+  const journalObservedMs = Date.parse(journal.completed_at || journal.finished_at || journal.observed_at || '');
+  if (now !== undefined && Number.isFinite(spObservedMs) && (nowMs === null || !Number.isFinite(nowMs))) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_TIMESTAMP_INVALID_NO_WRITE', no_send: true };
+  }
+  if (Number.isFinite(spObservedMs) && Number.isFinite(journalObservedMs) &&
+      Math.abs(spObservedMs - journalObservedMs) > 1000) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_OBSERVATION_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (nowMs !== null && Number.isFinite(nowMs)) {
+    if ((Number.isFinite(spObservedMs) && spObservedMs > nowMs + maxFutureSkewMs) ||
+        (Number.isFinite(journalObservedMs) && journalObservedMs > nowMs + maxFutureSkewMs)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_FUTURE_NO_WRITE', no_send: true };
+    }
+    if (Number.isFinite(spObservedMs) && nowMs - spObservedMs > maxAgeMs) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_STALE_NO_WRITE', no_send: true };
+    }
+  }
+  return {
+    ok: true,
+    task_token: taskToken,
+    task_id: taskId,
+    requested_model: expectedModel,
+    response: responseResult.response,
+    journal_file: journalFile,
+    journal_sha256: journalBytes ? hash(journalBytes) : (journal.journal_sha256 || null),
+    events_file: eventsFile,
+    events_sha256: journal.events_sha256,
+    response_sha256: responseSha256,
+    response_chars: journal.response_chars,
+    structured_decision_sha256: decisionSha256,
+    conversation_id: conversationId,
+    local_invocation_id: localInvocationId,
+    observed_model: expectedModel,
+    observed_at: Number.isFinite(journalObservedMs) ? new Date(journalObservedMs).toISOString() : null,
+    decision_payload: decisionPayload
+  };
+}
+
+// Verify externally produced public AGY journal/events/response evidence
+// without reading private data roots or trusting caller-supplied `verified`.
+function verifyIsolatedPublicEvidenceObject({
+  evidence,
+  response: expectedResponse = null,
+  dataRoot,
+  taskToken,
+  taskId,
+  conversationId,
+  localInvocationId,
+  expectedModel,
+  responseSha256,
+  eventsSha256 = null,
+  decisionSha256,
+  bindDecisionSha256 = decisionSha256,
+  maxAgeMs = ISOLATED_MAX_DECISION_AGE_MS,
+  maxFutureSkewMs = ISOLATED_MAX_FUTURE_SKEW_MS,
+  observedAt = null,
+  now
+}) {
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence) ||
+      evidence.verified === false || evidence.kind !== 'PUBLIC_AGY_DECISION_EVIDENCE' ||
+      evidence.schema_version !== 1 || evidence.terminal_verifiable !== true ||
+      evidence.truncated === true || evidence.redacted === true ||
+      evidence.diagnostic_only === true || evidence.length_verified !== true ||
+      evidence.sha256_verified !== true || evidence.model_verified !== true ||
+      evidence.visible_response_truncated === true || evidence.events_truncated === true ||
+      (evidence.events_dropped_count || 0) !== 0 ||
+      evidence.exit_code !== 0 || evidence.status !== 'COMPLETED' ||
+      evidence.submission_state !== 'SUBMITTED' || evidence.no_retry !== true ||
+      evidence.executor !== 'agy-cli' || evidence.phase !== 'agent' || evidence.mode !== 'Agent' ||
+      evidence.task_token !== taskToken || evidence.task_id !== taskId ||
+      evidence.conversation_id !== conversationId ||
+      evidence.local_invocation_id !== localInvocationId ||
+      evidence.requested_model !== expectedModel || evidence.observed_model !== expectedModel ||
+      evidence.response_sha256 !== responseSha256 ||
+      (!SHA256_RE.test(responseSha256 || '') || !SHA256_RE.test(decisionSha256 || '')) ||
+      (eventsSha256 !== null && eventsSha256 !== undefined && evidence.events_sha256 !== eventsSha256) ||
+      !SHA256_RE.test(evidence.events_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const rootCheck = dataRoot ? checkIsolatedDataRoot(dataRoot) : null;
+  if (!rootCheck || !rootCheck.ok) {
+    return { ok: false, code: rootCheck ? rootCheck.code : 'ISOLATED_DATA_ROOT_REQUIRED_NO_SEND', no_send: true };
+  }
+  if (!Array.isArray(evidence.events) || evidence.events.length === 0 ||
+      (evidence.journal_file !== undefined && normPlatformPath(evidence.journal_file) !==
+        normPlatformPath(path.join(rootCheck.resolved, 'state', 'agy-cli', taskToken + '.agent.json'))) ||
+      (evidence.events_file !== undefined && normPlatformPath(evidence.events_file) !==
+        normPlatformPath(path.join(rootCheck.resolved, 'state', 'agy-cli', taskToken + '.agent.events.jsonl')))) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const rawResponse = evidence.visible_response;
+
+  if (expectedResponse !== null && expectedResponse !== undefined && typeof expectedResponse === 'string' && expectedResponse !== rawResponse) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_RESPONSE_HASH_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const boundDecision = parsePublicDecisionResponse(rawResponse, { taskToken, taskId, decisionSha256, bindingSha256: bindDecisionSha256 });
+  if (!boundDecision || boundDecision.conversation_id !== conversationId ||
+      boundDecision.local_invocation_id !== localInvocationId ||
+      boundDecision.model !== expectedModel ||
+      ((Number.isSafeInteger(evidence.response_chars) ? evidence.response_chars : null) !== rawResponse.length) ||
+      hash(rawResponse) !== responseSha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_RESPONSE_HASH_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (Array.isArray(evidence.events) && evidence.events.length > 0) {
+    let parsedEvents;
+    let responseResult;
+    try {
+      const eventLines = evidence.events.map((event) => JSON.stringify(event));
+      parsedEvents = parsePublicAgyEventsLines(eventLines);
+      responseResult = resolvePublicAgyResultResponse(parsedEvents, {
+        responseSha256,
+        responseChars: rawResponse.length
+      });
+    } catch {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVENTS_INVALID_NO_WRITE', no_send: true };
+    }
+    if (!responseResult.ok) return responseResult;
+    const eventsBytes = Buffer.from(evidence.events.map((event) => JSON.stringify(event)).join('\n') + '\n', 'utf8');
+    if (hash(eventsBytes) !== evidence.events_sha256) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVENTS_CHANGED_NO_WRITE', no_send: true };
+    }
+    const reduced = agyContract.reduceStreamEvents(parsedEvents.events, {
+      requestedModel: expectedModel,
+      taskToken,
+      phase: 'agent'
+    });
+    if (reduced.result_status !== 'SUCCESS' || reduced.result_is_error === true ||
+        reduced.conversation_mismatch === true || reduced.conversation_id !== conversationId ||
+        reduced.observed_model !== expectedModel || reduced.model_verified !== true ||
+        reduced.visible_response_complete !== true || reduced.response_sha256 !== responseSha256 ||
+        reduced.response_chars !== rawResponse.length || reduced.terminal_last_line_token !== true) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_STREAM_INVALID_NO_WRITE', no_send: true };
+    }
+  }
+  const decisionPayload = boundDecision.decision_payload;
+  const spObservedMs = typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
+  const nowMs = now === undefined ? null : parseNowMs(now);
+  const evObservedMs = typeof evidence.observed_at === 'string' ? Date.parse(evidence.observed_at) : NaN;
+  if (Number.isFinite(spObservedMs) && Number.isFinite(evObservedMs) &&
+      Math.abs(spObservedMs - evObservedMs) > 1000) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_OBSERVATION_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (nowMs !== null && Number.isFinite(nowMs)) {
+    if ((Number.isFinite(spObservedMs) && spObservedMs > nowMs + maxFutureSkewMs) ||
+        (Number.isFinite(evObservedMs) && evObservedMs > nowMs + maxFutureSkewMs)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_FUTURE_NO_WRITE', no_send: true };
+    }
+    if (Number.isFinite(spObservedMs) && nowMs - spObservedMs > maxAgeMs) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_STALE_NO_WRITE', no_send: true };
+    }
+  }
+  return {
+    ok: true,
+    task_token: taskToken,
+    task_id: taskId,
+    requested_model: expectedModel,
+    journal_sha256: evidence.journal_sha256 || null,
+    events_sha256: evidence.events_sha256,
+    response_sha256: responseSha256,
+    response_chars: rawResponse.length,
+    structured_decision_sha256: decisionSha256,
+    conversation_id: conversationId,
+    local_invocation_id: localInvocationId,
+    observed_model: expectedModel,
+    observed_at: Number.isFinite(evObservedMs) ? new Date(evObservedMs).toISOString() : null,
+    decision_payload: decisionPayload
+  };
+}
+
+function resolveIsolatedPublicDecisionEvidence({
+  decision,
+  context,
+  dataRoot,
+  options = {}
+}) {
+  const sp = decision.agy_session_proof;
+
+  const filter = normalizePublicDecisionEvidenceFilter(options.publicEvidenceFilter);
+  if (filter?.invalid) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_FILTER_INVALID_NO_WRITE', no_send: true };
+  }
+  const deputy = canonicalControllerIdentity(context.deputy_controller);
+  const expectedModel = agyContract.ALLOWED_MODELS[deputy?.model]?.model;
+  const expectedSpModel = sp?.model === expectedModel || sp?.model === deputy?.model
+    ? expectedModel
+    : null;
+  if (!expectedSpModel) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const shared = {
+    dataRoot,
+    response: options.publicAgyResponse,
+    taskToken: context.task_token,
+    taskId: context.task_id,
+    conversationId: sp.conversation_id,
+    localInvocationId: sp.local_invocation_id,
+    expectedModel,
+    responseSha256: sp.response_sha256,
+    eventsSha256: sp.events_sha256 ?? null,
+    decisionSha256: context.decision_sha256,
+    bindDecisionSha256: computeIsolatedDecisionBindingSha256(decision),
+    maxAgeMs: options.maxDecisionAgeMs ?? ISOLATED_MAX_DECISION_AGE_MS,
+    maxFutureSkewMs: options.maxFutureSkewMs ?? ISOLATED_MAX_FUTURE_SKEW_MS,
+    observedAt: sp.observed_at,
+    now: options.now
+  };
+  let checked;
+  if (options.publicAgyEvidence !== undefined && options.publicAgyEvidence !== null) {
+    checked = verifyIsolatedPublicEvidenceObject({ ...shared, evidence: options.publicAgyEvidence });
+    if (checked.ok) {
+      const disk = verifyIsolatedPublicAgyJournal(shared);
+      if (!disk.ok || disk.response_sha256 !== checked.response_sha256 ||
+          disk.events_sha256 !== checked.events_sha256 ||
+          (checked.journal_sha256 && disk.journal_sha256 !== checked.journal_sha256)) {
+        return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_CONFLICT_NO_WRITE', no_send: true };
+      }
+    }
+    if (checked.ok && filter && !matchesPublicDecisionEvidenceFilter(filter, checked)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+    }
+    if (checked.ok && options.publicAgyJournal !== undefined && options.publicAgyJournal !== null) {
+      const journalChecked = verifyIsolatedPublicAgyJournal({ ...shared, journal: options.publicAgyJournal });
+      if (!journalChecked.ok || journalChecked.response_sha256 !== checked.response_sha256 ||
+          journalChecked.events_sha256 !== checked.events_sha256 ||
+          journalChecked.structured_decision_sha256 !== checked.structured_decision_sha256) {
+        return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_CONFLICT_NO_WRITE', no_send: true };
+      }
+    }
+    return checked;
+  }
+  if (options.publicAgyJournal !== undefined && options.publicAgyJournal !== null) {
+    checked = verifyIsolatedPublicAgyJournal({ ...shared, journal: options.publicAgyJournal });
+    if (checked.ok && filter && !matchesPublicDecisionEvidenceFilter(filter, checked)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+    }
+    return checked;
+  }
+  if (typeof dataRoot === 'string' && dataRoot.trim() &&
+      checkIsolatedDataRoot(dataRoot).ok &&
+      agyContract.isValidUuid(shared.conversationId) &&
+      agyContract.isValidLocalInvocationId(shared.localInvocationId)) {
+    checked = verifyIsolatedPublicAgyJournal(shared);
+    if (checked.ok && filter && !matchesPublicDecisionEvidenceFilter(filter, checked)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+    }
+    return checked;
+  }
+  return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_REQUIRED_NO_WRITE', no_send: true };
+}
+
+function validateStructuredIsolatedDecision(decision, context, options = {}) {
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_REQUIRED_NO_WRITE', no_send: true };
+  }
+  if (decision.schema_version !== 1 ||
+      decision.kind !== 'ISOLATED_DEPUTY_DECISION' ||
+      decision.mode !== 'ISOLATED_DEPUTY_DISPATCH') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_SCHEMA_INVALID_NO_WRITE', no_send: true };
+  }
+  if (decision.production_handover_committed !== false ||
+      decision.no_auto_send !== true ||
+      decision.no_retry !== true) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_SAFETY_FLAG_INVALID_NO_WRITE', no_send: true };
+  }
+  if (!context ||
+      decision.task_id !== context.task_id ||
+      decision.task_token !== context.task_token ||
+      decision.plan_token !== context.plan_token ||
+      decision.request_id !== context.request_id ||
+      decision.target_batch_id !== context.target_batch_id ||
+      normalizeWorkspaceCompare(decision.target_workspace) !== normalizeWorkspaceCompare(context.target_workspace)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_BINDING_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (!SHA256_RE.test(decision.body_sha256 || '') ||
+      decision.body_sha256 !== context.body_sha256 ||
+      !SHA256_RE.test(decision.runner_manifest_sha256 || '') ||
+      decision.runner_manifest_sha256 !== context.runner_manifest_sha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_HASH_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const origin = canonicalControllerIdentity(context.origin_controller);
+  const deputy = canonicalControllerIdentity(context.deputy_controller);
+  if (!origin || !deputy ||
+      !controllerIdentityEqual(decision.origin_controller, origin) ||
+      !controllerIdentityEqual(decision.deputy_controller, deputy) ||
+      decision.origin_session_id !== origin.session_id ||
+      decision.deputy_session_id !== deputy.session_id ||
+      decision.deputy_session_id === decision.origin_session_id) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_CONTROLLER_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const modelSpec = agyContract.ALLOWED_MODELS[deputy.model];
+  if (!modelSpec || agyContract.providerGroupOf(modelSpec.model) !== 'gemini') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_MUST_BE_AGY_GEMINI_NO_WRITE', no_send: true };
+  }
+  const issuedMs = typeof decision.issued_at === 'string' ? Date.parse(decision.issued_at) : NaN;
+  const ctxIssuedMs = typeof context.decision_issued_at === 'string' ? Date.parse(context.decision_issued_at) : NaN;
+  if (!Number.isFinite(issuedMs) || !Number.isFinite(ctxIssuedMs) || issuedMs !== ctxIssuedMs) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_TIMESTAMP_INVALID_NO_WRITE', no_send: true };
+  }
+  const sp = decision.agy_session_proof;
+  if (!sp || typeof sp !== 'object' || Array.isArray(sp)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_UNVERIFIED_NO_WRITE', no_send: true };
+  }
+  if (typeof sp.source !== 'string' || !sp.source.trim()) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_PROVENANCE_REQUIRED_NO_WRITE', no_send: true };
+  }
+  if (sp.client_kind !== 'agy-cli' ||
+      sp.session_id !== deputy.session_id ||
+      sp.logical_controller_id !== deputy.logical_controller_id ||
+      (sp.model !== deputy.model && sp.model !== modelSpec.model)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (!AGY_INVOCATION_RE.test(sp.local_invocation_id || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AGY_INVOCATION_INVALID_NO_WRITE', no_send: true };
+  }
+  if (!SHA256_RE.test(sp.events_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_HASH_INVALID_NO_WRITE', no_send: true };
+  }
+  if (!SHA256_RE.test(sp.response_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_HASH_INVALID_NO_WRITE', no_send: true };
+  }
+  const computedSha = computeIsolatedDecisionSha256(decision);
+  if (!SHA256_RE.test(context.decision_sha256 || '') || computedSha !== context.decision_sha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_SHA256_MISMATCH_NO_WRITE', no_send: true };
+  }
+  const bindingSha256 = computeIsolatedDecisionBindingSha256(decision);
+  const spObservedMs = typeof sp.observed_at === 'string' ? Date.parse(sp.observed_at) : NaN;
+  if (!Number.isFinite(spObservedMs)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_TIMESTAMP_INVALID_NO_WRITE', no_send: true };
+  }
+  if (options.checkFreshness !== false) {
+    const nowMs = parseNowMs(options.now);
+    const maxAgeMs = options.maxDecisionAgeMs ?? ISOLATED_MAX_DECISION_AGE_MS;
+    const maxSkewMs = options.maxFutureSkewMs ?? ISOLATED_MAX_FUTURE_SKEW_MS;
+    if (nowMs === null) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_TIMESTAMP_INVALID_NO_WRITE', no_send: true };
+    }
+    if (issuedMs > nowMs + maxSkewMs || spObservedMs > nowMs + maxSkewMs) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_FUTURE_NO_SEND', no_send: true };
+    }
+    if (nowMs - issuedMs > maxAgeMs) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_STALE_NO_SEND', no_send: true };
+    }
+    if (nowMs - spObservedMs > maxAgeMs) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_AGY_SESSION_STALE_NO_SEND', no_send: true };
+    }
+  }
+  const verifiedEvidence = resolveIsolatedPublicDecisionEvidence({
+    decision,
+    context: { ...context, decision_sha256: computedSha },
+    dataRoot: options.dataRoot,
+    options
+  });
+  if (!verifiedEvidence.ok) return verifiedEvidence;
+  if (verifiedEvidence.task_token !== context.task_token ||
+      verifiedEvidence.task_id !== context.task_id ||
+      (verifiedEvidence.conversation_id !== undefined && verifiedEvidence.conversation_id !== sp.conversation_id) ||
+      (verifiedEvidence.local_invocation_id !== undefined && verifiedEvidence.local_invocation_id !== sp.local_invocation_id) ||
+      (verifiedEvidence.requested_model !== undefined && verifiedEvidence.requested_model !== modelSpec.model) ||
+      (verifiedEvidence.observed_model !== undefined && verifiedEvidence.observed_model !== modelSpec.model) ||
+      verifiedEvidence.response_sha256 !== sp.response_sha256 ||
+      (sp.events_sha256 !== undefined && verifiedEvidence.events_sha256 !== sp.events_sha256)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_EVIDENCE_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (verifiedEvidence.decision_payload &&
+      computeIsolatedDecisionBindingSha256(verifiedEvidence.decision_payload) !==
+      computeIsolatedDecisionBindingSha256(decision)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PUBLIC_AGY_DECISION_NOT_BOUND_NO_WRITE', no_send: true };
+  }
+  return { ok: true, decision_sha256: computedSha, session_proof: sp, public_evidence: verifiedEvidence };
+}
+
+function computeIsolatedDeputyRequestSha256(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) return null;
+  const origin = canonicalControllerIdentity(request.origin_controller);
+  const deputy = canonicalControllerIdentity(request.deputy_controller);
+  const bodySha256 = typeof request.body === 'string' ? hash(request.body) : request.body_sha256;
+  if (!origin || !deputy || !SHA256_RE.test(bodySha256 || '')) return null;
+  return hash(JSON.stringify({
+    schema_version: 1,
+    mode: 'ISOLATED_DEPUTY_DISPATCH',
+    task_id: request.task_id,
+    task_token: request.task_token,
+    plan_token: request.plan_token,
+    request_id: request.request_id,
+    target_workspace: request.target_workspace,
+    target_batch_id: request.target_batch_id,
+    decision_issued_at: request.decision_issued_at,
+    decision_sha256: request.decision_sha256,
+    runner_manifest_sha256: request.runner_manifest_sha256,
+    body_sha256: bodySha256,
+    origin_controller: origin,
+    deputy_controller: deputy
+  }));
+}
+
+function parseNowMs(nowOption) {
+  const raw = typeof nowOption === 'function' ? nowOption() : nowOption;
+  if (raw instanceof Date) return Number.isFinite(raw.getTime()) ? raw.getTime() : null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return Date.now();
+}
+
+function isIsolatedDeputyRecord(record, messageId, options = {}) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+  const route = record.isolated_deputy_route;
+  if (record.schema_version !== 2 || record.message_id !== messageId) return false;
+  if (!route || typeof route !== 'object' || Array.isArray(route)) return false;
+  if (route.schema_version !== 1 || route.mode !== 'ISOLATED_DEPUTY_DISPATCH') return false;
+  if (route.production_handover_committed !== false) return false;
+  if (!['ISOLATED_DEPUTY_ACCEPTED_NOT_SENT', 'ISOLATED_DEPUTY_DISPATCH_INTENT',
+    'ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND', 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY']
+    .includes(record.delivery_state)) return false;
+  if (typeof record.original_body !== 'string' || typeof record.final_body !== 'string') return false;
+  if (hash(record.original_body) !== record.original_body_sha256 ||
+      hash(record.final_body) !== record.final_body_sha256) return false;
+  if (route.body_sha256 !== record.original_body_sha256) return false;
+  if (typeof route.anchored_ack !== 'string' ||
+      record.final_body !== record.original_body + '\n\nISOLATED_DEPUTY_DECISION ' + route.anchored_ack) return false;
+  if (record.identity_sha256 !== canonicalIdentityDigest(record, messageId)) return false;
+  if (!controllerIdentityEqual(record.controller_identity, route.deputy_controller) ||
+      !controllerIdentityEqual(record.origin_controller, route.origin_controller)) return false;
+  const decCheck = validateStructuredIsolatedDecision(route.structured_decision, {
+    task_id: route.task_id,
+    task_token: route.task_token,
+    plan_token: route.plan_token,
+    request_id: route.request_id,
+    target_workspace: route.target_workspace,
+    target_batch_id: route.target_batch_id,
+    body_sha256: route.body_sha256,
+    runner_manifest_sha256: route.runner_manifest_sha256,
+    decision_sha256: route.decision_sha256,
+    decision_issued_at: route.decision_issued_at,
+    origin_controller: route.origin_controller,
+    deputy_controller: route.deputy_controller
+  }, { checkFreshness: false, ...options });
+  if (!decCheck.ok) return false;
+  return true;
+}
+
+function validateIsolatedDeputyRequest(request, options = {}) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_REQUEST_INVALID_NO_WRITE', no_send: true };
+  }
+  if (request.schema_version !== 1 || request.mode !== 'ISOLATED_DEPUTY_DISPATCH') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_SCHEMA_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.task_id !== 'string' || !TASK_ID_RE.test(request.task_id)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_TASK_ID_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.task_token !== 'string' || !TOKEN_RE.test(request.task_token)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_TASK_TOKEN_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.plan_token !== 'string' || !TOKEN_RE.test(request.plan_token) ||
+      request.plan_token === request.task_token) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PLAN_TOKEN_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.request_id !== 'string' || !TOKEN_RE.test(request.request_id)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_REQUEST_ID_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.target_workspace !== 'string' || !request.target_workspace.trim()) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_WORKSPACE_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.target_batch_id !== 'string' || !/^[A-Z0-9_]{10,110}$/.test(request.target_batch_id)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_BATCH_ID_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.body !== 'string' || !request.body.length || request.body.includes('\u0000')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_BODY_INVALID_NO_WRITE', no_send: true };
+  }
+  const bodySha256 = hash(request.body);
+  if (!SHA256_RE.test(request.body_sha256 || '') || request.body_sha256 !== bodySha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_BODY_SHA256_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (!SHA256_RE.test(request.decision_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_SHA256_INVALID_NO_WRITE', no_send: true };
+  }
+  if (!SHA256_RE.test(request.runner_manifest_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_MANIFEST_SHA256_INVALID_NO_WRITE', no_send: true };
+  }
+  const issuedMs = typeof request.decision_issued_at === 'string' ? Date.parse(request.decision_issued_at) : NaN;
+  const nowMs = parseNowMs(options.now);
+  const maxAgeMs = options.maxDecisionAgeMs ?? ISOLATED_MAX_DECISION_AGE_MS;
+  const maxSkewMs = options.maxFutureSkewMs ?? ISOLATED_MAX_FUTURE_SKEW_MS;
+  if (!Number.isFinite(issuedMs) || nowMs === null) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_TIMESTAMP_INVALID_NO_WRITE', no_send: true };
+  }
+  if (issuedMs > nowMs + maxSkewMs) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_FUTURE_NO_SEND', no_send: true };
+  }
+  if (nowMs - issuedMs > maxAgeMs) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_STALE_NO_SEND', no_send: true };
+  }
+  const originCheck = validateControllerIdentity(request.origin_controller, {
+    requireExecutionControl: true,
+    requireSessionId: true
+  });
+  if (!originCheck.ok || originCheck.normalized.client_kind !== 'codex') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_ORIGIN_CONTROLLER_INVALID_NO_WRITE', no_send: true };
+  }
+  const deputyCheck = validateControllerIdentity(request.deputy_controller, {
+    requireExecutionControl: true,
+    requireSessionId: true
+  });
+  if (!deputyCheck.ok) {
+    return { ok: false, code: deputyCheck.code, no_send: true };
+  }
+  if (deputyCheck.normalized.client_kind !== 'agy-cli') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_MUST_BE_AGY_GEMINI_NO_WRITE', no_send: true };
+  }
+  if (deputyCheck.normalized.logical_controller_id !== originCheck.normalized.logical_controller_id) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_LOGICAL_ID_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (deputyCheck.normalized.session_id === originCheck.normalized.session_id) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_SESSION_COLLISION_NO_WRITE', no_send: true };
+  }
+  const decisionCheck = validateStructuredIsolatedDecision(request.structured_decision, {
+    task_id: request.task_id,
+    task_token: request.task_token,
+    plan_token: request.plan_token,
+    request_id: request.request_id,
+    target_workspace: request.target_workspace,
+    target_batch_id: request.target_batch_id,
+    body_sha256: bodySha256,
+    runner_manifest_sha256: request.runner_manifest_sha256,
+    decision_sha256: request.decision_sha256,
+    decision_issued_at: new Date(issuedMs).toISOString(),
+    origin_controller: originCheck.normalized,
+    deputy_controller: deputyCheck.normalized
+  }, {
+    now: options.now,
+    maxDecisionAgeMs: options.maxDecisionAgeMs,
+    maxFutureSkewMs: options.maxFutureSkewMs,
+    checkFreshness: true,
+    ...(options.dataRoot !== undefined ? { dataRoot: options.dataRoot } : {}),
+    ...(options.publicAgyResponse !== undefined ? { publicAgyResponse: options.publicAgyResponse } : {}),
+    ...(options.publicAgyEvidence !== undefined ? { publicAgyEvidence: options.publicAgyEvidence } : {}),
+    ...(options.publicAgyJournal !== undefined ? { publicAgyJournal: options.publicAgyJournal } : {}),
+    ...(options.publicEvidenceFilter !== undefined ? { publicEvidenceFilter: options.publicEvidenceFilter } : {})
+  });
+  const expectedReqSha = computeIsolatedDeputyRequestSha256(request);
+  if (!SHA256_RE.test(request.request_sha256 || '') || request.request_sha256 !== expectedReqSha) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_REQUEST_SHA256_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (!decisionCheck.ok) {
+    return decisionCheck;
+  }
+  return {
+    ok: true,
+    bodySha256,
+    decisionIssuedAt: new Date(issuedMs).toISOString(),
+    originController: originCheck.normalized,
+    deputyController: deputyCheck.normalized
+  };
+}
+
+function ingestIsolatedDeputyRequest(request, options = {}) {
+  const rootCheck = checkIsolatedDataRoot(options.dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_send: true };
+  const dataRoot = rootCheck.resolved;
+  const now = options.now || isoNow;
+  const checked = validateIsolatedDeputyRequest(request, {
+    now,
+    maxDecisionAgeMs: options.maxDecisionAgeMs,
+    ...(options.publicAgyResponse !== undefined ? { publicAgyResponse: options.publicAgyResponse } : {}),
+    ...(options.publicAgyEvidence !== undefined ? { publicAgyEvidence: options.publicAgyEvidence } : {}),
+    ...(options.publicAgyJournal !== undefined ? { publicAgyJournal: options.publicAgyJournal } : {}),
+    ...(options.publicEvidenceFilter !== undefined ? { publicEvidenceFilter: options.publicEvidenceFilter } : {}),
+    dataRoot
+  });
+  if (!checked.ok) return checked;
+
+
+  const messageId = (() => {
+    const hex = hash(JSON.stringify([
+      request.task_token, request.request_id, checked.deputyController.session_id, checked.bodySha256
+    ])).slice(0, 32).toLowerCase();
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  })();
+  const requestIdentitySha256 = hash(JSON.stringify({
+    task_token: request.task_token,
+    task_id: request.task_id,
+    plan_token: request.plan_token,
+    request_id: request.request_id,
+    target_workspace: request.target_workspace,
+    target_batch_id: request.target_batch_id,
+    origin_controller: checked.originController,
+    deputy_controller: checked.deputyController,
+    body_sha256: checked.bodySha256,
+    decision_sha256: request.decision_sha256,
+    runner_manifest_sha256: request.runner_manifest_sha256
+  }));
+  const anchoredAck = JSON.stringify({
+    body_sha256: checked.bodySha256,
+    decision: 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT',
+    decision_issued_at: checked.decisionIssuedAt,
+    decision_sha256: request.decision_sha256,
+    deputy_session_id: checked.deputyController.session_id,
+    message_id: messageId,
+    no_auto_send: true,
+    no_retry: true,
+    origin_session_id: checked.originController.session_id,
+    plan_token: request.plan_token,
+    production_handover_committed: false,
+    request_id: request.request_id,
+    runner_manifest_sha256: request.runner_manifest_sha256,
+    task_id: request.task_id,
+    task_token: request.task_token
+  });
+  const finalBody = request.body + '\n\nISOLATED_DEPUTY_DECISION ' + anchoredAck;
+  const filePath = recordPath(dataRoot, messageId);
+  const record = {
+    schema_version: 2,
+    message_id: messageId,
+    kind: 'system_event',
+    source: { role: 'dot', id: 'main-controller' },
+    target: { role: 'sub_controller', id: checked.deputyController.session_id },
+    project_id: 'Multiagent_Loop',
+    task_id: request.task_id,
+    run_id: request.request_id,
+    controller_identity: checked.deputyController,
+    origin_controller: checked.originController,
+    created_at: now(),
+    received_at: now(),
+    original_body: request.body,
+    original_body_sha256: checked.bodySha256,
+    identity_sha256: null,
+    system_information: null,
+    receipt_levels: receiptLevels(),
+    final_body: finalBody,
+    final_body_sha256: hash(finalBody),
+    delivery_state: 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT',
+    recipient_received: false,
+    recipient_processed: false,
+    no_auto_send: true,
+    no_retry: true,
+    isolated_deputy_route: {
+      schema_version: 1,
+      mode: 'ISOLATED_DEPUTY_DISPATCH',
+      task_id: request.task_id,
+      task_token: request.task_token,
+      plan_token: request.plan_token,
+      request_id: request.request_id,
+      request_sha256: request.request_sha256,
+      request_identity_sha256: requestIdentitySha256,
+      target_workspace: request.target_workspace,
+      target_batch_id: request.target_batch_id,
+      origin_controller: checked.originController,
+      deputy_controller: checked.deputyController,
+      body_sha256: checked.bodySha256,
+      decision_issued_at: checked.decisionIssuedAt,
+      decision_sha256: request.decision_sha256,
+      structured_decision: canonicalJsonValue(request.structured_decision),
+      runner_manifest_sha256: request.runner_manifest_sha256,
+      anchored_ack: anchoredAck,
+      no_auto_send: true,
+      no_retry: true,
+      production_handover_committed: false
+    }
+  };
+  const envelopeIdentitySha256 = canonicalIdentityDigest(record, messageId);
+  record.identity_sha256 = envelopeIdentitySha256;
+  if (!fs.existsSync(filePath)) {
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      writeRecordExclusive(filePath, record);
+      return {
+        ok: true,
+        code: 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT',
+        message_id: messageId,
+        identity_sha256: envelopeIdentitySha256,
+        request_identity_sha256: requestIdentitySha256,
+        decision_sha256: request.decision_sha256,
+        runner_manifest_sha256: request.runner_manifest_sha256,
+        original_body_sha256: checked.bodySha256,
+        final_body_sha256: record.final_body_sha256,
+        no_auto_send: true,
+        no_retry: true,
+        recipient_received: false,
+        recipient_processed: false,
+        production_handover_committed: false
+      };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') {
+        return {
+          ok: false,
+          code: 'ISOLATED_DEPUTY_RECORD_WRITE_FAILED_NO_WRITE',
+          error_code: error?.code || 'WRITE_FAILED',
+          message_id: messageId,
+          no_send: true
+        };
+      }
+    }
+  }
+  let existing;
+  try { existing = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { existing = null; }
+
+  if (!isIsolatedDeputyRecord(existing, messageId, { dataRoot })) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_CONFLICT_NO_RETRY', message_id: messageId, no_send: true };
+  }
+  const route = existing.isolated_deputy_route;
+  const same = existing.identity_sha256 === envelopeIdentitySha256 &&
+    existing.original_body_sha256 === checked.bodySha256 &&
+    existing.final_body_sha256 === record.final_body_sha256 &&
+    existing.task_id === request.task_id &&
+    existing.run_id === request.request_id &&
+    route.request_identity_sha256 === requestIdentitySha256 &&
+    route.request_sha256 === request.request_sha256 &&
+    route.decision_issued_at === checked.decisionIssuedAt &&
+    route.decision_sha256 === request.decision_sha256 &&
+    JSON.stringify(canonicalJsonValue(route.structured_decision)) ===
+      JSON.stringify(canonicalJsonValue(request.structured_decision)) &&
+    route.runner_manifest_sha256 === request.runner_manifest_sha256 &&
+    route.anchored_ack === anchoredAck;
+  return same
+    ? {
+        ok: true,
+        code: 'ISOLATED_DEPUTY_ALREADY_ACCEPTED_NO_SEND',
+        message_id: messageId,
+        identity_sha256: envelopeIdentitySha256,
+        request_identity_sha256: requestIdentitySha256,
+        decision_sha256: request.decision_sha256,
+        runner_manifest_sha256: request.runner_manifest_sha256,
+        original_body_sha256: checked.bodySha256,
+        final_body_sha256: existing.final_body_sha256,
+        delivery_state: existing.delivery_state,
+        no_auto_send: true,
+        no_retry: true,
+        recipient_received: existing.recipient_received,
+        recipient_processed: existing.recipient_processed,
+        production_handover_committed: false
+      }
+    : { ok: false, code: 'ISOLATED_DEPUTY_CONFLICT_NO_RETRY', message_id: messageId, no_send: true };
+}
+
+function readIsolatedDeputyDispatch(messageId, options = {}) {
+  const rootCheck = checkIsolatedDataRoot(options.dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_retry: true };
+  const publicOptions = {
+    dataRoot: rootCheck.resolved,
+    ...(options.publicAgyResponse !== undefined ? { publicAgyResponse: options.publicAgyResponse } : {}),
+    ...(options.publicAgyEvidence !== undefined ? { publicAgyEvidence: options.publicAgyEvidence } : {}),
+    ...(options.publicAgyJournal !== undefined ? { publicAgyJournal: options.publicAgyJournal } : {}),
+    ...(options.publicEvidenceFilter !== undefined ? { publicEvidenceFilter: options.publicEvidenceFilter } : {})
+  };
+  if (typeof messageId !== 'string' || !UUID.test(messageId)) {
+    return { ok: false, code: 'MESSAGE_ID_INVALID', no_retry: true };
+  }
+  const filePath = recordPath(rootCheck.resolved, messageId);
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_RECORD_UNSAFE_NO_RETRY', no_retry: true };
+    }
+    const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!isIsolatedDeputyRecord(record, messageId, { dataRoot: rootCheck.resolved, ...publicOptions })) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_RECORD_INVALID_NO_RETRY', no_retry: true };
+    }
+    return { ok: true, code: 'ISOLATED_DEPUTY_DISPATCH_READ', record, file_path: filePath };
+  } catch (error) {
+    return {
+      ok: false,
+      code: error?.code === 'ENOENT' ? 'MESSAGE_NOT_FOUND' : 'MESSAGE_RECORD_UNREADABLE',
+      no_retry: true
+    };
+  }
+}
+
+function validateAuthSnapshotForIsolatedIntent(authSnapshot, route) {
+  if (!authSnapshot || typeof authSnapshot !== 'object' || Array.isArray(authSnapshot)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AUTH_SNAPSHOT_REQUIRED_NO_SEND' };
+  }
+  if (authSnapshot.quota_decision_code !== 'AGY_GEMINI_WORKER_DISPATCH_ALLOWED') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_QUOTA_AUTH_REQUIRED_NO_SEND' };
+  }
+  const originProofSha = authSnapshot.origin_proof_sha256 || authSnapshot.receiver_proof_sha256;
+  if (!SHA256_RE.test(originProofSha || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_ORIGIN_PROOF_HASH_REQUIRED_NO_SEND' };
+  }
+  if (authSnapshot.isolated_quiescence_verified !== true && authSnapshot.boundary_ok !== true) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_QUIESCENCE_AUTH_REQUIRED_NO_SEND' };
+  }
+  if (authSnapshot.production_handover_committed !== false) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PRODUCTION_HANDOVER_FORBIDDEN_NO_SEND' };
+  }
+  if (authSnapshot.decision_sha256 !== undefined && authSnapshot.decision_sha256 !== route.decision_sha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_MISMATCH_NO_SEND' };
+  }
+  if (authSnapshot.runner_manifest_sha256 !== undefined &&
+      authSnapshot.runner_manifest_sha256 !== route.runner_manifest_sha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_MANIFEST_MISMATCH_NO_SEND' };
+  }
+  if (authSnapshot.envelope_sha256 !== undefined && !SHA256_RE.test(authSnapshot.envelope_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_ENVELOPE_HASH_INVALID_NO_SEND' };
+  }
+  return { ok: true, originProofSha };
+}
+
+function beginIsolatedDeputyDispatch(messageId, options = {}) {
+  const rootCheck = checkIsolatedDataRoot(options.dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_retry: true };
+  if (typeof messageId !== 'string' || !UUID.test(messageId)) {
+    return { ok: false, code: 'MESSAGE_ID_INVALID', no_retry: true };
+  }
+  const dataRoot = rootCheck.resolved;
+  const loaded = readIsolatedDeputyDispatch(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const initialRoute = loaded.record.isolated_deputy_route;
+  const authCheck = validateAuthSnapshotForIsolatedIntent(options.authSnapshot, initialRoute);
+  if (!authCheck.ok) return { ok: false, code: authCheck.code, message_id: messageId, no_retry: true };
+
+  const filePath = loaded.file_path;
+  const lock = filePath + '.isolated-dispatch.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return {
+      ok: false,
+      code: error?.code === 'EEXIST' ? 'ISOLATED_DEPUTY_LOCKED_NO_SEND' : 'ISOLATED_DEPUTY_LOCK_FAILED_NO_SEND',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+  try {
+    const latest = readIsolatedDeputyDispatch(messageId, { dataRoot });
+    if (!latest.ok) return latest;
+    const current = latest.record;
+    if (current.delivery_state !== 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT') {
+      return {
+        ok: false,
+        code: 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY',
+        message_id: messageId,
+        delivery_state: current.delivery_state,
+        no_retry: true
+      };
+    }
+    if (current.identity_sha256 !== loaded.record.identity_sha256 ||
+        current.final_body_sha256 !== loaded.record.final_body_sha256) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_STATE_CHANGED_NO_SEND', message_id: messageId, no_retry: true };
+    }
+    const route = current.isolated_deputy_route;
+    const decCheck = validateStructuredIsolatedDecision(route.structured_decision, {
+      task_id: route.task_id,
+      task_token: route.task_token,
+      plan_token: route.plan_token,
+      request_id: route.request_id,
+      target_workspace: route.target_workspace,
+      target_batch_id: route.target_batch_id,
+      body_sha256: route.body_sha256,
+      runner_manifest_sha256: route.runner_manifest_sha256,
+      decision_sha256: route.decision_sha256,
+      decision_issued_at: route.decision_issued_at,
+      origin_controller: route.origin_controller,
+      deputy_controller: route.deputy_controller
+    }, {
+      dataRoot,
+      now: options.now,
+      maxDecisionAgeMs: options.maxDecisionAgeMs,
+      maxFutureSkewMs: options.maxFutureSkewMs,
+      ...(options.publicAgyResponse !== undefined ? { publicAgyResponse: options.publicAgyResponse } : {}),
+      ...(options.publicAgyEvidence !== undefined ? { publicAgyEvidence: options.publicAgyEvidence } : {}),
+      ...(options.publicAgyJournal !== undefined ? { publicAgyJournal: options.publicAgyJournal } : {}),
+      ...(options.publicEvidenceFilter !== undefined ? { publicEvidenceFilter: options.publicEvidenceFilter } : {}),
+      checkFreshness: true
+    });
+    if (!decCheck.ok) {
+      return { ok: false, code: decCheck.code, message_id: messageId, no_retry: true };
+    }
+    const nowMs = parseNowMs(options.now);
+    const issuedMs = Date.parse(route.decision_issued_at);
+    const maxAgeMs = options.maxDecisionAgeMs ?? ISOLATED_MAX_DECISION_AGE_MS;
+    const maxSkewMs = options.maxFutureSkewMs ?? ISOLATED_MAX_FUTURE_SKEW_MS;
+    if (nowMs === null || !Number.isFinite(issuedMs) ||
+        issuedMs > nowMs + maxSkewMs || nowMs - issuedMs > maxAgeMs) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_STALE_NO_SEND', message_id: messageId, no_retry: true };
+    }
+    const intentAt = new Date(nowMs).toISOString();
+    const authSnapshot = {
+      quota_decision_code: options.authSnapshot.quota_decision_code,
+      origin_proof_sha256: authCheck.originProofSha,
+      receiver_proof_sha256: authCheck.originProofSha,
+      isolated_quiescence_verified: true,
+      boundary_ok: true,
+      production_handover_committed: false,
+      ...(options.authSnapshot.envelope_sha256 ? { envelope_sha256: options.authSnapshot.envelope_sha256 } : {})
+    };
+    const nextRecord = {
+      ...current,
+      delivery_state: 'ISOLATED_DEPUTY_DISPATCH_INTENT',
+      no_retry: true,
+      send_intent_at: intentAt,
+      send_adapter: 'ISOLATED_DEPUTY_CURSOR_RUNNER',
+      recipient_received: false,
+      recipient_processed: false,
+      isolated_dispatch_intent: {
+        auth_snapshot: authSnapshot,
+        decision_sha256: route.decision_sha256,
+        runner_manifest_sha256: route.runner_manifest_sha256,
+        intended_at: intentAt
+      }
+    };
+    delete nextRecord.identity_bound;
+    writeRecord(filePath, nextRecord);
+    return {
+      ok: true,
+      code: 'ISOLATED_DEPUTY_DISPATCH_INTENT',
+      message_id: messageId,
+      task_token: route.task_token,
+      task_id: route.task_id,
+      decision_sha256: route.decision_sha256,
+      runner_manifest_sha256: route.runner_manifest_sha256,
+      send_intent_at: intentAt,
+      no_retry: true,
+      production_handover_committed: false
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_INTENT_WRITE_FAILED_NO_SEND',
+      error_code: error?.code || 'WRITE_FAILED',
+      message_id: messageId,
+      no_retry: true
+    };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+function normalizeWorkspaceCompare(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const cursorDrivePath = value.match(/^\/([a-z]):[\\/](.*)$/i);
+  const normalized = cursorDrivePath
+    ? cursorDrivePath[1] + ':\\' + cursorDrivePath[2].replace(/[\\/]+/g, '\\')
+    : value;
+  const resolved = path.resolve(normalized);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function validateIsolatedReceiptPayload(receiptPayload) {
+  if (!receiptPayload || typeof receiptPayload !== 'object' || Array.isArray(receiptPayload)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_INVALID_NO_WRITE' };
+  }
+  if (receiptPayload.status === 'SHADOW_RECEIPT_CONFIRMED' ||
+      receiptPayload.source === 'SHADOW_DEPUTY_ACK' ||
+      receiptPayload.confirmed_by === 'restricted_deputy') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_STORE_ONLY_RECEIPT_FORBIDDEN_NO_WRITE' };
+  }
+  if (receiptPayload.status !== undefined && receiptPayload.status !== 'SUBMITTED') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_STATUS_INVALID_NO_WRITE' };
+  }
+  if (typeof receiptPayload.task_token !== 'string' || !TOKEN_RE.test(receiptPayload.task_token) ||
+      typeof receiptPayload.task_id !== 'string' || !TASK_ID_RE.test(receiptPayload.task_id) ||
+      typeof receiptPayload.workspace !== 'string' || !receiptPayload.workspace.trim() ||
+      !SHA256_RE.test(receiptPayload.envelope_sha256 || '') ||
+      !SHA256_RE.test(receiptPayload.decision_sha256 || '') ||
+      receiptPayload.no_retry !== true ||
+      !['CURSOR_USER_TRANSCRIPT_CONFIRMED', 'CURSOR_DOM_SUBMISSION_ACK'].includes(receiptPayload.submission_proof)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_INVALID_NO_WRITE' };
+  }
+  if (receiptPayload.submission_proof === 'CURSOR_USER_TRANSCRIPT_CONFIRMED' &&
+      !UUID.test(receiptPayload.conversation_id || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_CONVERSATION_REQUIRED_NO_WRITE' };
+  }
+  return { ok: true };
+}
+
+function recordIsolatedDeputyDispatchResult(messageId, receiptPayload, options = {}) {
+  const rootCheck = checkIsolatedDataRoot(options.dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_retry: true };
+  if (typeof messageId !== 'string' || !UUID.test(messageId)) {
+    return { ok: false, code: 'MESSAGE_ID_INVALID', no_retry: true };
+  }
+  const payloadCheck = validateIsolatedReceiptPayload(receiptPayload);
+  if (!payloadCheck.ok) return { ok: false, code: payloadCheck.code, message_id: messageId, no_retry: true };
+
+  const dataRoot = rootCheck.resolved;
+  const loaded = readIsolatedDeputyDispatch(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const filePath = loaded.file_path;
+  const lock = filePath + '.isolated-dispatch.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return {
+      ok: false,
+      code: error?.code === 'EEXIST' ? 'ISOLATED_DEPUTY_LOCKED_NO_WRITE' : 'ISOLATED_DEPUTY_LOCK_FAILED_NO_WRITE',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+  try {
+    const latest = readIsolatedDeputyDispatch(messageId, { dataRoot });
+    if (!latest.ok) return latest;
+    const current = latest.record;
+    const route = current.isolated_deputy_route;
+    if (current.delivery_state === 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY') {
+      return {
+        ok: false,
+        code: 'ISOLATED_DEPUTY_OUTCOME_ALREADY_FINAL_NO_WRITE',
+        message_id: messageId,
+        delivery_state: current.delivery_state,
+        no_retry: true
+      };
+    }
+    if (current.delivery_state === 'ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND') {
+      const existing = current.runner_receipt;
+      const same = existing &&
+        existing.task_token === receiptPayload.task_token &&
+        existing.task_id === receiptPayload.task_id &&
+        existing.envelope_sha256 === receiptPayload.envelope_sha256 &&
+        existing.decision_sha256 === receiptPayload.decision_sha256 &&
+        existing.submission_proof === receiptPayload.submission_proof &&
+        (existing.conversation_id ?? null) === (receiptPayload.conversation_id ?? null);
+      return same
+        ? {
+            ok: true,
+            code: 'ISOLATED_DEPUTY_RECEIPT_ALREADY_BOUND',
+            message_id: messageId,
+            receipt_levels: current.receipt_levels,
+            recipient_received: current.recipient_received,
+            recipient_processed: false,
+            production_handover_committed: false,
+            no_retry: true
+          }
+        : { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_CONFLICT_NO_WRITE', message_id: messageId, no_retry: true };
+    }
+    if (current.delivery_state !== 'ISOLATED_DEPUTY_DISPATCH_INTENT' || current.no_retry !== true) {
+      return {
+        ok: false,
+        code: 'ISOLATED_DEPUTY_RECEIPT_STATE_MISMATCH_NO_WRITE',
+        message_id: messageId,
+        delivery_state: current.delivery_state,
+        no_retry: true
+      };
+    }
+    const intendedEnvelopeSha = current.isolated_dispatch_intent?.auth_snapshot?.envelope_sha256;
+    if (receiptPayload.task_token !== route.task_token ||
+        receiptPayload.task_id !== route.task_id ||
+        normalizeWorkspaceCompare(receiptPayload.workspace) !== normalizeWorkspaceCompare(route.target_workspace) ||
+        receiptPayload.decision_sha256 !== route.decision_sha256 ||
+        (intendedEnvelopeSha && receiptPayload.envelope_sha256 !== intendedEnvelopeSha)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_BINDING_MISMATCH_NO_WRITE', message_id: messageId, no_retry: true };
+    }
+    const levels = {
+      L0_TOOL_ACCEPTED: true,
+      L1_NEW_TURN: receiptPayload.submission_proof === 'CURSOR_USER_TRANSCRIPT_CONFIRMED',
+      L2_ANCHORED_ACK: false,
+      L3_EXACT_READBACK: false
+    };
+    const recordedAt = (options.now || isoNow)();
+    const boundReceipt = {
+      schema_version: 1,
+      status: 'SUBMITTED',
+      task_token: receiptPayload.task_token,
+      task_id: receiptPayload.task_id,
+      workspace: route.target_workspace,
+      envelope_sha256: receiptPayload.envelope_sha256,
+      decision_sha256: receiptPayload.decision_sha256,
+      submission_proof: receiptPayload.submission_proof,
+      conversation_id: receiptPayload.conversation_id || null,
+      conversation_binding_pending: !receiptPayload.conversation_id,
+      transport_journal: receiptPayload.transport_journal || null,
+      no_retry: true,
+      recorded_at: typeof recordedAt === 'string' ? recordedAt : new Date(recordedAt).toISOString()
+    };
+    const nextRecord = {
+      ...current,
+      delivery_state: 'ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND',
+      receipt_levels: levels,
+      recipient_received: false,
+      recipient_processed: false,
+      no_retry: true,
+      runner_receipt: boundReceipt,
+      isolated_deputy_route: { ...route, production_handover_committed: false }
+    };
+    delete nextRecord.identity_bound;
+    writeRecord(filePath, nextRecord);
+    return {
+      ok: true,
+      code: 'ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND',
+      message_id: messageId,
+      task_token: route.task_token,
+      task_id: route.task_id,
+      submission_proof: boundReceipt.submission_proof,
+      envelope_sha256: boundReceipt.envelope_sha256,
+      decision_sha256: boundReceipt.decision_sha256,
+      receipt_levels: levels,
+      recipient_received: false,
+      recipient_processed: false,
+      production_handover_committed: false,
+      no_retry: true
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_RECEIPT_WRITE_FAILED_NO_WRITE',
+      error_code: error?.code || 'WRITE_FAILED',
+      message_id: messageId,
+      no_retry: true
+    };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+function recordIsolatedDeputyDispatchUnknown(messageId, errorCode, diagnostic = '', options = {}) {
+  const rootCheck = checkIsolatedDataRoot(options.dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_retry: true };
+  if (typeof messageId !== 'string' || !UUID.test(messageId) ||
+      typeof errorCode !== 'string' || !/^[A-Z][A-Z0-9_]{2,79}$/.test(errorCode)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_UNKNOWN_ARGUMENT_INVALID_NO_WRITE', no_retry: true };
+  }
+  const dataRoot = rootCheck.resolved;
+  const loaded = readIsolatedDeputyDispatch(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const filePath = loaded.file_path;
+  const lock = filePath + '.isolated-dispatch.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return {
+      ok: false,
+      code: error?.code === 'EEXIST' ? 'ISOLATED_DEPUTY_LOCKED_NO_WRITE' : 'ISOLATED_DEPUTY_LOCK_FAILED_NO_WRITE',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+  try {
+    const latest = readIsolatedDeputyDispatch(messageId, { dataRoot });
+    if (!latest.ok) return latest;
+    const current = latest.record;
+    if (['ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND', 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY']
+      .includes(current.delivery_state)) {
+      return {
+        ok: false,
+        code: 'ISOLATED_DEPUTY_OUTCOME_ALREADY_FINAL_NO_WRITE',
+        message_id: messageId,
+        delivery_state: current.delivery_state,
+        no_retry: true
+      };
+    }
+    if (current.delivery_state !== 'ISOLATED_DEPUTY_DISPATCH_INTENT') {
+      return {
+        ok: false,
+        code: 'ISOLATED_DEPUTY_UNKNOWN_STATE_MISMATCH_NO_WRITE',
+        message_id: messageId,
+        delivery_state: current.delivery_state,
+        no_retry: true
+      };
+    }
+    const recordedAt = (options.now || isoNow)();
+    const nextRecord = {
+      ...current,
+      delivery_state: 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY',
+      no_retry: true,
+      recipient_received: false,
+      recipient_processed: false,
+      isolated_dispatch_outcome: {
+        outcome: 'UNKNOWN',
+        error_code: errorCode,
+        diagnostic: safeDiagnostic(diagnostic),
+        recorded_at: typeof recordedAt === 'string' ? recordedAt : new Date(recordedAt).toISOString()
+      },
+      isolated_deputy_route: { ...current.isolated_deputy_route, production_handover_committed: false }
+    };
+    delete nextRecord.identity_bound;
+    writeRecord(filePath, nextRecord);
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY',
+      message_id: messageId,
+      error_code: errorCode,
+      diagnostic: nextRecord.isolated_dispatch_outcome.diagnostic,
+      recipient_received: false,
+      recipient_processed: false,
+      production_handover_committed: false,
+      no_retry: true
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_UNKNOWN_WRITE_FAILED_NO_WRITE',
+      error_code: error?.code || 'WRITE_FAILED',
+      message_id: messageId,
+      no_retry: true
+    };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
 module.exports = { validateEnvelope, ingestEnvelope, readMessage, nativeTargetObservation, beginNativeSend,
   recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeSendAccepted, recordNativeSendUnknown,
   recordNativeRecipientReadback, recordNativeHandoffAck, queueMarker, queueAgyContinuation,
   recordQueueContinuationReadback, recordQueueContinuationProcessed, recordPath,
   controllerControlPath, readControllerControlState, commitControllerHandover, commitControllerReturn,
   sendAgyControllerContinuation, recordAgyControllerContinuationReadback, recordAgyControllerContinuationProcessed,
-  ingestShadowDeputyRequest, recordShadowDeputyReceipt };
+  ingestShadowDeputyRequest, recordShadowDeputyReceipt,
+  checkIsolatedDataRoot, computeRunnerManifestSha256, computeIsolatedDeputyRequestSha256,
+  computeIsolatedDecisionSha256, computeIsolatedDecisionBindingSha256,
+  parsePublicDecisionResponse, resolvePublicAgyResultResponse,
+  validateStructuredIsolatedDecision,
+  verifyIsolatedPublicAgyJournal, verifyIsolatedPublicEvidenceObject,
+  ingestIsolatedDeputyRequest, readIsolatedDeputyDispatch, beginIsolatedDeputyDispatch,
+  recordIsolatedDeputyDispatchResult, recordIsolatedDeputyDispatchUnknown };
