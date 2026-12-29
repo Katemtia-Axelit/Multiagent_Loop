@@ -17,7 +17,8 @@ const {
   computeRunnerManifestSha256,
   computeIsolatedDeputyRequestSha256,
   computeIsolatedDecisionSha256,
-  readIsolatedDeputyDispatch
+  readIsolatedDeputyDispatch, beginIsolatedDeputyDispatch,
+  recordIsolatedDeputyDispatchResult, recordIsolatedDeputyDispatchUnknown
 } = require('../../src/dispatcher/message-store.js');
 const { main: dispatcherCliMain } = require('../../src/dispatcher/dispatcher-cli.js');
 const {
@@ -435,7 +436,7 @@ test('end-to-end isolated CLI + store + adapter + controller-dispatch-task prese
   }
 });
 
-test('concurrent isolated-deputy-intent CLI invocations allow exactly 1 intent and reject all others', async () => {
+test('concurrent isolated deputy intents allow exactly one writer and reject later results after UNKNOWN', async () => {
   const isoRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'iso-deputy-race-')));
   try {
     const sc = buildScenario(isoRoot);
@@ -458,21 +459,16 @@ test('concurrent isolated-deputy-intent CLI invocations allow exactly 1 intent a
       runner_manifest_sha256: sc.request.runner_manifest_sha256
     }), 'utf8');
 
-    const cliPath = path.join(CODE_ROOT, 'src', 'dispatcher', 'dispatcher-cli.js');
     const execFile = require('node:util').promisify(cp.execFile);
+    const storePath = path.join(CODE_ROOT, 'src', 'dispatcher', 'message-store.js');
+    const script = "const s=require(process.argv[1]),fs=require('node:fs');" +
+      "console.log(JSON.stringify(s.beginIsolatedDeputyDispatch(process.argv[2]," +
+      "{dataRoot:process.argv[3],authSnapshot:JSON.parse(fs.readFileSync(process.argv[4],'utf8'))})))";
     const results = await Promise.all(Array.from({ length: 6 }, async () => {
-      try {
-        const { stdout } = await execFile(
-          process.execPath,
-          [cliPath, 'isolated-deputy-intent', ingested.message_id, authFile],
-          { cwd: CODE_ROOT, env: { ...process.env, CONTROLLER_LOOP_ROOT: isoRoot } }
-        );
-        return JSON.parse(stdout);
-      } catch (err) {
-        return JSON.parse(err.stdout);
-      }
+      const { stdout } = await execFile(process.execPath,
+        ['-e', script, storePath, ingested.message_id, isoRoot, authFile], { cwd: CODE_ROOT });
+      return JSON.parse(stdout);
     }));
-
     assert.equal(results.filter((r) => r.ok === true && r.code === 'ISOLATED_DEPUTY_DISPATCH_INTENT').length, 1);
     assert.equal(results.filter((r) => r.ok === false).length, 5);
     assert.equal(
@@ -480,11 +476,9 @@ test('concurrent isolated-deputy-intent CLI invocations allow exactly 1 intent a
       'ISOLATED_DEPUTY_DISPATCH_INTENT'
     );
 
-    // CLI isolated-deputy-unknown transitions INTENT -> terminal UNKNOWN and blocks subsequent isolated-deputy-result
-    const unk = dispatcherCliMain(
-      ['isolated-deputy-unknown', ingested.message_id, 'RUNNER_TIMEOUT_UNKNOWN'],
-      { dataRoot: isoRoot, now: () => sc.nowIso }
-    );
+    // A terminal UNKNOWN blocks subsequent receipt writes.
+    const unk = recordIsolatedDeputyDispatchUnknown(ingested.message_id, 'RUNNER_TIMEOUT_UNKNOWN', '',
+      { dataRoot: isoRoot, now: () => sc.nowIso });
     assert.equal(unk.ok, false);
     assert.equal(unk.code, 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY');
 
@@ -499,10 +493,8 @@ test('concurrent isolated-deputy-intent CLI invocations allow exactly 1 intent a
       submission_proof: 'CURSOR_DOM_SUBMISSION_ACK',
       no_retry: true
     }), 'utf8');
-    const afterUnk = dispatcherCliMain(
-      ['isolated-deputy-result', ingested.message_id, resFile],
-      { dataRoot: isoRoot, now: () => sc.nowIso }
-    );
+    const afterUnk = recordIsolatedDeputyDispatchResult(ingested.message_id,
+      JSON.parse(fs.readFileSync(resFile, 'utf8')), { dataRoot: isoRoot, now: () => sc.nowIso });
     assert.equal(afterUnk.ok, false);
     assert.equal(afterUnk.code, 'ISOLATED_DEPUTY_OUTCOME_ALREADY_FINAL_NO_WRITE');
   } finally {
