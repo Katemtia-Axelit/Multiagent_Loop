@@ -12,6 +12,7 @@ const { CODE_ROOT } = require('../../src/core/paths.js');
 const {
   computeRunnerManifestSha256,
   computeIsolatedDeputyRequestSha256,
+  computeIsolatedDecisionSha256,
   readIsolatedDeputyDispatch
 } = require('../../src/dispatcher/message-store.js');
 const { main: dispatcherCliMain } = require('../../src/dispatcher/dispatcher-cli.js');
@@ -62,8 +63,15 @@ function buildScenario(workspace, overrides = {}) {
     in_flight_checks: {
       active_send_intent: false,
       active_build_intent: false,
-      active_turn: false,
-      simultaneous_controllers: false
+      active_turn: true,
+      simultaneous_controllers: true
+    },
+    isolated_quiescence: {
+      data_root: workspace,
+      target_workspace: workspace,
+      quiescent: true,
+      lease_quiescent: true,
+      observed_at: obsIso
     },
     observations: [
       {
@@ -85,15 +93,17 @@ function buildScenario(workspace, overrides = {}) {
         exhausted: false
       }
     ],
-    receiver_proof: {
+    origin_proof: {
       verified: true,
       source: 'CODEX_APP_READ_THREAD',
       logical_controller_id: origin.logical_controller_id,
       client_kind: 'codex',
       session_id: origin.session_id,
-      observed_at: obsIso,
-      idle: true,
-      quiescent: true
+      status: 'ACTIVE',
+      idle: false,
+      quiescent: false,
+      active_turn: true,
+      observed_at: obsIso
     }
   };
 
@@ -127,12 +137,40 @@ function buildScenario(workspace, overrides = {}) {
     'TASK_ID: ' + taskId + '\n' +
     'End-to-end isolated AGY Gemini deputy integration prompt body for Cursor Runner. '.repeat(4)
   );
-  const decisionSha256 = sha256(JSON.stringify({
+  const bodySha256 = sha256(body);
+  const runnerManifestSha256 = computeRunnerManifestSha256(manifest);
+  const structuredDecision = {
+    schema_version: 1,
     kind: 'ISOLATED_DEPUTY_DECISION',
+    mode: 'ISOLATED_DEPUTY_DISPATCH',
+    task_id: taskId,
     task_token: taskToken,
+    plan_token: planToken,
     request_id: requestId,
-    deputy_session_id: deputy.session_id
-  }));
+    target_workspace: workspace,
+    target_batch_id: batchId,
+    body_sha256: bodySha256,
+    runner_manifest_sha256: runnerManifestSha256,
+    origin_controller: origin,
+    deputy_controller: deputy,
+    origin_session_id: origin.session_id,
+    deputy_session_id: deputy.session_id,
+    issued_at: obsIso,
+    production_handover_committed: false,
+    no_auto_send: true,
+    no_retry: true,
+    agy_session_proof: {
+      verified: true,
+      source: 'AGY_CLI_STREAM_JSON',
+      client_kind: 'agy-cli',
+      logical_controller_id: deputy.logical_controller_id,
+      session_id: deputy.session_id,
+      model: deputy.model,
+      local_invocation_id: 'agy_inv_88fd4745-df10-4597-9ec6-b49e5490259d',
+      observed_at: obsIso
+    }
+  };
+  const decisionSha256 = computeIsolatedDecisionSha256(structuredDecision);
   const request = {
     schema_version: 1,
     mode: 'ISOLATED_DEPUTY_DISPATCH',
@@ -143,10 +181,11 @@ function buildScenario(workspace, overrides = {}) {
     target_workspace: workspace,
     target_batch_id: batchId,
     body,
-    body_sha256: sha256(body),
+    body_sha256: bodySha256,
     decision_issued_at: obsIso,
     decision_sha256: decisionSha256,
-    runner_manifest_sha256: computeRunnerManifestSha256(manifest),
+    structured_decision: structuredDecision,
+    runner_manifest_sha256: runnerManifestSha256,
     origin_controller: origin,
     deputy_controller: deputy
   };
@@ -209,8 +248,47 @@ test('end-to-end isolated CLI + store + adapter + controller-dispatch-task prese
       /AGY_CONTROLLER_CONTROL_RECORD_REQUIRED_NO_SEND/
     );
 
-    // 3. Adapter orchestrates preflight -> intent -> controller-dispatch-task run (with stubbed Runner CDP send)
+    // 2b. Direct assertControllerDispatchAuthorized on isolated manifest rejects tampered prompt body and active isolated lease
     const nowFn = () => new Date(sc.nowIso);
+    const isoBoundM = parseManifest(JSON.stringify({
+      ...sc.manifest,
+      isolated_deputy_dispatch: {
+        schema_version: 1,
+        mode: 'ISOLATED_DEPUTY_DISPATCH',
+        message_id: ingestCli.json.message_id,
+        request_id: sc.request.request_id,
+        task_id: sc.request.task_id,
+        task_token: sc.request.task_token,
+        plan_token: sc.request.plan_token,
+        decision_sha256: sc.request.decision_sha256
+      }
+    }), sc.manifest.task_token);
+    const isoTamperedEnv = contract(isoBoundM, sc.body + ' TAMPERED', { root: isoRoot });
+    assert.throws(
+      () => assertControllerDispatchAuthorized(isoRoot, isoBoundM, isoTamperedEnv, { now: nowFn }),
+      /ISOLATED_DEPUTY_BODY_HASH_MISMATCH_NO_SEND/
+    );
+
+    const isoValidEnv = contract(isoBoundM, sc.body, { root: isoRoot });
+    const activeLeaseFile = path.join(isoRoot, 'state', 'worker-pool', 'leases', 'main-cursor-1.json');
+    fs.mkdirSync(path.dirname(activeLeaseFile), { recursive: true });
+    fs.writeFileSync(activeLeaseFile, JSON.stringify({
+      schema_version: 1,
+      state: 'ACTIVE',
+      lease_epoch: 1,
+      worker_id: 'main-cursor-1',
+      workspace_id: 'main',
+      workspace_path: isoRoot,
+      task_token: 'DOT_OTHER_INTG_ACTIVE_20261229_01',
+      task_id: 'DOT-OTHER-INTG-ACTIVE-20261229-01'
+    }), 'utf8');
+    assert.throws(
+      () => assertControllerDispatchAuthorized(isoRoot, isoBoundM, isoValidEnv, { now: nowFn }),
+      /ISOLATED_TARGET_LEASE_NOT_QUIESCENT_NO_SEND/
+    );
+    fs.rmSync(activeLeaseFile, { force: true });
+
+    // 3. Adapter orchestrates preflight -> intent -> controller-dispatch-task run (with stubbed Runner CDP send)
     const result = await dispatchIsolatedDeputyTask({
       messageId: ingestCli.json.message_id,
       dataRoot: isoRoot,
@@ -322,8 +400,10 @@ test('concurrent isolated-deputy-intent CLI invocations allow exactly 1 intent a
 
     const authFile = path.join(isoRoot, 'auth.json');
     fs.writeFileSync(authFile, JSON.stringify({
-      quota_decision_code: 'AGY_CONTROLLER_WORKER_REQUEST_ALLOWED',
-      receiver_proof_sha256: sha256(JSON.stringify(sc.switchEvidence.receiver_proof)),
+      quota_decision_code: 'AGY_GEMINI_WORKER_DISPATCH_ALLOWED',
+      origin_proof_sha256: sha256(JSON.stringify(sc.switchEvidence.origin_proof)),
+      receiver_proof_sha256: sha256(JSON.stringify(sc.switchEvidence.origin_proof)),
+      isolated_quiescence_verified: true,
       boundary_ok: true,
       production_handover_committed: false,
       decision_sha256: sc.request.decision_sha256,

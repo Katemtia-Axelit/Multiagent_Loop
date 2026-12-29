@@ -13,14 +13,19 @@ const {
   beginIsolatedDeputyDispatch,
   recordIsolatedDeputyDispatchResult,
   recordIsolatedDeputyDispatchUnknown,
+  commitControllerHandover,
+  commitControllerReturn,
   computeRunnerManifestSha256,
-  computeIsolatedDeputyRequestSha256
+  computeIsolatedDeputyRequestSha256,
+  computeIsolatedDecisionSha256
 } = require('../../src/dispatcher/message-store.js');
 const {
   assertIsolatedDataRoot,
+  verifyIsolatedTargetQuiescence,
   verifyIsolatedDeputyAdmission,
   dispatchIsolatedDeputyTask
 } = require('../../src/dispatch/shadow-controller-worker-adapter.js');
+const runtimeQuiescence = require('../../src/core/runtime-quiescence.js');
 const {
   assertControllerDispatchAuthorized,
   parseManifest,
@@ -56,14 +61,35 @@ function makeControllers() {
   return { origin, deputy };
 }
 
-function makeSwitchEvidence({ origin, obsAt = OBS_ISO, weeklyPct = 72, fiveHourPct = 85 } = {}) {
+function makeSwitchEvidence({
+  origin,
+  dataRoot = null,
+  targetWorkspace = null,
+  obsAt = OBS_ISO,
+  weeklyPct = 72,
+  fiveHourPct = 85,
+  originStatus = 'ACTIVE',
+  originIdle = false,
+  originQuiescent = false,
+  activeTurn = true,
+  simultaneousControllers = true
+} = {}) {
   return {
     in_flight_checks: {
       active_send_intent: false,
       active_build_intent: false,
-      active_turn: false,
-      simultaneous_controllers: false
+      active_turn: activeTurn,
+      simultaneous_controllers: simultaneousControllers
     },
+    ...(dataRoot && targetWorkspace ? {
+      isolated_quiescence: {
+        data_root: dataRoot,
+        target_workspace: targetWorkspace,
+        quiescent: true,
+        lease_quiescent: true,
+        observed_at: obsAt
+      }
+    } : {}),
     observations: [
       {
         source: 'AGY_CLI_USAGE_JSON',
@@ -84,27 +110,36 @@ function makeSwitchEvidence({ origin, obsAt = OBS_ISO, weeklyPct = 72, fiveHourP
         exhausted: fiveHourPct === 0
       }
     ],
-    receiver_proof: {
+    origin_proof: {
       verified: true,
       source: 'CODEX_APP_READ_THREAD',
       logical_controller_id: origin.logical_controller_id,
       client_kind: 'codex',
       session_id: origin.session_id,
-      observed_at: obsAt,
-      idle: true,
-      quiescent: true
+      status: originStatus,
+      idle: originIdle,
+      quiescent: originQuiescent,
+      active_turn: activeTurn,
+      observed_at: obsAt
     }
   };
 }
 
 function makeFixture(workspace, overrides = {}) {
   const { origin, deputy } = makeControllers();
+  const effectiveOrigin = overrides.origin_controller || origin;
+  const effectiveDeputy = overrides.deputy_controller || deputy;
   const taskToken = overrides.task_token || 'DOT_INFRA_311_ISO_UNIT_20261229_01';
   const taskId = overrides.task_id || 'DOT-INFRA-311-ISO-UNIT-20261229-01';
   const planToken = overrides.plan_token || 'DOT_INFRA_311_ISO_PLAN_20261229_01';
   const requestId = overrides.request_id || 'DOT_ISO_REQ_20261229_0001';
   const batchId = overrides.target_batch_id || 'BATCH_INFRA_311_ISO_20261229';
-  const switchEvidence = overrides.switchEvidence || makeSwitchEvidence({ origin });
+  const decisionIssuedAt = overrides.decision_issued_at || OBS_ISO;
+  const switchEvidence = overrides.switchEvidence || makeSwitchEvidence({
+    origin: effectiveOrigin,
+    dataRoot: overrides.dataRoot || workspace,
+    targetWorkspace: workspace
+  });
   const manifest = {
     schema_version: 1,
     workspace,
@@ -118,9 +153,9 @@ function makeFixture(workspace, overrides = {}) {
     deliverables: ['Evidence-only Historical Handoff'],
     max_tool_calls: 10,
     max_debug_cycles: 1,
-    codex_thread_id: origin.session_id,
+    codex_thread_id: effectiveOrigin.session_id,
     codex_thread_title: 'infra-codex-origin',
-    controller_identity: deputy,
+    controller_identity: effectiveDeputy,
     controller_switch_evidence: switchEvidence,
     ...(overrides.manifestOverrides || {})
   };
@@ -129,13 +164,43 @@ function makeFixture(workspace, overrides = {}) {
     'Synthetic isolated AGY deputy prompt body for Cursor Runner unit verification. '.repeat(4)
   );
   const bodySha256 = sha256(body);
-  const decisionSha256 = overrides.decision_sha256 || sha256(JSON.stringify({
-    kind: 'ISOLATED_DEPUTY_DECISION',
-    task_token: taskToken,
-    request_id: requestId,
-    deputy_session_id: deputy.session_id
-  }));
   const runnerManifestSha256 = overrides.runner_manifest_sha256 || computeRunnerManifestSha256(manifest);
+  const structuredDecision = Object.prototype.hasOwnProperty.call(overrides, 'structured_decision')
+    ? overrides.structured_decision
+    : {
+        schema_version: 1,
+        kind: 'ISOLATED_DEPUTY_DECISION',
+        mode: 'ISOLATED_DEPUTY_DISPATCH',
+        task_id: taskId,
+        task_token: taskToken,
+        plan_token: planToken,
+        request_id: requestId,
+        target_workspace: workspace,
+        target_batch_id: batchId,
+        body_sha256: bodySha256,
+        runner_manifest_sha256: runnerManifestSha256,
+        origin_controller: effectiveOrigin,
+        deputy_controller: effectiveDeputy,
+        origin_session_id: effectiveOrigin.session_id,
+        deputy_session_id: effectiveDeputy.session_id,
+        issued_at: decisionIssuedAt,
+        production_handover_committed: false,
+        no_auto_send: true,
+        no_retry: true,
+        agy_session_proof: {
+          verified: true,
+          source: 'AGY_CLI_STREAM_JSON',
+          client_kind: 'agy-cli',
+          logical_controller_id: effectiveDeputy.logical_controller_id,
+          session_id: effectiveDeputy.session_id,
+          model: effectiveDeputy.model,
+          local_invocation_id: 'agy_inv_78fd4745-df10-4597-9ec6-b49e5490259d',
+          observed_at: decisionIssuedAt
+        }
+      };
+  const decisionSha256 = overrides.decision_sha256 ||
+    computeIsolatedDecisionSha256(structuredDecision) ||
+    sha256(JSON.stringify({ kind: 'ISOLATED_DEPUTY_DECISION', task_token: taskToken }));
   const baseRequest = {
     schema_version: 1,
     mode: 'ISOLATED_DEPUTY_DISPATCH',
@@ -147,18 +212,20 @@ function makeFixture(workspace, overrides = {}) {
     target_batch_id: batchId,
     body,
     body_sha256: bodySha256,
-    decision_issued_at: overrides.decision_issued_at || OBS_ISO,
+    decision_issued_at: decisionIssuedAt,
     decision_sha256: decisionSha256,
+    structured_decision: structuredDecision,
     runner_manifest_sha256: runnerManifestSha256,
-    origin_controller: overrides.origin_controller || origin,
-    deputy_controller: overrides.deputy_controller || deputy
+    origin_controller: effectiveOrigin,
+    deputy_controller: effectiveDeputy
   };
   const mergedRequest = { ...baseRequest, ...(overrides.requestOverrides || {}) };
   mergedRequest.request_sha256 = overrides.request_sha256 || computeIsolatedDeputyRequestSha256(mergedRequest);
   return {
-    origin,
-    deputy,
+    origin: effectiveOrigin,
+    deputy: effectiveDeputy,
     switchEvidence,
+    structuredDecision,
     manifest,
     body,
     request: mergedRequest
@@ -407,6 +474,8 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
       verifyIsolatedDeputyAdmission({
         request: claudeFx.request,
         switchEvidence: fx.switchEvidence,
+        dataRoot: root,
+        targetWorkspace: root,
         now: NOW_FN
       }).code,
       'AGY_CLAUDE_CONSULTATION_ONLY_NO_CONTROL'
@@ -416,7 +485,7 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
       /AGY_CLAUDE_CONSULTATION_ONLY_NO_CONTROL/
     );
 
-    // 3. Mismatched origin/logical_id/session/hashes/manifest/body rejected
+    // 3. Mismatched origin/logical_id/session/hashes/structured_decision/manifest/body rejected
     const badRequests = [
       ['wrong logical id', makeFixture(root, {
         deputy_controller: { ...fx.deputy, logical_controller_id: 'ctrl:Other:main' }
@@ -425,6 +494,43 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
         deputy_controller: { ...fx.deputy, session_id: ORIGIN_SESSION }
       }).request, 'ISOLATED_DEPUTY_SESSION_COLLISION_NO_WRITE'],
       ['missing origin', { ...fx.request, origin_controller: null }, 'ISOLATED_DEPUTY_ORIGIN_CONTROLLER_INVALID_NO_WRITE'],
+      ['missing structured_decision', makeFixture(root, {
+        structured_decision: null,
+        decision_sha256: sha256('missing-decision')
+      }).request, 'ISOLATED_DEPUTY_DECISION_REQUIRED_NO_WRITE'],
+      ['decision hash mismatch', makeFixture(root, {
+        decision_sha256: sha256('tampered-decision-sha')
+      }).request, 'ISOLATED_DEPUTY_DECISION_SHA256_MISMATCH_NO_WRITE'],
+      ['decision wrong deputy session', makeFixture(root, {
+        structured_decision: {
+          ...fx.structuredDecision,
+          deputy_session_id: '11111111-1111-4111-8111-111111111111'
+        }
+      }).request, 'ISOLATED_DEPUTY_DECISION_CONTROLLER_MISMATCH_NO_WRITE'],
+      ['decision wrong agy session proof', makeFixture(root, {
+        structured_decision: {
+          ...fx.structuredDecision,
+          agy_session_proof: {
+            ...fx.structuredDecision.agy_session_proof,
+            session_id: ORIGIN_SESSION
+          }
+        }
+      }).request, 'ISOLATED_DEPUTY_AGY_SESSION_MISMATCH_NO_WRITE'],
+      ['decision stale agy session proof', makeFixture(root, {
+        structured_decision: {
+          ...fx.structuredDecision,
+          agy_session_proof: {
+            ...fx.structuredDecision.agy_session_proof,
+            observed_at: '2026-12-29T21:40:00.000Z'
+          }
+        }
+      }).request, 'ISOLATED_DEPUTY_AGY_SESSION_STALE_NO_SEND'],
+      ['decision wrong manifest sha', makeFixture(root, {
+        structured_decision: {
+          ...fx.structuredDecision,
+          runner_manifest_sha256: 'E'.repeat(64)
+        }
+      }).request, 'ISOLATED_DEPUTY_DECISION_HASH_MISMATCH_NO_WRITE'],
       ['body sha mismatch', { ...fx.request, body_sha256: sha256('tampered') }, 'ISOLATED_DEPUTY_BODY_SHA256_MISMATCH_NO_WRITE'],
       ['request sha mismatch', { ...fx.request, request_sha256: sha256('tampered') }, 'ISOLATED_DEPUTY_REQUEST_SHA256_MISMATCH_NO_WRITE'],
       ['stale decision at ingest', makeFixture(root, {
@@ -467,52 +573,89 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
     assert.equal(tamperedBodyRes.ok, false);
     assert.equal(tamperedBodyRes.code, 'ISOLATED_DEPUTY_BODY_HASH_MISMATCH_NO_SEND');
 
-    // 5. Boundary / receiver / quota / controlState / late decision rejections in admission
+    // 5. Origin identity / contradictory false-idle / isolated quiescence / quota / controlState / late decision rejections in admission
     assert.equal(
       verifyIsolatedDeputyAdmission({
         request: fx.request,
         switchEvidence: {
           ...fx.switchEvidence,
-          in_flight_checks: { active_send_intent: true, active_build_intent: false, active_turn: false }
+          origin_proof: {
+            ...fx.switchEvidence.origin_proof,
+            idle: true,
+            quiescent: true,
+            status: 'ACTIVE'
+          }
         },
+        dataRoot: root,
+        targetWorkspace: root,
         now: NOW_FN
       }).code,
-      'SAFE_BOUNDARY_NOT_QUIESCENT_NO_HANDOVER'
-    );
-    assert.equal(
-      verifyIsolatedDeputyAdmission({
-        request: fx.request,
-        switchEvidence: {
-          ...fx.switchEvidence,
-          receiver_proof: { ...fx.switchEvidence.receiver_proof, observed_at: '2026-12-29T21:40:00.000Z' }
-        },
-        now: NOW_FN
-      }).code,
-      'RECEIVER_OBSERVATION_STALE_NO_SWITCH'
+      'ISOLATED_DEPUTY_CONTRADICTORY_ORIGIN_STATE_NO_SEND'
     );
     assert.equal(
       verifyIsolatedDeputyAdmission({
         request: fx.request,
         switchEvidence: {
           ...fx.switchEvidence,
-          receiver_proof: { ...fx.switchEvidence.receiver_proof, session_id: DEPUTY_SESSION }
+          origin_proof: { ...fx.switchEvidence.origin_proof, observed_at: '2026-12-29T21:40:00.000Z' }
         },
+        dataRoot: root,
+        targetWorkspace: root,
         now: NOW_FN
       }).code,
-      'RECEIVER_IDENTITY_MISMATCH_NO_SWITCH'
+      'ISOLATED_DEPUTY_ORIGIN_OBSERVATION_STALE_NO_SEND'
     );
     assert.equal(
       verifyIsolatedDeputyAdmission({
         request: fx.request,
-        switchEvidence: makeSwitchEvidence({ origin: fx.origin, weeklyPct: 0, fiveHourPct: 80 }),
+        switchEvidence: {
+          ...fx.switchEvidence,
+          origin_proof: { ...fx.switchEvidence.origin_proof, session_id: DEPUTY_SESSION }
+        },
+        dataRoot: root,
+        targetWorkspace: root,
         now: NOW_FN
       }).code,
-      'AGY_GEMINI_WEEKLY_EXHAUSTED'
+      'ISOLATED_DEPUTY_ORIGIN_IDENTITY_MISMATCH_NO_SEND'
     );
     assert.equal(
       verifyIsolatedDeputyAdmission({
         request: fx.request,
-        switchEvidence: makeSwitchEvidence({ origin: fx.origin, weeklyPct: 60, fiveHourPct: 0 }),
+        switchEvidence: {
+          ...fx.switchEvidence,
+          origin_proof: null
+        },
+        dataRoot: root,
+        targetWorkspace: root,
+        now: NOW_FN
+      }).code,
+      'ISOLATED_DEPUTY_ORIGIN_PROOF_REQUIRED_NO_SEND'
+    );
+    assert.equal(
+      verifyIsolatedDeputyAdmission({
+        request: fx.request,
+        switchEvidence: fx.switchEvidence,
+        targetWorkspace: root,
+        now: NOW_FN
+      }).code,
+      'ISOLATED_DATA_ROOT_REQUIRED_NO_SEND'
+    );
+    assert.equal(
+      verifyIsolatedDeputyAdmission({
+        request: fx.request,
+        switchEvidence: makeSwitchEvidence({ origin: fx.origin, dataRoot: root, targetWorkspace: root, weeklyPct: 45, fiveHourPct: 80 }),
+        dataRoot: root,
+        targetWorkspace: root,
+        now: NOW_FN
+      }).code,
+      'AGY_GEMINI_WEEKLY_RESERVE_PROTECTED'
+    );
+    assert.equal(
+      verifyIsolatedDeputyAdmission({
+        request: fx.request,
+        switchEvidence: makeSwitchEvidence({ origin: fx.origin, dataRoot: root, targetWorkspace: root, weeklyPct: 60, fiveHourPct: 0 }),
+        dataRoot: root,
+        targetWorkspace: root,
         now: NOW_FN
       }).code,
       'AGY_GEMINI_5H_QUOTA_EXHAUSTED'
@@ -521,6 +664,8 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
       verifyIsolatedDeputyAdmission({
         request: fx.request,
         switchEvidence: { ...fx.switchEvidence, observations: [] },
+        dataRoot: root,
+        targetWorkspace: root,
         now: NOW_FN
       }).code,
       'AGY_GEMINI_WEEKLY_QUOTA_UNKNOWN_OR_STALE'
@@ -535,17 +680,21 @@ test('negative admission, identity, hash, quota, boundary, stale decision, and s
           control_plane: { state: 'RETURN_COMMITTED' }
         },
         switchEvidence: fx.switchEvidence,
+        dataRoot: root,
+        targetWorkspace: root,
         now: NOW_FN
       }).code,
       'ISOLATED_DEPUTY_CONTROL_STATE_CONFLICT_NO_SEND'
     );
     // Late send check (decision issued 10m ago)
     const lateNow = () => new Date('2026-12-29T22:10:00.000Z');
-    const lateSwitch = makeSwitchEvidence({ origin: fx.origin, obsAt: '2026-12-29T22:09:00.000Z' });
+    const lateSwitch = makeSwitchEvidence({ origin: fx.origin, dataRoot: root, targetWorkspace: root, obsAt: '2026-12-29T22:09:00.000Z' });
     assert.equal(
       verifyIsolatedDeputyAdmission({
         request: fx.request,
         switchEvidence: lateSwitch,
+        dataRoot: root,
+        targetWorkspace: root,
         now: lateNow
       }).code,
       'ISOLATED_DEPUTY_DECISION_STALE_NO_SEND'
@@ -703,8 +852,10 @@ test('preflight failure stops before INTENT; duplicate send, Runner error, recei
       dataRoot: root,
       now: NOW_FN,
       authSnapshot: {
-        quota_decision_code: 'AGY_CONTROLLER_WORKER_REQUEST_ALLOWED',
-        receiver_proof_sha256: sha256(JSON.stringify(fxInt.switchEvidence.receiver_proof)),
+        quota_decision_code: 'AGY_GEMINI_WORKER_DISPATCH_ALLOWED',
+        origin_proof_sha256: sha256(JSON.stringify(fxInt.switchEvidence.origin_proof)),
+        receiver_proof_sha256: sha256(JSON.stringify(fxInt.switchEvidence.origin_proof)),
+        isolated_quiescence_verified: true,
         boundary_ok: true,
         production_handover_committed: false
       }
@@ -846,5 +997,305 @@ test('controller-dispatch-task isolated-deputy-dispatch CLI entry enforces opt-i
     assert.equal(dupRes.code, 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY');
     assert.equal(dupRes.no_retry, true);
     assert.equal(runnerCalls, 2);
+  });
+});
+
+test('negative isolated target/lease quiescence checks reject active leases, workspace locks, maintenance drain, and active runtime sends', async () => {
+  await withIsolatedRootAndWorkspace(async (root) => {
+    const fx = makeFixture(root, {
+      task_token: 'DOT_INFRA_311_ISO_LEASE_20261229_07',
+      task_id: 'DOT-INFRA-311-ISO-LEASE-20261229-07',
+      plan_token: 'DOT_INFRA_311_ISO_LEASE_PLAN_20261229_07',
+      request_id: 'DOT_ISO_REQ_20261229_0007'
+    });
+    const accepted = ingestIsolatedDeputyRequest(fx.request, { dataRoot: root, now: NOW_FN });
+    assert.equal(accepted.ok, true);
+
+    // 1. Active pool lease on targetWorkspace blocks admission and dispatch before Runner
+    const leaseFile = path.join(root, 'state', 'worker-pool', 'leases', 'main-cursor-1.json');
+    fs.mkdirSync(path.dirname(leaseFile), { recursive: true });
+    fs.writeFileSync(leaseFile, JSON.stringify({
+      schema_version: 1,
+      state: 'ACTIVE',
+      lease_epoch: 1,
+      worker_id: 'main-cursor-1',
+      workspace_id: 'main',
+      workspace_path: root,
+      task_token: 'DOT_OTHER_ACTIVE_TASK_20261229_01',
+      task_id: 'DOT-OTHER-ACTIVE-TASK-20261229-01'
+    }), 'utf8');
+    const activeLeaseRes = await dispatchIsolatedDeputyTask({
+      messageId: accepted.message_id,
+      dataRoot: root,
+      manifest: fx.manifest,
+      promptBody: fx.body,
+      switchEvidence: fx.switchEvidence,
+      execute: true,
+      now: NOW_FN,
+      runRunnerFn: () => { throw new Error('must not call runner when isolated lease active'); }
+    });
+    assert.equal(activeLeaseRes.ok, false);
+    assert.equal(activeLeaseRes.code, 'ISOLATED_TARGET_LEASE_NOT_QUIESCENT_NO_SEND');
+    fs.rmSync(leaseFile, { force: true });
+
+    // 2. Workspace lock on targetWorkspace blocks admission
+    const lockFile = path.join(root, 'state', 'worker-pool', 'workspace-locks', 'main.json');
+    fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+    fs.writeFileSync(lockFile, JSON.stringify({
+      schema_version: 1,
+      workspace_path: root,
+      worker_id: 'main-cursor-1',
+      task_token: 'DOT_OTHER_LOCKED_TASK_20261229_01',
+      lease_epoch: 1
+    }), 'utf8');
+    assert.equal(
+      verifyIsolatedTargetQuiescence({
+        dataRoot: root,
+        targetWorkspace: root,
+        now: NOW_FN
+      }).code,
+      'ISOLATED_TARGET_WORKSPACE_LOCKED_NO_SEND'
+    );
+    fs.rmSync(lockFile, { force: true });
+
+    // 3. Corrupt pool lease fails closed
+    fs.writeFileSync(leaseFile, '{corrupt', 'utf8');
+    assert.equal(
+      verifyIsolatedTargetQuiescence({ dataRoot: root, targetWorkspace: root, now: NOW_FN }).code,
+      'ISOLATED_POOL_STATE_UNREADABLE_NO_SEND'
+    );
+    fs.rmSync(leaseFile, { force: true });
+
+    // 4. Active runtime send record in isolatedRoot blocks admission
+    const rtFile = path.join(root, 'state', 'dispatch-auto-runtime', 'DOT_OTHER_RUNNING_20261229_01.json');
+    fs.mkdirSync(path.dirname(rtFile), { recursive: true });
+    fs.writeFileSync(rtFile, JSON.stringify({
+      schema_version: 1,
+      task_token: 'DOT_OTHER_RUNNING_20261229_01',
+      task_id: 'DOT-OTHER-RUNNING-20261229-01',
+      status: 'RUNNER_RUNNING',
+      no_retry: true
+    }), 'utf8');
+    assert.equal(
+      verifyIsolatedTargetQuiescence({ dataRoot: root, targetWorkspace: root, now: NOW_FN }).code,
+      'ISOLATED_TARGET_ACTIVE_SEND_NO_SEND'
+    );
+    fs.rmSync(rtFile, { force: true });
+
+    // 5. Maintenance draining state in isolatedRoot blocks admission
+    const maint = runtimeQuiescence.begin(root, { reason: 'TEST_DRAIN', now: NOW_FN });
+    assert.equal(
+      verifyIsolatedTargetQuiescence({ dataRoot: root, targetWorkspace: root, now: NOW_FN }).code,
+      'ISOLATED_RUNTIME_QUIESCING_NO_SEND'
+    );
+    runtimeQuiescence.resume(root, maint.maintenance_id, { now: NOW_FN });
+
+    // 6. Held admission lock in isolatedRoot blocks admission
+    const admLease = runtimeQuiescence.acquireAdmission(root, 'test-busy-op');
+    try {
+      assert.equal(
+        verifyIsolatedTargetQuiescence({ dataRoot: root, targetWorkspace: root, now: NOW_FN }).code,
+        'ISOLATED_ADMISSION_LOCK_BUSY_NO_SEND'
+      );
+    } finally {
+      admLease.release();
+    }
+
+    // 7. Mismatched / stale switchEvidence.isolated_quiescence blocks admission
+    assert.equal(
+      verifyIsolatedTargetQuiescence({
+        dataRoot: root,
+        targetWorkspace: root,
+        now: NOW_FN,
+        isolatedQuiescenceEvidence: {
+          data_root: path.join(root, 'other-root'),
+          target_workspace: root,
+          quiescent: true,
+          observed_at: OBS_ISO
+        }
+      }).code,
+      'ISOLATED_QUIESCENCE_DATA_ROOT_MISMATCH_NO_SEND'
+    );
+    assert.equal(
+      verifyIsolatedTargetQuiescence({
+        dataRoot: root,
+        targetWorkspace: root,
+        now: NOW_FN,
+        isolatedQuiescenceEvidence: {
+          data_root: root,
+          target_workspace: root,
+          quiescent: true,
+          observed_at: '2026-12-29T21:40:00.000Z'
+        }
+      }).code,
+      'ISOLATED_QUIESCENCE_STALE_NO_SEND'
+    );
+  });
+});
+
+test('production HANDOVER_COMMITTED and RESET_VERIFIED_RETURN gates remain unchanged and strict', async () => {
+  await withIsolatedRootAndWorkspace(async (root) => {
+    const fx = makeFixture(root, {
+      task_token: 'DOT_INFRA_311_PROD_GATE_20261229_08',
+      task_id: 'DOT-INFRA-311-PROD-GATE-20261229-08',
+      plan_token: 'DOT_INFRA_311_PROD_PLAN_20261229_08',
+      request_id: 'DOT_PROD_GATE_REQ_20261229_08'
+    });
+
+    // 1. Non-isolated agy-cli manifest still requires HANDOVER_COMMITTED control record
+    const nonIsoManifest = parseManifest(JSON.stringify(fx.manifest), fx.manifest.task_token);
+    const nonIsoEnv = contract(nonIsoManifest, fx.body, { root });
+    assert.throws(
+      () => assertControllerDispatchAuthorized(root, nonIsoManifest, nonIsoEnv, { now: NOW_FN }),
+      /AGY_CONTROLLER_CONTROL_RECORD_REQUIRED_NO_SEND/
+    );
+
+    // 2. Commit a real HANDOVER_COMMITTED control record in isolated test root and verify
+    //    production gate still rejects active (non-idle) Codex origin and non-quiescent boundary
+    const handoverRecord = {
+      schema_version: 1,
+      project_id: 'Multiagent_Loop',
+      logical_controller_id: fx.origin.logical_controller_id,
+      handover_epoch: 1,
+      boundary_kind: 'QUOTA_SAFE_PAUSE',
+      origin_controller: fx.origin,
+      from_controller: fx.origin,
+      to_controller: fx.deputy,
+      control_plane: {
+        state: 'HANDOVER_COMMITTED',
+        acting_epoch: 1,
+        acting_controller: fx.deputy,
+        active_controllers_count: 1,
+        no_retry: true
+      },
+      task_refs: [],
+      plan_refs: [],
+      artifact_refs: [],
+      unknown_states: [],
+      in_flight_checks: {
+        active_send_intent: false,
+        active_build_intent: false,
+        active_turn: false,
+        simultaneous_controllers: false
+      },
+      receiver_verified: true,
+      receiver_proof: {
+        verified: true,
+        source: 'AGY_CLI_SESSION_PROBE',
+        logical_controller_id: fx.deputy.logical_controller_id,
+        client_kind: 'agy-cli',
+        session_id: fx.deputy.session_id,
+        observed_at: OBS_ISO,
+        idle: true,
+        quiescent: true
+      },
+      quota_evidence_ref: 'CODEX_WEEKLY_EXHAUSTED',
+      reset_verified: false,
+      original_task_evidence_untouched: true,
+      reason_code: 'CODEX_WEEKLY_QUOTA_TRIGGERED_HANDOVER',
+      recorded_at: OBS_ISO
+    };
+    const handoverCommit = commitControllerHandover(handoverRecord, {
+      dataRoot: root,
+      now: NOW_FN,
+      quotaInput: {
+        action: 'EVALUATE_HANDOVER',
+        observations: [
+          {
+            source: 'CODEX_USAGE_REPORT',
+            client_kind: 'codex',
+            window: 'weekly',
+            observed_at: OBS_ISO,
+            remaining_pct: 5,
+            exhausted: false
+          },
+          ...fx.switchEvidence.observations
+        ]
+      }
+    });
+    assert.equal(handoverCommit.ok, true);
+    assert.equal(handoverCommit.code, 'CONTROLLER_HANDOVER_COMMITTED');
+
+    // Non-isolated AGY dispatch with active_turn: true still rejected by production SafeBoundary
+    assert.throws(
+      () => assertControllerDispatchAuthorized(root, nonIsoManifest, nonIsoEnv, { now: NOW_FN }),
+      /SAFE_BOUNDARY_NOT_QUIESCENT_NO_HANDOVER/
+    );
+
+    // Non-isolated AGY dispatch with quiescent in_flight_checks but active (idle: false) origin still rejected
+    const activeOriginProdManifest = parseManifest(JSON.stringify({
+      ...fx.manifest,
+      controller_switch_evidence: {
+        ...fx.switchEvidence,
+        in_flight_checks: {
+          active_send_intent: false,
+          active_build_intent: false,
+          active_turn: false,
+          simultaneous_controllers: false
+        },
+        receiver_proof: {
+          verified: true,
+          source: 'CODEX_APP_READ_THREAD',
+          logical_controller_id: fx.origin.logical_controller_id,
+          client_kind: 'codex',
+          session_id: fx.origin.session_id,
+          observed_at: OBS_ISO,
+          idle: false,
+          quiescent: false
+        }
+      }
+    }), fx.manifest.task_token);
+    const activeOriginProdEnv = contract(activeOriginProdManifest, fx.body, { root });
+    assert.throws(
+      () => assertControllerDispatchAuthorized(root, activeOriginProdManifest, activeOriginProdEnv, { now: NOW_FN }),
+      /RECEIVER_NOT_QUIESCENT_NO_SWITCH/
+    );
+
+    // 3. Return gate remains unchanged: unverified reset (codex weekly <= 10%) is rejected
+    const badReturn = commitControllerReturn({
+      ...handoverRecord,
+      handover_epoch: 2,
+      boundary_kind: 'RESET_VERIFIED_RETURN',
+      from_controller: fx.deputy,
+      to_controller: fx.origin,
+      control_plane: {
+        state: 'RETURN_COMMITTED',
+        acting_epoch: 2,
+        acting_controller: fx.origin,
+        active_controllers_count: 1,
+        no_retry: true
+      },
+      receiver_proof: {
+        verified: true,
+        source: 'CODEX_APP_READ_THREAD',
+        logical_controller_id: fx.origin.logical_controller_id,
+        client_kind: 'codex',
+        session_id: fx.origin.session_id,
+        observed_at: NOW_ISO,
+        idle: true,
+        quiescent: true
+      },
+      reset_verified: true,
+      reason_code: 'CODEX_RESET_VERIFIED',
+      recorded_at: NOW_ISO
+    }, {
+      dataRoot: root,
+      now: NOW_FN,
+      quotaInput: {
+        action: 'EVALUATE_RETURN_TO_ORIGIN',
+        observations: [
+          {
+            source: 'CODEX_USAGE_REPORT',
+            client_kind: 'codex',
+            window: 'weekly',
+            observed_at: '2026-12-29T21:59:00.000Z',
+            remaining_pct: 5,
+            exhausted: false
+          }
+        ]
+      }
+    });
+    assert.equal(badReturn.ok, false);
+    assert.equal(badReturn.code, 'CODEX_WEEKLY_QUOTA_NOT_RESET_NO_RETURN');
   });
 });

@@ -681,45 +681,51 @@ function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date(),probeUs
    'ISOLATED_DEPUTY_RECORD_BINDING_MISMATCH_NO_SEND');
   assert(computeRunnerManifestSha256(m)===route.runner_manifest_sha256,
    'ISOLATED_DEPUTY_MANIFEST_HASH_MISMATCH_NO_SEND');
-  const nowRaw=typeof now==='function'?now():now;
-  const nowMs=nowRaw instanceof Date?nowRaw.getTime():Date.parse(String(nowRaw));
-  const issuedMs=Date.parse(route.decision_issued_at||'');
-  assert(Number.isFinite(nowMs)&&Number.isFinite(issuedMs)&&
-   issuedMs<=nowMs+60000&&nowMs-issuedMs<=5*60*1000,
-   'ISOLATED_DEPUTY_DECISION_STALE_NO_SEND');
-  if(controlRecord){
-   assert(controlRecord.logical_controller_id===identity.logical_controller_id&&
-    controlRecord.boundary_kind!=='RESET_VERIFIED_RETURN'&&
-    controlRecord.reset_verified!==true&&
-    controlRecord.control_plane?.state!=='RETURN_COMMITTED'&&
-    (!controlRecord.control_plane?.acting_controller||
-     controllerIdentityEqual(controlRecord.control_plane.acting_controller,identity)||
-     controllerIdentityEqual(controlRecord.control_plane.acting_controller,originCheck.normalized)),
-    'ISOLATED_DEPUTY_CONTROL_STATE_CONFLICT_NO_SEND');
+  if(e?.prompt!==undefined){
+   assert(e.prompt===contract(m,isoRecord.original_body,{root}).prompt,
+    'ISOLATED_DEPUTY_BODY_HASH_MISMATCH_NO_SEND');
   }
-  const evidence=m.controller_switch_evidence;
-  assert(evidence&&typeof evidence==='object'&&!Array.isArray(evidence),'AGY_CONTROLLER_SWITCH_EVIDENCE_REQUIRED_NO_SEND');
-  const boundary=validateSafeBoundary(evidence.in_flight_checks);
-  assert(boundary.ok,boundary.code);
-  if(evidence.target_receiver!==undefined&&evidence.target_receiver!==null){
-   assert(controllerIdentityEqual(evidence.target_receiver,originCheck.normalized),'AGY_CONTROLLER_TARGET_RECEIVER_MISMATCH_NO_SEND');
+  const promptDiskFile=path.join(root,'dispatch-prompts',m.task_token+'.md');
+  if(fs.existsSync(promptDiskFile)){
+   assert(shaFile(promptDiskFile)===route.body_sha256,'ISOLATED_DEPUTY_BODY_HASH_MISMATCH_NO_SEND');
   }
-  const evalRes=evaluateControllerAction({
-   action:'EVALUATE_AGY_CONTROLLER_WORKER_REQUEST',
-   currentController:identity,
-   originController:originCheck.normalized,
-   targetController:originCheck.normalized,
-   observations:evidence.observations||[],
-   agyQuotaStatus:evidence.agy_quota_status??null,
-   receiverProof:evidence.receiver_proof||null,
-   policy:undefined,
+  if(isoRecord.delivery_state==='ISOLATED_DEPUTY_DISPATCH_INTENT'){
+   assert(isoRecord.isolated_dispatch_intent?.decision_sha256===route.decision_sha256&&
+    isoRecord.isolated_dispatch_intent?.runner_manifest_sha256===route.runner_manifest_sha256&&
+    isoRecord.isolated_dispatch_intent?.auth_snapshot?.production_handover_committed===false,
+    'ISOLATED_DEPUTY_INTENT_BINDING_MISMATCH_NO_SEND');
+  }
+  const {verifyIsolatedDeputyAdmission}=require('./shadow-controller-worker-adapter.js');
+  const admission=verifyIsolatedDeputyAdmission({
+   request:{
+    mode:'ISOLATED_DEPUTY_DISPATCH',
+    task_id:route.task_id,
+    task_token:route.task_token,
+    plan_token:route.plan_token,
+    request_id:route.request_id,
+    target_workspace:route.target_workspace,
+    target_batch_id:route.target_batch_id,
+    body:isoRecord.original_body,
+    body_sha256:route.body_sha256,
+    decision_issued_at:route.decision_issued_at,
+    decision_sha256:route.decision_sha256,
+    runner_manifest_sha256:route.runner_manifest_sha256,
+    structured_decision:route.structured_decision,
+    origin_controller:route.origin_controller,
+    deputy_controller:route.deputy_controller
+   },
+   controlState:controlRecord,
+   switchEvidence:m.controller_switch_evidence,
+   dataRoot:root,
+   targetWorkspace,
+   workerId:m.worker_id||null,
    now
   });
-  assert(evalRes.allow===true,evalRes.code||'AGY_CONTROLLER_QUOTA_OR_RECEIVER_UNVERIFIED_NO_SEND');
+  assert(admission.ok===true,admission.code||'ISOLATED_DEPUTY_ADMISSION_REJECTED_NO_SEND');
   return {authorized:true,mode:'ISOLATED_AGY_DEPUTY_CURSOR_DISPATCH',
    controller_identity:identity,origin_controller:originCheck.normalized,
-   quota_evaluation:evalRes,control_state:controlRecord,
-   production_handover_committed:false};
+   quota_evaluation:admission.quota_evaluation,isolated_quiescence:admission.isolated_quiescence,
+   control_state:controlRecord,production_handover_committed:false};
  }
  if(identity.client_kind==='codex'){
   if(controlRecord){
