@@ -52,7 +52,7 @@ const {findCanonicalMembership,rowToken}=require('../core/batch-token-ownership.
 const {checkProfile}=require('../core/cursor-model-profile.js');
 const {validateControllerIdentity,canonicalControllerIdentity,controllerIdentityEqual,validateSafeBoundary}=require('../core/controller-client-identity.js');
 const {evaluateControllerAction}=require('../core/controller-quota-policy.js');
-const {readControllerControlState}=require('../dispatcher/message-store.js');
+const {readControllerControlState,checkIsolatedDataRoot,readIsolatedDeputyDispatch,computeRunnerManifestSha256}=require('../dispatcher/message-store.js');
 const {verifyStoredDispatchReceiptEvidence}=require('../transport/dispatch-receipt-evidence.js');
 const {workspacePath,workspaceIdFor,workspaceIds}=require('../core/workspace-registry.js');
 const runtimeQuiescence=require('../core/runtime-quiescence.js');
@@ -97,7 +97,7 @@ const MANIFEST_FIELDS=new Set(['schema_version','task_token','task_id','batch_id
   'run_artifact_inheritance',
  'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only',
  'codex_wake_disposition','executor','executor_fallback','worker_id',
- 'controller_identity','controller_switch_evidence']);
+ 'controller_identity','controller_switch_evidence','isolated_deputy_dispatch']);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const shaFile=f=>sha(fs.readFileSync(f));
 function codexWakeDisposition(m,hasExplicitTarget){
@@ -182,6 +182,20 @@ function parseManifest(raw,token){
  if(m.controller_switch_evidence!==undefined){
   assert(m.controller_switch_evidence&&typeof m.controller_switch_evidence==='object'&&
    !Array.isArray(m.controller_switch_evidence),'INVALID_CONTROLLER_SWITCH_EVIDENCE');
+ }
+ if(m.isolated_deputy_dispatch!==undefined){
+  const iso=m.isolated_deputy_dispatch;
+  assert(iso&&typeof iso==='object'&&!Array.isArray(iso),'ISOLATED_DEPUTY_DISPATCH_INVALID');
+  assert(iso.schema_version===1&&iso.mode==='ISOLATED_DEPUTY_DISPATCH','ISOLATED_DEPUTY_SCHEMA_INVALID');
+  assert(UUID.test(iso.message_id||''),'ISOLATED_DEPUTY_MESSAGE_ID_INVALID');
+  assert(typeof iso.request_id==='string'&&TOKEN.test(iso.request_id),'ISOLATED_DEPUTY_REQUEST_ID_INVALID');
+  assert(iso.task_id===m.task_id&&iso.task_token===m.task_token,'ISOLATED_DEPUTY_TASK_IDENTITY_MISMATCH');
+  assert(safePlanToken(iso.plan_token)&&iso.plan_token!==m.task_token,'ISOLATED_DEPUTY_PLAN_TOKEN_INVALID');
+  if(m.plan_token!==undefined)assert(iso.plan_token===m.plan_token,'ISOLATED_DEPUTY_PLAN_TOKEN_MISMATCH');
+  assert(/^[A-F0-9]{64}$/.test(iso.decision_sha256||''),'ISOLATED_DEPUTY_DECISION_SHA256_INVALID');
+  assert(m.controller_identity?.client_kind==='agy-cli'&&m.controller_identity?.role_mode==='EXECUTION_CONTROL',
+   'ISOLATED_DEPUTY_CONTROLLER_IDENTITY_REQUIRED');
+  assert((m.executor||'cursor')==='cursor','ISOLATED_DEPUTY_REQUIRES_CURSOR_RUNNER');
  }
  assert(m.resolves_prior_task_token===undefined||safePlanToken(m.resolves_prior_task_token),
   'INVALID_PRIOR_TASK_RESOLUTION_TOKEN');
@@ -611,6 +625,7 @@ function evaluateOrdinaryAgyDispatchGate(root,m,e,{now=()=>new Date(),probeUsage
 function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date(),probeUsageFn=agyDriver.probeUsage,agyExe=null,preverifiedQuotaAuth=null}={}){
  const isOrdinaryAgy=(e?.executor||m?.executor)==='agy-cli';
  if(!m?.controller_identity){
+  assert(m?.isolated_deputy_dispatch===undefined,'ISOLATED_DEPUTY_CONTROLLER_IDENTITY_REQUIRED');
   if(!isOrdinaryAgy)return {authorized:true,mode:'LEGACY_CODEX',control_state:null};
   const ordinary=evaluateOrdinaryAgyDispatchGate(root,m,e,{now,probeUsageFn,agyExe,preverifiedQuotaAuth});
   return {authorized:true,mode:'ORDINARY_AGY_WORKER',control_state:null,...ordinary};
@@ -621,6 +636,91 @@ function assertControllerDispatchAuthorized(root,m,e,{now=()=>new Date(),probeUs
  const controlRes=readControllerControlState(identity.logical_controller_id,{dataRoot:root,now});
  assert(controlRes.ok,controlRes.code||'CONTROLLER_CONTROL_UNREADABLE');
  const controlRecord=controlRes.record;
+ if(m.isolated_deputy_dispatch!==undefined){
+  const rootCheck=checkIsolatedDataRoot(root);
+  assert(rootCheck.ok,rootCheck.code||'ISOLATED_DEPUTY_PRODUCTION_ROOT_FORBIDDEN_NO_SEND');
+  assert(identity.client_kind==='agy-cli'&&identity.role_mode==='EXECUTION_CONTROL',
+   'ISOLATED_DEPUTY_CONTROLLER_IDENTITY_REQUIRED');
+  assert((e?.executor||m?.executor||'cursor')==='cursor','ISOLATED_DEPUTY_REQUIRES_CURSOR_RUNNER');
+  assert(UUID.test(m.codex_thread_id||''),'AGY_CONTROLLER_REQUIRES_ORIGINAL_CODEX_TARGET');
+  const origin=e?.origin_controller||{
+   logical_controller_id:identity.logical_controller_id,
+   client_kind:'codex',
+   session_id:m.codex_thread_id,
+   controller_class:identity.controller_class,
+   role_mode:'EXECUTION_CONTROL'
+  };
+  const originCheck=validateControllerIdentity(origin,{requireExecutionControl:true,requireSessionId:true});
+  assert(originCheck.ok&&originCheck.normalized.client_kind==='codex'&&
+   originCheck.normalized.logical_controller_id===identity.logical_controller_id&&
+   originCheck.normalized.session_id===m.codex_thread_id&&
+   originCheck.normalized.session_id!==identity.session_id,
+   'ISOLATED_DEPUTY_ORIGIN_IDENTITY_INVALID_NO_SEND');
+  const iso=m.isolated_deputy_dispatch;
+  assert(iso&&typeof iso==='object'&&!Array.isArray(iso)&&iso.schema_version===1&&
+   iso.mode==='ISOLATED_DEPUTY_DISPATCH'&&UUID.test(iso.message_id||'')&&
+   typeof iso.request_id==='string'&&TOKEN.test(iso.request_id)&&
+   iso.task_id===m.task_id&&iso.task_token===m.task_token&&
+   safePlanToken(iso.plan_token)&&iso.plan_token!==m.task_token&&
+   (m.plan_token===undefined||iso.plan_token===m.plan_token)&&
+   /^[A-F0-9]{64}$/.test(iso.decision_sha256||''),
+   'ISOLATED_DEPUTY_DISPATCH_CONTRACT_INVALID_NO_SEND');
+  const isoRes=readIsolatedDeputyDispatch(iso.message_id,{dataRoot:root});
+  assert(isoRes.ok,isoRes.code||'ISOLATED_DEPUTY_RECORD_REQUIRED_NO_SEND');
+  const isoRecord=isoRes.record,route=isoRecord.isolated_deputy_route;
+  assert(['ISOLATED_DEPUTY_ACCEPTED_NOT_SENT','ISOLATED_DEPUTY_DISPATCH_INTENT'].includes(isoRecord.delivery_state),
+   'ISOLATED_DEPUTY_ALREADY_TERMINAL_NO_SEND');
+  const targetWorkspace=e?.workspace||(m.workspace===undefined?WORKSPACE:m.workspace);
+  assert(route.task_id===m.task_id&&route.task_token===m.task_token&&
+   route.plan_token===iso.plan_token&&route.request_id===iso.request_id&&
+   route.decision_sha256===iso.decision_sha256&&route.target_batch_id===m.batch_id&&
+   canonicalWorkspacePath(route.target_workspace)===canonicalWorkspacePath(targetWorkspace)&&
+   controllerIdentityEqual(route.deputy_controller,identity)&&
+   controllerIdentityEqual(route.origin_controller,originCheck.normalized)&&
+   route.production_handover_committed===false,
+   'ISOLATED_DEPUTY_RECORD_BINDING_MISMATCH_NO_SEND');
+  assert(computeRunnerManifestSha256(m)===route.runner_manifest_sha256,
+   'ISOLATED_DEPUTY_MANIFEST_HASH_MISMATCH_NO_SEND');
+  const nowRaw=typeof now==='function'?now():now;
+  const nowMs=nowRaw instanceof Date?nowRaw.getTime():Date.parse(String(nowRaw));
+  const issuedMs=Date.parse(route.decision_issued_at||'');
+  assert(Number.isFinite(nowMs)&&Number.isFinite(issuedMs)&&
+   issuedMs<=nowMs+60000&&nowMs-issuedMs<=5*60*1000,
+   'ISOLATED_DEPUTY_DECISION_STALE_NO_SEND');
+  if(controlRecord){
+   assert(controlRecord.logical_controller_id===identity.logical_controller_id&&
+    controlRecord.boundary_kind!=='RESET_VERIFIED_RETURN'&&
+    controlRecord.reset_verified!==true&&
+    controlRecord.control_plane?.state!=='RETURN_COMMITTED'&&
+    (!controlRecord.control_plane?.acting_controller||
+     controllerIdentityEqual(controlRecord.control_plane.acting_controller,identity)||
+     controllerIdentityEqual(controlRecord.control_plane.acting_controller,originCheck.normalized)),
+    'ISOLATED_DEPUTY_CONTROL_STATE_CONFLICT_NO_SEND');
+  }
+  const evidence=m.controller_switch_evidence;
+  assert(evidence&&typeof evidence==='object'&&!Array.isArray(evidence),'AGY_CONTROLLER_SWITCH_EVIDENCE_REQUIRED_NO_SEND');
+  const boundary=validateSafeBoundary(evidence.in_flight_checks);
+  assert(boundary.ok,boundary.code);
+  if(evidence.target_receiver!==undefined&&evidence.target_receiver!==null){
+   assert(controllerIdentityEqual(evidence.target_receiver,originCheck.normalized),'AGY_CONTROLLER_TARGET_RECEIVER_MISMATCH_NO_SEND');
+  }
+  const evalRes=evaluateControllerAction({
+   action:'EVALUATE_AGY_CONTROLLER_WORKER_REQUEST',
+   currentController:identity,
+   originController:originCheck.normalized,
+   targetController:originCheck.normalized,
+   observations:evidence.observations||[],
+   agyQuotaStatus:evidence.agy_quota_status??null,
+   receiverProof:evidence.receiver_proof||null,
+   policy:undefined,
+   now
+  });
+  assert(evalRes.allow===true,evalRes.code||'AGY_CONTROLLER_QUOTA_OR_RECEIVER_UNVERIFIED_NO_SEND');
+  return {authorized:true,mode:'ISOLATED_AGY_DEPUTY_CURSOR_DISPATCH',
+   controller_identity:identity,origin_controller:originCheck.normalized,
+   quota_evaluation:evalRes,control_state:controlRecord,
+   production_handover_committed:false};
+ }
  if(identity.client_kind==='codex'){
   if(controlRecord){
    assert(controlRecord.logical_controller_id===identity.logical_controller_id&&
@@ -4819,8 +4919,87 @@ function routingAdvice(m,e){
   build_model_profile:profiles.build,effort:profiles.plan.reasoning,model:profiles.plan.model,
   context:profiles.plan.context,fast:profiles.plan.fast,why:GUIDE[e.mode],cautions};
 }
-async function main(argv){
+async function main(argv,options={}){
  const [action,token]=argv;
+ if(action==='isolated-deputy-dispatch'){
+  if((argv.length!==2&&!(argv.length===3&&argv[2]==='--execute'))||
+     typeof token!=='string'||!token.trim()){
+   return {ok:false,code:'ISOLATED_DEPUTY_CLI_USAGE',
+    usage:'node src/dispatch/controller-dispatch-task.js isolated-deputy-dispatch INPUT_JSON_PATH [--execute]',
+    no_retry:true};
+  }
+  let input;
+  try{
+   const st=fs.lstatSync(token);
+   if(!st.isFile()||st.isSymbolicLink()||st.size===0||st.size>512*1024){
+    return {ok:false,code:'ISOLATED_DEPUTY_INPUT_FILE_UNSAFE_NO_SEND',no_retry:true};
+   }
+   input=JSON.parse(fs.readFileSync(token,'utf8'));
+  }catch(error){
+   return {ok:false,
+    code:error?.code==='ENOENT'?'ISOLATED_DEPUTY_INPUT_FILE_NOT_FOUND_NO_SEND':'ISOLATED_DEPUTY_INPUT_INVALID_NO_SEND',
+    no_retry:true};
+  }
+  if(!input||typeof input!=='object'||Array.isArray(input)||
+     (input.schema_version!==undefined&&input.schema_version!==1)){
+   return {ok:false,code:'ISOLATED_DEPUTY_INPUT_INVALID_NO_SEND',no_retry:true};
+  }
+  const allowedInputKeys=new Set([
+   'schema_version','messageId','message_id','dataRoot','data_root','manifest',
+   'promptBody','prompt_body','switchEvidence','switch_evidence','execute',
+   'receiptWaitTimeoutMs','receipt_wait_timeout_ms','receiptPollIntervalMs','receipt_poll_interval_ms'
+  ]);
+  for(const key of Object.keys(input)){
+   if(!allowedInputKeys.has(key)){
+    return {ok:false,code:'ISOLATED_DEPUTY_INPUT_KEY_INVALID_NO_SEND',no_retry:true};
+   }
+  }
+  const pickAlias=(camel,snake)=>{
+   if(input[camel]!==undefined&&input[snake]!==undefined&&
+      JSON.stringify(input[camel])!==JSON.stringify(input[snake])){
+    return {conflict:true};
+   }
+   return {conflict:false,value:input[camel]!==undefined?input[camel]:input[snake]};
+  };
+  const msgPick=pickAlias('messageId','message_id');
+  const rootPick=pickAlias('dataRoot','data_root');
+  const bodyPick=pickAlias('promptBody','prompt_body');
+  const swPick=pickAlias('switchEvidence','switch_evidence');
+  const waitPick=pickAlias('receiptWaitTimeoutMs','receipt_wait_timeout_ms');
+  const pollPick=pickAlias('receiptPollIntervalMs','receipt_poll_interval_ms');
+  if([msgPick,rootPick,bodyPick,swPick,waitPick,pollPick].some(x=>x.conflict)){
+   return {ok:false,code:'ISOLATED_DEPUTY_INPUT_CONFLICT_NO_SEND',no_retry:true};
+  }
+  if(rootPick.value!==undefined&&(typeof rootPick.value!=='string'||!rootPick.value.trim())){
+   return {ok:false,code:'ISOLATED_DATA_ROOT_REQUIRED_NO_SEND',no_retry:true};
+  }
+  if(!options.dataRoot&&process.env.CONTROLLER_LOOP_ROOT&&rootPick.value!==undefined&&
+     canonicalWorkspacePath(rootPick.value)!==canonicalWorkspacePath(process.env.CONTROLLER_LOOP_ROOT)){
+   return {ok:false,code:'ISOLATED_DEPUTY_DATA_ROOT_CONFLICT_NO_SEND',no_retry:true};
+  }
+  if((waitPick.value!==undefined&&(!Number.isSafeInteger(waitPick.value)||waitPick.value<0))||
+     (pollPick.value!==undefined&&(!Number.isSafeInteger(pollPick.value)||pollPick.value<=0))){
+   return {ok:false,code:'ISOLATED_DEPUTY_INPUT_INVALID_NO_SEND',no_retry:true};
+  }
+  if(input.execute!==undefined&&typeof input.execute!=='boolean'){
+   return {ok:false,code:'ISOLATED_ADAPTER_OPT_IN_REQUIRED_NO_SEND',no_retry:true};
+  }
+  const optInExecute=input.execute===true||(input.execute===undefined&&argv[2]==='--execute');
+  const dataRoot=options.dataRoot??rootPick.value??ROOT;
+  const {dispatchIsolatedDeputyTask}=require('./shadow-controller-worker-adapter.js');
+  return dispatchIsolatedDeputyTask({
+   messageId:msgPick.value,
+   dataRoot,
+   manifest:input.manifest,
+   promptBody:bodyPick.value,
+   switchEvidence:swPick.value,
+   execute:optInExecute,
+   ...(options.now?{now:options.now}:{}),
+   ...(options.runRunnerFn?{runRunnerFn:options.runRunnerFn}:{}),
+   ...(waitPick.value!==undefined?{receiptWaitTimeoutMs:waitPick.value}:{}),
+   ...(pollPick.value!==undefined?{receiptPollIntervalMs:pollPick.value}:{})
+  });
+ }
  if(action==='resume-reviewed-agy-lease'){
   assert(TOKEN.test(token||'')&&argv.length===4&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
    argv[3]==='CONTROLLER_CONFIRMED','USAGE: resume-reviewed-agy-lease TOKEN SUPPLEMENT_SHA CONTROLLER_CONFIRMED');
@@ -5149,7 +5328,7 @@ if(require.main===module){
  Promise.resolve().then(()=>main(process.argv.slice(2))).then(result=>{
   console.log(JSON.stringify(result,null,2));if(result?.ok===false)process.exitCode=1;
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
-  no_retry:['run','invoke-build','recover-pre-click-build'].includes(process.argv[2])}));process.exitCode=1});
+  no_retry:['run','invoke-build','recover-pre-click-build','isolated-deputy-dispatch'].includes(process.argv[2])}));process.exitCode=1});
 }
 module.exports={inspectAgyPartialHandoff,retainAgyPartialHandoffRecord,stoppedAgyTruncatedBuildEvidence,recoverAgyBuildToolError,recoverAgyBuildEditToolError,explicitAgyBuildFilesAtHead,closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,

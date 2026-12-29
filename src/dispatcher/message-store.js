@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DATA_ROOT } = require('../core/paths.js');
@@ -1822,10 +1823,841 @@ function recordShadowDeputyReceipt(messageId, ack, options = {}) {
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
+const TOKEN_RE = /^[A-Z0-9_]{12,110}$/;
+const TASK_ID_RE = /^[A-Z0-9-]{10,110}$/;
+const SHA256_RE = /^[A-F0-9]{64}$/;
+const ISOLATED_MAX_DECISION_AGE_MS = 5 * 60 * 1000;
+const ISOLATED_MAX_FUTURE_SKEW_MS = 60 * 1000;
+const DEFAULT_PRODUCTION_DATA_ROOT = path.join(os.homedir(), '.cursor', 'controller-loop');
+
+function normPlatformPath(value) {
+  const resolved = path.resolve(String(value || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function resolveExistingPrefixRealpath(target) {
+  const abs = path.resolve(String(target || ''));
+  const parts = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      return parts.length ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      parts.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isSameOrDescendantPath(candidate, base) {
+  const rel = path.relative(normPlatformPath(base), normPlatformPath(candidate));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function checkIsolatedDataRoot(dataRoot) {
+  if (typeof dataRoot !== 'string' || !dataRoot.trim()) {
+    return { ok: false, code: 'ISOLATED_DATA_ROOT_REQUIRED_NO_SEND' };
+  }
+  const resolved = path.resolve(dataRoot);
+  const prodLiteral = DEFAULT_PRODUCTION_DATA_ROOT;
+  const prodReal = resolveExistingPrefixRealpath(prodLiteral);
+  const actualReal = resolveExistingPrefixRealpath(resolved);
+  if (isSameOrDescendantPath(resolved, prodLiteral) ||
+      isSameOrDescendantPath(resolved, prodReal) ||
+      isSameOrDescendantPath(actualReal, prodLiteral) ||
+      isSameOrDescendantPath(actualReal, prodReal)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PRODUCTION_ROOT_FORBIDDEN_NO_SEND' };
+  }
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink()) {
+      let targetReal = null;
+      try {
+        targetReal = fs.realpathSync.native(resolved);
+      } catch {
+        try {
+          const rawTarget = fs.readlinkSync(resolved);
+          targetReal = resolveExistingPrefixRealpath(path.resolve(path.dirname(resolved), rawTarget));
+        } catch {}
+      }
+      if (targetReal && (
+          isSameOrDescendantPath(targetReal, prodLiteral) ||
+          isSameOrDescendantPath(targetReal, prodReal))) {
+        return { ok: false, code: 'ISOLATED_DEPUTY_PRODUCTION_ROOT_FORBIDDEN_NO_SEND' };
+      }
+      return { ok: false, code: 'ISOLATED_DATA_ROOT_SYMLINK_FORBIDDEN_NO_SEND' };
+    }
+    if (!st.isDirectory()) {
+      return { ok: false, code: 'ISOLATED_DATA_ROOT_NOT_DIRECTORY_NO_SEND' };
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      return { ok: false, code: 'ISOLATED_DATA_ROOT_UNSAFE_NO_SEND' };
+    }
+  }
+  return { ok: true, code: 'ISOLATED_DATA_ROOT_VALID', resolved: actualReal };
+}
+
+function canonicalJsonValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalJsonValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) out[key] = canonicalJsonValue(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function computeRunnerManifestSha256(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return null;
+  const copy = { ...manifest };
+  delete copy.isolated_deputy_dispatch;
+  if (copy.controller_identity !== undefined) {
+    const normCtrl = canonicalControllerIdentity(copy.controller_identity);
+    if (normCtrl) copy.controller_identity = normCtrl;
+  }
+  return hash(JSON.stringify(canonicalJsonValue(copy)));
+}
+
+function computeIsolatedDeputyRequestSha256(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) return null;
+  const origin = canonicalControllerIdentity(request.origin_controller);
+  const deputy = canonicalControllerIdentity(request.deputy_controller);
+  const bodySha256 = typeof request.body === 'string' ? hash(request.body) : request.body_sha256;
+  if (!origin || !deputy || !SHA256_RE.test(bodySha256 || '')) return null;
+  return hash(JSON.stringify({
+    schema_version: 1,
+    mode: 'ISOLATED_DEPUTY_DISPATCH',
+    task_id: request.task_id,
+    task_token: request.task_token,
+    plan_token: request.plan_token,
+    request_id: request.request_id,
+    target_workspace: request.target_workspace,
+    target_batch_id: request.target_batch_id,
+    decision_issued_at: request.decision_issued_at,
+    decision_sha256: request.decision_sha256,
+    runner_manifest_sha256: request.runner_manifest_sha256,
+    body_sha256: bodySha256,
+    origin_controller: origin,
+    deputy_controller: deputy
+  }));
+}
+
+function parseNowMs(nowOption) {
+  const raw = typeof nowOption === 'function' ? nowOption() : nowOption;
+  if (raw instanceof Date) return Number.isFinite(raw.getTime()) ? raw.getTime() : null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return Date.now();
+}
+
+function isIsolatedDeputyRecord(record, messageId) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+  const route = record.isolated_deputy_route;
+  if (record.schema_version !== 2 || record.message_id !== messageId) return false;
+  if (!route || typeof route !== 'object' || Array.isArray(route)) return false;
+  if (route.schema_version !== 1 || route.mode !== 'ISOLATED_DEPUTY_DISPATCH') return false;
+  if (route.production_handover_committed !== false) return false;
+  if (!['ISOLATED_DEPUTY_ACCEPTED_NOT_SENT', 'ISOLATED_DEPUTY_DISPATCH_INTENT',
+    'ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND', 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY']
+    .includes(record.delivery_state)) return false;
+  if (typeof record.original_body !== 'string' || typeof record.final_body !== 'string') return false;
+  if (hash(record.original_body) !== record.original_body_sha256 ||
+      hash(record.final_body) !== record.final_body_sha256) return false;
+  if (route.body_sha256 !== record.original_body_sha256) return false;
+  if (typeof route.anchored_ack !== 'string' ||
+      record.final_body !== record.original_body + '\n\nISOLATED_DEPUTY_DECISION ' + route.anchored_ack) return false;
+  if (record.identity_sha256 !== canonicalIdentityDigest(record, messageId)) return false;
+  if (!controllerIdentityEqual(record.controller_identity, route.deputy_controller) ||
+      !controllerIdentityEqual(record.origin_controller, route.origin_controller)) return false;
+  return true;
+}
+
+function validateIsolatedDeputyRequest(request, options = {}) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_REQUEST_INVALID_NO_WRITE', no_send: true };
+  }
+  if (request.schema_version !== 1 || request.mode !== 'ISOLATED_DEPUTY_DISPATCH') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_SCHEMA_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.task_id !== 'string' || !TASK_ID_RE.test(request.task_id)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_TASK_ID_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.task_token !== 'string' || !TOKEN_RE.test(request.task_token)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_TASK_TOKEN_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.plan_token !== 'string' || !TOKEN_RE.test(request.plan_token) ||
+      request.plan_token === request.task_token) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PLAN_TOKEN_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.request_id !== 'string' || !TOKEN_RE.test(request.request_id)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_REQUEST_ID_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.target_workspace !== 'string' || !request.target_workspace.trim()) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_WORKSPACE_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.target_batch_id !== 'string' || !/^[A-Z0-9_]{10,110}$/.test(request.target_batch_id)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_BATCH_ID_INVALID_NO_WRITE', no_send: true };
+  }
+  if (typeof request.body !== 'string' || !request.body.length || request.body.includes('\u0000')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_BODY_INVALID_NO_WRITE', no_send: true };
+  }
+  const bodySha256 = hash(request.body);
+  if (!SHA256_RE.test(request.body_sha256 || '') || request.body_sha256 !== bodySha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_BODY_SHA256_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (!SHA256_RE.test(request.decision_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_SHA256_INVALID_NO_WRITE', no_send: true };
+  }
+  if (!SHA256_RE.test(request.runner_manifest_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_MANIFEST_SHA256_INVALID_NO_WRITE', no_send: true };
+  }
+  const issuedMs = typeof request.decision_issued_at === 'string' ? Date.parse(request.decision_issued_at) : NaN;
+  const nowMs = parseNowMs(options.now);
+  const maxAgeMs = options.maxDecisionAgeMs ?? ISOLATED_MAX_DECISION_AGE_MS;
+  const maxSkewMs = options.maxFutureSkewMs ?? ISOLATED_MAX_FUTURE_SKEW_MS;
+  if (!Number.isFinite(issuedMs) || nowMs === null) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_TIMESTAMP_INVALID_NO_WRITE', no_send: true };
+  }
+  if (issuedMs > nowMs + maxSkewMs) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_FUTURE_NO_SEND', no_send: true };
+  }
+  if (nowMs - issuedMs > maxAgeMs) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_STALE_NO_SEND', no_send: true };
+  }
+  const originCheck = validateControllerIdentity(request.origin_controller, {
+    requireExecutionControl: true,
+    requireSessionId: true
+  });
+  if (!originCheck.ok || originCheck.normalized.client_kind !== 'codex') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_ORIGIN_CONTROLLER_INVALID_NO_WRITE', no_send: true };
+  }
+  const deputyCheck = validateControllerIdentity(request.deputy_controller, {
+    requireExecutionControl: true,
+    requireSessionId: true
+  });
+  if (!deputyCheck.ok) {
+    return { ok: false, code: deputyCheck.code, no_send: true };
+  }
+  if (deputyCheck.normalized.client_kind !== 'agy-cli') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_MUST_BE_AGY_GEMINI_NO_WRITE', no_send: true };
+  }
+  if (deputyCheck.normalized.logical_controller_id !== originCheck.normalized.logical_controller_id) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_LOGICAL_ID_MISMATCH_NO_WRITE', no_send: true };
+  }
+  if (deputyCheck.normalized.session_id === originCheck.normalized.session_id) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_SESSION_COLLISION_NO_WRITE', no_send: true };
+  }
+  const expectedReqSha = computeIsolatedDeputyRequestSha256(request);
+  if (!SHA256_RE.test(request.request_sha256 || '') || request.request_sha256 !== expectedReqSha) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_REQUEST_SHA256_MISMATCH_NO_WRITE', no_send: true };
+  }
+  return {
+    ok: true,
+    bodySha256,
+    decisionIssuedAt: new Date(issuedMs).toISOString(),
+    originController: originCheck.normalized,
+    deputyController: deputyCheck.normalized
+  };
+}
+
+function ingestIsolatedDeputyRequest(request, options = {}) {
+  const rootCheck = checkIsolatedDataRoot(options.dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_send: true };
+  const dataRoot = rootCheck.resolved;
+  const now = options.now || isoNow;
+  const checked = validateIsolatedDeputyRequest(request, {
+    now,
+    maxDecisionAgeMs: options.maxDecisionAgeMs
+  });
+  if (!checked.ok) return checked;
+
+  const messageId = (() => {
+    const hex = hash(JSON.stringify([
+      request.task_token, request.request_id, checked.deputyController.session_id, checked.bodySha256
+    ])).slice(0, 32).toLowerCase();
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  })();
+  const requestIdentitySha256 = hash(JSON.stringify({
+    task_token: request.task_token,
+    task_id: request.task_id,
+    plan_token: request.plan_token,
+    request_id: request.request_id,
+    target_workspace: request.target_workspace,
+    target_batch_id: request.target_batch_id,
+    origin_controller: checked.originController,
+    deputy_controller: checked.deputyController,
+    body_sha256: checked.bodySha256,
+    decision_sha256: request.decision_sha256,
+    runner_manifest_sha256: request.runner_manifest_sha256
+  }));
+  const anchoredAck = JSON.stringify({
+    body_sha256: checked.bodySha256,
+    decision: 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT',
+    decision_issued_at: checked.decisionIssuedAt,
+    decision_sha256: request.decision_sha256,
+    deputy_session_id: checked.deputyController.session_id,
+    message_id: messageId,
+    no_auto_send: true,
+    no_retry: true,
+    origin_session_id: checked.originController.session_id,
+    plan_token: request.plan_token,
+    production_handover_committed: false,
+    request_id: request.request_id,
+    runner_manifest_sha256: request.runner_manifest_sha256,
+    task_id: request.task_id,
+    task_token: request.task_token
+  });
+  const finalBody = request.body + '\n\nISOLATED_DEPUTY_DECISION ' + anchoredAck;
+  const filePath = recordPath(dataRoot, messageId);
+  const record = {
+    schema_version: 2,
+    message_id: messageId,
+    kind: 'system_event',
+    source: { role: 'dot', id: 'main-controller' },
+    target: { role: 'sub_controller', id: checked.deputyController.session_id },
+    project_id: 'Multiagent_Loop',
+    task_id: request.task_id,
+    run_id: request.request_id,
+    controller_identity: checked.deputyController,
+    origin_controller: checked.originController,
+    created_at: now(),
+    received_at: now(),
+    original_body: request.body,
+    original_body_sha256: checked.bodySha256,
+    identity_sha256: null,
+    system_information: null,
+    receipt_levels: receiptLevels(),
+    final_body: finalBody,
+    final_body_sha256: hash(finalBody),
+    delivery_state: 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT',
+    recipient_received: false,
+    recipient_processed: false,
+    no_auto_send: true,
+    no_retry: true,
+    isolated_deputy_route: {
+      schema_version: 1,
+      mode: 'ISOLATED_DEPUTY_DISPATCH',
+      task_id: request.task_id,
+      task_token: request.task_token,
+      plan_token: request.plan_token,
+      request_id: request.request_id,
+      request_sha256: request.request_sha256,
+      request_identity_sha256: requestIdentitySha256,
+      target_workspace: request.target_workspace,
+      target_batch_id: request.target_batch_id,
+      origin_controller: checked.originController,
+      deputy_controller: checked.deputyController,
+      body_sha256: checked.bodySha256,
+      decision_issued_at: checked.decisionIssuedAt,
+      decision_sha256: request.decision_sha256,
+      runner_manifest_sha256: request.runner_manifest_sha256,
+      anchored_ack: anchoredAck,
+      no_auto_send: true,
+      no_retry: true,
+      production_handover_committed: false
+    }
+  };
+  const envelopeIdentitySha256 = canonicalIdentityDigest(record, messageId);
+  record.identity_sha256 = envelopeIdentitySha256;
+  if (!fs.existsSync(filePath)) {
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      writeRecordExclusive(filePath, record);
+      return {
+        ok: true,
+        code: 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT',
+        message_id: messageId,
+        identity_sha256: envelopeIdentitySha256,
+        request_identity_sha256: requestIdentitySha256,
+        decision_sha256: request.decision_sha256,
+        runner_manifest_sha256: request.runner_manifest_sha256,
+        original_body_sha256: checked.bodySha256,
+        final_body_sha256: record.final_body_sha256,
+        no_auto_send: true,
+        no_retry: true,
+        recipient_received: false,
+        recipient_processed: false,
+        production_handover_committed: false
+      };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') {
+        return {
+          ok: false,
+          code: 'ISOLATED_DEPUTY_RECORD_WRITE_FAILED_NO_WRITE',
+          error_code: error?.code || 'WRITE_FAILED',
+          message_id: messageId,
+          no_send: true
+        };
+      }
+    }
+  }
+  let existing;
+  try { existing = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { existing = null; }
+  if (!isIsolatedDeputyRecord(existing, messageId)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_CONFLICT_NO_RETRY', message_id: messageId, no_send: true };
+  }
+  const route = existing.isolated_deputy_route;
+  const same = existing.identity_sha256 === envelopeIdentitySha256 &&
+    existing.original_body_sha256 === checked.bodySha256 &&
+    existing.final_body_sha256 === record.final_body_sha256 &&
+    existing.task_id === request.task_id &&
+    existing.run_id === request.request_id &&
+    route.request_identity_sha256 === requestIdentitySha256 &&
+    route.request_sha256 === request.request_sha256 &&
+    route.decision_issued_at === checked.decisionIssuedAt &&
+    route.decision_sha256 === request.decision_sha256 &&
+    route.runner_manifest_sha256 === request.runner_manifest_sha256 &&
+    route.anchored_ack === anchoredAck;
+  return same
+    ? {
+        ok: true,
+        code: 'ISOLATED_DEPUTY_ALREADY_ACCEPTED_NO_SEND',
+        message_id: messageId,
+        identity_sha256: envelopeIdentitySha256,
+        request_identity_sha256: requestIdentitySha256,
+        decision_sha256: request.decision_sha256,
+        runner_manifest_sha256: request.runner_manifest_sha256,
+        original_body_sha256: checked.bodySha256,
+        final_body_sha256: existing.final_body_sha256,
+        delivery_state: existing.delivery_state,
+        no_auto_send: true,
+        no_retry: true,
+        recipient_received: existing.recipient_received,
+        recipient_processed: existing.recipient_processed,
+        production_handover_committed: false
+      }
+    : { ok: false, code: 'ISOLATED_DEPUTY_CONFLICT_NO_RETRY', message_id: messageId, no_send: true };
+}
+
+function readIsolatedDeputyDispatch(messageId, options = {}) {
+  const rootCheck = checkIsolatedDataRoot(options.dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_retry: true };
+  if (typeof messageId !== 'string' || !UUID.test(messageId)) {
+    return { ok: false, code: 'MESSAGE_ID_INVALID', no_retry: true };
+  }
+  const filePath = recordPath(rootCheck.resolved, messageId);
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_RECORD_UNSAFE_NO_RETRY', no_retry: true };
+    }
+    const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!isIsolatedDeputyRecord(record, messageId)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_RECORD_INVALID_NO_RETRY', no_retry: true };
+    }
+    return { ok: true, code: 'ISOLATED_DEPUTY_DISPATCH_READ', record, file_path: filePath };
+  } catch (error) {
+    return {
+      ok: false,
+      code: error?.code === 'ENOENT' ? 'MESSAGE_NOT_FOUND' : 'MESSAGE_RECORD_UNREADABLE',
+      no_retry: true
+    };
+  }
+}
+
+function validateAuthSnapshotForIsolatedIntent(authSnapshot, route) {
+  if (!authSnapshot || typeof authSnapshot !== 'object' || Array.isArray(authSnapshot)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_AUTH_SNAPSHOT_REQUIRED_NO_SEND' };
+  }
+  if (authSnapshot.quota_decision_code !== 'AGY_CONTROLLER_WORKER_REQUEST_ALLOWED') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_QUOTA_AUTH_REQUIRED_NO_SEND' };
+  }
+  if (!SHA256_RE.test(authSnapshot.receiver_proof_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_RECEIVER_PROOF_HASH_REQUIRED_NO_SEND' };
+  }
+  if (authSnapshot.boundary_ok !== true) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_BOUNDARY_AUTH_REQUIRED_NO_SEND' };
+  }
+  if (authSnapshot.production_handover_committed !== false) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_PRODUCTION_HANDOVER_FORBIDDEN_NO_SEND' };
+  }
+  if (authSnapshot.decision_sha256 !== undefined && authSnapshot.decision_sha256 !== route.decision_sha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_MISMATCH_NO_SEND' };
+  }
+  if (authSnapshot.runner_manifest_sha256 !== undefined &&
+      authSnapshot.runner_manifest_sha256 !== route.runner_manifest_sha256) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_MANIFEST_MISMATCH_NO_SEND' };
+  }
+  if (authSnapshot.envelope_sha256 !== undefined && !SHA256_RE.test(authSnapshot.envelope_sha256 || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_ENVELOPE_HASH_INVALID_NO_SEND' };
+  }
+  return { ok: true };
+}
+
+function beginIsolatedDeputyDispatch(messageId, options = {}) {
+  const rootCheck = checkIsolatedDataRoot(options.dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_retry: true };
+  if (typeof messageId !== 'string' || !UUID.test(messageId)) {
+    return { ok: false, code: 'MESSAGE_ID_INVALID', no_retry: true };
+  }
+  const dataRoot = rootCheck.resolved;
+  const loaded = readIsolatedDeputyDispatch(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const initialRoute = loaded.record.isolated_deputy_route;
+  const authCheck = validateAuthSnapshotForIsolatedIntent(options.authSnapshot, initialRoute);
+  if (!authCheck.ok) return { ok: false, code: authCheck.code, message_id: messageId, no_retry: true };
+
+  const filePath = loaded.file_path;
+  const lock = filePath + '.isolated-dispatch.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return {
+      ok: false,
+      code: error?.code === 'EEXIST' ? 'ISOLATED_DEPUTY_LOCKED_NO_SEND' : 'ISOLATED_DEPUTY_LOCK_FAILED_NO_SEND',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+  try {
+    const latest = readIsolatedDeputyDispatch(messageId, { dataRoot });
+    if (!latest.ok) return latest;
+    const current = latest.record;
+    if (current.delivery_state !== 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT') {
+      return {
+        ok: false,
+        code: 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY',
+        message_id: messageId,
+        delivery_state: current.delivery_state,
+        no_retry: true
+      };
+    }
+    if (current.identity_sha256 !== loaded.record.identity_sha256 ||
+        current.final_body_sha256 !== loaded.record.final_body_sha256) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_STATE_CHANGED_NO_SEND', message_id: messageId, no_retry: true };
+    }
+    const route = current.isolated_deputy_route;
+    const nowMs = parseNowMs(options.now);
+    const issuedMs = Date.parse(route.decision_issued_at);
+    const maxAgeMs = options.maxDecisionAgeMs ?? ISOLATED_MAX_DECISION_AGE_MS;
+    const maxSkewMs = options.maxFutureSkewMs ?? ISOLATED_MAX_FUTURE_SKEW_MS;
+    if (nowMs === null || !Number.isFinite(issuedMs) ||
+        issuedMs > nowMs + maxSkewMs || nowMs - issuedMs > maxAgeMs) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_DECISION_STALE_NO_SEND', message_id: messageId, no_retry: true };
+    }
+    const intentAt = new Date(nowMs).toISOString();
+    const authSnapshot = {
+      quota_decision_code: options.authSnapshot.quota_decision_code,
+      receiver_proof_sha256: options.authSnapshot.receiver_proof_sha256,
+      boundary_ok: true,
+      production_handover_committed: false,
+      ...(options.authSnapshot.envelope_sha256 ? { envelope_sha256: options.authSnapshot.envelope_sha256 } : {})
+    };
+    const nextRecord = {
+      ...current,
+      delivery_state: 'ISOLATED_DEPUTY_DISPATCH_INTENT',
+      no_retry: true,
+      send_intent_at: intentAt,
+      send_adapter: 'ISOLATED_DEPUTY_CURSOR_RUNNER',
+      recipient_received: false,
+      recipient_processed: false,
+      isolated_dispatch_intent: {
+        auth_snapshot: authSnapshot,
+        decision_sha256: route.decision_sha256,
+        runner_manifest_sha256: route.runner_manifest_sha256,
+        intended_at: intentAt
+      }
+    };
+    delete nextRecord.identity_bound;
+    writeRecord(filePath, nextRecord);
+    return {
+      ok: true,
+      code: 'ISOLATED_DEPUTY_DISPATCH_INTENT',
+      message_id: messageId,
+      task_token: route.task_token,
+      task_id: route.task_id,
+      decision_sha256: route.decision_sha256,
+      runner_manifest_sha256: route.runner_manifest_sha256,
+      send_intent_at: intentAt,
+      no_retry: true,
+      production_handover_committed: false
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_INTENT_WRITE_FAILED_NO_SEND',
+      error_code: error?.code || 'WRITE_FAILED',
+      message_id: messageId,
+      no_retry: true
+    };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+function normalizeWorkspaceCompare(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const cursorDrivePath = value.match(/^\/([a-z]):[\\/](.*)$/i);
+  const normalized = cursorDrivePath
+    ? cursorDrivePath[1] + ':\\' + cursorDrivePath[2].replace(/[\\/]+/g, '\\')
+    : value;
+  const resolved = path.resolve(normalized);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function validateIsolatedReceiptPayload(receiptPayload) {
+  if (!receiptPayload || typeof receiptPayload !== 'object' || Array.isArray(receiptPayload)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_INVALID_NO_WRITE' };
+  }
+  if (receiptPayload.status === 'SHADOW_RECEIPT_CONFIRMED' ||
+      receiptPayload.source === 'SHADOW_DEPUTY_ACK' ||
+      receiptPayload.confirmed_by === 'restricted_deputy') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_STORE_ONLY_RECEIPT_FORBIDDEN_NO_WRITE' };
+  }
+  if (receiptPayload.status !== undefined && receiptPayload.status !== 'SUBMITTED') {
+    return { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_STATUS_INVALID_NO_WRITE' };
+  }
+  if (typeof receiptPayload.task_token !== 'string' || !TOKEN_RE.test(receiptPayload.task_token) ||
+      typeof receiptPayload.task_id !== 'string' || !TASK_ID_RE.test(receiptPayload.task_id) ||
+      typeof receiptPayload.workspace !== 'string' || !receiptPayload.workspace.trim() ||
+      !SHA256_RE.test(receiptPayload.envelope_sha256 || '') ||
+      !SHA256_RE.test(receiptPayload.decision_sha256 || '') ||
+      receiptPayload.no_retry !== true ||
+      !['CURSOR_USER_TRANSCRIPT_CONFIRMED', 'CURSOR_DOM_SUBMISSION_ACK'].includes(receiptPayload.submission_proof)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_INVALID_NO_WRITE' };
+  }
+  if (receiptPayload.submission_proof === 'CURSOR_USER_TRANSCRIPT_CONFIRMED' &&
+      !UUID.test(receiptPayload.conversation_id || '')) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_CONVERSATION_REQUIRED_NO_WRITE' };
+  }
+  return { ok: true };
+}
+
+function recordIsolatedDeputyDispatchResult(messageId, receiptPayload, options = {}) {
+  const rootCheck = checkIsolatedDataRoot(options.dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_retry: true };
+  if (typeof messageId !== 'string' || !UUID.test(messageId)) {
+    return { ok: false, code: 'MESSAGE_ID_INVALID', no_retry: true };
+  }
+  const payloadCheck = validateIsolatedReceiptPayload(receiptPayload);
+  if (!payloadCheck.ok) return { ok: false, code: payloadCheck.code, message_id: messageId, no_retry: true };
+
+  const dataRoot = rootCheck.resolved;
+  const loaded = readIsolatedDeputyDispatch(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const filePath = loaded.file_path;
+  const lock = filePath + '.isolated-dispatch.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return {
+      ok: false,
+      code: error?.code === 'EEXIST' ? 'ISOLATED_DEPUTY_LOCKED_NO_WRITE' : 'ISOLATED_DEPUTY_LOCK_FAILED_NO_WRITE',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+  try {
+    const latest = readIsolatedDeputyDispatch(messageId, { dataRoot });
+    if (!latest.ok) return latest;
+    const current = latest.record;
+    const route = current.isolated_deputy_route;
+    if (current.delivery_state === 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY') {
+      return {
+        ok: false,
+        code: 'ISOLATED_DEPUTY_OUTCOME_ALREADY_FINAL_NO_WRITE',
+        message_id: messageId,
+        delivery_state: current.delivery_state,
+        no_retry: true
+      };
+    }
+    if (current.delivery_state === 'ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND') {
+      const existing = current.runner_receipt;
+      const same = existing &&
+        existing.task_token === receiptPayload.task_token &&
+        existing.task_id === receiptPayload.task_id &&
+        existing.envelope_sha256 === receiptPayload.envelope_sha256 &&
+        existing.decision_sha256 === receiptPayload.decision_sha256 &&
+        existing.submission_proof === receiptPayload.submission_proof &&
+        (existing.conversation_id ?? null) === (receiptPayload.conversation_id ?? null);
+      return same
+        ? {
+            ok: true,
+            code: 'ISOLATED_DEPUTY_RECEIPT_ALREADY_BOUND',
+            message_id: messageId,
+            receipt_levels: current.receipt_levels,
+            recipient_received: current.recipient_received,
+            recipient_processed: false,
+            production_handover_committed: false,
+            no_retry: true
+          }
+        : { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_CONFLICT_NO_WRITE', message_id: messageId, no_retry: true };
+    }
+    if (current.delivery_state !== 'ISOLATED_DEPUTY_DISPATCH_INTENT' || current.no_retry !== true) {
+      return {
+        ok: false,
+        code: 'ISOLATED_DEPUTY_RECEIPT_STATE_MISMATCH_NO_WRITE',
+        message_id: messageId,
+        delivery_state: current.delivery_state,
+        no_retry: true
+      };
+    }
+    const intendedEnvelopeSha = current.isolated_dispatch_intent?.auth_snapshot?.envelope_sha256;
+    if (receiptPayload.task_token !== route.task_token ||
+        receiptPayload.task_id !== route.task_id ||
+        normalizeWorkspaceCompare(receiptPayload.workspace) !== normalizeWorkspaceCompare(route.target_workspace) ||
+        receiptPayload.decision_sha256 !== route.decision_sha256 ||
+        (intendedEnvelopeSha && receiptPayload.envelope_sha256 !== intendedEnvelopeSha)) {
+      return { ok: false, code: 'ISOLATED_DEPUTY_RECEIPT_BINDING_MISMATCH_NO_WRITE', message_id: messageId, no_retry: true };
+    }
+    const levels = {
+      L0_TOOL_ACCEPTED: true,
+      L1_NEW_TURN: receiptPayload.submission_proof === 'CURSOR_USER_TRANSCRIPT_CONFIRMED',
+      L2_ANCHORED_ACK: false,
+      L3_EXACT_READBACK: false
+    };
+    const recordedAt = (options.now || isoNow)();
+    const boundReceipt = {
+      schema_version: 1,
+      status: 'SUBMITTED',
+      task_token: receiptPayload.task_token,
+      task_id: receiptPayload.task_id,
+      workspace: route.target_workspace,
+      envelope_sha256: receiptPayload.envelope_sha256,
+      decision_sha256: receiptPayload.decision_sha256,
+      submission_proof: receiptPayload.submission_proof,
+      conversation_id: receiptPayload.conversation_id || null,
+      conversation_binding_pending: !receiptPayload.conversation_id,
+      transport_journal: receiptPayload.transport_journal || null,
+      no_retry: true,
+      recorded_at: typeof recordedAt === 'string' ? recordedAt : new Date(recordedAt).toISOString()
+    };
+    const nextRecord = {
+      ...current,
+      delivery_state: 'ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND',
+      receipt_levels: levels,
+      recipient_received: false,
+      recipient_processed: false,
+      no_retry: true,
+      runner_receipt: boundReceipt,
+      isolated_deputy_route: { ...route, production_handover_committed: false }
+    };
+    delete nextRecord.identity_bound;
+    writeRecord(filePath, nextRecord);
+    return {
+      ok: true,
+      code: 'ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND',
+      message_id: messageId,
+      task_token: route.task_token,
+      task_id: route.task_id,
+      submission_proof: boundReceipt.submission_proof,
+      envelope_sha256: boundReceipt.envelope_sha256,
+      decision_sha256: boundReceipt.decision_sha256,
+      receipt_levels: levels,
+      recipient_received: false,
+      recipient_processed: false,
+      production_handover_committed: false,
+      no_retry: true
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_RECEIPT_WRITE_FAILED_NO_WRITE',
+      error_code: error?.code || 'WRITE_FAILED',
+      message_id: messageId,
+      no_retry: true
+    };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
+function recordIsolatedDeputyDispatchUnknown(messageId, errorCode, diagnostic = '', options = {}) {
+  const rootCheck = checkIsolatedDataRoot(options.dataRoot);
+  if (!rootCheck.ok) return { ok: false, code: rootCheck.code, no_retry: true };
+  if (typeof messageId !== 'string' || !UUID.test(messageId) ||
+      typeof errorCode !== 'string' || !/^[A-Z][A-Z0-9_]{2,79}$/.test(errorCode)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_UNKNOWN_ARGUMENT_INVALID_NO_WRITE', no_retry: true };
+  }
+  const dataRoot = rootCheck.resolved;
+  const loaded = readIsolatedDeputyDispatch(messageId, { dataRoot });
+  if (!loaded.ok) return loaded;
+  const filePath = loaded.file_path;
+  const lock = filePath + '.isolated-dispatch.lock';
+  let fd;
+  try { fd = fs.openSync(lock, 'wx', 0o600); }
+  catch (error) {
+    return {
+      ok: false,
+      code: error?.code === 'EEXIST' ? 'ISOLATED_DEPUTY_LOCKED_NO_WRITE' : 'ISOLATED_DEPUTY_LOCK_FAILED_NO_WRITE',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+  try {
+    const latest = readIsolatedDeputyDispatch(messageId, { dataRoot });
+    if (!latest.ok) return latest;
+    const current = latest.record;
+    if (['ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND', 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY']
+      .includes(current.delivery_state)) {
+      return {
+        ok: false,
+        code: 'ISOLATED_DEPUTY_OUTCOME_ALREADY_FINAL_NO_WRITE',
+        message_id: messageId,
+        delivery_state: current.delivery_state,
+        no_retry: true
+      };
+    }
+    if (current.delivery_state !== 'ISOLATED_DEPUTY_DISPATCH_INTENT') {
+      return {
+        ok: false,
+        code: 'ISOLATED_DEPUTY_UNKNOWN_STATE_MISMATCH_NO_WRITE',
+        message_id: messageId,
+        delivery_state: current.delivery_state,
+        no_retry: true
+      };
+    }
+    const recordedAt = (options.now || isoNow)();
+    const nextRecord = {
+      ...current,
+      delivery_state: 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY',
+      no_retry: true,
+      recipient_received: false,
+      recipient_processed: false,
+      isolated_dispatch_outcome: {
+        outcome: 'UNKNOWN',
+        error_code: errorCode,
+        diagnostic: safeDiagnostic(diagnostic),
+        recorded_at: typeof recordedAt === 'string' ? recordedAt : new Date(recordedAt).toISOString()
+      },
+      isolated_deputy_route: { ...current.isolated_deputy_route, production_handover_committed: false }
+    };
+    delete nextRecord.identity_bound;
+    writeRecord(filePath, nextRecord);
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_OUTCOME_UNKNOWN_NO_RETRY',
+      message_id: messageId,
+      error_code: errorCode,
+      diagnostic: nextRecord.isolated_dispatch_outcome.diagnostic,
+      recipient_received: false,
+      recipient_processed: false,
+      production_handover_committed: false,
+      no_retry: true
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_UNKNOWN_WRITE_FAILED_NO_WRITE',
+      error_code: error?.code || 'WRITE_FAILED',
+      message_id: messageId,
+      no_retry: true
+    };
+  } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+}
+
 module.exports = { validateEnvelope, ingestEnvelope, readMessage, nativeTargetObservation, beginNativeSend,
   recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeSendAccepted, recordNativeSendUnknown,
   recordNativeRecipientReadback, recordNativeHandoffAck, queueMarker, queueAgyContinuation,
   recordQueueContinuationReadback, recordQueueContinuationProcessed, recordPath,
   controllerControlPath, readControllerControlState, commitControllerHandover, commitControllerReturn,
   sendAgyControllerContinuation, recordAgyControllerContinuationReadback, recordAgyControllerContinuationProcessed,
-  ingestShadowDeputyRequest, recordShadowDeputyReceipt };
+  ingestShadowDeputyRequest, recordShadowDeputyReceipt,
+  checkIsolatedDataRoot, computeRunnerManifestSha256, computeIsolatedDeputyRequestSha256,
+  ingestIsolatedDeputyRequest, readIsolatedDeputyDispatch, beginIsolatedDeputyDispatch,
+  recordIsolatedDeputyDispatchResult, recordIsolatedDeputyDispatchUnknown };
