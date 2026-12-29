@@ -10,13 +10,14 @@ const crypto = require('node:crypto');
 
 const { CODE_ROOT } = require('../../src/core/paths.js');
 const isolatedBinding = require('../../src/core/isolated-hook-binding.js');
+const agyContract = require('../../src/core/agy-cli-contract.js');
 const poolStore = require('../../src/core/worker-pool-store.js');
 const hookAdapter = require('../../src/watchers/cursor-lifecycle-hook.js');
 const hookConsumer = require('../../src/watchers/cursor-hook-wake-consumer.js');
 const {
   computeRunnerManifestSha256,
   computeIsolatedDeputyRequestSha256,
-  computeIsolatedDecisionSha256,
+  computeIsolatedDecisionSha256, computeIsolatedDecisionBindingSha256,
   readIsolatedDeputyDispatch, beginIsolatedDeputyDispatch,
   recordIsolatedDeputyDispatchResult, recordIsolatedDeputyDispatchUnknown
 } = require('../../src/dispatcher/message-store.js');
@@ -47,6 +48,82 @@ function freshTimestamps() {
   };
 }
 
+function makePublicAgyEvidence({ decision, declaredDecisionSha256, dataRoot, obsIso }) {
+  const taskId = decision.task_id;
+  const taskToken = decision.task_token;
+  const sp = decision.agy_session_proof;
+  const journalFile = path.join(dataRoot, 'state', 'agy-cli', taskToken + '.agent.json');
+  const eventsFile = path.join(dataRoot, 'state', 'agy-cli', taskToken + '.agent.events.jsonl');
+  const response = (
+    'TASK_ID: ' + taskId + '\n' +
+    'DECLARED_DECISION_SHA256: ' + declaredDecisionSha256 + '\n' +
+    'DECLARED_BINDING_SHA256: ' + computeIsolatedDecisionBindingSha256(decision) + '\n' +
+    'ISOLATED_DEPUTY_DECISION ' + JSON.stringify(decision) + '\n' +
+    'TASK_TOKEN: ' + taskToken
+  );
+  const init = agyContract.parseStreamJsonLine(JSON.stringify({
+    type: 'init',
+    timestamp: obsIso,
+    conversation_id: sp.conversation_id,
+    model: decision.deputy_controller.model,
+    cli_version: '1.0'
+  }), { seq: 1, nowIso: () => obsIso });
+  const result = agyContract.parseStreamJsonLine(JSON.stringify({
+    type: 'result',
+    timestamp: obsIso,
+    conversation_id: sp.conversation_id,
+    status: 'SUCCESS',
+    is_error: false,
+    response,
+    response_sha256: sha256(response),
+    response_chars: response.length,
+    visible_response_sanitized: response,
+    visible_response_truncated: false
+  }), { seq: 2, nowIso: () => obsIso });
+  const diskEvents = [init, result].map((event) => {
+    const copy = { ...event };
+    delete copy._visible_response;
+    return copy;
+  });
+  const eventsText = diskEvents.map((event) => JSON.stringify(event)).join('\n') + '\n';
+  const responseSha = sha256(response);
+  const eventsSha = sha256(eventsText);
+  const journal = {
+    executor: 'agy-cli',
+    phase: 'agent',
+    mode: 'Agent',
+    task_token: taskToken,
+    task_id: taskId,
+    status: 'COMPLETED',
+    submission_state: 'SUBMITTED',
+    no_retry: true,
+    exit_code: 0,
+    model_verified: true,
+    requested_model: decision.deputy_controller.model,
+    observed_model: decision.deputy_controller.model,
+    local_invocation_id: sp.local_invocation_id,
+    conversation_id: sp.conversation_id,
+    events_truncated: false,
+    events_dropped_count: 0,
+    visible_response_truncated: false,
+    visible_response_complete: true,
+    response_sha256: responseSha,
+    response_chars: response.length,
+    events_sha256: eventsSha,
+    events_file: eventsFile,
+    schema_version: 1,
+    started_at: obsIso,
+    journal_file: journalFile,
+    runner_pid: null,
+    completed_at: obsIso
+  };
+  const journalText = JSON.stringify(journal, null, 2) + '\n';
+  const agyDir = path.join(dataRoot, 'state', 'agy-cli');
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.writeFileSync(journalFile, journalText);
+  fs.writeFileSync(eventsFile, eventsText);
+  return { journal };
+}
 function buildScenario(workspace, overrides = {}) {
   const { nowIso, obsIso } = freshTimestamps();
   const origin = {
@@ -172,9 +249,22 @@ function buildScenario(workspace, overrides = {}) {
       session_id: deputy.session_id,
       model: deputy.model,
       local_invocation_id: 'agy_inv_88fd4745-df10-4597-9ec6-b49e5490259d',
-      observed_at: obsIso
+      observed_at: obsIso,
+      conversation_id: CONV_UUID,
+      local_invocation_id: 'agy_inv_88fd4745-df10-4597-9ec6-b49e5490259d'
     }
   };
+  const subject = { ...structuredDecision, agy_session_proof: {
+    ...structuredDecision.agy_session_proof,
+    response_sha256: 'B'.repeat(64),
+    events_sha256: 'A'.repeat(64)
+  } };
+  const publicAgy = makePublicAgyEvidence({
+    decision: subject, declaredDecisionSha256: computeIsolatedDecisionSha256(subject),
+    dataRoot: workspace, obsIso
+  });
+  structuredDecision.agy_session_proof.response_sha256 = publicAgy.journal.response_sha256;
+  structuredDecision.agy_session_proof.events_sha256 = publicAgy.journal.events_sha256;
   const decisionSha256 = computeIsolatedDecisionSha256(structuredDecision);
   const request = {
     schema_version: 1,
