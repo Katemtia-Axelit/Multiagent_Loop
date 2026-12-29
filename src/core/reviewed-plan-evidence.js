@@ -3,6 +3,7 @@
 // was never captured. This path does not create a hook or recipient claim.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const ARCHIVE_TERMINAL=Symbol('archive-terminal');
+const ARCHIVE_NATIVE=Symbol('archive-native-plan');
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const check=(ok,code)=>{if(!ok)throw Error(code)};
@@ -60,7 +61,7 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expec
   'REVIEWED_PLAN_ARTIFACT_CHANGED');
  const body=bytes(p.path,200000).toString('utf8');
  check(body.includes(m.task_id)&&body.includes(m.task_token)&&
-  body.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token,
+  (archiveTerminal===ARCHIVE_NATIVE||body.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token),
   'REVIEWED_PLAN_TOKEN_MISMATCH');
  const revision=c.revision_evidence;
  if(revision){
@@ -92,8 +93,104 @@ function isModelUnavailableTerminal(r) {
  return typeof r?.text==='string'&&
   /^\[当前模型暂不可用，请发送 继续 或新开对话 \(\d+-[0-9a-f]+\)\]$/.test(r.text.trim());
 }
+// Prove the native CreatePlan and its separate, transcript-authored marker.
+// This is strictly an archive proof; reviewedPlan's normal Build checks remain
+// unchanged. All inputs below are re-read from the committed collection.
+function proveNativePlanArchive({root,m,e,binding,original,traceRoot,projectsRoot}) {
+ const canonical=x=>typeof x==='string'?workspace(x.replace(/^\/([a-z]):\//i,'$1:/')):null;
+ const rows=file=>bytes(file).toString('utf8').replace(/^\0+/,'').split(/\r?\n/)
+  .filter(Boolean).map(x=>JSON.parse(x.replace(/^\uFEFF/,'')));
+ const normalize=s=>s.replace(/\r\n/g,'\n').trimEnd();
+ const collection=json(path.join(root,'collections',m.task_token+'.json'));
+ check(binding.phase==='PlanReady'&&!binding.build_armed_from_generation&&
+  !fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json')),
+  'ARCHIVE_NATIVE_BUILD_PRESENT');
+ const transcript=fs.realpathSync(collection.transcript.path),projects=fs.realpathSync(projectsRoot);
+ const relative=path.relative(projects,transcript);
+ check(relative&&relative!=='..'&&!relative.startsWith('..'+path.sep)&&!path.isAbsolute(relative)&&
+  path.win32.basename(transcript).toLowerCase()===original.conversation_id.toLowerCase()+'.jsonl'&&
+  sha(bytes(transcript))===collection.transcript.sha256,'ARCHIVE_NATIVE_TRANSCRIPT_INVALID');
+ const native=bytes(original.plan_file,200000),body=native.toString('utf8');
+ check(sha(native)===original.plan_sha256&&body.includes(m.task_id)&&body.includes(m.task_token),
+  'ARCHIVE_NATIVE_PLAN_CHANGED');
+ const trace=path.join(traceRoot,path.win32.basename(e.workspace),original.conversation_id);
+ const responses=rows(path.join(trace,'responses.jsonl'));
+ const matches=responses.filter(r=>r.hook_event_name==='afterAgentResponse'&&
+  r.conversation_id===original.conversation_id&&r.generation_id===original.generation_id&&
+  r.model===original.model&&canonical(r.workspace_root)===canonical(e.workspace)&&
+  r.timestamp===collection.response_evidence.timestamp&&r.text===''&&
+  canonical(r.transcript_path)===canonical(transcript));
+ check(matches.length===1&&responses.at(-1)===matches[0],'ARCHIVE_NATIVE_RESPONSE_NOT_UNIQUE');
+ const response=matches[0],tx=rows(transcript),end=tx.at(-1);
+ check(end?.type==='turn_ended'&&end.status==='success','ARCHIVE_NATIVE_TERMINAL_NOT_PROVEN');
+ const tools=rows(path.join(trace,'tools.jsonl'));
+ check(!tools.some(x=>Date.parse(x.timestamp)>Date.parse(response.timestamp)),
+  'ARCHIVE_NATIVE_LATER_ACTIVITY');
+ const calls=tx.flatMap(x=>Array.isArray(x.message?.content)?x.message.content:[])
+  .filter(x=>x.type==='tool_use');
+ const plans=calls.filter(x=>x.name==='CreatePlan');
+ const front=body.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/);
+ check(plans.length===1&&typeof plans[0].input?.plan==='string'&&front&&
+  normalize(body.slice(front[0].length)).trimStart()===normalize(plans[0].input.plan).trimStart(),
+  'ARCHIVE_NATIVE_CREATE_PLAN_MISMATCH');
+ const rel='.codex/PLAN_'+m.plan_token+'.md';
+ const planInput=plans[0].input.plan;
+ check(planInput.includes(']('+rel+')'),'ARCHIVE_NATIVE_MARKER_REFERENCE_MISSING');
+ const markerFile=path.resolve(e.workspace,...rel.split('/'));
+ check(canonical(fs.realpathSync(markerFile))===canonical(markerFile),
+  'ARCHIVE_NATIVE_MARKER_PATH_INVALID');
+ const writes=calls.filter(x=>['Write','StrReplace'].includes(x.name)&&
+  canonical(x.input?.path)===canonical(markerFile));
+ check(writes.length>=1&&writes[0].name==='Write'&&typeof writes[0].input.contents==='string'&&
+  writes.slice(1).every(x=>x.name==='StrReplace'),'ARCHIVE_NATIVE_MARKER_WRITE_INVALID');
+ let authored=writes[0].input.contents;
+ for(const w of writes.slice(1)){
+  const {old_string:old,new_string:next}=w.input;
+  check(typeof old==='string'&&old.length>0&&typeof next==='string'&&
+   authored.split(old).length===2,'ARCHIVE_NATIVE_MARKER_WRITE_INVALID');
+  authored=authored.replace(old,()=>next);
+ }
+ const marker=bytes(markerFile,200000),markerBody=marker.toString('utf8');
+ check(normalize(markerBody)===normalize(authored)&&markerBody.includes(m.task_id)&&
+  markerBody.includes(m.task_token)&&markerBody.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+m.plan_token,
+  'ARCHIVE_NATIVE_MARKER_CHANGED');
+ const claimDir=path.join(root,'state','cursor-wake-event-claims');
+ const claims=fs.readdirSync(claimDir).filter(n=>n.endsWith('.json')).map(n=>json(path.join(claimDir,n)))
+  .filter(c=>c.task_token===m.task_token&&c.phase==='PlanReady');
+ const c=claims[0],event=c?.event;
+ check(claims.length===1&&c.task_id===m.task_id&&c.conversation_id===original.conversation_id&&
+  c.generation_id===original.generation_id&&c.model===original.model&&canonical(c.workspace)===canonical(e.workspace)&&
+  c.binding?.task_id===m.task_id&&c.binding.task_token===m.task_token&&c.binding.plan_token===m.plan_token&&
+  c.binding.codex_thread_id===binding.codex_thread_id&&c.binding.expected_model===original.model&&
+  canonical(c.binding.expected_workspace)===canonical(e.workspace)&&
+  c.status==='EXPECTED_GENERATION_PLAN_TOKEN_NOT_FINAL_LINE'&&c.receiver_status===c.status&&
+  c.receiver_exit_code===3&&c.receiver_ok===false&&c.no_retry===true&&
+  c.receiver_send_attempted!==true&&c.receiver_send_method==null&&
+  Array.isArray(c.receiver_stages)&&!c.receiver_stages.some(s=>/send_button_invoke|enter_sent|message_marker_readback/i.test(s))&&
+  event?.hook_event_name==='afterAgentResponse'&&event.conversation_id===original.conversation_id&&
+  event.generation_id===original.generation_id&&event.model===original.model&&
+  Array.isArray(event.workspace_roots)&&event.workspace_roots.length===1&&
+  canonical(event.workspace_roots[0])===canonical(e.workspace),
+  'ARCHIVE_NATIVE_NO_SEND_NOT_PROVEN');
+ return {original_plan_sha256:original.plan_sha256,current_plan_sha256:sha(native),
+  marker_sha256:sha(marker),collection_sha256:original.collection_sha256,
+  conversation_id:original.conversation_id,plan_generation_id:original.generation_id,
+  terminal_generation_id:original.generation_id,observed_model:original.model,
+  terminal_outcome:'SUCCESSFUL_RESPONSE',response_sha256:sha(JSON.stringify(response)),
+  terminal_sha256:sha(JSON.stringify(end)),wake_outcome:'NOT_SENT',
+  disposition:'ARCHIVE_ONLY_UNKNOWN_NO_RETRY'};
+}
 function reviewedPlanForStoppedArchive({root,m,e,binding}) {
- const original=reviewedPlan({root,m,e,binding,expectedModel:binding.plan_expected_model,archiveTerminal:ARCHIVE_TERMINAL});
+ let original;
+ try{original=reviewedPlan({root,m,e,binding,expectedModel:binding.plan_expected_model,archiveTerminal:ARCHIVE_TERMINAL})}
+ catch(error){
+  if(error.message!=='REVIEWED_PLAN_TOKEN_MISMATCH')throw error;
+  // Native CreatePlan can keep its marker in the separately written .codex
+  // artifact. This proof is archive-only and never authorizes a Build wake.
+  original=reviewedPlan({root,m,e,binding,expectedModel:binding.plan_expected_model,archiveTerminal:ARCHIVE_NATIVE});
+  const {TRACE_ROOT,PROJECTS_ROOT}=require('./paths.js');
+  return proveNativePlanArchive({root,m,e,binding,original,traceRoot:TRACE_ROOT,projectsRoot:PROJECTS_ROOT});
+ }
  const {TRACE_ROOT,PROJECTS_ROOT}=require('./paths.js');
  const firstHook=require('./first-hook-profile.js');
  const canonical=x=>{
@@ -410,4 +507,4 @@ function unboundTypoPlanForRevision({root,m,e,binding,expectedModel,originalSha,
   accepted:false,original_collection_absent:true,
   source:'UNBOUND_SINGLE_CHAR_TYPO_CREATEPLAN_NO_COLLECTION'};
 }
-module.exports={isModelUnavailableTerminal,reviewedPlanForStoppedArchive,reviewedPlan,unboundTypoPlanForRevision,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};
+module.exports={isModelUnavailableTerminal,reviewedPlanForStoppedArchive,proveNativePlanArchive,reviewedPlan,unboundTypoPlanForRevision,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};
