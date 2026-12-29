@@ -2948,7 +2948,7 @@ function forceArchiveStoppedUnknownBinding(m,e,{root=ROOT,workspaceId,confirmati
    reviewedPlan({root,m,e,binding,expectedModel:binding.plan_expected_model});
    stoppedReviewedPlan=true;
   }catch(error){
-   if(error.message!=='REVIEWED_PLAN_ARTIFACT_CHANGED')fail('OPERATOR_ARCHIVE_REVIEWED_PLAN_NOT_PROVEN: '+String(error.message||error));
+   if(!['REVIEWED_PLAN_ARTIFACT_CHANGED','REVIEWED_PLAN_TOKEN_MISMATCH'].includes(error.message))fail('OPERATOR_ARCHIVE_REVIEWED_PLAN_NOT_PROVEN: '+String(error.message||error));
    try{stoppedTerminalEvidence=reviewedPlanForStoppedArchive({root,m,e,binding});stoppedReviewedPlan=true}
    catch(proofError){fail('OPERATOR_ARCHIVE_REVIEWED_PLAN_NOT_PROVEN: '+String(proofError.message||proofError))}
   }
