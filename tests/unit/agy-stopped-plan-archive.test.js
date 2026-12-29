@@ -116,6 +116,23 @@ test('only an exact stopped invalid AGY Plan can be archived as unknown',()=>{
   assert.equal(ambiguousProof({...ambiguousResult,response_sha256:'BAD'}),null);
   assert.equal(ambiguousProof(ambiguousResult,{...ambiguousJournal,plan_token:'OTHER'}),null);
   assert.equal(ambiguousProof({...ambiguousResult,conversation_id:'other'}),null);
+  // Existing changes are safe only when pinned by the original task binding.
+  const scope=require('../../src/transport/derived-build-scope-store.js');
+  const hook=path.join(workspace,'.cursor','hooks.json');
+  put(hook,'original hook',true);
+  assert.equal(ambiguousProof(),null);
+  binding.expected_workspace=workspace;
+  binding.derived_scope_base=scope.saveBase(root,token,workspace);
+  assert.equal(ambiguousProof()?.kind,'STOPPED_AGY_PLAN_AMBIGUOUS_VISIBLE_UNKNOWN');
+  put(hook,'changed hook',true);
+  assert.equal(ambiguousProof(),null);
+  fs.unlinkSync(hook);
+  assert.equal(ambiguousProof(),null);
+  put(hook,'original hook',true);
+  binding.derived_scope_base.sha256='0'.repeat(64);
+  assert.equal(ambiguousProof(),null);
+  fs.unlinkSync(hook);
+  delete binding.derived_scope_base;
   // A verified public footer is not a committed Plan when stream binding failed.
   const visible='Public plan\nPLAN_TOKEN: '+planToken;
   const complete={...ambiguousResult,response_chars:visible.length,visible_response_sanitized:visible,
