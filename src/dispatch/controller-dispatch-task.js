@@ -2600,7 +2600,13 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
       fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')))return null;
     }
   const baseline=derivedScope.baseline(e.workspace);
-  if(baseline.head!==j.baseline_head||baseline.dirty.length!==0)return null;
+  if(baseline.head!==j.baseline_head)return null;
+  // A stopped read-only Plan may start with existing workspace changes. Only
+  // accept them when the original binding pins the exact unchanged snapshot.
+  if(binding.derived_scope_base||baseline.dirty.length){
+   const frozen=derivedScope.readBase(root,m.task_token,binding);
+   if(frozen.head!==baseline.head||JSON.stringify(frozen.dirty)!==JSON.stringify(baseline.dirty))return null;
+  }
     return {kind:(ambiguousVisible||ambiguousComplete)?'STOPPED_AGY_PLAN_AMBIGUOUS_VISIBLE_UNKNOWN':
      headlessPermissionDenied?'STOPPED_AGY_PLAN_PERMISSION_DENIED_UNKNOWN':
      result.response_chars===0?'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN':'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN',conversation_id:j.conversation_id,
