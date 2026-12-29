@@ -725,6 +725,14 @@ test('1435 18,059-char public Plan inheritance preserves SHA-256, full plan boun
 test('18059 and 14231 char public sources pass initial Plan/Agent contract & buildAgyArgs, avoid duplication in same-conversation Build, and fail before intent on oversize or unverified delivery', async () => {
   const agyContract = require('../../src/core/agy-cli-contract.js');
   const dispatchTask = require('../../src/dispatch/controller-dispatch-task.js');
+  const probeUsageFn = () => {
+    const observed_at = new Date().toISOString();
+    const observations = ['weekly', '5h'].map(window => ({
+      source: 'AGY_CLI_USAGE_JSON', client_kind: 'agy-cli', group: 'gemini',
+      window, observed_at, remaining_pct: 95, exhausted: false
+    }));
+    return { ok: true, status: 'OBSERVED', source: 'AGY_CLI_USAGE_JSON', observed_at, observations };
+  };
 
   const makeLongPlanText = (targetLength, label, taskId, taskToken, planToken) => {
     const head = `# ${label} Full Public Plan\nTASK_ID: ${taskId}\nTASK_TOKEN: ${taskToken}\n`;
@@ -951,7 +959,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id
         const buildOut = await dispatchTask.invokeBuildOnce(manifest, envelope, {
           root,
           workspace: repo,
-          agyExe: stub
+          agyExe: stub, probeUsageFn
         });
         assert.equal(buildOut.stage, 'AGY_BUILD_COMPLETED_NO_RETRY');
       } finally {
@@ -987,7 +995,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id
       process.env.CONTROLLER_LOOP_WAKE_OFFLINE = '1';
       try {
         await assert.rejects(
-          () => dispatchTask.invokeBuildOnce(manifest, envelope, { root, workspace: repo, agyExe: stub }),
+          () => dispatchTask.invokeBuildOnce(manifest, envelope, { root, workspace: repo, agyExe: stub, probeUsageFn }),
           /AGY_BUILD_INHERITED_PLAN_DELIVERY_UNVERIFIED_NO_RETRY/
         );
       } finally {
@@ -1010,7 +1018,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id
       process.env.CONTROLLER_LOOP_WAKE_OFFLINE = '1';
       try {
         await assert.rejects(
-          () => dispatchTask.invokeBuildOnce(manifest, envelope, { root, workspace: repo, agyExe: stub }),
+          () => dispatchTask.invokeBuildOnce(manifest, envelope, { root, workspace: repo, agyExe: stub, probeUsageFn }),
           /AGY_PROMPT_EXCEEDS_BOUND/
         );
       } finally {

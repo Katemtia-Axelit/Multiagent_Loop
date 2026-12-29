@@ -4416,10 +4416,11 @@ function verifySameConversationPlanInheritanceDelivery(root,m,e,binding,inherita
  };
 }
 async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
- agyExe=null,promptDelivery=agyContract.DEFAULT_PROMPT_DELIVERY}={}){
+ agyExe=null,promptDelivery=agyContract.DEFAULT_PROMPT_DELIVERY,probeUsageFn=agyDriver.probeUsage}={}){
  assert(e.mode==='Plan','BUILD_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const prepared=await runtimeQuiescence.withAdmissionAsync(root,'controller-dispatch-task:invoke-build-agy',()=>{
+  const auth=assertControllerDispatchAuthorized(root,m,e,{now,probeUsageFn,agyExe});
   const normalizedWorkspace=path.resolve(workspace);
   const binding=readTaskBinding(root,m.task_token);
   assert(binding&&binding.executor==='agy-cli'&&binding.state==='ARMED'&&binding.no_retry===true&&
@@ -4484,6 +4485,7 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
     controller_id:poolLease.resource.controller_id,identity_sha256:poolLease.lease.identity_sha256}:{}),
    ...(e.controller_identity?{controller_identity:e.controller_identity}:{}),
    ...(e.origin_controller?{origin_controller:e.origin_controller}:{}),
+   ...(auth?.quota_gate?{quota_gate:auth.quota_gate}:{}),
    base_head:base?.head||null,runner_pid:process.pid,created_at:intentCreatedAt};
   const rawPlanText=fs.readFileSync(binding.build_plan_file,'utf8').trim();
   // The reviewed artifact is the complete contract. Never silently omit its
@@ -4527,7 +4529,7 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
  const completed=await agyRunner.executeBuild({
   root,e,binding:prepared.binding,intentFile:prepared.intentFile,intent:prepared.intent,
   approvedFiles:prepared.approvedFiles,base:prepared.base,buildPrompt:prepared.buildPrompt,
-  agyExe,promptDelivery
+  agyExe,promptDelivery,now
  });
   return {
     stage: 'AGY_BUILD_COMPLETED_NO_RETRY', executor: 'agy-cli', task_token: m.task_token,
@@ -4544,11 +4546,11 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
 }
 async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()=>new Date(),
  driverFactory=opts=>new PrimaryCursorCDPDriver(opts),buildGenerationEvidence=null,traceRoot=TRACE_ROOT,
- agyExe=null,promptDelivery=agyContract.DEFAULT_PROMPT_DELIVERY}={}){
+ agyExe=null,promptDelivery=agyContract.DEFAULT_PROMPT_DELIVERY,probeUsageFn=agyDriver.probeUsage}={}){
  assert(e.mode==='Plan','BUILD_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  if(e.executor==='agy-cli'){
-  return invokeAgyBuildOnce(m,e,{root,workspace,now,agyExe,promptDelivery});
+  return invokeAgyBuildOnce(m,e,{root,workspace,now,agyExe,promptDelivery,probeUsageFn});
  }
  const envelopeFile=path.join(root,'envelopes',m.task_token+'.json');
  const dispatchReceipt=readMaybe(path.join(root,'dispatches',m.task_token+'.json'));

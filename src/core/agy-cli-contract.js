@@ -230,6 +230,8 @@ function quotaLegacyEvidenceConsistent(record) {
   if (!new RegExp(QUOTA_COUNTDOWN_RE.source, QUOTA_COUNTDOWN_RE.flags).test(record.sanitized_message)) return true;
   const stripped = { ...record };
   for (const key of QUOTA_EXPIRY_KEYS) delete stripped[key];
+  // Compare a scoped v1 record using the validated scoped countdown parser.
+  if (stripped.schema_version === 1 && quotaGroupScopeValid(stripped)) delete stripped.schema_version;
   const countdown = quotaLegacyCountdownExpiryMs(stripped);
   return countdown !== null && countdown.ok && countdown.ms === structured.ms;
 }
@@ -336,7 +338,7 @@ function quotaScopeAllows(requestedModel, quotaStatus, { now = () => new Date() 
         return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', entry.model || quotaStatus.model || null);
       }
       if (expiry && expiry.ms <= nowMs) continue;
-      if (entry.scope === QUOTA_SCOPE_SHARED) {
+      if (entry.scope === QUOTA_SCOPE_SHARED || requestedGroup === QUOTA_SCOPE_SHARED) {
         return deny('QUOTA_EXHAUSTED_SHARED_OR_UNKNOWN_SCOPE', entry.model || quotaStatus.model || null);
       }
       if (providerGroupOf(entry.model) === requestedGroup) {
