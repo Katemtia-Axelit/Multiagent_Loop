@@ -1005,3 +1005,164 @@ test('sanitizeVisibleResponse reports redaction status and safe step error class
   assert.equal(anomaly.outcome_classification, 'TOOL_ERROR');
   assert.equal(anomaly.first_tool_error.seq, 5);
 });
+
+test('gemini-4-hydrogen-high omits unsupported --effort flag in command construction and preflight length check while preserving other models and guards', () => {
+  const planArgs = c.buildAgyArgs({
+    phase: 'plan',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    prompt: 'TASK_TOKEN: ' + TASK_TOKEN + '\nInspect repository read-only.\nPLAN_TOKEN: ' + PLAN_TOKEN
+  });
+  assert.equal(planArgs.model, 'gemini-4-hydrogen-high');
+  assert.equal(planArgs.effort, 'high');
+  assert.equal(planArgs.args.includes('--effort'), false);
+  assert.deepEqual(planArgs.args.slice(0, 7), [
+    '--mode', 'plan', '--model', 'gemini-4-hydrogen-high',
+    '--output-format', 'stream-json', '--print'
+  ]);
+
+  const buildArgs = c.buildAgyArgs({
+    phase: 'build',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    conversationId: CONV_ID,
+    prompt: 'Execute reviewed Plan.'
+  });
+  assert.equal(buildArgs.model, 'gemini-4-hydrogen-high');
+  assert.equal(buildArgs.effort, 'high');
+  assert.equal(buildArgs.args.includes('--effort'), false);
+  assert.deepEqual(buildArgs.args, [
+    '--mode', 'accept-edits',
+    '--model', 'gemini-4-hydrogen-high',
+    '--conversation', CONV_ID,
+    '--output-format', 'stream-json',
+    '--print',
+    'Execute reviewed Plan.'
+  ]);
+
+  const agentArgs = c.buildAgyArgs({
+    phase: 'agent',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    prompt: 'TASK_TOKEN: ' + TASK_TOKEN + '\nApply bounded edit.\nTASK_TOKEN: ' + TASK_TOKEN
+  });
+  assert.equal(agentArgs.model, 'gemini-4-hydrogen-high');
+  assert.equal(agentArgs.effort, 'high');
+  assert.equal(agentArgs.args.includes('--effort'), false);
+  assert.deepEqual(agentArgs.args.slice(0, 7), [
+    '--mode', 'accept-edits', '--model', 'gemini-4-hydrogen-high',
+    '--output-format', 'stream-json', '--print'
+  ]);
+
+  // Effort mismatch and conversation-binding guards remain enforced.
+  assert.throws(() => c.buildAgyArgs({
+    phase: 'build',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'low',
+    conversationId: CONV_ID,
+    prompt: 'Effort mismatch'
+  }), /AGY_MODEL_EFFORT_MISMATCH/);
+  assert.throws(() => c.buildAgyArgs({
+    phase: 'build',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    prompt: 'Missing conversation'
+  }), /AGY_BUILD_CONVERSATION_ID_REQUIRED/);
+
+  // All other allowlisted models preserve the --effort flag.
+  for (const [model, spec] of Object.entries(c.ALLOWED_MODELS)) {
+    if (model === 'gemini-4-hydrogen-high') continue;
+    const built = c.buildAgyArgs({
+      phase: 'build',
+      model,
+      effort: spec.effort,
+      conversationId: CONV_ID,
+      prompt: 'Execute reviewed Plan.'
+    });
+    assert.deepEqual(built.args.slice(0, 6), [
+      '--mode', 'accept-edits',
+      '--model', spec.model,
+      '--effort', spec.effort
+    ], 'expected --effort preserved for ' + model);
+  }
+
+  // Preflight length calculation in validateAgyTaskContract and buildAgyArgs
+  // matches the omitted --effort flag (18 chars saved relative to --effort high).
+  const fillerLen = 20000;
+  const makeInheritedPrompt = (quoteCount) => [
+    'TASK_TOKEN: ' + TASK_TOKEN,
+    '--- RUN ARTIFACT INHERITANCE (OPT-IN NEW SESSION) ---',
+    'Contract SHA-256: ' + 'A'.repeat(64),
+    'Source Run: task_token=DOT_SOURCE_AGY_1546_20261228 executor=agy-cli outcome=FAILED_UNKNOWN_NO_RETRY',
+    '> ' + '"'.repeat(quoteCount) + 'x'.repeat(fillerLen - quoteCount),
+    'Remaining Write Scope ONLY: ["src/core/agy-cli-contract.js"]',
+    'Remaining Items to Complete:',
+    '- [ITEM-1] Fix argument incompatibility',
+    '--- END RUN ARTIFACT INHERITANCE ---',
+    'TASK_TOKEN: ' + TASK_TOKEN
+  ].join('\n');
+
+  const zeroQuotePrompt = makeInheritedPrompt(0);
+  const withoutEffortBound = c.windowsCommandLineUpperBound([
+    '--mode', 'accept-edits', '--model', 'gemini-4-hydrogen-high',
+    '--output-format', 'stream-json', '--print', zeroQuotePrompt
+  ]);
+  const exactFitQuotes = c.WINDOWS_COMMAND_LINE_MAX - withoutEffortBound;
+  assert.ok(exactFitQuotes > 0 && exactFitQuotes < fillerLen);
+
+  const exactFitPrompt = makeInheritedPrompt(exactFitQuotes);
+  const withEffortBound = c.windowsCommandLineUpperBound([
+    '--mode', 'accept-edits', '--model', 'gemini-4-hydrogen-high', '--effort', 'high',
+    '--output-format', 'stream-json', '--print', exactFitPrompt
+  ]);
+  assert.equal(
+    c.windowsCommandLineUpperBound([
+      '--mode', 'accept-edits', '--model', 'gemini-4-hydrogen-high',
+      '--output-format', 'stream-json', '--print', exactFitPrompt
+    ]),
+    c.WINDOWS_COMMAND_LINE_MAX
+  );
+  assert.ok(withEffortBound > c.WINDOWS_COMMAND_LINE_MAX);
+
+  const manifest = {
+    executor: 'agy-cli',
+    mode: 'Agent',
+    run_artifact_inheritance: { opt_in: true }
+  };
+  const envelope = {
+    task_token: TASK_TOKEN,
+    executor: 'agy-cli',
+    mode: 'Agent',
+    mutation: 'ALLOW',
+    write_scope: ['src/core/agy-cli-contract.js'],
+    model_profile: { model: 'Gemini Hydrogen', context: 'default', reasoning: 'High', fast: false },
+    run_artifact_inheritance: {
+      schema_version: 1,
+      opt_in: true,
+      require_new_session: true,
+      source_task_token: 'DOT_SOURCE_AGY_1546_20261228',
+      source_evidence: ['plan'],
+      remaining_items: ['ITEM-1']
+    },
+    prompt: exactFitPrompt
+  };
+  assert.deepEqual(c.validateAgyTaskContract(manifest, envelope), []);
+  assert.equal(c.buildAgyArgs({
+    phase: 'agent',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    prompt: exactFitPrompt
+  }).args.includes('--effort'), false);
+
+  const oneTooLongPrompt = makeInheritedPrompt(exactFitQuotes + 1);
+  assert.deepEqual(
+    c.validateAgyTaskContract(manifest, { ...envelope, prompt: oneTooLongPrompt }),
+    ['AGY_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND']
+  );
+  assert.throws(() => c.buildAgyArgs({
+    phase: 'agent',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    prompt: oneTooLongPrompt
+  }), /AGY_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND/);
+});

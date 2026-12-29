@@ -58,6 +58,18 @@ const ALLOWED_MODELS = Object.freeze({
   'claude-sonnet-5-5-medium': Object.freeze({ model: 'claude-sonnet-5-5-medium', effort: 'medium' })
 });
 
+// Native AGY CLI model IDs whose effort is encoded in the model name and
+// that reject the redundant `--effort` flag before initialization.
+const MODELS_WITHOUT_EFFORT_FLAG = Object.freeze(new Set([
+  'gemini-4-hydrogen-high'
+]));
+
+function buildAgyModelArgs(spec) {
+  return MODELS_WITHOUT_EFFORT_FLAG.has(spec.model)
+    ? ['--model', spec.model]
+    : ['--model', spec.model, '--effort', spec.effort];
+}
+
 const PROMPT_DELIVERY_MODES = Object.freeze(['argv_bounded', 'stdin']);
 const DEFAULT_PROMPT_DELIVERY = 'argv_bounded';
 
@@ -659,8 +671,7 @@ function buildAgyArgs({
 
   const args = [
     '--mode', mode,
-    '--model', spec.model,
-    '--effort', spec.effort
+    ...buildAgyModelArgs(spec)
   ];
   if (phase === 'build') {
     args.push('--conversation', conversationId);
@@ -2038,7 +2049,7 @@ function validateAgyTaskContract(manifest, envelope) {
   if (!secretCheck.ok) issues.push(secretCheck.code);
   if (secretCheck.ok && resolvedPlan) {
     const mode = envelope?.mode === 'Agent' ? 'accept-edits' : 'plan';
-    const args = ['--mode', mode, '--model', resolvedPlan.model, '--effort', resolvedPlan.effort,
+    const args = ['--mode', mode, ...buildAgyModelArgs(resolvedPlan),
       '--output-format', 'stream-json', '--print', envelope.prompt];
     if (windowsCommandLineUpperBound(args) > WINDOWS_COMMAND_LINE_MAX) {
       issues.push('AGY_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND');
