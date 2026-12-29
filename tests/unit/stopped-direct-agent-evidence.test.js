@@ -55,3 +55,33 @@ test('rejects unknown terminal text and a second transcript',()=>{
   assert.throws(()=>proveStoppedDirectAgent({...f.args,findTaskTranscript:()=>({count:2})}),/TRANSCRIPT_NOT_UNIQUE/);
  }finally{f.cleanup()}
 });
+
+test('archives an inline-token terminal only with bound, preserved scoped changes',()=>{
+ const f=fixture();try{
+  const {root,e,m}=f.args,ws=e.workspace,put=(p,x)=>fs.writeFileSync(p,JSON.stringify(x));
+  const git=(...args)=>require('node:child_process').execFileSync('git',['-C',ws,...args],{stdio:'pipe'});
+  fs.mkdirSync(ws,{recursive:true});git('init','-q');git('config','core.autocrlf','false');
+  fs.writeFileSync(path.join(ws,'a.txt'),'before\n');git('add','a.txt');
+  git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','base');
+  fs.writeFileSync(path.join(ws,'a.txt'),'after\n');
+  const file=d=>path.join(root,d,m.task_token+'.json');
+  const read=p=>JSON.parse(fs.readFileSync(p,'utf8'));
+  for(const d of ['tasks','envelopes']){const p=file(d),j=read(p);j.write_scope=['a.txt'];put(p,j)}
+  const envSha=sha(fs.readFileSync(file('envelopes')));
+  for(const d of ['state/dispatch-auto-runtime','state/dispatch-auto']){
+   const p=file(d),j=read(p);j.envelope_sha256=envSha;put(p,j)
+  }
+  const response={...f.response,text:'Done. TASK_TOKEN: '+m.task_token};
+  f.lines(path.join(f.trace,'responses.jsonl'),[response]);
+  const transcript=f.args.findTaskTranscript().path;
+  f.lines(transcript,[{role:'user',message:{content:[{type:'text',text:'TASK_TOKEN: '+m.task_token}]}},
+   {role:'assistant',message:{content:[{type:'text',text:response.text}]}},{type:'turn_ended',status:'success'}]);
+  const proof=proveStoppedDirectAgent(f.args);
+  assert.equal(proof.kind,'STOPPED_DIRECT_AGENT_INLINE_TOKEN_UNKNOWN_NO_RETRY');
+  assert.equal(proof.delivery_outcome,'UNKNOWN');
+  assert.equal(sha(Buffer.from(proof.preserved_patch_base64,'base64')),proof.patch_sha256);
+  assert.deepEqual(proof.changed_paths,['a.txt']);
+  fs.writeFileSync(path.join(ws,'outside.txt'),'untracked');
+  assert.throws(()=>proveStoppedDirectAgent(f.args),/WORKSPACE_DIFF_OUTSIDE_SCOPE/);
+ }finally{f.cleanup()}
+});

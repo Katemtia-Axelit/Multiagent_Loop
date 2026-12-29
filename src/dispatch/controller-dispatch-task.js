@@ -5347,7 +5347,8 @@ async function main(argv,options={}){
   if(!releasing){
    const lease=poolStore.readLease(ROOT,resource.worker_id);
    assert(lease,'STOPPED_DIRECT_AGENT_LEASE_MISSING');
-   return {ok:true,stage:'STOPPED_DIRECT_AGENT_REVIEW_REQUIRED_NO_SEND',proof:verify(lease),no_retry:true};
+   const proof=verify(lease); delete proof.preserved_patch_base64;
+   return {ok:true,stage:'STOPPED_DIRECT_AGENT_REVIEW_REQUIRED_NO_SEND',proof,no_retry:true};
   }
   const result=poolStore.releaseSlotLease(ROOT,poolIdentityFromManifest(ROOT,query,resource),{
    stoppedDirectAgent:true,verifyDirectAgent:verify});
