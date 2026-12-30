@@ -2,7 +2,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const derivedScope = require('../transport/derived-build-scope-store.js');
 const { isValidUuid, isValidLocalInvocationId, resolveAgyProfile, scanSecretPatterns } = require('./agy-cli-contract.js');
 const hash = data => crypto.createHash('sha256').update(data).digest('hex').toUpperCase();
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -200,7 +199,7 @@ function readEffectiveAgyPlan(root, token, task) {
     record.plan_file === planFile && hash(fs.readFileSync(planFile)) === verified.sha256,
   'AGY_PUBLIC_PLAN_RECOVERY_CHANGED');
   if (record.workspace_baseline_sha256) {
-    derivedScope.readBase(root, token, {
+    readBoundAgyBaseline(root, token, {
       expected_workspace: task.workspace,
       derived_scope_base: { head: journal.baseline_head, sha256: record.workspace_baseline_sha256 }
     });
@@ -241,6 +240,18 @@ function readEffectiveAgyDispatch(root, token, task) {
 }
 // A dirty workspace is recoverable only against the exact pre-dispatch snapshot
 // already bound to this task. Git status alone cannot establish content identity.
+function readBoundAgyBaseline(root, token, binding) {
+  check(/^[A-Z0-9_]{12,110}$/.test(token || ''), 'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
+  const file = path.join(root, 'state', 'frozen-build-scopes', token + '.base.json');
+  const bytes = readRegularBoundedFile(file, 2 * 1024 * 1024, 'AGY_PUBLIC_PLAN_BASELINE');
+  check(hash(bytes) === binding?.derived_scope_base?.sha256, 'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
+  const frozen = JSON.parse(bytes.toString('utf8'));
+  check(frozen.task_token === token && frozen.head === binding.derived_scope_base.head &&
+    normalizeWorkspace(frozen.workspace) === normalizeWorkspace(binding.expected_workspace),
+  'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
+  return frozen;
+}
+
 function verifyAgyRecoveryWorkspace(root, token, binding, current, expectedHead) {
   check(current && current.head === expectedHead && Array.isArray(current.dirty),
     'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
@@ -248,7 +259,7 @@ function verifyAgyRecoveryWorkspace(root, token, binding, current, expectedHead)
     check(current.dirty.length === 0, 'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
     return null;
   }
-  const frozen = derivedScope.readBase(root, token, binding);
+  const frozen = readBoundAgyBaseline(root, token, binding);
   check(frozen.head === expectedHead && Array.isArray(frozen.dirty) &&
     frozen.dirty.every(item => typeof item.path === 'string' &&
       SHA256_RE.test(item.sha256 || '')) &&
