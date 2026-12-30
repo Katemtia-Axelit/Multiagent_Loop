@@ -1941,7 +1941,7 @@ test('provisionIsolatedDeputyHookBinding and dispatchIsolatedDeputyTask fail clo
     assert.equal(claimAttempt.ok, false);
     assert.equal(claimAttempt.code, 'ISOLATED_HOOK_CALLER_CLAIM_FORBIDDEN_NO_SEND');
 
-    // 3. Unsupported GPT-6 Luna High stays rejected (no Sol/Max/XHigh substitution or slug guessing)
+    // 3. Luna Max is not a substitute for the authorized High execution profile.
     const lunaFx = makeFixture(root, {
       task_token: 'DOT_INFRA_311_LUNA_REJ_20261230_03',
       task_id: 'DOT-INFRA-311-LUNA-REJ-20261230-03',
@@ -1949,7 +1949,7 @@ test('provisionIsolatedDeputyHookBinding and dispatchIsolatedDeputyTask fail clo
       request_id: 'DOT_ISO_REQ_20261230_0203',
       manifestOverrides: {
         worker_id: 'main-cursor-1',
-        model_profile: { model: 'GPT-6 Luna', context: '272K', reasoning: 'High', fast: false }
+        model_profile: { model: 'GPT-6 Luna', context: '272K', reasoning: 'Max', fast: false }
       }
     });
     const acceptedLuna = ingestFixtureRequest(lunaFx, root);
