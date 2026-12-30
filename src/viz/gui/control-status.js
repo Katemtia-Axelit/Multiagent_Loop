@@ -214,7 +214,7 @@ function readBuildRefusal(dataRoot, token, taskId) {
         r.attempt !== 'PRE_CLICK' || r.no_retry !== true) return null;
     const invocation = fs.existsSync(path.join(dataRoot, 'state', 'cursor-build-invocations', token + '.json'));
     return { source: 'CURSOR_BUILD_REFUSAL', observed_at: safeSlotTimestamp(r.observed_at),
-      reason: safeSlotCode(r.status), attempt: 'PRE_CLICK', no_retry: true,
+      reason: safeSlotCode(String(r.status || '').split(':').slice(0, 2).join(':')), attempt: 'PRE_CLICK', no_retry: true,
       build_invocation_recorded: invocation, draft_ownership: 'UNKNOWN',
       delivery: invocation ? 'UNKNOWN' : 'PRE_CLICK_REFUSAL_RECORDED' };
   } catch { return null; }
