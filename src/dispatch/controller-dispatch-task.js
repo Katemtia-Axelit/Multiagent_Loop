@@ -270,7 +270,7 @@ function contract(m,body,{root=ROOT}={}){
  const isAgyDirectAgent=m.executor==='agy-cli'&&(m.mode||'Agent')==='Agent';
  const planDirective=isAgyPlan?[
   'AGY Plan 响应为只读，不得修改工作区文件。',
-  'HEADLESS EXECUTION CONSTRAINT: Do NOT call run_command or any shell tool in this headless context. Use read_file only (still subject to tool permission checks; do NOT self-approve or bypass permissions); defer any necessary commands or tests to the Controller after review. If any tool call is denied or unavailable, stop immediately and emit a visible final response reporting limitations without claiming success.',
+  'HEADLESS EXECUTION CONSTRAINT: Do NOT call run_command or any shell tool in this headless context. Use read_file only; defer any necessary commands or tests to the Controller after review. Tool permissions still apply; do NOT self-approve or bypass permissions. If any tool call is denied or unavailable, stop immediately and emit a visible final response reporting limitations without claiming success.',
   '最终可见响应必须包含本任务 TASK_ID: '+m.task_id+' 与 TASK_TOKEN: '+m.task_token+'。',
   '最终可见响应的最后一行必须严格为：PLAN_TOKEN: '+m.plan_token+'（不得把 TASK_TOKEN 放在最后一行，不得改写、拆分或重复该 PLAN_TOKEN）。',
   '本次 Plan 使用 '+JSON.stringify(profiles.plan)+'；后续 Build 由 Runner 在同一会话经显式评审后以 '+

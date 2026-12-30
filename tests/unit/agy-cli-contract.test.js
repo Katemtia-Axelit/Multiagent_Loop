@@ -1201,6 +1201,7 @@ test('dispatch parseManifest and contract enforce AGY headless Direct Agent vs P
   const cursorProfile = { model: 'Auto', context: 'Auto', reasoning: 'Auto', fast: false };
   const promptBody = 'Synthetic headless contract verification body. '.repeat(5).trim();
   const baseManifest = {
+      workspace: require('../../src/core/paths.js').CODE_ROOT,
     schema_version: 1,
     task_token: TASK_TOKEN,
     task_id: 'DOT-AGY-TEST-20261230-01',
@@ -1229,7 +1230,7 @@ test('dispatch parseManifest and contract enforce AGY headless Direct Agent vs P
   assert.equal(planEnvelope.mutation, 'READ_ONLY');
   assert.deepEqual(planEnvelope.write_scope, []);
   assert.match(planEnvelope.prompt, /Do NOT call run_command or any shell tool/);
-  assert.match(planEnvelope.prompt, /Use read_file only \(still subject to tool permission checks; do NOT self-approve or bypass permissions\)/);
+    assert.match(planEnvelope.prompt, /Tool permissions still apply; do NOT self-approve or bypass permissions\./);
   assert.match(planEnvelope.prompt, /If any tool call is denied or unavailable, stop immediately and emit a visible final response reporting limitations without claiming success\./);
 
   // 2. Valid AGY Direct Agent passes parseManifest and contract with explicit or defaulted mode.
