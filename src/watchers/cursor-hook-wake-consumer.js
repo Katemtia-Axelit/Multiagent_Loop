@@ -711,7 +711,8 @@ function runClaim(claimFile,options={}){
     receiver?.code==='DRAFT_READBACK_MISMATCH_NO_SEND'&&receiver?.ok===false&&
     receiver?.send_attempted!==true&&stageSet.has('draft_written')&&
     !stageSet.has('draft_readback_verified')&&!sendStarted;
-  completed.receiver_send_attempted=explicitBusyNoSend||explicitComposerNoSend||explicitDraftMismatchNoSend?false:
+  const explicitInvokeUnavailableNoSend=status==='SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND'&&result.status===4&&receiver?.code==='SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND'&&receiver?.ok===false&&receiver?.send_attempted===false&&!sendStarted&&typeof receiver?.machine_message_sha256==='string'&&/^[a-f0-9]{64}$/i.test(receiver.machine_message_sha256);
+  completed.receiver_send_attempted=explicitBusyNoSend||explicitComposerNoSend||explicitDraftMismatchNoSend||explicitInvokeUnavailableNoSend?false:
     (receiver?.send_attempted===true||sendStarted)?true:status==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&
     result.status===3&&receiver?.code==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&receiver?.ok===false&&
     stageSet.has('expected_generation_found')&&stageSet.has('transcript_success_verified')&&
@@ -1045,7 +1046,141 @@ if(require.main===module){
   }
 }
 
+function readJsonBounded(file,maxBytes=256*1024){
+  try{
+    const st=fs.lstatSync(file);
+    if(!st.isFile()||st.isSymbolicLink()||st.size>maxBytes)return null;
+    const value=JSON.parse(fs.readFileSync(file,'utf8'));
+    return value&&typeof value==='object'&&!Array.isArray(value)?value:null;
+  }catch{return null;}
+}
+function readVerifiedStoppedBuild(root,token,missing){
+  const dir=path.join(root,'state','worker-pool','recovery-evidence');
+  const statusFile=path.join(dir,token+'.stopped-build-status.json');
+  const proofFile=path.join(dir,token+'.stopped-build.json');
+  const status=readJsonBounded(statusFile,8192);
+  if(!status)return null;
+  if(status.kind!=='STOPPED_CURSOR_BUILD_ARCHIVE_ONLY_NO_RETRY'||
+     status.task_token!==token||status.no_retry!==true||
+     status.terminal_status!=='SUCCESS'||
+     !/^[A-F0-9]{64}$/.test(status.evidence_sha256||'')||
+     !/^[0-9a-f-]{36}$/i.test(status.generation_id||'')){
+    missing.push('STOPPED_BUILD_STATUS_INVALID');
+    return null;
+  }
+  try{
+    const ps=fs.lstatSync(proofFile);
+    if(!ps.isFile()||ps.isSymbolicLink()||ps.size>24*1024*1024){
+      missing.push('STOPPED_BUILD_PROOF_INVALID');
+      return null;
+    }
+    const digest=crypto.createHash('sha256').update(fs.readFileSync(proofFile)).digest('hex').toUpperCase();
+    if(digest!==status.evidence_sha256){
+      missing.push('STOPPED_BUILD_PROOF_HASH_MISMATCH');
+      return null;
+    }
+    const proof=JSON.parse(fs.readFileSync(proofFile,'utf8'));
+    if(proof.kind!==status.kind||proof.task_token!==token||proof.task_id!==status.task_id||
+       proof.generation_id!==status.generation_id||proof.response_at!==status.response_at||
+       proof.terminal_status!==status.terminal_status||proof.no_retry!==true){
+      missing.push('STOPPED_BUILD_PROOF_IDENTITY_MISMATCH');
+      return null;
+    }
+    return status;
+  }catch{
+    missing.push('STOPPED_BUILD_PROOF_UNREADABLE');
+    return null;
+  }
+}
+function inspectDispatchState(root,token,options={}){
+  const now=Number.isFinite(options.now)?options.now:Date.now();
+  const missing=[];
+  if(!root||typeof root!=='string'||typeof token!=='string'||!/^[A-Z0-9][A-Z0-9_-]{2,127}$/.test(token)){
+    return continuationContract.classifyDispatchState({
+      now,extra_missing_evidence:['DISPATCH_STATE_QUERY_INVALID']
+    });
+  }
+  const preClickRefusals=[];
+  const refusal=readJsonBounded(path.join(root,'state','cursor-build-refusals',token+'.json'),32*1024);
+  if(refusal)preClickRefusals.push(refusal);
+  const buildInvocations=[];
+  const invocation=readJsonBounded(path.join(root,'state','cursor-build-invocations',token+'.json'),256*1024);
+  if(invocation)buildInvocations.push(invocation);
+  const focusFreeJournals=[];
+  const journal=readJsonBounded(path.join(root,'state','cursor-focus-free',token.replace(/:/g,'_')+'.json'),256*1024);
+  if(journal)focusFreeJournals.push(journal);
+  const wakeClaims=[];
+  const claimDir=path.join(root,'state','cursor-wake-event-claims');
+  try{
+    const names=fs.readdirSync(claimDir).filter(n=>n.endsWith('.json')).slice(0,200);
+    for(const name of names){
+      const claim=readJsonBounded(path.join(claimDir,name),256*1024);
+      if(claim?.task_token===token)wakeClaims.push(claim);
+    }
+  }catch(error){
+    if(error.code!=='ENOENT')missing.push('CLAIM_DIR_READ_FAILED');
+  }
+  const rejections=[];
+  const rejDir=path.join(root,'state','cursor-wake-event-rejections');
+  try{
+    const prefix=token+'.';
+    const names=fs.readdirSync(rejDir)
+      .filter(n=>n.startsWith(prefix)&&n.endsWith('.json')&&!n.endsWith('.overflow.json'))
+      .slice(0,64);
+    for(const name of names){
+      const rej=readJsonBounded(path.join(rejDir,name),64*1024);
+      if(rej?.task_token===token)rejections.push(rej);
+    }
+  }catch(error){
+    if(error.code!=='ENOENT')missing.push('REJECTION_DIR_READ_FAILED');
+  }
+  const stoppedBuilds=[];
+  const stopped=readVerifiedStoppedBuild(root,token,missing);
+  if(stopped)stoppedBuilds.push(stopped);
+  let binding=null;
+  const scoped=readJsonBounded(path.join(root,'state','cursor-wake-bindings',token+'.json'),64*1024);
+  if(scoped?.binding?.task_token===token)binding=scoped.binding;
+  let lease=null;
+  let poolAmbiguous=false;
+  const leaseDir=path.join(root,'state','worker-pool','leases');
+  try{
+    const names=fs.readdirSync(leaseDir).filter(n=>n.endsWith('.json')).slice(0,64);
+    const matches=[];
+    for(const name of names){
+      const rec=readJsonBounded(path.join(leaseDir,name),64*1024);
+      if(rec?.task_token===token)matches.push(rec);
+    }
+    if(matches.length===1)lease=matches[0];
+    else if(matches.length>1)poolAmbiguous=true;
+  }catch(error){
+    if(error.code!=='ENOENT')missing.push('LEASE_DIR_READ_FAILED');
+  }
+  return continuationContract.classifyDispatchState({
+    task_id:options.taskId||binding?.task_id||lease?.task_id||refusal?.task_id||invocation?.task_id||journal?.task_id||null,
+    task_token:token,
+    conversation_id:options.conversationId||binding?.conversation_id||lease?.conversation_id||invocation?.conversation_id||null,
+    generation_id:options.generationId||null,
+    target_thread_id:options.targetThreadId||binding?.codex_thread_id||lease?.controller_id||null,
+    expected_workspace:options.expectedWorkspace||binding?.expected_workspace||lease?.workspace_path||null,
+    expected_draft_sha256:options.expectedDraftSha256||null,
+    now,
+    freshMs:options.freshMs,
+    unique_target:options.uniqueTarget,
+    pool_ambiguous:poolAmbiguous,
+    binding,
+    lease,
+    preClickRefusals,
+    rejections,
+    focusFreeJournals,
+    buildInvocations,
+    wakeClaims,
+    stoppedBuilds,
+    settlements:Array.isArray(options.settlements)?options.settlements:[],
+    extra_missing_evidence:missing
+  });
+}
+
 module.exports={normalizeWorkspace,traceRootForWorkspace,bindingPath,parseEvent,loadBinding,loadBindingForEvent,validate,wakerArgs,
-  summarizeReceiverStages,summarizeReceiverDiagnostics,runClaim,consume,inspectPhaseOutcome,
+  summarizeReceiverStages,summarizeReceiverDiagnostics,runClaim,consume,inspectPhaseOutcome,inspectDispatchState,
   reconcileLatePlanClaims,isProvenPlanMissingNoSend,isProvenBusyTimeoutNoSend,
   continuationContract};

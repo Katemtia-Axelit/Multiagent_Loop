@@ -6,7 +6,7 @@ const os=require('node:os');
 const cp=require('node:child_process');
 const {execPath}=require('node:process');
 const {bindingPath,consume,runClaim,reconcileLatePlanClaims,summarizeReceiverStages,summarizeReceiverDiagnostics,
-  traceRootForWorkspace}=require('../../src/watchers/cursor-hook-wake-consumer.js');
+  inspectDispatchState,traceRootForWorkspace}=require('../../src/watchers/cursor-hook-wake-consumer.js');
 const consumerPath=require.resolve('../../src/watchers/cursor-hook-wake-consumer.js');
 const runtimeQuiescence=require('../../src/core/runtime-quiescence.js');
 const runClaimWithoutEscalation=(file,options={})=>runClaim(file,{
@@ -481,6 +481,79 @@ function run(){
     const setIdx=source.indexOf('$valuePattern.SetValue($message)');
     const exitIdx=source.indexOf('Exit-SendBoundaryAdmission $sendAdmission');
     assert.ok(idleIdx>0&&enterIdx>idleIdx&&setIdx>enterIdx&&exitIdx>setIdx);
+  });
+  check('SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND records false only with explicit no-send and valid hash',()=>{
+    const hash='C'.repeat(64);
+    const makeClaim=(name)=>{
+      const f=path.join(root,name);
+      fs.writeFileSync(f,JSON.stringify({schema_version:1,status:'WAKE_RECEIVER_RUNNING_NO_RETRY',
+        no_retry:true,task_id:baseBinding.task_id,task_token:baseBinding.task_token,phase:'PlanReady',
+        binding:{...baseBinding,phase:'PlanReady'},
+        event:{hook_event_name:'afterAgentResponse',conversation_id:uuidA,generation_id:uuidC,
+          model:baseBinding.expected_model,workspace_roots:[baseBinding.expected_workspace]}}));
+      return f;
+    };
+    const explicit=runClaimWithoutEscalation(makeClaim('claim-invoke-unavail-false.json'),{wakerPath:waker,
+      spawnSyncFn:()=>({status:4,stdout:JSON.stringify({code:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',
+        ok:false,send_attempted:false,machine_message_sha256:hash,draft_cleanup:'CLEARED',
+        current_composer_matches_machine_message:false})+'\n',stderr:'UIA_WAKE_STAGE:draft_written\n'})});
+    assert.equal(explicit.receiver_send_attempted,false);
+    const missingFlag=runClaimWithoutEscalation(makeClaim('claim-invoke-unavail-null.json'),{wakerPath:waker,
+      spawnSyncFn:()=>({status:4,stdout:JSON.stringify({code:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',
+        ok:false,machine_message_sha256:hash})+'\n',stderr:'UIA_WAKE_STAGE:draft_written\n'})});
+    assert.equal(missingFlag.receiver_send_attempted,null);
+    const sendStarted=runClaimWithoutEscalation(makeClaim('claim-invoke-unavail-started.json'),{wakerPath:waker,
+      spawnSyncFn:()=>({status:4,stdout:JSON.stringify({code:'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND',
+        ok:false,send_attempted:false,machine_message_sha256:hash})+'\n',
+        stderr:'UIA_WAKE_STAGE:draft_written\nUIA_WAKE_STAGE:uia_send_button_invoke_start\n'})});
+    assert.equal(sendStarted.receiver_send_attempted,true);
+  });
+  check('inspectDispatchState is strictly read-only and reconciles historical refusals with newer evidence',()=>{
+    const isoRoot=fs.mkdtempSync(path.join(root,'dispatch-state-'));
+    const token='DOT_INFRA_311_INSPECT_TEST_20261230';
+    const taskId='DOT-INFRA-311-INSPECT-TEST-20261230';
+    const now=Date.parse('2026-12-30T09:00:00.000Z');
+    const at=(m)=>new Date(now+m*60000).toISOString();
+    const put=(rel,obj)=>{
+      const f=path.join(isoRoot,rel);fs.mkdirSync(path.dirname(f),{recursive:true});
+      fs.writeFileSync(f,JSON.stringify(obj));
+    };
+    const snapshot=(dir)=>fs.readdirSync(dir,{withFileTypes:true}).flatMap(e=>{
+      const full=path.join(dir,e.name);
+      return e.isDirectory()?snapshot(full):[path.relative(isoRoot,full)+':'+fs.statSync(full).size];
+    }).sort();
+    try{
+      put('state/cursor-build-refusals/'+token+'.json',{
+        task_id:taskId,task_token:token,record_kind:'PRE_CLICK_REFUSAL',
+        attempt:'PRE_CLICK',no_retry:true,status:'PRIMARY_CDP_VERIFY_FAILED',observed_at:at(-10)
+      });
+      put('state/cursor-wake-event-claims/new.json',{
+        schema_version:1,status:'WAKE_CONFIRMED',no_retry:true,task_id:taskId,task_token:token,
+        phase:'BuildComplete',conversation_id:uuidA,generation_id:uuidC,
+        workspace:baseBinding.expected_workspace,receiver_status:'UIA_WAKE_CONFIRMED',
+        receiver_ok:true,receiver_exit_code:0,receiver_send_attempted:true,
+        receiver_stages:['uia_send_button_invoke_start','message_marker_readback_verified'],
+        completed_at:at(-1)
+      });
+      const before=snapshot(isoRoot);
+      const state=inspectDispatchState(isoRoot,token,{now,expectedWorkspace:baseBinding.expected_workspace});
+      const after=snapshot(isoRoot);
+      assert.deepEqual(after,before);
+      assert.equal(state.state,'SENT_OR_RUNNING');
+      assert.equal(state.delivery_outcome,'CONFIRMED');
+      assert.equal(state.superseded_history.length,1);
+      assert.equal(state.superseded_history[0].kind,'PRE_CLICK_REFUSAL');
+      assert.equal(state.recovery_suggestion.allowed,false);
+
+      const stale=inspectDispatchState(isoRoot,token,{now:now+10*60000,expectedWorkspace:baseBinding.expected_workspace});
+      assert.equal(stale.freshness,'STALE');
+      assert.equal(stale.is_live,false);
+      assert.equal(stale.recovery_suggestion.allowed,false);
+
+      const unknown=inspectDispatchState(isoRoot,'DOT_INFRA_311_UNKNOWN_TEST_20261230',{now});
+      assert.equal(unknown.state,'UNKNOWN');
+      assert.equal(unknown.recovery_suggestion.allowed,false);
+    }finally{fs.rmSync(isoRoot,{recursive:true,force:true})}
   });
   console.log('RESULT: '+passed+' passed, 0 failed');
 }

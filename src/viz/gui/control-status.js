@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 const { DATA_ROOT, CODE_ROOT } = require('../../core/paths.js');
 const runtimeServices = require('../../core/runtime-services.js');
 const runtimeAttestation = require('../../core/runtime-service-attestation.js');
+const { DISPATCH_STATE_CONTRACT_ID, classifyDispatchState } = require('../../core/wake-continuation-contract.js');
 const { readMihomoPanelStatus } = require('../../dev-env/mihomo-dev-scope.js');
 const { readControlQueue } = require('./control-queue.js');
 const { readRecentControlEvents } = require('./control-events.js');
@@ -203,7 +204,7 @@ function continuationProjection(event) {
 // Bounded, whitelisted dynamic-slot view derived only from existing projections.
 // No new I/O or authority; a receipt or saved history never becomes active evidence.
 // A recorded pre-click refusal is not a draft ownership or delivery proof.
-function readBuildRefusal(dataRoot, token, taskId) {
+function readBuildRefusal(dataRoot, token, taskId, options = {}) {
   if (!dataRoot || !/^[A-Z0-9_]{12,110}$/.test(token || '') || !taskId) return null;
   try {
     const file = path.join(dataRoot, 'state', 'cursor-build-refusals', token + '.json');
@@ -213,10 +214,17 @@ function readBuildRefusal(dataRoot, token, taskId) {
     if (r.task_token !== token || r.task_id !== taskId || r.record_kind !== 'PRE_CLICK_REFUSAL' ||
         r.attempt !== 'PRE_CLICK' || r.no_retry !== true) return null;
     const invocation = fs.existsSync(path.join(dataRoot, 'state', 'cursor-build-invocations', token + '.json'));
-    return { source: 'CURSOR_BUILD_REFUSAL', observed_at: safeSlotTimestamp(r.observed_at),
+    const observedAt = safeSlotTimestamp(r.observed_at);
+    const out = { source: 'CURSOR_BUILD_REFUSAL', observed_at: observedAt,
       reason: safeSlotCode(String(r.status || '').split(':').slice(0, 2).join(':')), attempt: 'PRE_CLICK', no_retry: true,
       build_invocation_recorded: invocation, draft_ownership: 'UNKNOWN',
       delivery: invocation ? 'UNKNOWN' : 'PRE_CLICK_REFUSAL_RECORDED' };
+    if (Number.isFinite(options.now)) {
+      const fresh = slotFreshness(observedAt, options.now);
+      out.freshness = fresh;
+      out.evidence_kind = slotEvidenceKind(fresh, false);
+    }
+    return out;
   } catch { return null; }
 }
 
@@ -256,6 +264,12 @@ function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system, d
   const activeRoutes = Array.isArray(system?.active_task_routes?.tasks)
     ? system.active_task_routes.tasks : [];
 
+  const queueByToken = new Map();
+  const queueByTask = new Map();
+  for (const row of queueItems) {
+    if (row.task_token && !queueByToken.has(row.task_token)) queueByToken.set(row.task_token, row);
+    if (row.task_id && !queueByTask.has(row.task_id)) queueByTask.set(row.task_id, row);
+  }
   const runsByToken = new Map();
   const runsByTask = new Map();
   for (const run of runProjects) {
@@ -368,12 +382,41 @@ function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system, d
       const continuation = (slot.task_token && contByToken.get(slot.task_token)) ||
         (slot.task_id && contByTask.get(slot.task_id)) || null;
       if (continuation) slot.continuation = continuation;
-      const refusal = readBuildRefusal(dataRoot, slot.task_token, slot.task_id);
+      const refusal = readBuildRefusal(dataRoot, slot.task_token, slot.task_id, { now });
       if (refusal) slot.build_refusal = refusal;
       const observedBuild = readStoppedBuildObservation(dataRoot, slot.task_token, slot.task_id);
       if (observedBuild) slot.build_observation = observedBuild;
+      const queueRow = (slot.task_token && queueByToken.get(slot.task_token)) ||
+        (slot.task_id && queueByTask.get(slot.task_id)) || null;
+      const dispatchState = queueRow?.dispatch_state || ((refusal || observedBuild) ? classifyDispatchState({
+        task_id: slot.task_id,
+        task_token: slot.task_token,
+        now,
+        freshMs: STATUS_MAX_AGE_MS,
+        preClickRefusals: refusal ? [{
+          task_id: slot.task_id, task_token: slot.task_token, record_kind: 'PRE_CLICK_REFUSAL',
+          attempt: 'PRE_CLICK', no_retry: true, status: refusal.reason, observed_at: refusal.observed_at
+        }] : [],
+        stoppedBuilds: observedBuild ? [{
+          task_id: slot.task_id, task_token: slot.task_token, source: observedBuild.source,
+          generation_id: observedBuild.generation_id, response_at: observedBuild.observed_at,
+          terminal_status: observedBuild.terminal_status, no_retry: true
+        }] : []
+      }) : null);
+      if (dispatchState) slot.dispatch_state = dispatchState;
+      if (slot.build_refusal && dispatchState && (
+          dispatchState.superseded_history?.some(h => h.kind === 'PRE_CLICK_REFUSAL') ||
+          ['SENT_OR_RUNNING', 'TERMINAL', 'SEND_ATTEMPT_UNKNOWN'].includes(dispatchState.state) &&
+            dispatchState.observed_at && slot.build_refusal.observed_at &&
+            Date.parse(dispatchState.observed_at) >= Date.parse(slot.build_refusal.observed_at))) {
+        slot.build_refusal.superseded = true;
+        slot.build_refusal.superseded_by = dispatchState.state;
+        slot.build_refusal.superseded_at = dispatchState.observed_at || null;
+      }
       const freshness = slotFreshness(slot.source_at, now);
       const terminal = Boolean(run && /TERMINAL|RECEIPT|ACK/i.test(String(run.phase || ''))) ||
+        observedBuild?.terminal_status === 'SUCCESS' ||
+        dispatchState?.state === 'TERMINAL' ||
         (task?.evidence_kind === 'SAVED_HISTORY' && freshness === 'STALE');
       slot.freshness = freshness;
       slot.evidence_kind = slotEvidenceKind(freshness, terminal);
@@ -472,6 +515,13 @@ async function readControlStatus(options = {}) {
       runtime_services: readRuntimeServiceAttestations(dataRoot, codeRoot)
     },
     policy_consumption: readPolicyConsumption(path.join(dataRoot, 'dispatcher', 'policy-consumption')),
+    dispatch_state_contract: {
+      contract_id: DISPATCH_STATE_CONTRACT_ID,
+      schema_version: 1,
+      read_only: true,
+      fresh_ms: STATUS_MAX_AGE_MS,
+      observed_at: observedAt
+    },
     recent_events: recentEvents,
     queue,
     run_summaries: runSummaries,

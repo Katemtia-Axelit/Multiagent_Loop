@@ -79,6 +79,9 @@ ok(recoveryTemps.length===1&&JSON.parse(fs.readFileSync(path.join(root,recoveryT
  const result=await runner.dispatch(first);
  ok(result.ok&&result.code==='CONFIRMED','simulation success: '+JSON.stringify(result));
  ok(read(result.journal).state==='CONFIRMED','durable confirmed');
+ ok(read(result.journal).send_attempted===true&&read(result.journal).independent_receipt===true&&
+   read(result.journal).delivery_outcome==='CONFIRMED'&&read(result.journal).draft_written===true&&
+   read(result.journal).draft_sha256===sha(first.prompt),'confirmed journal records send and receipt metadata');
  ok(read(result.journal).submit_intent_at&&read(result.journal).confirmed_at,'durable submit intent before confirm');
  ok(d.actions.filter(x=>x==='submit').length===1,'exactly one submit');
  ok((await runner.dispatch(first)).code==='TOKEN_ALREADY_ATTEMPTED_NO_RETRY','no replay after confirm');
@@ -174,11 +177,33 @@ ok(recoveryTemps.length===1&&JSON.parse(fs.readFileSync(path.join(root,recoveryT
   const dr=Driver(option),e=envelope(),unit=new OneShotDispatcher({root,driver:dr});
   const outcome=await unit.dispatch(e);
   ok(outcome.code===expected,'fail closed '+JSON.stringify(option));
-  ok(read(outcome.journal).state===expected,'journal fail closed');
+  const saved=read(outcome.journal);
+  ok(saved.state===expected,'journal fail closed');
+  if(expected==='AMBIGUOUS_NO_RETRY'){
+   ok(saved.send_attempted===true&&saved.independent_receipt===false&&saved.delivery_outcome==='UNKNOWN',
+    'ambiguous submit keeps send_attempted true and delivery UNKNOWN');
+  }else{
+   ok(saved.send_attempted===false&&saved.independent_receipt===false&&saved.delivery_outcome==='NOT_SENT',
+    'pre-submit pause records proven not-sent metadata');
+  }
+  if(option.badPrompt){
+   ok(saved.draft_written===true&&saved.composer_matches_machine_draft===false&&
+     saved.draft_cleanup==='NOT_EXACT_DRAFT_PRESERVED'&&saved.user_draft_protected===true&&
+     !JSON.stringify(saved).includes(e.prompt),'prompt mismatch protects draft without storing raw text');
+  }
   const attempts=dr.actions.filter(x=>x==='newChat').length;
   ok((await unit.dispatch(e)).code==='TOKEN_ALREADY_ATTEMPTED_NO_RETRY','no second UI mutation');
   ok(dr.actions.filter(x=>x==='newChat').length===attempts,'no duplicate session');
  }
+ const changedDriver=Driver(),origRead=changedDriver.readPrompt;
+ let readCount=0;changedDriver.readPrompt=async()=>{readCount++;return readCount===1?origRead():'USER_EDITED_DRAFT'};
+ const changedEnv=envelope();
+ const changedRes=await new OneShotDispatcher({root,driver:changedDriver}).dispatch(changedEnv);
+ const changedJournal=read(changedRes.journal);
+ ok(changedRes.code==='PAUSED_NO_RETRY'&&changedJournal.failure_code==='PRE_SUBMIT_EDITOR_CHANGED'&&
+   changedJournal.send_attempted===false&&changedJournal.composer_matches_machine_draft===false&&
+   changedJournal.draft_cleanup==='NOT_EXACT_DRAFT_PRESERVED'&&changedJournal.user_draft_protected===true,
+   'pre-submit editor change protects user draft and marks not sent');
  // Competing independent TASK_TOKENs must never share the same Cursor Composer.
  let release,started;
  const entered=new Promise(r=>{started=r});

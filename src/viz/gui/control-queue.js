@@ -16,6 +16,8 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const { DISPATCH_STATE_CONTRACT_ID, classifyDispatchState } = require('../../core/wake-continuation-contract.js');
 
 const MAX_ROWS = 60;
 const MAX_FILES_PER_SOURCE = 120;
@@ -171,6 +173,31 @@ function recentFiles(directory, limit = MAX_FILES_PER_SOURCE) {
   }).filter(Boolean).sort((a, b) => b.mtime - a.mtime).slice(0, limit);
 }
 
+function verifiedStoppedBuild(dataRoot, token) {
+  const dir = path.join(dataRoot, 'state', 'worker-pool', 'recovery-evidence');
+  const statusFile = path.join(dir, token + '.stopped-build-status.json');
+  const proofFile = path.join(dir, token + '.stopped-build.json');
+  const r = json(statusFile);
+  if (!r) return null;
+  try {
+    const st = fs.lstatSync(statusFile);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 8192) return null;
+    if (r.kind !== 'STOPPED_CURSOR_BUILD_ARCHIVE_ONLY_NO_RETRY' ||
+        r.task_token !== token || r.no_retry !== true || r.terminal_status !== 'SUCCESS' ||
+        !/^[A-F0-9]{64}$/.test(r.evidence_sha256 || '') ||
+        !/^[0-9a-f-]{36}$/i.test(r.generation_id || '')) return null;
+    const ps = fs.lstatSync(proofFile);
+    if (!ps.isFile() || ps.isSymbolicLink() || ps.size > 24 * 1024 * 1024) return null;
+    const digest = crypto.createHash('sha256').update(fs.readFileSync(proofFile)).digest('hex').toUpperCase();
+    if (digest !== r.evidence_sha256) return null;
+    const p = JSON.parse(fs.readFileSync(proofFile, 'utf8'));
+    if (p.kind !== r.kind || p.task_token !== token || p.task_id !== r.task_id ||
+        p.generation_id !== r.generation_id || p.response_at !== r.response_at ||
+        p.terminal_status !== r.terminal_status || p.no_retry !== true) return null;
+    return r;
+  } catch { return null; }
+}
+
 function collectRecords(dataRoot) {
   const at = (...parts) => path.join(dataRoot, ...parts);
   const dispatches = recentFiles(at('dispatches')).map(x => ({ value: json(x.file), source: 'dispatches/' + x.name }));
@@ -182,9 +209,21 @@ function collectRecords(dataRoot) {
   const events = recentFiles(at('events')).map(x => ({ value: json(x.file), source: 'events/' + x.name }));
   const messages = recentFiles(at('dispatcher', 'messages')).map(x => ({ value: json(x.file),
     source: 'dispatcher/messages/' + x.name }));
+  const buildRefusals = recentFiles(at('state', 'cursor-build-refusals'))
+    .map(x => ({ value: json(x.file), source: 'state/cursor-build-refusals/' + x.name }));
+  const buildInvocations = recentFiles(at('state', 'cursor-build-invocations'))
+    .map(x => ({ value: json(x.file), source: 'state/cursor-build-invocations/' + x.name }));
+  const focusFreeJournals = recentFiles(at('state', 'cursor-focus-free'))
+    .map(x => ({ value: json(x.file), source: 'state/cursor-focus-free/' + x.name }));
+  const wakeClaims = recentFiles(at('state', 'cursor-wake-event-claims'))
+    .map(x => ({ value: json(x.file), source: 'state/cursor-wake-event-claims/' + x.name }));
+  const rejections = recentFiles(at('state', 'cursor-wake-event-rejections'))
+    .map(x => ({ value: json(x.file), source: 'state/cursor-wake-event-rejections/' + x.name }))
+    .filter(x => x.value && x.value.outcome === 'EXPLICIT_REJECTION');
   const config = json(at('state', 'worker-pool', 'config.json'));
   const resources = Array.isArray(config?.resources) ? config.resources : [];
-  return { dispatches, states, scopedBindings, leases, events, messages, resources };
+  return { dispatches, states, scopedBindings, leases, events, messages,
+    buildRefusals, buildInvocations, focusFreeJournals, wakeClaims, rejections, resources };
 }
 
 function taskRoute(value, lease) {
@@ -254,10 +293,39 @@ function readControlQueue(options = {}) {
     const state = safeCode(stateEntry?.value?.state);
     const leaseState = safeCode(lease?.value?.state);
     const bucket = bucketFor(status, state, leaseState);
+    const matchingLeases = token ? records.leases.filter(e => e.value?.task_token === token) : [];
+    const matchingRefusals = token ? records.buildRefusals.filter(e => e.value?.task_token === token).map(e => e.value) : [];
+    const matchingInvocations = token ? records.buildInvocations.filter(e => e.value?.task_token === token).map(e => e.value) : [];
+    const matchingJournals = token ? records.focusFreeJournals.filter(e => e.value?.task_token === token).map(e => e.value) : [];
+    const matchingClaims = token ? records.wakeClaims.filter(e => e.value?.task_token === token).map(e => e.value) : [];
+    const matchingRejections = token ? records.rejections.filter(e => e.value?.task_token === token).map(e => e.value) : [];
+    const stoppedBuild = token ? verifiedStoppedBuild(dataRoot, token) : null;
+    const dispatchState = classifyDispatchState({
+      task_id: taskId || safeTaskId(dispatch?.value?.task_id || lease?.value?.task_id),
+      task_token: token,
+      conversation_id: scoped?.conversation_id || lease?.value?.conversation_id || dispatch?.value?.conversation_id || null,
+      target_thread_id: scoped?.codex_thread_id || lease?.value?.controller_id || null,
+      expected_workspace: scoped?.expected_workspace || lease?.value?.workspace_path || dispatch?.value?.workspace || null,
+      now,
+      freshMs: FRESH_MS,
+      pool_ambiguous: matchingLeases.length > 1,
+      binding: scoped,
+      lease: lease?.value || null,
+      preClickRefusals: matchingRefusals,
+      rejections: matchingRejections,
+      focusFreeJournals: matchingJournals,
+      buildInvocations: matchingInvocations,
+      wakeClaims: matchingClaims,
+      stoppedBuilds: stoppedBuild ? [stoppedBuild] : []
+    });
     const candidates = [stateEntry?.value?.updated_at, dispatch?.value?.updated_at, lease?.value?.updated_at,
-      v.updated_at, relatedEvents[0]?.value?.emitted_at, relatedMessages[0]?.value?.received_at]
-      .map(iso).filter(Boolean).sort().reverse();
-    const sourceAt = candidates[0] || null;
+      v.updated_at, relatedEvents[0]?.value?.emitted_at, relatedMessages[0]?.value?.received_at,
+      dispatchState.observed_at]
+      .map(iso).filter(t => t && ms(t) <= now).sort().reverse();
+    const sourceAt = candidates[0] || (
+      [stateEntry?.value?.updated_at, dispatch?.value?.updated_at, lease?.value?.updated_at, v.updated_at]
+        .map(iso).filter(Boolean).sort().reverse()[0] || null
+    );
     const fresh = freshness(sourceAt, now);
     const nextRunSource = [entry, stateEntry, dispatch, lease, relatedEvents[0], relatedMessages[0]]
       .filter(Boolean).map(e => ({ ...e, value: { ...(e.value || {}),
@@ -291,6 +359,7 @@ function readControlQueue(options = {}) {
       acting_controller_id: route.acting_controller_id,
       review_receiver: route.review_receiver,
       route_source: route.route_source,
+      dispatch_state: dispatchState,
       reason: fresh === 'UNKNOWN' ? (sourceAt ? 'SOURCE_TIMESTAMP_INVALID_OR_FUTURE' : 'NO_TIMED_RECORD') : null
     });
   };
@@ -310,13 +379,16 @@ function readControlQueue(options = {}) {
       task_token: token, task_id: taskId, status, updated_at: updatedAt },
     source: evidenceSource });
   }
-  for (const entry of [...records.scopedBindings, ...records.states, ...records.dispatches, ...records.leases, ...records.events])
+  for (const entry of [...records.scopedBindings, ...records.states, ...records.dispatches, ...records.leases,
+    ...records.buildRefusals, ...records.buildInvocations, ...records.focusFreeJournals, ...records.wakeClaims,
+    ...records.events])
     add(entry);
 
   items.sort((a, b) => (Date.parse(b.source_at || '') || 0) - (Date.parse(a.source_at || '') || 0));
   const bounded = items.slice(0, MAX_ROWS);
   return { state: bounded.length ? 'OBSERVED' : 'UNKNOWN',
     reason: bounded.length ? null : 'NO_READABLE_QUEUE_RECORDS',
+    read_only_contract: DISPATCH_STATE_CONTRACT_ID,
     observed_at: new Date(now).toISOString(), count: bounded.length, items: bounded };
 }
 
