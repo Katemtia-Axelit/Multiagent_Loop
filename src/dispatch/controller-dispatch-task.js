@@ -5060,6 +5060,11 @@ function continueFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generat
  const result=consumeFn(prepared,{dataRoot:root,traceRoot});
  return {stage:'FIRST_HOOK_CONTINUATION_ATTEMPTED',replay_status:result.status,no_retry:true};
 }
+function matchesRecoveredReviewSha(binding,reviewSha,allowBind=false){
+ return !!binding&&typeof binding==='object'&&!Array.isArray(binding)&&
+  typeof reviewSha==='string'&&/^[A-F0-9]{64}$/.test(reviewSha)&&
+  (binding?.plan_review_sha256===reviewSha||(allowBind===true&&binding?.plan_review_sha256==null));
+}
 function safePlanToken(value){return typeof value==='string'&&TOKEN.test(value)}
 function routingAdvice(m,e){
  const profiles=phaseProfiles(m);
@@ -5161,14 +5166,20 @@ async function main(argv,options={}){
    ...(pollPick.value!==undefined?{receiptPollIntervalMs:pollPick.value}:{})
   });
  }
- if(action==='inspect-accepted-recovered-agy-lease'||action==='resume-accepted-recovered-agy-lease'){
+ if(action==='inspect-accepted-recovered-agy-lease'||action==='resume-accepted-recovered-agy-lease'||
+    action==='bind-reviewed-recovered-agy-plan'){
+  const bindReview=action==='bind-reviewed-recovered-agy-plan';
   const resume=action==='resume-accepted-recovered-agy-lease';
-  assert(TOKEN.test(token||'')&&argv.length===(resume?4:3)&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
-   (!resume||argv[3]==='CONTROLLER_CONFIRMED'),
-   'USAGE: inspect-accepted-recovered-agy-lease TOKEN REVIEW_SHA | resume-accepted-recovered-agy-lease TOKEN REVIEW_SHA CONTROLLER_CONFIRMED');
+  assert(TOKEN.test(token||'')&&argv.length===((resume||bindReview)?4:3)&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
+   (!(resume||bindReview)||argv[3]==='CONTROLLER_CONFIRMED'),
+   'USAGE: inspect-accepted-recovered-agy-lease TOKEN REVIEW_SHA | resume-accepted-recovered-agy-lease TOKEN REVIEW_SHA CONTROLLER_CONFIRMED | bind-reviewed-recovered-agy-plan TOKEN REVIEW_SHA CONTROLLER_CONFIRMED');
   const {m,e}=load(token);
   return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:'+action,()=>{
    const {resource,lease}=assertPoolLease(ROOT,e);
+   const identity=poolStore.verifyIdentity(ROOT,poolIdentityFromManifest(ROOT,e,resource));
+   const lock=poolStore.readWorkspaceLock(ROOT,e.workspace);
+   assert(identity.ok&&lock&&lock.worker_id===lease.worker_id&&lock.task_token===token&&
+    lock.lease_epoch===lease.lease_epoch,'ACCEPTED_RECOVERED_AGY_LEASE_IDENTITY_MISMATCH_NO_RETRY');
    const verify=()=>{
     const file=dir=>path.join(ROOT,dir,token+'.json');
     const binding=readTaskBinding(ROOT,token),journal=readEffectiveAgyPlan(ROOT,token,m);
@@ -5180,7 +5191,8 @@ async function main(argv,options={}){
      lease.unknown_reason_code==='AGY_RESPONSE_TOKEN_MISMATCH'&&lease.no_retry===true&&
      binding?.executor==='agy-cli'&&binding.state==='ARMED'&&binding.no_retry===true&&
      ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.task_id===m.task_id&&
-     binding.task_token===token&&canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(e.workspace)&&
+     binding.task_token===token&&binding.plan_token===m.plan_token&&
+     canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(e.workspace)&&
      journal?.recovery_evidence_file&&journal.status==='COMPLETED'&&journal.submission_state==='SUBMITTED'&&
      binding.conversation_id===journal.conversation_id&&binding.plan_local_invocation_id===journal.local_invocation_id&&
      binding.plan_sha256===journal.plan_sha256&&state?.state==='CONTROLLER_READY'&&
@@ -5190,7 +5202,7 @@ async function main(argv,options={}){
      collection.identity?.local_invocation_id===journal.local_invocation_id&&
      collection.plan_artifact?.sha256===journal.plan_sha256&&review?.decision==='ACCEPTED'&&
      review.task_id===m.task_id&&review.task_token===token&&review.collection_sha256===state.collection_sha256&&
-     reviewSha===argv[2]&&binding.plan_review_sha256===reviewSha&&
+     reviewSha===argv[2]&&matchesRecoveredReviewSha(binding,reviewSha,bindReview)&&
      dispatch?.status==='AGY_PUBLIC_RESULT_VERIFIED'&&dispatch.conversation_id===journal.conversation_id&&
      dispatch.envelope_sha256===envSha&&intent?.status==='SEND_INTENT_NO_AUTO_RETRY'&&
      intent.task_id===m.task_id&&intent.envelope_sha256===envSha&&intent.worker_id===lease.worker_id&&
@@ -5207,6 +5219,20 @@ async function main(argv,options={}){
      conversation_id:journal.conversation_id,local_invocation_id:journal.local_invocation_id,
      review_sha256:reviewSha,collection_sha256:state.collection_sha256,occupancy,no_retry:true};
    };
+   if(bindReview){
+    const binding=readTaskBinding(ROOT,token),proof=verify();
+    assert(binding.phase==='PlanReady','REVIEWED_RECOVERED_AGY_PLAN_PHASE_MISMATCH_NO_RETRY');
+    if(binding.plan_review_sha256!==proof.review_sha256){
+     const next={...binding,plan_review_sha256:proof.review_sha256,
+      recovered_plan_review_proof:{schema_version:1,task_token:token,task_id:m.task_id,
+       conversation_id:proof.conversation_id,local_invocation_id:proof.local_invocation_id,
+       plan_sha256:proof.plan_sha256,collection_sha256:proof.collection_sha256,
+       review_sha256:proof.review_sha256,prior_binding_sha256:bindingDigest(binding),
+       lease_epoch:lease.lease_epoch,no_retry:true}};
+     writeTaskBinding(ROOT,next,{expectedTaskSha256:bindingDigest(binding),skipCompatPointer:true});
+    }
+    return {ok:true,stage:'REVIEWED_RECOVERED_AGY_PLAN_BOUND_NO_SEND',proof,no_retry:true};
+   }
    if(!resume)return {ok:true,stage:'ACCEPTED_RECOVERED_AGY_LEASE_INSPECTED_NO_SEND',proof:verify(),no_retry:true};
    return poolStore.resumeReviewedAgyLease(ROOT,poolIdentityFromManifest(ROOT,e,resource),{
     confirmation:'CONTROLLER_CONFIRMED',verify
@@ -5544,7 +5570,7 @@ if(require.main===module){
  }).catch(err=>{console.error(JSON.stringify({ok:false,error:String(err.message||err).slice(0,1250),
   no_retry:['run','invoke-build','recover-pre-click-build','isolated-deputy-dispatch'].includes(process.argv[2])}));process.exitCode=1});
 }
-module.exports={inspectAgyPartialHandoff,retainAgyPartialHandoffRecord,stoppedAgyTruncatedBuildEvidence,recoverAgyBuildToolError,recoverAgyBuildEditToolError,explicitAgyBuildFilesAtHead,closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
+module.exports={matchesRecoveredReviewSha,inspectAgyPartialHandoff,retainAgyPartialHandoffRecord,stoppedAgyTruncatedBuildEvidence,recoverAgyBuildToolError,recoverAgyBuildEditToolError,explicitAgyBuildFilesAtHead,closedDirectAgentBatchMatches,directAgentTokenTail,directAgentReviewDisposition,reviewedDirectAgentEvidence,reviewedAgyDirectAgentEvidence,selectPlanReadyClaims,reviewedRevisionWithoutWake,parseManifest,contract,load,checkBatch,main,routingAdvice,startSendWorker,siblingScript,
  preflight,preflightFailureFields,recordPreflightAttempt,
  run,prepareAgyPlanBinding,selectExecutorForNewTask,selectPoolResource,assertPoolLease,poolIdentityFromManifest,atomicallySettleTaskSlot,
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
