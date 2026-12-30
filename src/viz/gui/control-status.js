@@ -220,6 +220,34 @@ function readBuildRefusal(dataRoot, token, taskId) {
   } catch { return null; }
 }
 
+// Historical refusals do not override independently recorded later terminal evidence.
+function readStoppedBuildObservation(dataRoot, token, taskId) {
+  if (!dataRoot || !/^[A-Z0-9_]{12,110}$/.test(token || '') || !taskId) return null;
+  try {
+    const dir = path.join(dataRoot, 'state', 'worker-pool', 'recovery-evidence');
+    const file = path.join(dir, token + '.stopped-build-status.json');
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 8192) return null;
+    const r = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (r.kind !== 'STOPPED_CURSOR_BUILD_ARCHIVE_ONLY_NO_RETRY' || r.task_id !== taskId ||
+        r.task_token !== token || r.no_retry !== true || r.delivery_outcome !== 'UNKNOWN' ||
+        r.terminal_status !== 'SUCCESS' || !/^[A-F0-9]{64}$/.test(r.evidence_sha256 || '') ||
+        !/^[0-9a-f-]{36}$/i.test(r.generation_id || '')) return null;
+    const proof = path.join(dir, token + '.stopped-build.json');
+    const ps = fs.lstatSync(proof);
+    if (!ps.isFile() || ps.isSymbolicLink() || ps.size > 24 * 1024 * 1024 ||
+        require('node:crypto').createHash('sha256').update(fs.readFileSync(proof)).digest('hex').toUpperCase() !== r.evidence_sha256)
+      return null;
+    const p = JSON.parse(fs.readFileSync(proof, 'utf8'));
+    if (p.kind !== r.kind || p.task_id !== taskId || p.task_token !== token ||
+        p.generation_id !== r.generation_id || p.response_at !== r.response_at ||
+        p.terminal_status !== r.terminal_status || p.delivery_outcome !== r.delivery_outcome || p.no_retry !== true) return null;
+    return { source: 'ARCHIVED_NATIVE_BUILD_TERMINAL', observed_at: safeSlotTimestamp(r.response_at),
+      generation_id: r.generation_id, terminal_status: 'SUCCESS', delivery: 'UNKNOWN',
+      review_required: true, no_retry: true };
+  } catch { return null; }
+}
+
 function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system, dataRoot = null }) {
   const queueItems = Array.isArray(queue?.items) ? queue.items : [];
   const runProjects = Array.isArray(runSummaries?.projects) ? runSummaries.projects : [];
@@ -342,6 +370,8 @@ function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system, d
       if (continuation) slot.continuation = continuation;
       const refusal = readBuildRefusal(dataRoot, slot.task_token, slot.task_id);
       if (refusal) slot.build_refusal = refusal;
+      const observedBuild = readStoppedBuildObservation(dataRoot, slot.task_token, slot.task_id);
+      if (observedBuild) slot.build_observation = observedBuild;
       const freshness = slotFreshness(slot.source_at, now);
       const terminal = Boolean(run && /TERMINAL|RECEIPT|ACK/i.test(String(run.phase || ''))) ||
         (task?.evidence_kind === 'SAVED_HISTORY' && freshness === 'STALE');
@@ -455,4 +485,4 @@ async function readControlStatus(options = {}) {
 }
 
 module.exports = { STATUS_MAX_AGE_MS, parseProxyConfiguration, probeLoopback, readRuntimeServiceAttestations,
-  readBuildRefusal, readDynamicSlots, readControlStatus };
+  readBuildRefusal, readStoppedBuildObservation, readDynamicSlots, readControlStatus };

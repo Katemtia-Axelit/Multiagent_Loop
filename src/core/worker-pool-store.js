@@ -929,11 +929,14 @@ function releaseArchivedTaskSlot(root, request, { confirmation, probe, workspace
         !lock || lock.task_token !== lease.task_token || lock.worker_id !== lease.worker_id ||
         lock.lease_epoch !== lease.lease_epoch)
       return { ok: false, code: 'ARCHIVED_TASK_SLOT_IDENTITY_MISMATCH', no_retry: true };
-      if (lease.state === 'ACTIVE' && !archivedPlanOnlyLeaseEvidence(root, lease, binding, record) &&
-          !archivedReviewedRevisionNoSendEvidence(root, lease, binding, record, workspaceBaseline) &&
-          !archivedAgyRegistrationLeaseEvidence(root, lease, binding, record, workspaceBaseline) &&
-          !archivedAgyUninvokedBuildEvidence(root, lease, binding, record, workspaceBaseline))
-      return { ok: false, code: 'ARCHIVED_ACTIVE_PLAN_ONLY_NOT_PROVEN', no_retry: true };
+    let stoppedBuild = null;
+    if (lease.state === 'ACTIVE' && !archivedPlanOnlyLeaseEvidence(root, lease, binding, record) &&
+        !archivedReviewedRevisionNoSendEvidence(root, lease, binding, record, workspaceBaseline) &&
+        !archivedAgyRegistrationLeaseEvidence(root, lease, binding, record, workspaceBaseline) &&
+        !archivedAgyUninvokedBuildEvidence(root, lease, binding, record, workspaceBaseline)) {
+      try { stoppedBuild = require('./stopped-cursor-build-evidence.js').proveStoppedCursorBuild(root, lease, binding, record); }
+      catch { return { ok: false, code: 'ARCHIVED_ACTIVE_PLAN_ONLY_NOT_PROVEN', no_retry: true }; }
+    }
     const occupancy = probe(root, lease.task_token);
     if (occupancy?.matching_task_process_count !== 0 || occupancy?.shared_ui_lease_available !== true)
       return { ok: false, code: 'ARCHIVED_TASK_SLOT_OCCUPANCY_UNPROVEN', no_retry: true };
@@ -945,10 +948,27 @@ function releaseArchivedTaskSlot(root, request, { confirmation, probe, workspace
       operator_archive_sha256: binding.operator_archive_sha256 };
     durableNew(path.join(dir, lease.worker_id + '.' + id + '.lease.json'), lease);
     durableNew(path.join(dir, lease.worker_id + '.' + id + '.lock.json'), lock);
+    let stoppedBuildEvidence = null;
+    if (stoppedBuild) {
+      let current;
+      try { current = require('./stopped-cursor-build-evidence.js').proveStoppedCursorBuild(root, lease, binding, record); }
+      catch { return { ok: false, code: 'STOPPED_CURSOR_BUILD_CHANGED_NO_RELEASE', no_retry: true }; }
+      if (JSON.stringify(current) !== JSON.stringify(stoppedBuild))
+        return { ok: false, code: 'STOPPED_CURSOR_BUILD_CHANGED_NO_RELEASE', no_retry: true };
+      const file = path.join(dir, lease.task_token + '.stopped-build.json');
+      durableNew(file, current);
+      stoppedBuildEvidence = { path: file, sha256: sha(fs.readFileSync(file)), kind: current.kind };
+      durableNew(path.join(dir, lease.task_token + '.stopped-build-status.json'), {
+        schema_version: 1, kind: current.kind, task_id: current.task_id, task_token: current.task_token,
+        conversation_id: current.conversation_id, generation_id: current.generation_id, model: current.model,
+        response_at: current.response_at, terminal_status: current.terminal_status,
+        delivery_outcome: 'UNKNOWN', no_retry: true, review_required: true, evidence_sha256: stoppedBuildEvidence.sha256
+      });
+    }
     durableNew(path.join(dir, lease.worker_id + '.' + id + '.receipt.json'), {
       schema_version: 1, code: 'POOL_ARCHIVED_TASK_SLOT_RELEASED_NO_RETRY', at,
       task_token: lease.task_token, worker_id: lease.worker_id, lease_epoch: lease.lease_epoch,
-      evidence, occupancy, task_records_changed: false, no_retry: true });
+      evidence, occupancy, ...(stoppedBuildEvidence ? { stopped_build_evidence: stoppedBuildEvidence } : {}), task_records_changed: false, no_retry: true });
     fs.unlinkSync(leasePath(root, lease.worker_id));
     fs.unlinkSync(workspaceLockPath(root, lease.workspace_path));
     return { ok: true, code: 'POOL_ARCHIVED_TASK_SLOT_RELEASED_NO_RETRY', task_token: lease.task_token,
