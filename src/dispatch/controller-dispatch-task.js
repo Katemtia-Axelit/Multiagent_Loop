@@ -79,6 +79,7 @@ function canonicalWorkspacePath(value){
 }
 const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','invoke-build','recover-pre-click-build',
  'review-agy-plan-supplement','inspect-agy-partial-handoff','retain-agy-partial-handoff',
+ 'inspect-accepted-recovered-agy-lease','resume-accepted-recovered-agy-lease',
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
  'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','inspect-stopped-direct-agent','release-stopped-direct-agent','settle-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
@@ -4377,8 +4378,8 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
    approved_write_scope_sha256:sha(JSON.stringify(approvedScope)),
    plan_ready_confirmation:'REVIEWED_COMMITTED_PLAN_AGY_CLI',
    build_armed_at:armedAt};
-  writeTaskBinding(root,next,{expectedTaskSha256:bindingDigest(binding),skipCompatPointer:true});
   if(poolEnabled(root))assertPoolLease(root,e,{requireActive:true});
+  writeTaskBinding(root,next,{expectedTaskSha256:bindingDigest(binding),skipCompatPointer:true});
   return {stage:'BUILD_WAKE_ARMED',executor:'agy-cli',task_token:m.task_token,
    conversation_id:journal.conversation_id,plan_local_invocation_id:journal.local_invocation_id,
    plan_provider_generation_id:journal.provider_generation_id??null,
@@ -5148,6 +5149,58 @@ async function main(argv,options={}){
    ...(options.productionRoot!==undefined?{productionRoot:options.productionRoot}:{}),
    ...(waitPick.value!==undefined?{receiptWaitTimeoutMs:waitPick.value}:{}),
    ...(pollPick.value!==undefined?{receiptPollIntervalMs:pollPick.value}:{})
+  });
+ }
+ if(action==='inspect-accepted-recovered-agy-lease'||action==='resume-accepted-recovered-agy-lease'){
+  const resume=action==='resume-accepted-recovered-agy-lease';
+  assert(TOKEN.test(token||'')&&argv.length===(resume?4:3)&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
+   (!resume||argv[3]==='CONTROLLER_CONFIRMED'),
+   'USAGE: inspect-accepted-recovered-agy-lease TOKEN REVIEW_SHA | resume-accepted-recovered-agy-lease TOKEN REVIEW_SHA CONTROLLER_CONFIRMED');
+  const {m,e}=load(token);
+  return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:'+action,()=>{
+   const {resource,lease}=assertPoolLease(ROOT,e);
+   const verify=()=>{
+    const file=dir=>path.join(ROOT,dir,token+'.json');
+    const binding=readTaskBinding(ROOT,token),journal=readEffectiveAgyPlan(ROOT,token,m);
+    const state=readMaybe(file('state')),runtime=readMaybe(file('state/dispatch-auto-runtime'));
+    const intent=readMaybe(file('state/dispatch-auto')),collection=readMaybe(file('collections'));
+    const review=readMaybe(file('reviews')),dispatch=readEffectiveAgyDispatch(ROOT,token,m);
+    const envSha=shaFile(file('envelopes')),reviewSha=shaFile(file('reviews'));
+    assert(e.executor==='agy-cli'&&e.mode==='Plan'&&lease.state==='UNKNOWN'&&
+     lease.unknown_reason_code==='AGY_RESPONSE_TOKEN_MISMATCH'&&lease.no_retry===true&&
+     binding?.executor==='agy-cli'&&binding.state==='ARMED'&&binding.no_retry===true&&
+     ['PlanReady','BuildComplete'].includes(binding.phase)&&binding.task_id===m.task_id&&
+     binding.task_token===token&&canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(e.workspace)&&
+     journal?.recovery_evidence_file&&journal.status==='COMPLETED'&&journal.submission_state==='SUBMITTED'&&
+     binding.conversation_id===journal.conversation_id&&binding.plan_local_invocation_id===journal.local_invocation_id&&
+     binding.plan_sha256===journal.plan_sha256&&state?.state==='CONTROLLER_READY'&&
+     state.collection_commit?.status==='COMMITTED'&&state.collection_sha256===shaFile(file('collections'))&&
+     state.collection_commit.collection_sha256===state.collection_sha256&&
+     collection?.task_token===token&&collection.identity?.conversation_id===journal.conversation_id&&
+     collection.identity?.local_invocation_id===journal.local_invocation_id&&
+     collection.plan_artifact?.sha256===journal.plan_sha256&&review?.decision==='ACCEPTED'&&
+     review.task_id===m.task_id&&review.task_token===token&&review.collection_sha256===state.collection_sha256&&
+     reviewSha===argv[2]&&binding.plan_review_sha256===reviewSha&&
+     dispatch?.status==='AGY_PUBLIC_RESULT_VERIFIED'&&dispatch.conversation_id===journal.conversation_id&&
+     dispatch.envelope_sha256===envSha&&intent?.status==='SEND_INTENT_NO_AUTO_RETRY'&&
+     intent.task_id===m.task_id&&intent.envelope_sha256===envSha&&intent.worker_id===lease.worker_id&&
+     runtime?.status==='DECISION_REQUIRED'&&runtime.runner_exit_code===2&&runtime.runner_exited_at&&
+     runtime.envelope_sha256===envSha&&!fs.existsSync(path.join(ROOT,'state','agy-build-invocations',token+'.json'))&&
+     !fs.existsSync(path.join(ROOT,'state','agy-cli',token+'.build.json'))&&
+     !fs.existsSync(path.join(ROOT,'collections',token+'.build.json'))&&claimRows(ROOT,token).length===0,
+     'ACCEPTED_RECOVERED_AGY_LEASE_PROOF_MISMATCH');
+    const base=derivedScope.baseline(e.workspace),occupancy=probeOperatorArchiveOccupancy(ROOT,token);
+    assert(base.head===journal.baseline_head&&base.dirty.length===0&&
+     occupancy.matching_task_process_count===0&&occupancy.shared_ui_lease_available===true,
+     'ACCEPTED_RECOVERED_AGY_LEASE_NOT_STOPPED');
+    return {task_id:m.task_id,task_token:token,plan_sha256:journal.plan_sha256,
+     conversation_id:journal.conversation_id,local_invocation_id:journal.local_invocation_id,
+     review_sha256:reviewSha,collection_sha256:state.collection_sha256,occupancy,no_retry:true};
+   };
+   if(!resume)return {ok:true,stage:'ACCEPTED_RECOVERED_AGY_LEASE_INSPECTED_NO_SEND',proof:verify(),no_retry:true};
+   return poolStore.resumeReviewedAgyLease(ROOT,poolIdentityFromManifest(ROOT,e,resource),{
+    confirmation:'CONTROLLER_CONFIRMED',verify
+   });
   });
  }
  if(action==='resume-reviewed-agy-lease'){
