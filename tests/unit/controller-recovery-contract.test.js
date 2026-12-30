@@ -330,7 +330,7 @@ test('collect binds historical Handoffs to the original task prompt before dupli
     const unrelatedConversation = 'unrelated-audit-conversation';
     const finalText = 'Task complete.\n\nTASK_TOKEN: ' + token;
 
-    function writeCandidate(conversation, generation, timestamp, userText, responseText, filename) {
+    function writeCandidate(conversation, generation, timestamp, userText, responseText, filename, transcriptText = responseText) {
       const traceDir = path.join(projectTrace, conversation);
       const handoffDir = path.join(traceDir, 'handoffs');
       const transcriptDir = path.join(transcriptRoot, conversation);
@@ -339,7 +339,7 @@ test('collect binds historical Handoffs to the original task prompt before dupli
       const transcriptPath = path.join(transcriptDir, conversation + '.jsonl');
       const transcriptRows = [
         { role: 'user', message: { content: [{ type: 'text', text: userText }] } },
-        { role: 'assistant', message: { content: [{ type: 'text', text: responseText }] } },
+        { role: 'assistant', message: { content: [{ type: 'text', text: transcriptText }] } },
         { type: 'turn_ended', status: 'success' }
       ];
       if (fs.existsSync(transcriptPath)) {
@@ -375,13 +375,15 @@ test('collect binds historical Handoffs to the original task prompt before dupli
     writeCandidate(validConversation, 'valid-generation-1', '2026-10-31T00:10:00.000Z',
       promptText, 'Intermediate completion.\nTASK_TOKEN: ' + token, '01-intermediate.md');
     writeCandidate(validConversation, 'valid-generation-2', '2026-10-31T00:11:00.000Z',
-      promptText, finalText, '02-final.md');
+      promptText, '\n' + finalText + ' \n', '02-final.md', finalText);
     writeCandidate(validConversation, 'valid-generation-3', '2026-10-31T00:11:30.000Z',
       promptText, 'A later summary without the task token.', '03-summary.md');
     writeCandidate(unrelatedConversation, 'quoted-generation', '2026-10-31T00:12:00.000Z',
       'READ-ONLY Infrastructure Baseline V1; no W02 task was assigned.',
       'Audit report quotes historical token TASK_TOKEN: ' + token,
       'quoted-history.md');
+    writeCandidate('changed-content-conversation', 'changed-generation', '2026-10-31T00:13:00.000Z',
+      promptText, finalText, 'changed.md', finalText.replace('Task complete.', 'Task incomplete.'));
 
     const collected = run(f, 'controller-loop.js', ['collect', token]);
     assert.equal(collected.status, 0, collected.stderr);
@@ -391,6 +393,9 @@ test('collect binds historical Handoffs to the original task prompt before dupli
     assert.equal(collected.output.evidence.historical_handoff.same_conversation_intermediate_handoffs.length, 1);
     assert.equal(collected.output.evidence.historical_handoff.same_conversation_intermediate_handoffs[0].generation_id, 'valid-generation-1');
     assert.equal(collected.output.evidence.response_evidence.token_present, true);
+    const proof = collected.output.evidence.response_evidence.transcript_response_proof;
+    assert.equal(proof.match_kind, 'OUTER_WHITESPACE_ONLY');
+    assert.notEqual(proof.response_text_sha256, proof.transcript_text_sha256);
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'state', token + '.json'), 'utf8')).state, 'CONTROLLER_READY');
   } finally {
     f.cleanup();
