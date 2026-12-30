@@ -1194,3 +1194,80 @@ test('gemini-4-hydrogen-high omits unsupported --effort flag in command construc
     prompt: oneTooLongPrompt
   }), /AGY_COMMAND_LINE_EXCEEDS_BOUND_NO_SEND/);
 });
+
+test('dispatch parseManifest and contract enforce AGY headless Direct Agent vs Plan boundaries without changing other executors', () => {
+  const { parseManifest, contract } = require('../../src/dispatch/controller-dispatch-task.js');
+  const agyProfile = { model: 'Gemini Helium', context: 'default', reasoning: 'High', fast: false };
+  const cursorProfile = { model: 'Auto', context: 'Auto', reasoning: 'Auto', fast: false };
+  const promptBody = 'Synthetic headless contract verification body. '.repeat(5).trim();
+  const baseManifest = {
+    schema_version: 1,
+    task_token: TASK_TOKEN,
+    task_id: 'DOT-AGY-TEST-20261230-01',
+    batch_id: 'BATCH_AGY_TEST_20261230',
+    purpose: 'Verify AGY headless dispatch contract boundary.',
+    model_profile: agyProfile,
+    deliverables: ['src/app.js'],
+    allowed_write_files: ['src/app.js'],
+    mutation: 'ALLOW',
+    max_tool_calls: 10,
+    max_debug_cycles: 0,
+    executor: 'agy-cli'
+  };
+  const parse = (overrides = {}) => parseManifest(JSON.stringify({ ...baseManifest, ...overrides }), TASK_TOKEN);
+
+  // 1. Valid AGY Plan keeps READ_ONLY and warns that headless read_file remains permission-gated.
+  const validPlan = parse({
+    mode: 'Plan',
+    mutation: 'READ_ONLY',
+    allowed_write_files: [],
+    deliverables: ['read-only plan'],
+    plan_token: PLAN_TOKEN
+  });
+  const planEnvelope = contract(validPlan, promptBody);
+  assert.equal(planEnvelope.mode, 'Plan');
+  assert.equal(planEnvelope.mutation, 'READ_ONLY');
+  assert.deepEqual(planEnvelope.write_scope, []);
+  assert.match(planEnvelope.prompt, /Do NOT call run_command or any shell tool/);
+  assert.match(planEnvelope.prompt, /Use read_file only \(still subject to tool permission checks; do NOT self-approve or bypass permissions\)/);
+  assert.match(planEnvelope.prompt, /If any tool call is denied or unavailable, stop immediately and emit a visible final response reporting limitations without claiming success\./);
+
+  // 2. Valid AGY Direct Agent passes parseManifest and contract with explicit or defaulted mode.
+  for (const modeOverride of [{ mode: 'Agent' }, {}]) {
+    const validAgent = parse(modeOverride);
+    const agentEnvelope = contract(validAgent, promptBody);
+    assert.equal(agentEnvelope.mode, 'Agent');
+    assert.equal(agentEnvelope.mutation, 'ALLOW');
+    assert.deepEqual(agentEnvelope.write_scope, ['src/app.js']);
+  }
+
+  // 3. Invalid AGY Direct Agent with READ_ONLY fails closed before send (explicit, defaulted, and inferred executor).
+  for (const invalidReadOnly of [
+    { mode: 'Agent', mutation: 'READ_ONLY' },
+    { mutation: 'READ_ONLY' },
+    { executor: undefined, mode: 'Agent', mutation: 'READ_ONLY' }
+  ]) {
+    assert.throws(() => parse(invalidReadOnly), /AGY_DIRECT_AGENT_REQUIRES_ALLOW_MUTATION/);
+  }
+
+  // 4. Invalid AGY Direct Agent with empty or missing write scope fails closed before send.
+  for (const invalidEmptyScope of [
+    { mode: 'Agent', allowed_write_files: [] },
+    { allowed_write_files: [] }
+  ]) {
+    assert.throws(() => parse(invalidEmptyScope), /AGY_DIRECT_AGENT_WRITE_SCOPE_INVALID/);
+  }
+  assert.throws(() => parse({ mode: 'Agent', allowed_write_files: null }), /WRITE_FILE_LIST_INVALID/);
+
+  // 5. Non-AGY (Cursor) READ_ONLY Agent manifest behavior remains unchanged.
+  const cursorReadOnlyAgent = parse({
+    executor: 'cursor',
+    mode: 'Agent',
+    mutation: 'READ_ONLY',
+    allowed_write_files: [],
+    deliverables: ['read-only report'],
+    model_profile: cursorProfile
+  });
+  assert.equal(cursorReadOnlyAgent.executor, 'cursor');
+  assert.equal(cursorReadOnlyAgent.mutation, 'READ_ONLY');
+});
