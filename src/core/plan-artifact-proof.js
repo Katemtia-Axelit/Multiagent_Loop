@@ -335,4 +335,114 @@ function probeUnboundTypoPlan(token,transcriptPath,{confirmedDispatch=null,expec
     plan_path:plan,plan_sha256:hash(plan),plan_bytes:fs.statSync(plan).size,
     verified_mode:'Plan',final_response_empty:true,create_plan_verified:true};
 }
-module.exports={probe,probeUnboundTypoPlan,submissionTime,selectPlanArtifact,selectPlanArtifactFromRows,selectBoundPlan,nativeWrittenPlan,singleCharTaskTokenTypo,extractTaskTokenTypo};
+function hasExactTokenAndMissingTaskId(md,expectedToken,expectedTaskId,expectedPlanToken){
+ if(typeof md!=='string'||!TOKEN_RE.test(expectedToken||'')||
+    typeof expectedTaskId!=='string'||!expectedTaskId||
+    typeof expectedPlanToken!=='string'||!expectedPlanToken)return false;
+ if(!md.includes('isProject: false')||!md.includes(expectedToken))return false;
+ if(md.trimEnd().split(/\r?\n/).at(-1)!=='PLAN_TOKEN: '+expectedPlanToken)return false;
+ if(md.includes(expectedTaskId))return false;
+ // Cursor may serialize the final ID separator as "_" in the task header.
+ // Accept only that exact spelling, never a different or conflicting ID.
+ const cut=expectedTaskId.lastIndexOf('-');
+ const alternate=cut>0?expectedTaskId.slice(0,cut)+'_'+expectedTaskId.slice(cut+1):null;
+ const idLabels=[...md.matchAll(/\bTASK_ID\s*:/gi)];
+ const ids=[...md.matchAll(/\bTASK_ID\s*:\s*([A-Za-z0-9_-]+)/gi)];
+ if(idLabels.length!==ids.length||ids.some(x=>x[1]!==alternate))return false;
+ for(const m of md.matchAll(/\bTASK_TOKEN\s*:\s*([^\s`"'*]+)/gi)){
+  if(m[1]!==expectedToken)return false;
+ }
+ return true;
+}
+function probeUnboundMissingTaskIdPlan(token,transcriptPath,{confirmedDispatch=null,expectedTaskId=null,
+  expectedPlanToken=null,dataRoot=root,traceRoot:customTraceRoot=require('./paths.js').TRACE_ROOT,plansDir:customPlansDir=plansDir}={}){
+  if(!TOKEN_RE.test(token||'')||!transcriptPath)return null;
+  const taskFile=path.join(dataRoot,'tasks',token+'.json');
+  const task=json(taskFile);
+  const dispatch=json(path.join(dataRoot,'dispatches',token+'.json'))||confirmedDispatch;
+  if(!task||task.task_token!==token||task.mode!=='Plan'||task.mutation!=='READ_ONLY'||
+     typeof task.workspace!=='string'||!task.workspace||typeof task.prompt!=='string'||
+     typeof task.task_id!=='string'||!task.task_id)return null;
+  if(expectedTaskId&&task.task_id!==expectedTaskId)return null;
+  const planToken=task.prompt.match(/^PLAN_TOKEN:\s*([A-Z0-9_]+)\s*$/m)?.[1]||null;
+  if(!planToken||(expectedPlanToken&&planToken!==expectedPlanToken))return null;
+  try{
+    if(!dispatch||dispatch.status!=='SUBMITTED'||dispatch.task_token!==token||
+       dispatch.task_id!==task.task_id||dispatch.requested_mode!=='Plan'||
+       dispatch.verified_mode!=='Plan'||dispatch.no_retry!==true||
+       dispatch.envelope_sha256!==hash(taskFile))return null;
+  }catch{return null}
+  const tx=rows(transcriptPath),last=tx[tx.length-1];
+  if(!tx.length||last?.type!=='turn_ended'||last?.status!=='success')return null;
+  for(const row of tx.filter(x=>x?.role==='user')){
+   const s=(row.message?.content||[]).filter(i=>i?.type==='text').map(i=>i.text||'').join('');
+   const query=s.match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/)?.[1];
+   if(query!=null){
+    if(query.replace(/\s+/g,'')!==task.prompt.replace(/\s+/g,''))return null;
+   }else if(!s.startsWith('<available_subagent_types>')&&
+             s.replace(/\s+/g,'')!==task.prompt.replace(/\s+/g,''))return null;
+  }
+  const firstUser=tx.find(x=>x?.role==='user');
+  const userText=(firstUser?.message?.content||[]).filter(i=>i?.type==='text').map(i=>i.text||'').join('');
+  const unwrapped=userText.match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/)?.[1]||userText;
+  if(!firstUser||unwrapped.replace(/\s+/g,'')!==task.prompt.replace(/\s+/g,''))return null;
+  const conv=path.basename(path.dirname(transcriptPath));
+  if(!UUID_RE.test(conv))return null;
+  if(dispatch.conversation_id!=null&&dispatch.conversation_id!==conv)return null;
+  if(dispatch.conversation_id==null&&dispatch.conversation_binding_pending!==true)return null;
+  const observedAt=submissionTime(dispatch,token,task);
+  const sent=Date.parse(observedAt||'');
+  if(!observedAt||!Number.isFinite(sent))return null;
+  const project=path.win32.basename(task.workspace);
+  const traceDir=path.join(customTraceRoot,project,conv);
+  const responsesFile=path.join(traceDir,'responses.jsonl');
+  const responses=rows(responsesFile);
+  const eligible=responses.filter(x=>x?.conversation_id===conv&&Date.parse(x.timestamp||'')>=sent);
+  const empty=eligible.filter(x=>x.hook_event_name==='afterAgentResponse'&&x.text==='');
+  if(empty.length!==1)return null;
+  const response=empty[0];
+  if(responses.filter(x=>x.generation_id===response.generation_id).length!==1)return null;
+  const respTime=Date.parse(response.timestamp||'');
+  if(!Number.isFinite(respTime)||!UUID_RE.test(response.generation_id||''))return null;
+  if(!response.transcript_path||
+     path.win32.normalize(response.transcript_path).toLowerCase()!==path.win32.normalize(transcriptPath).toLowerCase())return null;
+  const canonWs=x=>path.win32.resolve(String(x||'').replace(/^\/(?=[a-z]:[\\/])/i,'')).replace(/[\\/]+$/,'').toLowerCase();
+  if(!response.workspace_root||canonWs(response.workspace_root)!==canonWs(task.workspace))return null;
+  const {matchesProfileFamily}=require('./first-hook-profile.js');
+  const planProfile=task.phase_model_profiles?.plan||task.model_profile;
+  if(!planProfile||!matchesProfileFamily(planProfile,response.model))return null;
+  const handoffDir=path.join(traceDir,'handoffs');
+  let handoffs=[];try{handoffs=fs.readdirSync(handoffDir).filter(n=>n.endsWith('.md')).map(n=>path.join(handoffDir,n))}catch{return null}
+  const hs=handoffs.filter(p=>{
+    try{const md=fs.readFileSync(p,'utf8');return table(md,'Conversation ID')===conv&&
+      table(md,'Generation ID')===response.generation_id}catch{return false}
+  });
+  if(hs.length!==1)return null;
+  let plans=[];try{plans=fs.readdirSync(customPlansDir).filter(n=>n.endsWith('.plan.md')).map(n=>path.join(customPlansDir,n))}catch{return null}
+  const valid=[];
+  for(const p of plans){
+    try{
+      const st=fs.lstatSync(p);
+      if(!st.isFile()||st.isSymbolicLink()||st.size>200000)continue;
+      if(st.mtimeMs<sent||st.mtimeMs>respTime+60000)continue;
+      const md=fs.readFileSync(p,'utf8');
+      if(md.includes(token)&&md.includes(task.task_id))return null;
+      if(hasExactTokenAndMissingTaskId(md,token,task.task_id,planToken))valid.push(p);
+    }catch{}
+  }
+  if(!valid.length)return null;
+  const plan=selectPlanArtifactFromRows(valid,tx,token,{requireCreatePlan:true});
+  if(!plan)return null;
+  return {type:'CURSOR_UNBOUND_MISSING_TASK_ID_PLAN_ARTIFACT',accepted:false,
+    token_in_plan:true,task_id_in_plan:false,missing_kind:'MISSING_TASK_ID',
+    original_collection_absent:true,
+    task_token:token,task_id:task.task_id,plan_token:planToken,
+    conversation_id:conv,generation_id:response.generation_id,model:response.model,project,
+    workspace:task.workspace,transcript_path:transcriptPath,transcript_sha256:hash(transcriptPath),
+    response_path:responsesFile,response_time:response.timestamp,
+    response_sha256:crypto.createHash('sha256').update(JSON.stringify(response)).digest('hex').toUpperCase(),
+    handoff_path:hs[0],handoff_sha256:hash(hs[0]),
+    plan_path:plan,plan_sha256:hash(plan),plan_bytes:fs.statSync(plan).size,
+    verified_mode:'Plan',final_response_empty:true,create_plan_verified:true};
+}
+module.exports={probe,probeUnboundTypoPlan,probeUnboundMissingTaskIdPlan,hasExactTokenAndMissingTaskId,submissionTime,selectPlanArtifact,selectPlanArtifactFromRows,selectBoundPlan,nativeWrittenPlan,singleCharTaskTokenTypo,extractTaskTokenTypo};

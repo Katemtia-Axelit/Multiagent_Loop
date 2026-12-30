@@ -1158,10 +1158,11 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
         const sameRevision = !revision || (existing.identity?.generation_id === proof.generation_id &&
           existing.plan_artifact?.sha256 === proof.plan_sha256 &&
           existing.revision_evidence?.marker === proof.revision_review?.marker &&
-          (!revision.unboundTypo || existing.revision_evidence?.revision_kind === 'UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO'));
+          (!revision.unboundTypo || existing.revision_evidence?.revision_kind === 'UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO') &&
+          (!revision.unboundMissingTaskId || existing.revision_evidence?.revision_kind === 'UNBOUND_MISSING_TASK_ID'));
         if (sameRevision) return { kind: 'READY', collection: existing, collection_path: output,
           collection_sha256: sha256File(output), state: prior, idempotent: true };
-        if (revision?.unboundTypo) return { kind: 'FAIL', code: 'UNBOUND_REVISION_DUPLICATE_REFUSED' };
+        if (revision?.unboundTypo || revision?.unboundMissingTaskId) return { kind: 'FAIL', code: 'UNBOUND_REVISION_DUPLICATE_REFUSED' };
         try { revisionBase = reviewedRevisionBase(token, membership, prior, existing, proof); }
         catch (error) { return { kind: 'FAIL', code: error.message }; }
       }
@@ -1178,15 +1179,30 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
       if (!revisionBase && (prior?.state === 'CONTROLLER_READY' || fs.existsSync(output))) {
         return { kind: 'FAIL', code: 'COLLECTION_EXISTS_WITHOUT_VERIFIED_COMMIT' };
       }
-      const isUnboundTypoRevision = Boolean(revision?.unboundTypo &&
+      if (revision?.unboundTypo && revision?.unboundMissingTaskId) {
+        return { kind: 'FAIL', code: 'UNBOUND_REVISION_ORIGIN_CONFLICT' };
+      }
+      const isUnboundTypoRevision = Boolean(revision?.unboundTypo && !revision?.unboundMissingTaskId &&
         proof.revision_review?.revision_kind === 'UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO' &&
         proof.revision_review?.original_collection_absent === true &&
         proof.revision_review?.original_collection_sha256 === null &&
         proof.revision_review?.original_accepted === false);
+      const isUnboundMissingTaskIdRevision = Boolean(revision?.unboundMissingTaskId && !revision?.unboundTypo &&
+        proof.revision_review?.revision_kind === 'UNBOUND_MISSING_TASK_ID' &&
+        proof.revision_review?.original_collection_absent === true &&
+        proof.revision_review?.original_collection_sha256 === null &&
+        proof.revision_review?.original_accepted === false &&
+        proof.revision_review?.original_token_verified === true &&
+        proof.revision_review?.original_task_id_verified === false &&
+        /^[A-F0-9]{64}$/.test(proof.revision_review?.original_claim_sha256 || ''));
       if (revision?.unboundTypo && !isUnboundTypoRevision) {
         return { kind: 'FAIL', code: 'UNBOUND_TYPO_REVISION_PROVENANCE_INVALID' };
       }
-      const eligibleStates = isUnboundTypoRevision
+      if (revision?.unboundMissingTaskId && !isUnboundMissingTaskIdRevision) {
+        return { kind: 'FAIL', code: 'UNBOUND_MISSING_TASK_ID_REVISION_PROVENANCE_INVALID' };
+      }
+      const isUnboundRevision = isUnboundTypoRevision || isUnboundMissingTaskIdRevision;
+      const eligibleStates = isUnboundRevision
         ? ['READY', 'DISPATCHED', 'RUNNING', 'NO_HANDOFF']
         : ['READY', 'DISPATCHED', 'RUNNING'];
       if (!revisionBase && !eligibleStates.includes(prior?.state)) {
@@ -1207,12 +1223,14 @@ function collectPlanArtifact(token, proposedProof, revision=null) {
         const state = writeStateUnlocked(token, 'POLICY_VIOLATION_INTERNAL_SUBAGENT', { count: evidence.subagents.length });
         return { kind: 'FAIL', code: 'POLICY_VIOLATION_INTERNAL_SUBAGENT', state };
       }
-      const transitionContext = isUnboundTypoRevision && prior?.state === 'NO_HANDOFF'
+      const transitionContext = isUnboundRevision && prior?.state === 'NO_HANDOFF'
         ? { kind: 'LATE_HANDOFF_RECOVERY', evidence_verified: true }
         : {};
       if (!revisionBase && prior.state !== 'RUNNING') {
         writeStateUnlocked(token, 'RUNNING', {
-          operation: isUnboundTypoRevision ? 'collect-unbound-typo-revision' : 'collect-plan'
+          operation: isUnboundMissingTaskIdRevision
+            ? 'collect-unbound-missing-task-id-revision'
+            : isUnboundTypoRevision ? 'collect-unbound-typo-revision' : 'collect-plan'
         }, transitionContext);
       }
       let derivedProposal = null;
@@ -3133,6 +3151,10 @@ if (require.main === module) {
     else if (command === 'collect-reviewed-revision' && args.length === 9 && args[7] === 'UNBOUND_SINGLE_CHAR_TYPO' && args[8] === 'CONTROLLER_CONFIRMED') {
       const [,token,conversation,generation,marker,planSha,reviewId]=args;
       collectPlanArtifact(token,null,{conversation,generation,marker,planSha,reviewId,confirmed:true,unboundTypo:true});
+    }
+    else if (command === 'collect-reviewed-revision' && args.length === 9 && args[7] === 'UNBOUND_MISSING_TASK_ID' && args[8] === 'CONTROLLER_CONFIRMED') {
+      const [,token,conversation,generation,marker,planSha,reviewId]=args;
+      collectPlanArtifact(token,null,{conversation,generation,marker,planSha,reviewId,confirmed:true,unboundMissingTaskId:true});
     }
     else if (command === 'collect-plan' && args[1]) collectPlan(args[1]);
     else if (command === 'watch' && args[1]) watch(args[1], args[2], args[3]);

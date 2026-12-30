@@ -3,7 +3,7 @@
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto');
 const {DATA_ROOT:root}=require('../core/paths');
 const {readTaskBinding}=require('../core/cursor-wake-binding-store');
-const {reviewedPlan,unboundTypoPlanForRevision}=require('../core/reviewed-plan-evidence');
+const {reviewedPlan,unboundTypoPlanForRevision,unboundMissingTaskIdPlanForRevision}=require('../core/reviewed-plan-evidence');
 const pool=require('../core/worker-pool-store');
 const {acquireAdmission}=require('../core/runtime-quiescence');
 const {acquireSharedCursorLock}=require('../core/cursor-shared-lock');
@@ -53,7 +53,8 @@ function verifiedRevisionTarget(options,lease){
   'REVISION_PHYSICAL_IDENTITY_UNPROVEN');
  return target;
 }
-function prove(token,originalSha,{unboundTypo=false}={}){
+function prove(token,originalSha,{unboundTypo=false,unboundMissingTaskId=false}={}){
+ check(!(unboundTypo&&unboundMissingTaskId),'REVISION_ORIGIN_CONFLICT');
  check(/^[A-Z0-9_]{12,110}$/.test(token||'')&&/^[A-F0-9]{64}$/.test(originalSha||''),'REVISION_ID_INVALID');
  const file=(dir)=>path.join(root,dir,token+'.json');
  const e=json(file('tasks')),m=json(file('dispatch-plans')),binding=readTaskBinding(root,token);
@@ -67,6 +68,8 @@ function prove(token,originalSha,{unboundTypo=false}={}){
  const expectedModel=binding.plan_expected_model||binding.expected_model;
  const proof=unboundTypo
   ?unboundTypoPlanForRevision({root,m,e,binding,expectedModel,originalSha})
+  :unboundMissingTaskId
+  ?unboundMissingTaskIdPlanForRevision({root,m,e,binding,expectedModel,originalSha})
   :reviewedPlan({root,m,e,binding,expectedModel,expectedDecision:'NEEDS_FOLLOWUP'});
  check(revisionPlanMatchesBinding(proof,binding,originalSha),
   'REVISION_PLAN_ID_MISMATCH');
@@ -77,17 +80,18 @@ function prove(token,originalSha,{unboundTypo=false}={}){
   locks[0].lease_epoch===leases[0].lease_epoch,'REVISION_SLOT_NOT_EXCLUSIVE');
  return {e,m,binding,profile,proof,lease:leases[0]};
 }
-async function submitRevision(token,originalSha,reviewId,requestFile,confirmed,{unboundTypo=false}={}){
+async function submitRevision(token,originalSha,reviewId,requestFile,confirmed,{unboundTypo=false,unboundMissingTaskId=false}={}){
  check(confirmed===true&&UUID.test(reviewId||''),'REVISION_REVIEW_REQUIRED');
+ check(!(unboundTypo&&unboundMissingTaskId),'REVISION_ORIGIN_CONFLICT');
  const request=bytes(requestFile,8000).toString('utf8');
  const admission=acquireAdmission(root,'submit-reviewed-plan-revision');
  let lock,driver,created=false,attempted=false,resultFile,base;
  try{
-  let p=prove(token,originalSha,{unboundTypo});
+  let p=prove(token,originalSha,{unboundTypo,unboundMissingTaskId});
   const options=driverOptionsFor(root,{...p.e,worker_id:p.lease.worker_id},{pendingObservation:true,modelProfile:p.profile});
   const physical=verifiedRevisionTarget(options,p.lease);
   lock=await acquireSharedCursorLock(root,token,{browserKey:options.browserKey});
-  p=prove(token,originalSha,{unboundTypo});
+  p=prove(token,originalSha,{unboundTypo,unboundMissingTaskId});
   driver=new PrimaryCursorCDPDriver(options);
   // The registered-target verifier independently observed this physical identity.
   // Subsequent guards check continuity of that same HWND, process and CDP page.
@@ -133,6 +137,17 @@ async function submitRevision(token,originalSha,reviewId,requestFile,confirmed,{
     original_plan_typo_token:p.proof.typo_token,
     original_plan_typo_edit_kind:p.proof.edit_kind,
     original_plan_typo_edit_index:p.proof.edit_index
+   }:unboundMissingTaskId?{
+    origin_kind:'UNBOUND_MISSING_TASK_ID',
+    original_collection_absent:true,original_collection_sha256:null,
+    original_accepted:false,original_token_verified:true,original_task_id_verified:false,
+    original_generation_id:p.proof.generation_id,
+    original_handoff_sha256:p.proof.handoff_sha256,
+    original_response_sha256:p.proof.response_sha256,
+    original_transcript_path:p.proof.transcript_path,
+    original_transcript_sha256:p.proof.transcript_sha256,
+    original_plan_path:p.proof.plan_file,
+    original_claim_sha256:p.proof.original_claim_sha256
    }:{})};
   record(intentFile,base);created=true;
   await driver.writePrompt(prompt);
@@ -179,7 +194,11 @@ if(require.main===module){
    const [token,sha256,reviewId,requestFile]=args;
    return submitRevision(token,sha256,reviewId,requestFile,true,{unboundTypo:true});
   }
-  throw Error('USAGE: node submit-reviewed-plan-revision.js TOKEN ORIGINAL_SHA REVIEW_TURN_ID REQUEST_FILE [UNBOUND_SINGLE_CHAR_TYPO] CONTROLLER_CONFIRMED');
+  if(args.length===6&&args[4]==='UNBOUND_MISSING_TASK_ID'&&args[5]==='CONTROLLER_CONFIRMED'){
+   const [token,sha256,reviewId,requestFile]=args;
+   return submitRevision(token,sha256,reviewId,requestFile,true,{unboundMissingTaskId:true});
+  }
+  throw Error('USAGE: node submit-reviewed-plan-revision.js TOKEN ORIGINAL_SHA REVIEW_TURN_ID REQUEST_FILE [UNBOUND_SINGLE_CHAR_TYPO|UNBOUND_MISSING_TASK_ID] CONTROLLER_CONFIRMED');
  }).then(result=>{console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1})
   .catch(error=>{console.error(JSON.stringify({ok:false,error:String(error.message||error),no_retry:true}));process.exitCode=1});
 }

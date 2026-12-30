@@ -69,16 +69,22 @@ function reviewedPlan({root,m,e,binding,expectedModel,completedBuild=false,expec
    /^PLAN_REVISION_REQUEST_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(revision.marker||'')&&
    UUID.test(revision.review_message_id||'')&&/^[A-F0-9]{64}$/.test(revision.response_sha256||''),
    'REVIEWED_PLAN_REVISION_IDENTITY_INVALID');
-  if(revision.revision_kind==='UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO'||revision.original_collection_sha256===null){
-   check(revision.revision_kind==='UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO'&&
-    revision.original_collection_absent===true&&revision.original_collection_sha256===null&&
-    revision.original_accepted===false&&revision.original_token_verified===false&&
+  if(revision.revision_kind==='UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO'||
+     revision.revision_kind==='UNBOUND_MISSING_TASK_ID'||
+     revision.original_collection_sha256===null){
+   const commonOk=revision.original_collection_absent===true&&revision.original_collection_sha256===null&&
+    revision.original_accepted===false&&
     UUID.test(revision.original_generation_id||'')&&revision.original_generation_id!==id.generation_id&&
     /^[A-F0-9]{64}$/.test(revision.original_plan_sha256||'')&&revision.original_plan_sha256!==p.sha256&&
     /^[A-F0-9]{64}$/.test(revision.original_handoff_sha256||'')&&
     /^[A-F0-9]{64}$/.test(revision.original_response_sha256||'')&&
-    /^[A-F0-9]{64}$/.test(revision.original_transcript_sha256||''),
-    'REVIEWED_PLAN_REVISION_IDENTITY_INVALID');
+    /^[A-F0-9]{64}$/.test(revision.original_transcript_sha256||'');
+   const kindOk=(revision.revision_kind==='UNBOUND_SINGLE_CHAR_TASK_TOKEN_TYPO'&&
+     revision.original_token_verified===false)||
+    (revision.revision_kind==='UNBOUND_MISSING_TASK_ID'&&
+     revision.original_token_verified===true&&revision.original_task_id_verified===false&&
+     /^[A-F0-9]{64}$/.test(revision.original_claim_sha256||''));
+   check(commonOk&&kindOk,'REVIEWED_PLAN_REVISION_IDENTITY_INVALID');
   }
  }
  return {conversation_id:id.conversation_id,generation_id:id.generation_id,model:r.model,
@@ -238,6 +244,49 @@ function reviewedPlanForStoppedArchive({root,m,e,binding}) {
   disposition:'ARCHIVE_ONLY_UNKNOWN_NO_RETRY'};
 }
 
+const MISSING_BINDING_REQUIRED_STAGES=[
+ 'script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+ 'response_journal_read','expected_generation_found','transcript_success_verified'
+];
+function isNoSendMissingBindingClaim(c,{m,e,binding,expectedModel,conversationId=null,generationId=null,requireGenerationUuid=true}){
+ const hookWorkspace=x=>workspace(typeof x==='string'&&/^\/[a-z]:[\\/]/i.test(x)?x.slice(1):x);
+ if(!c||typeof c!=='object'||c.phase!=='PlanReady')return false;
+ if(c.task_id!==m?.task_id||c.task_token!==m?.task_token||c.no_retry!==true)return false;
+ if(conversationId!=null&&c.conversation_id!==conversationId)return false;
+ if(generationId!=null&&c.generation_id!==generationId)return false;
+ if(!UUID.test(c.conversation_id||'')||(requireGenerationUuid&&!UUID.test(c.generation_id||'')))return false;
+ if(c.model!==expectedModel||workspace(c.workspace)!==workspace(e?.workspace))return false;
+ const ev=c.event,cb=c.binding;
+ if(ev?.hook_event_name!=='afterAgentResponse'||ev.conversation_id!==c.conversation_id||
+    ev.generation_id!==c.generation_id||ev.model!==expectedModel||
+    !Array.isArray(ev.workspace_roots)||ev.workspace_roots.length!==1||
+    hookWorkspace(ev.workspace_roots[0])!==workspace(e?.workspace))return false;
+ if(cb?.task_id!==m?.task_id||cb.task_token!==m?.task_token||cb.plan_token!==m?.plan_token||
+    cb.expected_model!==expectedModel||workspace(cb.expected_workspace)!==workspace(e?.workspace)||
+    cb.codex_thread_id!==binding?.codex_thread_id||
+    (cb.conversation_id!=null&&cb.conversation_id!==c.conversation_id))return false;
+ return c.status==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&c.receiver_status===c.status&&
+  c.receiver_exit_code===3&&c.receiver_ok===false&&c.receiver_send_attempted===false&&
+  c.receiver_send_method==null&&Array.isArray(c.receiver_stages)&&
+  c.receiver_stages.at(-1)==='transcript_success_verified'&&
+  MISSING_BINDING_REQUIRED_STAGES.every(s=>c.receiver_stages.includes(s))&&
+  !c.receiver_stages.some(s=>/invoke|draft|submit|enter_sent|message_marker/i.test(s));
+}
+function readUniqueMissingBindingClaim(root,{m,e,binding,expectedModel,conversationId=null,generationId=null}){
+ const claimDir=path.join(root,'state','cursor-wake-event-claims');
+ let names=[];try{names=fs.readdirSync(claimDir).filter(n=>n.endsWith('.json'))}catch{return null}
+ const matched=[];
+ for(const name of names){
+  const full=path.join(claimDir,name);
+  try{
+   const raw=bytes(full,1024*1024),c=JSON.parse(raw);
+   if(c?.task_token===m?.task_token&&c?.phase==='PlanReady')matched.push({path:full,raw,claim:c});
+  }catch{}
+ }
+ if(matched.length!==1)return null;
+ if(!isNoSendMissingBindingClaim(matched[0].claim,{m,e,binding,expectedModel,conversationId,generationId,requireGenerationUuid:true}))return null;
+ return {path:matched[0].path,sha256:sha(matched[0].raw),claim:matched[0].claim};
+}
 // A reviewed revision is a different native generation from the original
 // confirmed wake. The later hook may be a proven no-send duplicate.
 function reviewedRevisionForBinding({root,m,e,binding,expectedModel,claims,completedBuild=false}) {
@@ -263,11 +312,25 @@ function reviewedRevisionForBinding({root,m,e,binding,expectedModel,claims,compl
    c.receiver_ok===true&&c.receiver_send_attempted===true&&c.receiver_send_method==='UIA_INVOKE_NO_FOCUS'&&
    ['uia_send_button_invoke_start','uia_send_button_invoke_returned','message_marker_readback_verified']
     .every(s=>c.receiver_stages?.includes(s)));
+  const origin=json(path.join(root,'collections',m.task_token+'.json')).revision_evidence;
+  const originalClaimHashMatches=c=>{
+   if(origin?.revision_kind!=='UNBOUND_MISSING_TASK_ID'||
+      origin.original_generation_id!==c.generation_id||
+      !/^[A-F0-9]{64}$/.test(origin.original_claim_sha256||'')||
+      !isNoSendMissingBindingClaim(c,{m,e,binding,expectedModel,conversationId:revision.conversation_id}))return false;
+   const dir=path.join(root,'state','cursor-wake-event-claims');
+   return fs.readdirSync(dir).filter(n=>n.endsWith('.json')).filter(n=>{
+    try{const raw=bytes(path.join(dir,n),1024*1024);
+     return sha(raw)===origin.original_claim_sha256&&JSON.stringify(JSON.parse(raw))===JSON.stringify(c);
+    }catch{return false;}
+   }).length===1;
+  };
   const refused=plans.filter(c=>matches(c)&&c.generation_id!==revision.generation_id&&
-   c.status==='COMPOSER_NOT_EMPTY'&&c.receiver_status===c.status&&c.receiver_exit_code===4&&
-   c.receiver_ok===false&&c.receiver_send_attempted===false&&c.receiver_send_method==null&&
-   Array.isArray(c.receiver_stages)&&c.receiver_stages.at(-1)==='post_idle_composer_pattern_verified'&&
-   !c.receiver_stages.some(s=>/send_button_invoke|enter_sent|message_marker_readback_verified|draft_written/.test(s)));
+   ((c.status==='COMPOSER_NOT_EMPTY'&&c.receiver_status===c.status&&c.receiver_exit_code===4&&
+    c.receiver_ok===false&&c.receiver_send_attempted===false&&c.receiver_send_method==null&&
+    Array.isArray(c.receiver_stages)&&c.receiver_stages.at(-1)==='post_idle_composer_pattern_verified'&&
+    !c.receiver_stages.some(s=>/send_button_invoke|enter_sent|message_marker_readback_verified|draft_written/.test(s)))||
+    originalClaimHashMatches(c)));
   if(confirmed.length===1&&refused.length===1&&
    Number.isFinite(Date.parse(refused[0].completed_at))&&
    Date.parse(refused[0].completed_at)<Date.parse(confirmed[0].claimed_at)){
@@ -277,15 +340,8 @@ function reviewedRevisionForBinding({root,m,e,binding,expectedModel,claims,compl
     'REVIEWED_REVISION_SELECTION_CHANGED');
    return {...revision,revision_claim_selection:proof};
   }
-  const missingOriginal=plans.filter(c=>matches(c)&&c.generation_id!==revision.generation_id&&
-   c.status==='EXPECTED_GENERATION_PLAN_BINDING_MISSING'&&c.receiver_status===c.status&&
-   c.receiver_exit_code===3&&c.receiver_ok===false&&c.receiver_send_attempted===false&&
-   c.receiver_send_method==null&&Array.isArray(c.receiver_stages)&&
-   c.receiver_stages.at(-1)==='transcript_success_verified'&&
-   ['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
-    'response_journal_read','expected_generation_found','transcript_success_verified']
-    .every(s=>c.receiver_stages.includes(s))&&
-   !c.receiver_stages.some(s=>/invoke|draft|submit|enter_sent|message_marker/.test(s)));
+  const missingOriginal=plans.filter(c=>c.generation_id!==revision.generation_id&&
+   isNoSendMissingBindingClaim(c,{m,e,binding,expectedModel,conversationId:revision.conversation_id,requireGenerationUuid:false}));
   const draftCleanupStages=new Set(['draft_cleanup_cleared','draft_cleanup_not_exact_draft_preserved',
    'draft_cleanup_clear_readback_failed','draft_cleanup_clear_failed']);
   const draftMismatchRevision=plans.filter(c=>matches(c)&&c.generation_id===revision.generation_id&&
@@ -507,4 +563,64 @@ function unboundTypoPlanForRevision({root,m,e,binding,expectedModel,originalSha,
   accepted:false,original_collection_absent:true,
   source:'UNBOUND_SINGLE_CHAR_TYPO_CREATEPLAN_NO_COLLECTION'};
 }
-module.exports={isModelUnavailableTerminal,reviewedPlanForStoppedArchive,proveNativePlanArchive,reviewedPlan,unboundTypoPlanForRevision,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};
+// Unbound Plan containing exact TASK_TOKEN and final PLAN_TOKEN but missing formal task_id.
+// Requires unique no-send EXPECTED_GENERATION_PLAN_BINDING_MISSING claim and no Build.
+function unboundMissingTaskIdPlanForRevision({root,m,e,binding,expectedModel,originalSha,findTranscripts=null,traceRoot=null,plansDir=null}){
+ const token=m?.task_token;
+ check(/^[A-Z0-9_]{12,110}$/.test(token||'')&&/^[A-F0-9]{64}$/.test(originalSha||'')&&
+  binding?.task_id===m?.task_id&&binding.task_token===token&&binding.plan_token===m?.plan_token&&
+  UUID.test(binding.codex_thread_id||'')&&workspace(binding.expected_workspace)===workspace(e?.workspace)&&
+  binding.state==='ARMED'&&binding.phase==='PlanReady'&&binding.no_retry===true&&
+  !binding.build_armed_from_generation&&
+  (!binding.conversation_id||UUID.test(binding.conversation_id)),
+  'REVIEWED_PLAN_BINDING_INVALID');
+ check(!fs.existsSync(path.join(root,'collections',token+'.json'))&&
+  !fs.existsSync(path.join(root,'reviews',token+'.json'))&&
+  !fs.existsSync(path.join(root,'state','cursor-build-invocations',token+'.json'))&&
+  !fs.existsSync(path.join(root,'recovery-evidence',token+'.plan-revision-intent.json'))&&
+  !fs.existsSync(path.join(root,'recovery-evidence',token+'.plan-revision-result.json')),
+  'UNBOUND_MISSING_TASK_ID_REVISION_NOT_ELIGIBLE');
+ const taskFile=path.join(root,'tasks',token+'.json'),task=json(taskFile),
+  state=json(path.join(root,'state',token+'.json')),
+  dispatch=json(path.join(root,'dispatches',token+'.json')),
+  envFile=path.join(root,'envelopes',token+'.json');
+ check(task.task_token===token&&task.task_id===m.task_id&&task.mode==='Plan'&&task.mutation==='READ_ONLY'&&
+  workspace(task.workspace)===workspace(e.workspace)&&
+  state.task_token===token&&state.collection_commit==null&&
+  ['READY','DISPATCHED','RUNNING','NO_HANDOFF'].includes(state.state)&&
+  dispatch.status==='SUBMITTED'&&dispatch.task_token===token&&dispatch.task_id===m.task_id&&
+  dispatch.requested_mode==='Plan'&&dispatch.verified_mode==='Plan'&&dispatch.no_retry===true&&
+  dispatch.envelope_sha256===sha(bytes(taskFile))&&
+  (!fs.existsSync(envFile)||dispatch.envelope_sha256===sha(bytes(envFile))),
+  'UNBOUND_MISSING_TASK_ID_DISPATCH_OR_STATE_INVALID');
+ const claimRecord=readUniqueMissingBindingClaim(root,{m,e,binding,expectedModel});
+ check(claimRecord,'UNBOUND_MISSING_TASK_ID_CLAIM_NOT_PROVEN');
+ const {probeUnboundMissingTaskIdPlan}=require('./plan-artifact-proof.js');
+ const {findTaskTranscript}=require('./cursor-task-transcript.js');
+ const located=typeof findTranscripts==='function'?findTranscripts(token):findTaskTranscript(token);
+ const probeOpts={expectedTaskId:m.task_id,expectedPlanToken:m.plan_token,dataRoot:root,
+  ...(traceRoot?{traceRoot}:{}),...(plansDir?{plansDir}:{})};
+ const matches=(located?.matches||[]).map(x=>probeUnboundMissingTaskIdPlan(token,x.path,probeOpts)).filter(Boolean);
+ check(matches.length===1,'UNBOUND_MISSING_TASK_ID_CANDIDATE_NOT_UNIQUE');
+ const proof=matches[0];
+ check(proof.accepted===false&&proof.token_in_plan===true&&proof.task_id_in_plan===false&&
+  proof.original_collection_absent===true&&
+  proof.plan_sha256===originalSha&&proof.model===expectedModel&&
+  workspace(proof.workspace)===workspace(e.workspace)&&
+  workspace(path.dirname(path.resolve(proof.plan_path)))===workspace(binding.plans_directory)&&
+  claimRecord.claim.conversation_id===proof.conversation_id&&
+  claimRecord.claim.generation_id===proof.generation_id&&
+  (!binding.conversation_id||binding.conversation_id===proof.conversation_id)&&
+  (dispatch.conversation_id===proof.conversation_id||
+   (dispatch.conversation_id==null&&dispatch.conversation_binding_pending===true)),
+  'UNBOUND_MISSING_TASK_ID_CANDIDATE_MISMATCH');
+ return {conversation_id:proof.conversation_id,generation_id:proof.generation_id,model:proof.model,
+  plan_file:proof.plan_path,plan_sha256:proof.plan_sha256,
+  handoff_path:proof.handoff_path,handoff_sha256:proof.handoff_sha256,
+  response_sha256:proof.response_sha256,transcript_path:proof.transcript_path,
+  transcript_sha256:proof.transcript_sha256,
+  original_claim_path:claimRecord.path,original_claim_sha256:claimRecord.sha256,
+  accepted:false,token_in_plan:true,task_id_in_plan:false,original_collection_absent:true,
+  source:'UNBOUND_MISSING_TASK_ID_CREATEPLAN_NO_COLLECTION'};
+}
+module.exports={isModelUnavailableTerminal,reviewedPlanForStoppedArchive,proveNativePlanArchive,reviewedPlan,unboundTypoPlanForRevision,unboundMissingTaskIdPlanForRevision,isNoSendMissingBindingClaim,readUniqueMissingBindingClaim,reviewedRevisionForBinding,verifiedPlanBytes,closedPlanFollowup};

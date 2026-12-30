@@ -106,6 +106,28 @@ test('accepted collection is independent of wake telemetry and remains bound to 
   args.binding.reviewed_revision_claim_selection={...noWakeRes.revision_claim_selection,selected_claim_sha256:'0'.repeat(64)};
   assert.throws(()=>prove([origMissing,revDraftMismatch]),/SELECTION_CHANGED/);
   delete args.binding.phase;delete args.binding.reviewed_revision_claim_selection;
+  // A real confirmed revision may follow the exact missing-ID refusal.
+  const claimFile=path.join(root,'state','cursor-wake-event-claims','original.json');
+  put(claimFile,origMissing);
+  const missingRev={...rev,revision_kind:'UNBOUND_MISSING_TASK_ID',original_collection_absent:true,
+   original_collection_sha256:null,original_accepted:false,original_token_verified:true,
+   original_task_id_verified:false,original_generation_id:original,original_plan_sha256:'B'.repeat(64),
+   original_handoff_sha256:'C'.repeat(64),original_response_sha256:'D'.repeat(64),
+   original_transcript_sha256:'E'.repeat(64),original_claim_sha256:sha(fs.readFileSync(claimFile))};
+  put(cf,{...c,revision_evidence:missingRev});
+  const missingDigest=sha(fs.readFileSync(cf));
+  put(stateFile,{...state,collection_sha256:missingDigest,collection_commit:{...state.collection_commit,collection_sha256:missingDigest}});
+  put(reviewFile,{...review,collection_sha256:missingDigest});
+  const confirmedSelection=prove([origMissing,revisedWake]).revision_claim_selection;
+  assert.equal(confirmedSelection.selected_claim_sha256,sha(JSON.stringify(revisedWake)));
+  assert.deepEqual(confirmedSelection.excluded_claim_sha256,[sha(JSON.stringify(origMissing))]);
+  assert.throws(()=>prove([{...origMissing,receiver_send_attempted:true},revisedWake]),/CLAIMS_NOT_PROVEN/);
+  put(claimFile,{...origMissing,completed_at:'changed'});
+  assert.throws(()=>prove([origMissing,revisedWake]),/CLAIMS_NOT_PROVEN/);
+  put(claimFile,origMissing);
+  put(cf,{...c,revision_evidence:rev});
+  put(stateFile,{...state,collection_sha256:revisedHash,collection_commit:{...state.collection_commit,collection_sha256:revisedHash}});
+  put(reviewFile,{...review,collection_sha256:revisedHash});
   delete args.binding.phase;delete args.binding.reviewed_revision_claim_selection;
   delete args.binding.conversation_id;delete args.binding.build_armed_from_generation;
   put(plan,'changed');assert.throws(()=>reviewedPlan(args),/ARTIFACT_CHANGED/);
