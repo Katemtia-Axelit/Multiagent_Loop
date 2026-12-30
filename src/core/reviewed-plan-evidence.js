@@ -272,20 +272,47 @@ function isNoSendMissingBindingClaim(c,{m,e,binding,expectedModel,conversationId
   MISSING_BINDING_REQUIRED_STAGES.every(s=>c.receiver_stages.includes(s))&&
   !c.receiver_stages.some(s=>/invoke|draft|submit|enter_sent|message_marker/i.test(s));
 }
-function readUniqueMissingBindingClaim(root,{m,e,binding,expectedModel,conversationId=null,generationId=null}){
+function readUniqueMissingBindingClaim(root,{m,e,binding,expectedModel,conversationId=null,generationId=null,claimSha256=null}){
+ if(!UUID.test(conversationId||'')||!UUID.test(generationId||'')||
+    (claimSha256!==null&&!/^[A-F0-9]{64}$/.test(claimSha256)))return null;
  const claimDir=path.join(root,'state','cursor-wake-event-claims');
  let names=[];try{names=fs.readdirSync(claimDir).filter(n=>n.endsWith('.json'))}catch{return null}
- const matched=[];
+ const matched=[],others=[];
  for(const name of names){
   const full=path.join(claimDir,name);
   try{
    const raw=bytes(full,1024*1024),c=JSON.parse(raw);
-   if(c?.task_token===m?.task_token&&c?.phase==='PlanReady')matched.push({path:full,raw,claim:c});
+   if(c?.task_token===m?.task_token&&c?.phase==='PlanReady'){
+    (c.generation_id===generationId?matched:others).push({path:full,raw,claim:c});
+   }
   }catch{}
  }
+ // A digest must never select among multiple claims for the same generation.
  if(matched.length!==1)return null;
- if(!isNoSendMissingBindingClaim(matched[0].claim,{m,e,binding,expectedModel,conversationId,generationId,requireGenerationUuid:true}))return null;
- return {path:matched[0].path,sha256:sha(matched[0].raw),claim:matched[0].claim};
+ const original=matched[0],digest=sha(original.raw);
+ if((claimSha256!==null&&digest!==claimSha256)||
+    !isNoSendMissingBindingClaim(original.claim,{m,e,binding,expectedModel,conversationId,generationId,requireGenerationUuid:true}))return null;
+ const hookWorkspace=x=>workspace(typeof x==='string'&&x[0]==='/'&&/^[a-z]:/i.test(x.slice(1))?x.slice(1):x);
+ for(const {claim:c} of others){
+  const ev=c.event,cb=c.binding;
+  if(c.task_id!==m.task_id||c.no_retry!==true||c.conversation_id!==conversationId||
+     !UUID.test(c.generation_id||'')||c.model!==expectedModel||workspace(c.workspace)!==workspace(e.workspace)||
+     ev?.hook_event_name!=='afterAgentResponse'||ev.conversation_id!==conversationId||
+     ev.generation_id!==c.generation_id||ev.model!==expectedModel||
+     !Array.isArray(ev.workspace_roots)||ev.workspace_roots.length!==1||hookWorkspace(ev.workspace_roots[0])!==workspace(e.workspace)||
+     cb?.task_id!==m.task_id||cb.task_token!==m.task_token||cb.plan_token!==m.plan_token||
+     cb.expected_model!==expectedModel||workspace(cb.expected_workspace)!==workspace(e.workspace)||
+     cb.codex_thread_id!==binding?.codex_thread_id||(cb.conversation_id!=null&&cb.conversation_id!==conversationId))return null;
+  const refused=c.status==='COMPOSER_NOT_EMPTY'&&c.receiver_status===c.status&&c.receiver_exit_code===4&&
+   c.receiver_ok===false&&c.receiver_send_attempted===false&&c.receiver_send_method==null&&
+   Array.isArray(c.receiver_stages)&&c.receiver_stages.at(-1)==='post_idle_composer_pattern_verified'&&
+   !c.receiver_stages.some(s=>/send_button_invoke|draft_written|submit|enter_sent|message_marker/i.test(s));
+  const missing=isNoSendMissingBindingClaim(c,{m,e,binding,expectedModel,conversationId,requireGenerationUuid:true});
+  if(!refused&&!missing)return null;
+  if(!Number.isFinite(Date.parse(original.claim.completed_at))||
+     !Number.isFinite(Date.parse(c.claimed_at))||Date.parse(c.claimed_at)<=Date.parse(original.claim.completed_at))return null;
+ }
+ return {path:original.path,sha256:digest,claim:original.claim};
 }
 // A reviewed revision is a different native generation from the original
 // confirmed wake. The later hook may be a proven no-send duplicate.
@@ -593,9 +620,7 @@ function unboundMissingTaskIdPlanForRevision({root,m,e,binding,expectedModel,ori
   dispatch.envelope_sha256===sha(bytes(taskFile))&&
   (!fs.existsSync(envFile)||dispatch.envelope_sha256===sha(bytes(envFile))),
   'UNBOUND_MISSING_TASK_ID_DISPATCH_OR_STATE_INVALID');
- const claimRecord=readUniqueMissingBindingClaim(root,{m,e,binding,expectedModel});
- check(claimRecord,'UNBOUND_MISSING_TASK_ID_CLAIM_NOT_PROVEN');
- const {probeUnboundMissingTaskIdPlan}=require('./plan-artifact-proof.js');
+  const {probeUnboundMissingTaskIdPlan}=require('./plan-artifact-proof.js');
  const {findTaskTranscript}=require('./cursor-task-transcript.js');
  const located=typeof findTranscripts==='function'?findTranscripts(token):findTaskTranscript(token);
  const probeOpts={expectedTaskId:m.task_id,expectedPlanToken:m.plan_token,dataRoot:root,
@@ -603,6 +628,9 @@ function unboundMissingTaskIdPlanForRevision({root,m,e,binding,expectedModel,ori
  const matches=(located?.matches||[]).map(x=>probeUnboundMissingTaskIdPlan(token,x.path,probeOpts)).filter(Boolean);
  check(matches.length===1,'UNBOUND_MISSING_TASK_ID_CANDIDATE_NOT_UNIQUE');
  const proof=matches[0];
+ const claimRecord=readUniqueMissingBindingClaim(root,{m,e,binding,expectedModel,
+  conversationId:proof.conversation_id,generationId:proof.generation_id});
+ check(claimRecord,'UNBOUND_MISSING_TASK_ID_CLAIM_NOT_PROVEN');
  check(proof.accepted===false&&proof.token_in_plan===true&&proof.task_id_in_plan===false&&
   proof.original_collection_absent===true&&
   proof.plan_sha256===originalSha&&proof.model===expectedModel&&

@@ -310,3 +310,39 @@ test('reviewedPlan enforces strict unbound-typo provenance invariants when origi
   }
  }finally{fs.rmSync(root,{recursive:true,force:true})}
 });
+
+
+test('missing-ID revision selects only the unique exact original no-send claim',()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'original-claim-'));
+ try{
+  const dir=path.join(root,'state','cursor-wake-event-claims');fs.mkdirSync(dir,{recursive:true});
+  const cid='11111111-1111-4111-8111-111111111111',gen='22222222-2222-4222-8222-222222222222',
+   later='33333333-3333-4333-8333-333333333333',thread='44444444-4444-4444-8444-444444444444',
+   m={task_id:'TEST-TASK',task_token:'TEST_TASK_123456',plan_token:'TEST_PLAN_123456'},
+   e={workspace:path.join(root,'workspace')},model='test-model',
+   binding={codex_thread_id:thread},cb={...m,expected_model:model,expected_workspace:e.workspace,codex_thread_id:thread},
+   event=g=>({hook_event_name:'afterAgentResponse',conversation_id:cid,generation_id:g,model,workspace_roots:[e.workspace]});
+  const original={...m,phase:'PlanReady',no_retry:true,workspace:e.workspace,model,conversation_id:cid,generation_id:gen,
+   binding:cb,event:event(gen),status:'EXPECTED_GENERATION_PLAN_BINDING_MISSING',
+   receiver_status:'EXPECTED_GENERATION_PLAN_BINDING_MISSING',receiver_exit_code:3,receiver_ok:false,
+   receiver_send_attempted:false,receiver_send_method:null,claimed_at:'2026-01-01T00:00:00Z',completed_at:'2026-01-01T00:00:01Z',
+   receiver_stages:['script_started','trace_root_verified','plans_root_verified','session_binding_verified',
+    'response_journal_read','expected_generation_found','transcript_success_verified']};
+  const refused={...original,generation_id:later,event:event(later),status:'COMPOSER_NOT_EMPTY',
+   receiver_status:'COMPOSER_NOT_EMPTY',receiver_exit_code:4,claimed_at:'2026-01-01T00:00:02Z',
+   completed_at:'2026-01-01T00:00:03Z',receiver_stages:['target_sidebar_invoke_start','post_idle_composer_pattern_verified']};
+  const put=(name,c)=>fs.writeFileSync(path.join(dir,name+'.json'),JSON.stringify(c));
+  const select=require('../../src/core/reviewed-plan-evidence').readUniqueMissingBindingClaim;
+  put('original',original);put('later',refused);
+  const args={m,e,binding,expectedModel:model,conversationId:cid,generationId:gen,claimSha256:sha(JSON.stringify(original))};
+  assert.equal(select(root,args)?.sha256,args.claimSha256);
+  assert.equal(select(root,{...args,claimSha256:'A'.repeat(64)}),null);
+  assert.equal(select(root,{...args,generationId:later}),null);
+  for(const bad of [{receiver_send_attempted:true},{status:'UNKNOWN'},{conversation_id:later},
+                    {task_id:'OTHER'},{receiver_stages:['send_button_invoke_start','post_idle_composer_pattern_verified']}]){
+   put('later',{...refused,...bad});assert.equal(select(root,args),null);
+  }
+  put('later',refused);put('duplicate',original);
+  assert.equal(select(root,args),null);
+ }finally{fs.rmSync(root,{recursive:true,force:true})}
+});
