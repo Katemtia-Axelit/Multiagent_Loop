@@ -201,13 +201,32 @@ function poolIdentityKey(identity, resource) {
   return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex').toUpperCase();
 }
 
+// Resolve only an exact worker and/or workspace. A controller may own multiple slots.
+function resolveResourceCandidate(config, request) {
+  const reject = code => ({ ok: false, code, no_retry: true });
+  const worker = request?.worker_id;
+  const paths = [request?.workspace_path, request?.workspace].filter(v => v !== undefined);
+  if (worker === undefined && !paths.length) return reject('POOL_RESOURCE_SELECTOR_REQUIRED');
+  if ((worker !== undefined && !ID.test(worker || '')) || paths.some(p => normalizeWorkspace(p) === null))
+    return reject('POOL_WORKSPACE_NOT_REGISTERED');
+  const normalized = paths.map(normalizeWorkspace);
+  if (new Set(normalized).size > 1) return reject('POOL_WORKSPACE_NOT_REGISTERED');
+  const matches = config.resources.filter(r => (worker === undefined || r.worker_id === worker) &&
+    (!normalized.length || normalizeWorkspace(r.workspace_path) === normalized[0]));
+  if (!matches.length) return reject('POOL_WORKSPACE_NOT_REGISTERED');
+  if (matches.length !== 1) return reject('POOL_TARGET_AMBIGUOUS');
+  const resource = matches[0];
+  if ((request?.controller_id !== undefined && request.controller_id !== resource.controller_id) ||
+      (request?.project_id !== undefined && request.project_id !== resource.project_id))
+    return reject('POOL_RESOURCE_OWNER_MISMATCH');
+  return { ok: true, resource };
+}
+
 function canAdmit(config, leases, workspaceLocks, request, { registeredWorkspaces = [], targets = null } = {}) {
   const validated = validateConfig(config, { registeredWorkspaces });
-  const requestedWorkspace = normalizeWorkspace(request?.workspace_path) ||
-    normalizeWorkspace(request?.workspace);
-  const candidate = validated.resources.find(r => (request?.worker_id === undefined || r.worker_id === request.worker_id) &&
-    (requestedWorkspace === null || normalizeWorkspace(r.workspace_path) === requestedWorkspace));
-  if (!candidate) return { ok: false, code: 'POOL_WORKSPACE_NOT_REGISTERED', no_retry: true };
+  const selection = resolveResourceCandidate(validated, request);
+  if (!selection.ok) return selection;
+  const candidate = selection.resource;
   const resolvedExecutor = resolveRunExecutor(candidate, request?.executor);
   if (!resolvedExecutor.ok) return resolvedExecutor;
   const selectedExecutor = request?.executor !== undefined ? request.executor : (candidate.executor || 'cursor');
@@ -231,6 +250,13 @@ function canAdmit(config, leases, workspaceLocks, request, { registeredWorkspace
     const activeTargets = new Set(leases.filter(l => ['RESERVED', 'ACTIVE', 'UNKNOWN', 'DRAINING'].includes(l.state))
       .map(l => l.target_key).filter(Boolean));
     if (activeTargets.has(target.target_key))
+      return { ok: false, code: 'POOL_SLOT_BUSY_OR_UNKNOWN', no_retry: true };
+    // A different logical target key does not prove a different physical browser target.
+    const physicalConflict = record => target.browser_key && record.browser_key === target.browser_key &&
+      ((target.window_id && record.window_id === target.window_id) ||
+       (target.cdp_page_id && record.cdp_page_id === target.cdp_page_id));
+    if (leases.some(l => ['RESERVED', 'ACTIVE', 'UNKNOWN', 'DRAINING'].includes(l.state) && physicalConflict(l)) ||
+        workspaceLocks.some(physicalConflict))
       return { ok: false, code: 'POOL_SLOT_BUSY_OR_UNKNOWN', no_retry: true };
   }
   const workspace = normalizeWorkspace(candidate.workspace_path);
@@ -347,6 +373,6 @@ module.exports = {
   normalizeWorkspace, resourceKey, validateConfig, validateResource, validateCapabilities,
   supportedExecutors, supportsExecutor, resolveRunExecutor,
   validateLease, validateWorkspaceLock, poolIdentityKey, capacityFor,
-  canAdmit, assertWorkspaceWritable,
+  resolveResourceCandidate, canAdmit, assertWorkspaceWritable,
   validateRetirementEvidence, planDynamicResourceTransition
 };
