@@ -29,6 +29,7 @@ const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
 const {
  readEffectiveAgyPlan,
+ verifyAgyRecoveryWorkspace,
  readEffectiveAgyDispatch,
  recoverAgyPublicPlan,
  classifyAgyPublicOutput,
@@ -5212,8 +5213,8 @@ async function main(argv,options={}){
      !fs.existsSync(path.join(ROOT,'collections',token+'.build.json'))&&claimRows(ROOT,token).length===0,
      'ACCEPTED_RECOVERED_AGY_LEASE_PROOF_MISMATCH');
     const base=derivedScope.baseline(e.workspace),occupancy=probeOperatorArchiveOccupancy(ROOT,token);
-    assert(base.head===journal.baseline_head&&base.dirty.length===0&&
-     occupancy.matching_task_process_count===0&&occupancy.shared_ui_lease_available===true,
+    verifyAgyRecoveryWorkspace(ROOT,token,binding,base,journal.baseline_head);
+    assert(occupancy.matching_task_process_count===0&&occupancy.shared_ui_lease_available===true,
      'ACCEPTED_RECOVERED_AGY_LEASE_NOT_STOPPED');
     return {task_id:m.task_id,task_token:token,plan_sha256:journal.plan_sha256,
      conversation_id:journal.conversation_id,local_invocation_id:journal.local_invocation_id,
@@ -5307,9 +5308,32 @@ async function main(argv,options={}){
   assert(TOKEN.test(token||'')&&argv.length===4&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
    argv[3]==='CONTROLLER_CONFIRMED','USAGE: recover-agy-visible-plan TOKEN RESPONSE_SHA CONTROLLER_CONFIRMED');
   const {m,e}=load(token);
-  return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:recover-agy-visible-plan',()=>
-   ({ok:true,token,...recoverAgyPublicPlan(ROOT,token,{...m,workspace:e.workspace},
-    readTaskBinding(ROOT,token),derivedScope.baseline,argv[2])}));
+  return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:recover-agy-visible-plan',()=>{
+   const binding=readTaskBinding(ROOT,token);
+   if(binding?.derived_scope_base){
+    const frozen=derivedScope.readBase(ROOT,token,binding);
+    if(frozen.dirty.length){
+     const {lease}=assertPoolLease(ROOT,e);
+     const locks=poolStore.readWorkspaceLocks(ROOT).filter(l=>
+      l.worker_id===lease.worker_id||canonicalWorkspacePath(l.workspace_path)===canonicalWorkspacePath(e.workspace));
+     const runtime=readMaybe(path.join(ROOT,'state','dispatch-auto-runtime',token+'.json'));
+     const intent=readMaybe(path.join(ROOT,'state','dispatch-auto',token+'.json'));
+     const occupancy=probeOperatorArchiveOccupancy(ROOT,token);
+     assert(lease.state==='UNKNOWN'&&lease.no_retry===true&&lease.unknown_reason_code==='AGY_RESPONSE_TOKEN_MISMATCH'&&
+      locks.length===1&&locks[0].worker_id===lease.worker_id&&locks[0].task_token===token&&
+      locks[0].lease_epoch===lease.lease_epoch&&runtime?.task_token===token&&runtime.task_id===m.task_id&&
+      runtime.status==='DECISION_REQUIRED'&&runtime.runner_exit_code===2&&runtime.runner_exited_at&&
+      runtime.no_retry===true&&runtime.receipt_missing===true&&intent?.task_id===m.task_id&&
+      intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&intent.worker_id===lease.worker_id&&
+      runtime.envelope_sha256===shaFile(path.join(ROOT,'envelopes',token+'.json'))&&
+      intent.envelope_sha256===runtime.envelope_sha256&&
+      occupancy.matching_task_process_count===0,
+      'AGY_DIRTY_RECOVERY_STOPPED_LEASE_NOT_PROVEN');
+    }
+   }
+   return {ok:true,token,...recoverAgyPublicPlan(ROOT,token,{...m,workspace:e.workspace},
+    binding,derivedScope.baseline,argv[2])};
+  });
  }
  if(action==='recover-agy-build-tool-error'){
   assert(TOKEN.test(token||'')&&argv.length===4&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&

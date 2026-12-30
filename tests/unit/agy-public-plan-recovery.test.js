@@ -20,6 +20,32 @@ const { retainAgyPartialHandoffRecord, inspectAgyPartialHandoff } =
   require('../../src/dispatch/controller-dispatch-task.js');
 const sha = s => crypto.createHash('sha256').update(s).digest('hex').toUpperCase();
 
+test('dirty recovery requires the exact task-bound frozen content snapshot', t => {
+  const { verifyAgyRecoveryWorkspace } = require('../../src/core/agy-public-plan-recovery.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-frozen-baseline-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const token = 'TEST_FROZEN_TASK_TOKEN';
+  const frozen = { schema_version: 1, task_token: token, workspace: root, head: 'base',
+    dirty: [{ path: '.cursor/hooks.json', sha256: sha('original hook') },
+      { path: 'user.txt', sha256: sha('original user file') }] };
+  const file = path.join(root, 'state', 'frozen-build-scopes', token + '.base.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const bytes = JSON.stringify(frozen);
+  fs.writeFileSync(file, bytes);
+  const binding = { expected_workspace: root, derived_scope_base: { head: 'base', sha256: sha(bytes) } };
+  const current = { head: frozen.head, dirty: frozen.dirty.map(x => ({ ...x })) };
+  assert.equal(verifyAgyRecoveryWorkspace(root, token, binding, current, 'base'), sha(bytes));
+  assert.throws(() => verifyAgyRecoveryWorkspace(root, token, {}, current, 'base'));
+  assert.throws(() => verifyAgyRecoveryWorkspace(root, token, binding,
+    { ...current, dirty: [{ ...current.dirty[0], sha256: sha('changed') }, current.dirty[1]] }, 'base'));
+  assert.throws(() => verifyAgyRecoveryWorkspace(root, token, binding, { ...current, dirty: [] }, 'base'));
+  assert.throws(() => verifyAgyRecoveryWorkspace(root, token, binding,
+    { ...current, dirty: [...current.dirty, { path: 'extra', sha256: sha('extra') }] }, 'base'));
+  assert.throws(() => verifyAgyRecoveryWorkspace(root, token, binding, current, 'other'));
+  fs.appendFileSync(file, ' ');
+  assert.throws(() => verifyAgyRecoveryWorkspace(root, token, binding, current, 'base'));
+});
+
 test('recover only an exact public response, preserving the original failed journal', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-public-plan-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
