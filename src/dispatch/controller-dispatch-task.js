@@ -1046,7 +1046,8 @@ function reviewedDirectAgentEvidence(root,m,e,lease){
   if(collection.task_token!==token||collection.envelope?.task_id!==m.task_id||collection.envelope.mode!=='Agent'||
    collection.identity?.conversation_id!==response?.conversation_id||
    collection.identity?.generation_id!==response?.generation_id||!UUID.test(response?.conversation_id||'')||
-   !UUID.test(response?.generation_id||'')||response.model!==knownHookModelId(e.model_profile)||
+   !UUID.test(response?.generation_id||'')||!reviewedDirectAgentHookModelId(e.model_profile)||
+   response.model!==reviewedDirectAgentHookModelId(e.model_profile)||
    canonicalWorkspacePath(response.workspace_root)!==canonicalWorkspacePath(e.workspace)||
    response.token_present!==true||typeof response.final_response_text!=='string'||
    !directAgentTokenTail(response.final_response_text,token)||
@@ -1727,6 +1728,14 @@ const SOL_61_MEDIUM_PROFILE_SHA256='C07659116703E098E53AA71C26D97774F3773321B9F6
 // Composer 2.5 Fast: exact picker tuple and native sessionStart both identify
 // composer-2.5-fast. Response hooks still have to match the registered task.
 const COMPOSER_25_FAST_PROFILE_SHA256='0ACA34F7BEA5AB09298BAD6B433E60EFD3CE0DAE5EEDC3CAB670F92C55FB64C4';
+// #1820: the reviewed DirectAgent collection and native response agree on
+// gpt-6-luna-high for this exact picker tuple. This mapping is for reviewed
+// settlement only; new Plan/Build hooks still use their first-hook gates.
+const LUNA_HIGH_DIRECT_AGENT_PROFILE_SHA256='1BA2E09BE9E9CD9F78455DD7D03E0027F75D69C12CCF951064E68C063B1E1649';
+function reviewedDirectAgentHookModelId(profile){
+ const known=knownHookModelId(profile);
+ return known||(firstHook.profileHash(profile)===LUNA_HIGH_DIRECT_AGENT_PROFILE_SHA256?'gpt-6-luna-high':null);
+}
 function exactReviewedHookModelId(profile){
  const hash=firstHook.profileHash(profile);
  if(hash===COMPOSER_25_FAST_PROFILE_SHA256)return 'composer-2.5-fast';
@@ -5669,7 +5678,7 @@ module.exports={matchesRecoveredReviewSha,inspectAgyPartialHandoff,retainAgyPart
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
  invokeBuildOnce,reviewFirstHook,continueFirstHook,observedBuildDeviationEvidence,settleObservedBuild,hookModelId,matchesBuildHookBinding,modelProfileDigest,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
- inspectBindingScope,hookFor,knownHookModelId,firstHookEnabled,
+ inspectBindingScope,hookFor,knownHookModelId,reviewedDirectAgentHookModelId,firstHookEnabled,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,stoppedAgyPlanEvidence,stoppedAgyRegistrationEvidence,stoppedAgyDirectAgentEvidence,explicitAgyBuildFiles,
  preClickMenuRecoveryEvidence,acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification,assertControllerDispatchAuthorized};
