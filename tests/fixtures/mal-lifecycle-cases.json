@@ -1,0 +1,483 @@
+{
+  "schema_version": 1,
+  "issue_ref": "#359",
+  "title": "MAL lifecycle baseline synthetic historical cases",
+  "synthetic_only": true,
+  "live_replay_claim": false,
+  "notice": "All entries below are sanitized synthetic fixtures derived from historical failure summaries. They are NOT raw logs and NOT claims of live historical replay.",
+  "public_references": {
+    "issues": ["#359", "#32", "#38", "#39", "#311"],
+    "prs": ["PR #357", "PR #358"],
+    "learning_pr_136_receipts": ["8219154996", "8219651406", "8220146959"],
+    "local_preservation_index": "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908",
+    "external_content_locally_verified": false
+  },
+  "cases": [
+    {
+      "case_id": "CASE-01-0610-AGY-READ-FILE-DENIED-EXIT0",
+      "short_ref": "0610",
+      "category": "LIFECYCLE_FAILURE",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "PLAN_EXECUTION",
+      "expected_behavior": "A denied read_file tool call with exit code 0 and no visible terminal output must remain UNKNOWN with no_retry=true and must never be resent automatically.",
+      "actual_behavior": "AGY exited 0 after read_file was denied with no usable visible terminal output; stream summary flags TOOL_STEP_ERROR while outcome remains UNKNOWN.",
+      "evidence_level": "L0_SYNTHETIC_FIXTURE",
+      "source_refs": [
+        "Issue #359",
+        "PR #357",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#AGY-0610;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": "partial",
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/agy-cli-contract.js#reduceStreamEvents",
+        "src/core/agy-cli-contract.js#summarizeStreamAnomaly",
+        "src/core/agy-cli-contract.js#planTerminalProtocolVerdict"
+      ],
+      "synthetic_input": {
+        "executor": "agy-cli",
+        "phase": "plan",
+        "model": "gemini-helium-high",
+        "exit_code": 0,
+        "tool_name": "read_file",
+        "tool_error_code": "PERMISSION_DENIED",
+        "response_text": ""
+      },
+      "expected_verdict": {
+        "outcome_classification": "TOOL_ERROR",
+        "stream_ambiguous": true,
+        "recoverable_from_local_evidence": false,
+        "no_retry": true
+      }
+    },
+    {
+      "case_id": "CASE-02-0125-CURSOR-OUTER-WHITESPACE",
+      "short_ref": "0125",
+      "category": "EVIDENCE_BOUNDARY",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "COLLECTION",
+      "expected_behavior": "Only outer whitespace trimming may match between response and transcript projection; interior byte differences and ambiguous multiple matches must be rejected.",
+      "actual_behavior": "Historically rejected collection when Cursor response differed only in outer whitespace; current private helper completedTranscriptResponseProof in controller-loop.js distinguishes EXACT vs OUTER_WHITESPACE_ONLY.",
+      "evidence_level": "CONTRACT_BOUNDARY_SIMULATION",
+      "source_refs": [
+        "Issue #359",
+        "#32",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#CURSOR-0125;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": true,
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/collect/controller-loop.js#completedTranscriptResponseProof (private, not exported)"
+      ],
+      "synthetic_input": {
+        "response_text": "\n  SYNTHETIC_HANDOFF_BODY\nTASK_TOKEN: SYNTH_TOKEN_0125  \n",
+        "transcript_exact": "\n  SYNTHETIC_HANDOFF_BODY\nTASK_TOKEN: SYNTH_TOKEN_0125  \n",
+        "transcript_outer_trimmed": "SYNTHETIC_HANDOFF_BODY\nTASK_TOKEN: SYNTH_TOKEN_0125",
+        "transcript_interior_mutated": "SYNTHETIC_HANDOFF  BODY\nTASK_TOKEN: SYNTH_TOKEN_0125"
+      },
+      "expected_verdict": {
+        "exact_match_kind": "EXACT",
+        "outer_trim_match_kind": "OUTER_WHITESPACE_ONLY",
+        "interior_mutation_rejected": true,
+        "note": "Private helper is not exported; replay test asserts contract boundary without editing src/."
+      }
+    },
+    {
+      "case_id": "CASE-03-1520-REVIEWED-PLAN-MISSING-BINDING",
+      "short_ref": "1520",
+      "category": "LIFECYCLE_FAILURE",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "ADMISSION_AND_REVIEW",
+      "expected_behavior": "A reviewed Plan missing its review binding or valid claim must fail closed and must not loop back through admission or reopen a terminal FSM state.",
+      "actual_behavior": "Missing review binding triggered repeated admission attempts; FSM and binding guards prevent transitioning out of terminal states without explicit contract authority.",
+      "evidence_level": "L0_SYNTHETIC_FIXTURE",
+      "source_refs": [
+        "Issue #359",
+        "PR #357",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#AGY-1520;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": "guard_only",
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/task-state-machine.js#transitionAllowed",
+        "src/core/task-state-machine.js#explainTransition",
+        "src/core/reviewed-plan-evidence.js#isNoSendMissingBindingClaim"
+      ],
+      "synthetic_input": {
+        "from_state": "CONTROLLER_READY",
+        "to_state": "DISPATCHED",
+        "missing_binding_status": "EXPECTED_GENERATION_PLAN_BINDING_MISSING",
+        "receiver_send_attempted": false
+      },
+      "expected_verdict": {
+        "transition_allowed": false,
+        "explain_reason_prefix": "TERMINAL_STATE_HAS_NO_SUCCESSOR:",
+        "missing_binding_claim_send_attempted": false
+      }
+    },
+    {
+      "case_id": "CASE-04-1345-PLAN-MISSING-TASK-ID",
+      "short_ref": "1345-Plan",
+      "category": "EVIDENCE_BOUNDARY",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "PLAN_REVISION",
+      "expected_behavior": "A Plan with exact TASK_TOKEN and PLAN_TOKEN but missing formal task_id must be classified as unbound rather than accepted directly, requiring a unique no-send missing-binding claim for reviewed revision.",
+      "actual_behavior": "Missing formal task_id caused non-unique revision identity until explicit unbound-missing-task-id verification was enforced.",
+      "evidence_level": "L0_SYNTHETIC_FIXTURE",
+      "source_refs": [
+        "Issue #359",
+        "PR #358",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#CURSOR-1345;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": true,
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/plan-artifact-proof.js#hasExactTokenAndMissingTaskId",
+        "src/core/reviewed-plan-evidence.js#isNoSendMissingBindingClaim",
+        "src/core/reviewed-plan-evidence.js#unboundMissingTaskIdPlanForRevision"
+      ],
+      "synthetic_input": {
+        "task_id": "DOT-INFRA-SYNTH-1345",
+        "task_token": "SYNTH_TASK_TOKEN_1345_PLAN",
+        "plan_token": "SYNTH_PLAN_TOKEN_1345_PLAN",
+        "plan_markdown_missing_id": "---\nisProject: false\n---\nTASK_TOKEN: SYNTH_TASK_TOKEN_1345_PLAN\n\nPLAN_TOKEN: SYNTH_PLAN_TOKEN_1345_PLAN\n",
+        "plan_markdown_conflicting_id": "---\nisProject: false\n---\nTASK_ID: WRONG-ID-9999\nTASK_TOKEN: SYNTH_TASK_TOKEN_1345_PLAN\n\nPLAN_TOKEN: SYNTH_PLAN_TOKEN_1345_PLAN\n"
+      },
+      "expected_verdict": {
+        "missing_id_detected": true,
+        "conflicting_id_rejected": true,
+        "requires_unique_no_send_claim": true
+      }
+    },
+    {
+      "case_id": "CASE-05-1345-BUILD-COMPLETE-MISSING-HOOK",
+      "short_ref": "1345-Build",
+      "category": "EVIDENCE_BOUNDARY",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "BUILD_COMPLETION",
+      "expected_behavior": "A Build that completed without a captured wake Hook must preserve UNKNOWN delivery outcome and never fabricate a wake claim; slot release requires explicit stop/observed proof.",
+      "actual_behavior": "Build work finished while Hook was absent; delivery stayed UNKNOWN and no-collection/receipt resolutions cannot silently substitute for engineering acceptance.",
+      "evidence_level": "CONTRACT_BOUNDARY_SIMULATION",
+      "source_refs": [
+        "Issue #359",
+        "#32",
+        "PR #358",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#CURSOR-1345-HOOK;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": true,
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/task-state-machine.js#RECEIPT_RESOLUTIONS",
+        "src/core/task-state-machine.js#NO_COLLECTION_RESOLUTIONS",
+        "src/core/reviewed-build-evidence.js#observedBuildDeviationEvidence",
+        "src/core/stopped-cursor-build-evidence.js#proveStoppedCursorBuild"
+      ],
+      "synthetic_input": {
+        "delivery_outcome": "UNKNOWN",
+        "hook_captured": false,
+        "no_retry": true,
+        "resolution_candidate": "INTERRUPTED_UNVERIFIED"
+      },
+      "expected_verdict": {
+        "no_collection_resolution": true,
+        "receipt_resolution_does_not_imply_acceptance": true,
+        "no_fake_wake_claim": true
+      }
+    },
+    {
+      "case_id": "CASE-06-1730-AGY-PROJECTION-TRUNCATED",
+      "short_ref": "1730-Proj",
+      "category": "EVIDENCE_BOUNDARY",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "PUBLIC_PROJECTION_RECOVERY",
+      "expected_behavior": "An AGY public response truncated at MAX_VISIBLE_RESPONSE_EVENT_CHARS (8000) must be classified as TRUNCATED_PROJECTION and distinguished from full digest-verified evidence.",
+      "actual_behavior": "Disk projection truncated long visible output so terminal footer was unobservable without a complete hash-verified projection.",
+      "evidence_level": "L0_SYNTHETIC_FIXTURE",
+      "source_refs": [
+        "Issue #359",
+        "PR #357",
+        "PR #136 receipt 8219154996",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#AGY-1730;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": true,
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/agy-cli-contract.js#MAX_VISIBLE_RESPONSE_EVENT_CHARS",
+        "src/core/agy-cli-contract.js#planTerminalProtocolVerdict",
+        "src/core/agy-public-plan-recovery.js#verifyPublicPlan"
+      ],
+      "synthetic_input": {
+        "requested_model": "gemini-helium-high",
+        "observed_model": "gemini-helium-high",
+        "result_status": "SUCCESS",
+        "response_chars": 12000,
+        "visible_response_truncated": true,
+        "plan_token": "SYNTH_PLAN_TOKEN_1730_PROJ"
+      },
+      "expected_verdict": {
+        "truncated_code": "TRUNCATED_PROJECTION",
+        "truncated_recoverable": false,
+        "complete_code": "VALID",
+        "complete_recoverable": true
+      }
+    },
+    {
+      "case_id": "CASE-07-1730-DIRTY-BASELINE-INHERITANCE",
+      "short_ref": "1730-Base",
+      "category": "EVIDENCE_BOUNDARY",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "BASELINE_INHERITANCE",
+      "expected_behavior": "A reviewed Plan must not silently inherit preexisting dirty files into a Build write scope; only explicit hash-bound approval or opt-in inheritance contracts may allow it.",
+      "actual_behavior": "Attempted inheritance of an existing dirty baseline was rejected fail-closed; protected prefixes and read-only scope rules remain enforced.",
+      "evidence_level": "L0_SYNTHETIC_FIXTURE",
+      "source_refs": [
+        "Issue #359",
+        "PR #358",
+        "PR #136 receipt 8219651406",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#AGY-1730-SCOPE;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": true,
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/scope-policy.js#validateScope",
+        "src/core/scope-policy.js#diffAgainstScope",
+        "src/transport/derived-build-scope-store.js#verifyBase",
+        "src/transport/approved-frozen-existing-scope.js#readApproval"
+      ],
+      "synthetic_input": {
+        "scope": { "kind": "files", "files": ["docs/governance/sample.md"] },
+        "changed_files": ["docs/governance/sample.md", "data/protected.json"]
+      },
+      "expected_verdict": {
+        "scope_diff_ok": false,
+        "violation_file": "data/protected.json",
+        "read_only_nonempty_rejected": true
+      }
+    },
+    {
+      "case_id": "CASE-08-1820-CURSOR-WHITESPACE-LUNA-HIGH",
+      "short_ref": "1820",
+      "category": "EVIDENCE_BOUNDARY",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "FIRST_HOOK_MAPPING",
+      "expected_behavior": "GPT-6 Luna High mapping must match only the exact model family, reasoning effort, and non-fast setting; pending placeholder must never match a hook model ID.",
+      "actual_behavior": "Terminal whitespace differences coincided with GPT-6 Luna High first-hook mapping checks before slot release.",
+      "evidence_level": "L0_SYNTHETIC_FIXTURE",
+      "source_refs": [
+        "Issue #359",
+        "#38",
+        "PR #136 receipt 8220146959",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#CURSOR-1820;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": true,
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/cursor-model-profile.js#MODELS",
+        "src/core/first-hook-profile.js#matchesProfileFamily",
+        "src/core/first-hook-profile.js#PENDING"
+      ],
+      "synthetic_input": {
+        "profile": { "model": "GPT-6 Luna", "context": "272K", "reasoning": "High", "fast": false },
+        "valid_hook_model": "gpt-6-luna-high",
+        "wrong_effort_model": "gpt-6-luna-low",
+        "fast_model": "gpt-6-luna-high-fast"
+      },
+      "expected_verdict": {
+        "valid_matches": true,
+        "wrong_effort_matches": false,
+        "fast_matches": false,
+        "pending_matches": false
+      }
+    },
+    {
+      "case_id": "CASE-09-1935-AGY-TOOL-DENIED-ZERO-EXIT-EMPTY",
+      "short_ref": "1935",
+      "category": "LIFECYCLE_FAILURE",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "PLAN_EXECUTION",
+      "expected_behavior": "A stopped AGY run with tool denial, exit code 0, and empty visible response (response_chars=0) must classify as NO_USABLE_OUTPUT with usable_text=false and no_retry=true.",
+      "actual_behavior": "AGY exited 0 with empty response after tool denial; classifier retains metadata-only NO_USABLE_OUTPUT without fabricating output or retrying.",
+      "evidence_level": "L0_SYNTHETIC_FIXTURE",
+      "source_refs": [
+        "Issue #359",
+        "PR #357",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#AGY-1935;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": true,
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/agy-public-plan-recovery.js#classifyAgyPublicOutput"
+      ],
+      "synthetic_input": {
+        "task_id": "DOT-INFRA-SYNTH-1935",
+        "task_token": "SYNTH_TASK_TOKEN_1935_EMPTY",
+        "exit_code": 0,
+        "response_chars": 0,
+        "tool_name": "read_file",
+        "error_code": "PERMISSION_DENIED"
+      },
+      "expected_verdict": {
+        "classification": "NO_USABLE_OUTPUT",
+        "usable_text": false,
+        "original_status": "FAILED_UNKNOWN_NO_RETRY",
+        "original_submission_state": "UNKNOWN",
+        "no_retry": true,
+        "tool_error_count": 1
+      }
+    },
+    {
+      "case_id": "CASE-10-PRECLICK-DRAFT-UNCLICKED",
+      "short_ref": "pre-click",
+      "category": "LIFECYCLE_FAILURE",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "BUILD_PRE_CLICK",
+      "expected_behavior": "A machine draft that was never clicked (no prepared_at, no submit_intent_at, failed_from=NEW_CHAT_INTENT) must be classified separately as a pre-submit stop.",
+      "actual_behavior": "Pre-click stop preserves no-send evidence distinctly from post-click UNKNOWN delivery.",
+      "evidence_level": "L0_SYNTHETIC_FIXTURE",
+      "source_refs": [
+        "Issue #359",
+        "#32",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#DRAFT-STATE;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": true,
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/pre-submit-dispatch-stop.js#preSubmitStopCode"
+      ],
+      "synthetic_input": {
+        "state": "PAUSED_NO_RETRY",
+        "failed_from": "NEW_CHAT_INTENT",
+        "requested_mode": "Plan",
+        "verified_mode": null,
+        "prepared_at": null,
+        "submit_intent_at": null,
+        "no_retry": true,
+        "failure_code": "PRIMARY_CDP_VERIFY_FAILED",
+        "failure_message": "PRIMARY_CDP_VERIFY_FAILED:WAITING_FOR_MAIN_CURSOR_CDP:exit=3:win=0:listeners=1"
+      },
+      "expected_verdict": {
+        "pre_submit_stop_code": "PRIMARY_CDP_VERIFY_FAILED",
+        "is_post_click_unknown": false
+      }
+    },
+    {
+      "case_id": "CASE-11-POSTCLICK-UNKNOWN-NO-RETRY",
+      "short_ref": "post-click",
+      "category": "LIFECYCLE_FAILURE",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "BUILD_POST_CLICK",
+      "expected_behavior": "Once submit_intent_at is recorded (post-click uncertain outcome), preSubmitStopCode must return null and the run must stay UNKNOWN with no_retry=true.",
+      "actual_behavior": "Post-click uncertainty is never downgraded to pre-submit failure or automatically retried.",
+      "evidence_level": "L0_SYNTHETIC_FIXTURE",
+      "source_refs": [
+        "Issue #359",
+        "#32",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#DRAFT-STATE;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": true,
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/pre-submit-dispatch-stop.js#preSubmitStopCode"
+      ],
+      "synthetic_input": {
+        "state": "PAUSED_NO_RETRY",
+        "failed_from": "NEW_CHAT_INTENT",
+        "requested_mode": "Plan",
+        "verified_mode": null,
+        "prepared_at": "2026-12-30T10:00:00.000Z",
+        "submit_intent_at": "2026-12-30T10:00:05.000Z",
+        "no_retry": true,
+        "failure_code": "PRIMARY_CDP_VERIFY_FAILED",
+        "failure_message": "PRIMARY_CDP_VERIFY_FAILED:WAITING_FOR_MAIN_CURSOR_CDP:exit=3:win=0:listeners=1"
+      },
+      "expected_verdict": {
+        "pre_submit_stop_code": null,
+        "is_post_click_unknown": true,
+        "no_retry": true
+      }
+    },
+    {
+      "case_id": "CASE-12-STOPPED-UNKNOWN-EMPTY-DIFF-HOLDS-SLOT",
+      "short_ref": "empty-diff",
+      "category": "LEASE_AND_STOP_PROOF",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "LEASE_RELEASE",
+      "expected_behavior": "A stopped UNKNOWN lease with an empty workspace diff must continue holding its slot until exact identity and stop proof are verified; new admission must be rejected.",
+      "actual_behavior": "Empty diff alone does not release an UNKNOWN lease; worker pool blocks admission with POOL_SLOT_BUSY_OR_UNKNOWN and requires no_retry=true on UNKNOWN leases.",
+      "evidence_level": "L0_SYNTHETIC_FIXTURE",
+      "source_refs": [
+        "Issue #359",
+        "#311",
+        "local-index:MAL-architecture-evidence/20261230-1935/case-catalog.json#SLOT-IDENTITY;sha256=D750136A28FD31B5C709E037089AF3FE4E0599C5C04E8149D223DC5396F73908"
+      ],
+      "fixed_in_code": true,
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/worker-resource-pool.js#canAdmit",
+        "src/core/worker-resource-pool.js#validateLease",
+        "src/core/worker-pool-store.js#releaseArchivedTaskSlot"
+      ],
+      "synthetic_input": {
+        "workspace_diff_empty": true,
+        "lease_state": "UNKNOWN",
+        "no_retry": true
+      },
+      "expected_verdict": {
+        "admission_ok": false,
+        "admission_code": "POOL_SLOT_BUSY_OR_UNKNOWN",
+        "unknown_without_no_retry_throws": "POOL_UNKNOWN_LEASE_REQUIRES_NO_RETRY"
+      }
+    }
+  ],
+  "manual_takeover_cases": [
+    {
+      "case_id": "MANUAL-01-1940-REAL-FIRST-PLAN-NO-BINDING",
+      "short_ref": "1940",
+      "category": "MANUAL_TAKEOVER",
+      "synthetic": true,
+      "live_reproduced": false,
+      "stage": "MANUAL_PLAN_FIRST_SHOT",
+      "expected_behavior": "A manual real first-shot Plan completion without formal dispatch binding must stay separated from automated runs; UI bubbles must never be treated as a verified generation_id or formal dispatch receipt.",
+      "actual_behavior": "Operator manually completed a first-shot Plan outside formal dispatch binding; no wake claim or generation_id may be fabricated from UI bubbles.",
+      "evidence_level": "CONTRACT_BOUNDARY_SIMULATION",
+      "source_refs": [
+        "Issue #359",
+        "#39",
+        "#311",
+        "local-index:MAL-architecture-evidence/20261230-1951-1940/case.json#CURSOR-1940-UNBOUND-FIRST-SUBMIT;sha256=BDBC5701A116E44CADE88709C6E185AA06854FBDF89AF7212AD65683B9DC7983"
+      ],
+      "fixed_in_code": "guard_only",
+      "reproduced_in_replay": true,
+      "module_refs": [
+        "src/core/controller-client-identity.js#validateControllerIdentity",
+        "src/core/controller-client-identity.js#validateSafeBoundary",
+        "src/core/reviewed-plan-evidence.js#isNoSendMissingBindingClaim"
+      ],
+      "synthetic_input": {
+        "manual_takeover": true,
+        "ui_bubble_present": true,
+        "formal_dispatch_binding": false,
+        "generation_id": null,
+        "active_turn": true
+      },
+      "expected_verdict": {
+        "ui_bubble_is_generation": false,
+        "safe_boundary_ok": false,
+        "safe_boundary_code": "SAFE_BOUNDARY_NOT_QUIESCENT_NO_HANDOVER",
+        "counted_in_automated_success": false
+      }
+    }
+  ]
+}
