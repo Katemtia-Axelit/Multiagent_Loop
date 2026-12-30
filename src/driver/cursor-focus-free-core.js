@@ -194,8 +194,15 @@ class OneShotDispatcher{
   // Recheck after entering the *shared* lock: the UI may have changed while waiting.
   try{requireReady(await this.driver.inspect(e.workspace))}
   catch(err){await sharedLock.release();return {ok:false,code:'LOCKED_PREFLIGHT_'+String(err.message||err)}}
+  const uuidRe=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const promptSha=sha(e.prompt);
   const progress={schema_version:1,task_token:e.task_token,task_id:e.task_id,
-   requested_mode:e.mode,prompt_hash:sha(e.prompt),transport:this.transport,
+   requested_mode:e.mode,prompt_hash:promptSha,draft_sha256:null,draft_written:false,
+   send_attempted:false,independent_receipt:false,delivery_outcome:'NOT_SENT',
+   user_draft_protected:true,composer_matches_machine_draft:null,draft_cleanup:null,
+   ...(uuidRe.test(e.conversation_id||'')?{conversation_id:e.conversation_id.toLowerCase()}:{}),
+   ...(uuidRe.test(e.generation_id||'')?{generation_id:e.generation_id.toLowerCase()}:{}),
+   transport:this.transport,
    workspace_sha256:sha(path.resolve(e.workspace).toLowerCase()),
    state:'PREPARE_INTENT',started_at:new Date().toISOString()};
   // Intent written before *any* UI mutation. A crash is never auto-replayed.
@@ -222,18 +229,30 @@ class OneShotDispatcher{
      firstHook.pickerProof(e.model_profile,await this.driver.verifyTaskModel()));
     persist('MODE_VERIFIED',{first_hook_picker_proof:picker});
    }
-   persist('COMPOSER_WRITE_INTENT');
+   persist('COMPOSER_WRITE_INTENT',{send_attempted:false,delivery_outcome:'NOT_SENT',draft_written:null,draft_sha256:promptSha});
    await this.driver.writePrompt(e.prompt);
+   persist('COMPOSER_WRITE_INTENT',{send_attempted:false,delivery_outcome:'NOT_SENT',draft_written:true,draft_sha256:promptSha});
    const actual=await this.driver.readPrompt();
-   if(normalize(actual)!==normalize(e.prompt))throw Error('PROMPT_VERIFY_FAILED');
-   persist('PREPARED',{prepared_at:new Date().toISOString()});
+   if(normalize(actual)!==normalize(e.prompt)){
+    progress.composer_matches_machine_draft=false;
+    progress.draft_cleanup='NOT_EXACT_DRAFT_PRESERVED';
+    progress.user_draft_protected=true;
+    throw Error('PROMPT_VERIFY_FAILED');
+   }
+   persist('PREPARED',{prepared_at:new Date().toISOString(),send_attempted:false,delivery_outcome:'NOT_SENT',
+    draft_written:true,draft_sha256:promptSha,composer_matches_machine_draft:true,user_draft_protected:true});
    const state=await this.driver.inspect(e.workspace);
    if(state?.no_focus_capability!==true||state?.assistant_busy===true)
      throw Error('PRE_SUBMIT_GUARD_FAILED');
-   if(normalize(await this.driver.readPrompt())!==normalize(e.prompt))
-     throw Error('PRE_SUBMIT_EDITOR_CHANGED');
+   if(normalize(await this.driver.readPrompt())!==normalize(e.prompt)){
+    progress.composer_matches_machine_draft=false;
+    progress.draft_cleanup='NOT_EXACT_DRAFT_PRESERVED';
+    progress.user_draft_protected=true;
+    throw Error('PRE_SUBMIT_EDITOR_CHANGED');
+   }
    // Durable intent precedes the *only* submit call, even if the UI times out.
-   persist('SUBMITTING',{submit_intent_at:new Date().toISOString()});
+   persist('SUBMITTING',{submit_intent_at:new Date().toISOString(),send_attempted:true,
+    independent_receipt:false,delivery_outcome:'UNKNOWN'});
    await this.driver.submit(e);
    // The UI composer is free once click completed; waiting for the model/Handoff
    // must not serialize unrelated Cursor top-level Agent conversations.
@@ -246,12 +265,17 @@ class OneShotDispatcher{
    const confirmation=proof?.verified_handoff===true?'EXACT_RESPONSE_AND_HISTORICAL_HANDOFF':
      proof?.verified_submission_transcript===true?'CURSOR_USER_TRANSCRIPT_CONFIRMED':'UNIQUE_CHAT_TOKEN_VISIBLE';
    persist('CONFIRMED',{confirmed_at:new Date().toISOString(),confirmation,
+     send_attempted:true,independent_receipt:true,delivery_outcome:'CONFIRMED',
      evidence:proof?.evidence||null});
    return {ok:true,code:'CONFIRMED',task_token:e.task_token,journal:file};
   }catch(err){
    const former=progress.state;
    const state=former==='SUBMITTING'?'AMBIGUOUS_NO_RETRY':'PAUSED_NO_RETRY';
-   persist(state,{failed_from:former,no_retry:true,...classifyDispatchFailure(err,former)});
+   persist(state,{failed_from:former,no_retry:true,
+    send_attempted:former==='SUBMITTING',
+    independent_receipt:false,
+    delivery_outcome:former==='SUBMITTING'?'UNKNOWN':'NOT_SENT',
+    ...classifyDispatchFailure(err,former)});
    return {ok:false,code:state,reason:progress.failure_code,task_token:e.task_token,journal:file};
   }finally{
    // Both dispatchers release the same native Windows file-share lease.

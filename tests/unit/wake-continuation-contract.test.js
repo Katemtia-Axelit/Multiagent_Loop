@@ -262,3 +262,248 @@ test('unknown or zero-claim continuation records remain UNKNOWN and never conver
     assert.equal(mismatchedLease.status,'CONTINUATION_REGISTERED_BINDING_MISMATCH_NO_SEND');
   }finally{f.cleanup()}
 });
+
+test('dispatch-state read model distinguishes machine draft not sent, protects user drafts, and gates single recovery',()=>{
+  const NOW = Date.parse('2026-12-30T09:00:00.000Z');
+  const at = (min) => new Date(NOW + min * 60000).toISOString();
+  const draftSha = 'A'.repeat(64);
+  const baseClaimDraft = (overrides = {}) => baseClaim({
+    status: 'DRAFT_READBACK_MISMATCH_NO_SEND',
+    receiver_status: 'DRAFT_READBACK_MISMATCH_NO_SEND',
+    receiver_exit_code: 4,
+    receiver_send_attempted: false,
+    receiver_ok: false,
+    receiver_stages: ['script_started', 'draft_written', 'draft_cleanup_cleared'],
+    receiver_machine_message_sha256: draftSha,
+    receiver_current_composer_matches_machine_message: false,
+    receiver_draft_cleanup: 'CLEARED',
+    completed_at: at(-1),
+    ...overrides
+  });
+
+  assert.equal(continuation.DISPATCH_STATE_CONTRACT_ID, 'DISPATCH_STATE_READ_MODEL_V1');
+  assert.equal(continuation.DISPATCH_STATE_FRESH_MS, 120000);
+
+  const cleared = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, conversation_id: CONV, target_thread_id: THREAD,
+    expected_workspace: WORKSPACE, expected_draft_sha256: draftSha, now: NOW, unique_target: true,
+    wakeClaims: [baseClaimDraft()]
+  });
+  assert.equal(cleared.state, continuation.DISPATCH_STATES.PROVEN_MACHINE_DRAFT_NOT_SENT);
+  assert.equal(cleared.delivery_outcome, 'NOT_SENT');
+  assert.equal(cleared.send_attempted, false);
+  assert.equal(cleared.freshness, 'FRESH');
+  assert.equal(cleared.evidence_kind, 'LIVE_EVIDENCE');
+  assert.equal(cleared.is_live, true);
+  assert.equal(cleared.draft_protection.composer_ownership, 'CLEARED_BY_EXACT_MATCH');
+  assert.equal(cleared.draft_protection.user_draft_protected, true);
+  assert.equal(cleared.recovery_suggestion.allowed, true);
+  assert.equal(cleared.recovery_suggestion.auto_replay, false);
+  assert.equal(cleared.recovery_suggestion.max_attempts, 1);
+  const unprovenTarget = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, conversation_id: CONV, target_thread_id: THREAD,
+    expected_workspace: WORKSPACE, expected_draft_sha256: draftSha, now: NOW,
+    wakeClaims: [baseClaimDraft()]
+  });
+  assert.equal(unprovenTarget.recovery_suggestion.allowed, false);
+  const unprovenHash = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, conversation_id: CONV, target_thread_id: THREAD,
+    expected_workspace: WORKSPACE, now: NOW, unique_target: true, wakeClaims: [baseClaimDraft()]
+  });
+  assert.equal(unprovenHash.recovery_suggestion.allowed, false);
+
+  const matchingDraft = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, conversation_id: CONV, target_thread_id: THREAD,
+    expected_workspace: WORKSPACE, expected_draft_sha256: draftSha, now: NOW, unique_target: true,
+    wakeClaims: [baseClaimDraft({
+      receiver_current_composer_matches_machine_message: true,
+      receiver_draft_cleanup: null
+    })]
+  });
+  assert.equal(matchingDraft.draft_protection.composer_ownership, 'PROVEN_MACHINE_DRAFT');
+  assert.equal(matchingDraft.recovery_suggestion.allowed, true);
+
+  const preservedUserDraft = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, conversation_id: CONV, target_thread_id: THREAD,
+    expected_workspace: WORKSPACE, expected_draft_sha256: draftSha, now: NOW, unique_target: true,
+    wakeClaims: [baseClaimDraft({ receiver_draft_cleanup: 'NOT_EXACT_DRAFT_PRESERVED' })]
+  });
+  assert.equal(preservedUserDraft.state, continuation.DISPATCH_STATES.PROVEN_MACHINE_DRAFT_NOT_SENT);
+  assert.equal(preservedUserDraft.draft_protection.composer_ownership, 'UNKNOWN_OR_USER');
+  assert.equal(preservedUserDraft.draft_protection.user_draft_protected, true);
+  assert.equal(preservedUserDraft.recovery_suggestion.allowed, false);
+  assert.equal(preservedUserDraft.recovery_suggestion.reason_code, 'USER_DRAFT_PROTECTED_NO_OVERWRITE');
+
+  const wrongHash = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, conversation_id: CONV, target_thread_id: THREAD,
+    expected_workspace: WORKSPACE, expected_draft_sha256: 'B'.repeat(64), now: NOW, unique_target: true,
+    wakeClaims: [baseClaimDraft()]
+  });
+  assert.equal(wrongHash.draft_protection.expected_draft_sha256_match, false);
+  assert.equal(wrongHash.recovery_suggestion.allowed, false);
+  assert.equal(wrongHash.recovery_suggestion.reason_code, 'DRAFT_HASH_MISMATCH_USER_DRAFT_PROTECTED');
+
+  const missingHash = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, conversation_id: CONV, target_thread_id: THREAD,
+    expected_workspace: WORKSPACE, now: NOW, unique_target: true,
+    wakeClaims: [baseClaimDraft({ receiver_machine_message_sha256: null })]
+  });
+  assert.equal(missingHash.state, continuation.DISPATCH_STATES.UNKNOWN);
+  assert.ok(missingHash.missing_evidence.includes('ORIGINAL_DRAFT_HASH_MISSING'));
+  assert.equal(missingHash.recovery_suggestion.allowed, false);
+
+  const composerBlocked = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, conversation_id: CONV, target_thread_id: THREAD,
+    expected_workspace: WORKSPACE, now: NOW, unique_target: true,
+    wakeClaims: [baseClaim({
+      status: 'COMPOSER_NOT_EMPTY', receiver_status: 'COMPOSER_NOT_EMPTY',
+      receiver_stages: ['post_idle_composer_pattern_verified'], completed_at: at(-1)
+    })]
+  });
+  assert.equal(composerBlocked.state, continuation.DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL);
+  assert.equal(composerBlocked.draft_protection.user_draft_protected, true);
+  assert.equal(composerBlocked.recovery_suggestion.allowed, false);
+  assert.equal(composerBlocked.recovery_suggestion.reason_code, 'USER_DRAFT_PROTECTED_NO_OVERWRITE');
+});
+
+test('dispatch-state read model lets newer verified generations supersede historical refusals and blocks unknown replay',()=>{
+  const NOW = Date.parse('2026-12-30T09:00:00.000Z');
+  const at = (min) => new Date(NOW + min * 60000).toISOString();
+  const newerGen = '22222222-2222-4222-8222-222222222222';
+  const oldRefusal = {
+    task_id: TASK_ID, task_token: TOKEN, record_kind: 'PRE_CLICK_REFUSAL',
+    attempt: 'PRE_CLICK', no_retry: true, status: 'PRIMARY_CDP_VERIFY_FAILED', observed_at: at(-10)
+  };
+  const oldRejection = {
+    task_token: TOKEN, task_id: TASK_ID, outcome: 'EXPLICIT_REJECTION',
+    reason_code: 'EVENT_MODEL_MISMATCH', model_match: false, no_retry: true, observed_at: at(-8)
+  };
+  const confirmedClaim = baseClaim({
+    status: 'WAKE_CONFIRMED', receiver_status: 'UIA_WAKE_CONFIRMED',
+    receiver_exit_code: 0, receiver_ok: true, receiver_send_attempted: true,
+    generation_id: newerGen, event: { ...baseClaim().event, generation_id: newerGen },
+    receiver_stages: ['uia_send_button_invoke_start', 'uia_send_button_invoke_returned', 'message_marker_readback_verified'],
+    completed_at: at(-1)
+  });
+
+  const superseded = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, conversation_id: CONV, target_thread_id: THREAD,
+    expected_workspace: WORKSPACE, now: NOW,
+    preClickRefusals: [oldRefusal], rejections: [oldRejection], wakeClaims: [confirmedClaim]
+  });
+  assert.equal(superseded.state, continuation.DISPATCH_STATES.SENT_OR_RUNNING);
+  assert.equal(superseded.delivery_outcome, 'CONFIRMED');
+  assert.equal(superseded.send_attempted, true);
+  assert.equal(superseded.independent_receipt, true);
+  assert.equal(superseded.ordering.sequence_status, 'ORDERED');
+  assert.equal(superseded.ordering.superseded_count, 2);
+  assert.equal(superseded.superseded_history[0].kind, 'PRE_CLICK_REFUSAL');
+  assert.equal(superseded.superseded_history[0].superseded_by_generation_id, newerGen);
+  assert.equal(superseded.recovery_suggestion.allowed, false);
+
+  const uncertainAfterRefusal = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, now: NOW,
+    preClickRefusals: [oldRefusal],
+    buildInvocations: [{
+      task_id: TASK_ID, task_token: TOKEN, status: 'BUILD_CLICK_UNCERTAIN_NO_RETRY',
+      build_intent_at: at(-1), created_at: at(-1), no_retry: true
+    }]
+  });
+  assert.equal(uncertainAfterRefusal.state, continuation.DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN);
+  assert.equal(uncertainAfterRefusal.delivery_outcome, 'UNKNOWN');
+  assert.equal(uncertainAfterRefusal.send_attempted, true);
+  assert.equal(uncertainAfterRefusal.no_retry, true);
+  assert.equal(uncertainAfterRefusal.recovery_suggestion.allowed, false);
+  assert.equal(uncertainAfterRefusal.recovery_suggestion.auto_replay, false);
+  assert.equal(uncertainAfterRefusal.superseded_history.length, 1);
+
+  const refusalAfterUnknown = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, now: NOW,
+    buildInvocations: [{
+      task_id: TASK_ID, task_token: TOKEN, status: 'BUILD_CLICK_UNCERTAIN_NO_RETRY',
+      build_intent_at: at(-5), created_at: at(-5), no_retry: true
+    }],
+    preClickRefusals: [{ ...oldRefusal, observed_at: at(-1) }]
+  });
+  assert.equal(refusalAfterUnknown.recovery_suggestion.allowed, false);
+  assert.equal(refusalAfterUnknown.recovery_suggestion.reason_code, 'LATER_ATTEMPT_EXISTS_NO_REPLAY');
+
+  const terminal = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, now: NOW,
+    preClickRefusals: [oldRefusal],
+    stoppedBuilds: [{
+      task_id: TASK_ID, task_token: TOKEN, source: 'ARCHIVED_NATIVE_BUILD_TERMINAL',
+      generation_id: newerGen, response_at: at(-1), terminal_status: 'SUCCESS', no_retry: true
+    }]
+  });
+  assert.equal(terminal.state, continuation.DISPATCH_STATES.TERMINAL);
+  assert.equal(terminal.delivery_outcome, 'UNKNOWN');
+  assert.equal(terminal.evidence_kind, 'SAVED_HISTORY');
+  assert.equal(terminal.is_live, false);
+  assert.equal(terminal.superseded_history.length, 1);
+});
+
+test('dispatch-state read model fails closed on stale, future, missing timestamps, ambiguity and conflicts',()=>{
+  const NOW = Date.parse('2026-12-30T09:00:00.000Z');
+  const at = (min) => new Date(NOW + min * 60000).toISOString();
+  const stale = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, now: NOW,
+    preClickRefusals: [{
+      task_id: TASK_ID, task_token: TOKEN, record_kind: 'PRE_CLICK_REFUSAL',
+      attempt: 'PRE_CLICK', no_retry: true, status: 'PRIMARY_CDP_VERIFY_FAILED', observed_at: at(-10)
+    }]
+  });
+  assert.equal(stale.freshness, 'STALE');
+  assert.equal(stale.evidence_kind, 'SAVED_HISTORY');
+  assert.equal(stale.is_live, false);
+  assert.ok(stale.missing_evidence.includes('EVIDENCE_EXPIRED'));
+  assert.equal(stale.recovery_suggestion.allowed, false);
+
+  const future = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, now: NOW,
+    preClickRefusals: [{
+      task_id: TASK_ID, task_token: TOKEN, record_kind: 'PRE_CLICK_REFUSAL',
+      attempt: 'PRE_CLICK', no_retry: true, status: 'PRIMARY_CDP_VERIFY_FAILED', observed_at: at(5)
+    }]
+  });
+  assert.equal(future.freshness, 'UNKNOWN');
+  assert.equal(future.is_live, false);
+  assert.ok(future.missing_evidence.includes('FUTURE_TIMESTAMP_IGNORED'));
+  assert.equal(future.recovery_suggestion.allowed, false);
+
+  const ambiguous = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, now: NOW, pool_ambiguous: true,
+    preClickRefusals: [{
+      task_id: TASK_ID, task_token: TOKEN, record_kind: 'PRE_CLICK_REFUSAL',
+      attempt: 'PRE_CLICK', no_retry: true, status: 'PRIMARY_CDP_VERIFY_FAILED', observed_at: at(-1)
+    }]
+  });
+  assert.equal(ambiguous.state, continuation.DISPATCH_STATES.UNKNOWN);
+  assert.equal(ambiguous.target_identity.unique_target, false);
+  assert.ok(ambiguous.missing_evidence.includes('POOL_TARGET_AMBIGUOUS'));
+  assert.equal(ambiguous.recovery_suggestion.allowed, false);
+
+  const conflict = continuation.classifyDispatchState({
+    task_id: TASK_ID, task_token: TOKEN, conversation_id: CONV, target_thread_id: THREAD,
+    expected_workspace: WORKSPACE, now: NOW,
+    wakeClaims: [
+      baseClaim({
+        status: 'WAKE_CONFIRMED', receiver_status: 'UIA_WAKE_CONFIRMED',
+        receiver_exit_code: 0, receiver_ok: true, receiver_send_attempted: true,
+        generation_id: GEN, event: { ...baseClaim().event, generation_id: GEN },
+        receiver_stages: ['message_marker_readback_verified'], completed_at: at(-1)
+      }),
+      baseClaim({
+        status: 'SEND_UNCERTAIN_NO_RETRY', receiver_status: 'SEND_UNCERTAIN_NO_RETRY',
+        receiver_exit_code: 5, receiver_ok: false, receiver_send_attempted: true,
+        generation_id: '33333333-3333-4333-8333-333333333333',
+        event: { ...baseClaim().event, generation_id: '33333333-3333-4333-8333-333333333333' },
+        receiver_stages: ['uia_send_button_invoke_start'], completed_at: at(-1)
+      })
+    ]
+  });
+  assert.equal(conflict.state, continuation.DISPATCH_STATES.UNKNOWN);
+  assert.equal(conflict.ordering.sequence_status, 'CONFLICT');
+  assert.ok(conflict.missing_evidence.includes('SEQUENCE_CONFLICT_DETECTED'));
+  assert.equal(conflict.recovery_suggestion.allowed, false);
+});

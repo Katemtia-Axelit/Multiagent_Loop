@@ -23,6 +23,44 @@ const UNKNOWN_RECEIVER_STATUSES = new Set([
   'SEND_UNCERTAIN_NO_RETRY', 'GITHUB_COMMENT_OUTCOME_UNKNOWN_NO_RETRY', 'ESCALATION_THROWN_NO_RETRY'
 ]);
 const UNCLAIMED_REAL_TERMINAL = 'UNCLAIMED_REAL_TERMINAL';
+const DISPATCH_STATE_CONTRACT_ID = 'DISPATCH_STATE_READ_MODEL_V1';
+const DISPATCH_STATE_FRESH_MS = 120000;
+const DISPATCH_STATES = Object.freeze({
+  PROVEN_MACHINE_DRAFT_NOT_SENT: 'PROVEN_MACHINE_DRAFT_NOT_SENT',
+  PROVEN_PRE_SEND_REFUSAL: 'PROVEN_PRE_SEND_REFUSAL',
+  SEND_ATTEMPT_UNKNOWN: 'SEND_ATTEMPT_UNKNOWN',
+  SENT_OR_RUNNING: 'SENT_OR_RUNNING',
+  TERMINAL: 'TERMINAL',
+  UNKNOWN: 'UNKNOWN'
+});
+const SEND_STAGES = new Set([
+  'uia_send_button_invoke_start', 'uia_send_button_invoke_returned',
+  'message_marker_readback_verified'
+]);
+const DRAFT_CLEANUP_VALUES = new Set([
+  'NOT_EXACT_DRAFT_PRESERVED', 'CLEARED', 'CLEAR_READBACK_FAILED', 'CLEAR_FAILED'
+]);
+const FOCUS_FREE_PRE_DRAFT_STATES = new Set([
+  'PREPARE_INTENT', 'NEW_CHAT_INTENT', 'NEW_CHAT_VERIFIED', 'MODE_CHANGE_INTENT', 'MODE_VERIFIED'
+]);
+const FOCUS_FREE_DRAFT_STATES = new Set(['COMPOSER_WRITE_INTENT', 'PREPARED']);
+const FOCUS_FREE_CONFIRMATIONS = new Set([
+  'EXACT_RESPONSE_AND_HISTORICAL_HANDOFF', 'CURSOR_USER_TRANSCRIPT_CONFIRMED', 'UNIQUE_CHAT_TOKEN_VISIBLE'
+]);
+const COMPOSER_BLOCKING_STATUSES = new Set([
+  'COMPOSER_NOT_EMPTY', 'COMPOSER_NOT_UNIQUELY_EMPTY'
+]);
+const DISPATCH_STATE_RANK = Object.freeze({
+  UNKNOWN: 0,
+  PROVEN_PRE_SEND_REFUSAL: 1,
+  PROVEN_MACHINE_DRAFT_NOT_SENT: 2,
+  SEND_ATTEMPT_UNKNOWN: 3,
+  SENT_OR_RUNNING: 4,
+  TERMINAL: 5
+});
+const MAX_MISSING_EVIDENCE = 16;
+const MAX_TIMELINE_RECORDS = 16;
+const MAX_SUPERSEDED_HISTORY = 8;
 
 const sha = value => crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
 const shaJson = value => sha(JSON.stringify(value));
@@ -533,11 +571,696 @@ function registeredTargetFromBinding(binding, projectId, options = {}) {
   });
 }
 
+function dsToken(value) {
+  return typeof value === 'string' && /^[A-Z0-9][A-Z0-9_-]{2,127}$/.test(value) ? value : null;
+}
+
+function dsTaskId(value) {
+  return typeof value === 'string' && /^[A-Z0-9][A-Z0-9_.-]{2,128}$/.test(value) ? value : null;
+}
+
+function dsUuid(value) {
+  return typeof value === 'string' && UUID.test(value) ? value.toLowerCase() : null;
+}
+
+function dsSha(value) {
+  return typeof value === 'string' && SHA256.test(value) ? value.toUpperCase() : null;
+}
+
+function dsCode(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:/-]{1,96}$/.test(value) ? value : null;
+}
+
+function normWs(value) {
+  return typeof value === 'string' && value.trim() ? norm(value).replace(/[\\/]+$/, '') : null;
+}
+
+function addMissing(missing, code) {
+  const safe = dsCode(code);
+  if (safe && missing.length < MAX_MISSING_EVIDENCE && !missing.includes(safe)) missing.push(safe);
+}
+
+function pickTimestamp(values, now, missing) {
+  const hasNow = Number.isFinite(now);
+  let best = null;
+  let futureSeen = false;
+  for (const raw of values) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) continue;
+    if (hasNow && ms > now) {
+      futureSeen = true;
+      continue;
+    }
+    if (best === null || ms > best.ms) best = { iso: new Date(ms).toISOString(), ms };
+  }
+  if (futureSeen) addMissing(missing, 'FUTURE_TIMESTAMP_IGNORED');
+  if (best === null) addMissing(missing, 'EVIDENCE_TIMESTAMP_MISSING');
+  return { at: best ? best.iso : null, at_ms: best ? best.ms : null, future: futureSeen };
+}
+
+function classifyDispatchState(input = {}) {
+  const missing = [];
+  if (Array.isArray(input.extra_missing_evidence)) {
+    for (const item of input.extra_missing_evidence) addMissing(missing, item);
+  }
+  const now = Number.isFinite(input.now) ? input.now : NaN;
+  const freshMs = Number.isSafeInteger(input.freshMs) && input.freshMs > 0
+    ? input.freshMs : DISPATCH_STATE_FRESH_MS;
+  const expectedToken = dsToken(input.task_token || input.binding?.task_token || input.lease?.task_token);
+  const expectedTaskId = dsTaskId(input.task_id || input.binding?.task_id || input.lease?.task_id);
+  const expectedConv = dsUuid(input.conversation_id || input.binding?.conversation_id || input.lease?.conversation_id);
+  const expectedGen = dsUuid(input.generation_id || input.binding?.generation_id || input.lease?.generation_id);
+  const expectedThread = dsUuid(input.target_thread_id || input.binding?.codex_thread_id || input.lease?.controller_id);
+  const expectedWsRaw = input.expected_workspace || input.binding?.expected_workspace || input.lease?.workspace_path || null;
+  const expectedWs = normWs(expectedWsRaw);
+  const expectedWsSha = typeof expectedWsRaw === 'string' && expectedWsRaw.trim()
+    ? sha(path.resolve(expectedWsRaw).toLowerCase()) : null;
+  const expectedDraftSha = dsSha(input.expected_draft_sha256 || input.binding?.expected_draft_sha256);
+  const poolAmbiguous = input.pool_ambiguous === true;
+  const explicitUniqueTarget = typeof input.unique_target === 'boolean' ? input.unique_target : null;
+  let identityConflict = false;
+
+  const checkIdentity = (rec, { checkConv = false, checkThread = false } = {}) => {
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return false;
+    if (expectedToken && rec.task_token && rec.task_token !== expectedToken) return false;
+    if (expectedTaskId && rec.task_id && rec.task_id !== expectedTaskId) {
+      identityConflict = true;
+      addMissing(missing, 'TASK_ID_CONFLICT');
+      return false;
+    }
+    const recWs = normWs(rec.workspace || rec.expected_workspace || rec.binding?.expected_workspace);
+    if (expectedWs && recWs && recWs !== expectedWs) {
+      identityConflict = true;
+      addMissing(missing, 'WORKSPACE_CONFLICT');
+      return false;
+    }
+    const recWsSha = dsSha(rec.workspace_sha256);
+    if (expectedWsSha && recWsSha && recWsSha !== expectedWsSha) {
+      identityConflict = true;
+      addMissing(missing, 'WORKSPACE_CONFLICT');
+      return false;
+    }
+    if (checkConv) {
+      const recConv = dsUuid(rec.event?.conversation_id || rec.conversation_id);
+      if (expectedConv && recConv && recConv !== expectedConv) {
+        identityConflict = true;
+        addMissing(missing, 'CONVERSATION_CONFLICT');
+        return false;
+      }
+    }
+    if (checkThread) {
+      const recThread = dsUuid(rec.binding?.codex_thread_id || rec.target_thread_id);
+      if (expectedThread && recThread && recThread !== expectedThread) {
+        identityConflict = true;
+        addMissing(missing, 'TARGET_THREAD_CONFLICT');
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const timeline = [];
+  const push = (entry) => timeline.push(entry);
+
+  for (const r of Array.isArray(input.preClickRefusals) ? input.preClickRefusals : []) {
+    if (!checkIdentity(r)) continue;
+    if (r.record_kind !== 'PRE_CLICK_REFUSAL' || r.attempt !== 'PRE_CLICK' || r.no_retry !== true) {
+      addMissing(missing, 'PRE_CLICK_REFUSAL_INVALID');
+      continue;
+    }
+    const ts = pickTimestamp([r.observed_at], now, missing);
+    const sub = dsCode(String(r.status || '').split(':').slice(0, 2).join(':')) || 'PRE_CLICK_REFUSAL';
+    push({
+      kind: 'PRE_CLICK_REFUSAL',
+      classified_state: DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL,
+      sub_status: sub,
+      at: ts.at, at_ms: ts.at_ms,
+      conversation_id: dsUuid(r.conversation_id),
+      generation_id: dsUuid(r.generation_id),
+      send_attempted: false,
+      draft_written: false,
+      draft_sha256: null,
+      composer_matches_machine_draft: null,
+      draft_cleanup: null,
+      composer_ownership: 'UNKNOWN',
+      user_draft_protected: true,
+      independent_receipt: false,
+      mismatched_event: false
+    });
+  }
+
+  for (const r of Array.isArray(input.rejections) ? input.rejections : []) {
+    if (!checkIdentity(r)) continue;
+    if (r.outcome !== 'EXPLICIT_REJECTION' || r.no_retry !== true) continue;
+    const ts = pickTimestamp([r.observed_at], now, missing);
+    const mismatched = r.conversation_match === false || r.workspace_match === false || r.model_match === false;
+    push({
+      kind: 'EVENT_REJECTION',
+      classified_state: DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL,
+      sub_status: dsCode(r.reason_code) || 'EXPLICIT_REJECTION',
+      at: ts.at, at_ms: ts.at_ms,
+      conversation_id: dsUuid(r.conversation_id),
+      generation_id: dsUuid(r.generation_id),
+      send_attempted: false,
+      draft_written: false,
+      draft_sha256: null,
+      composer_matches_machine_draft: null,
+      draft_cleanup: null,
+      composer_ownership: 'UNKNOWN',
+      user_draft_protected: true,
+      independent_receipt: false,
+      mismatched_event: mismatched
+    });
+  }
+
+  for (const j of Array.isArray(input.focusFreeJournals) ? input.focusFreeJournals : []) {
+    if (!checkIdentity(j)) continue;
+    const ts = pickTimestamp([j.confirmed_at, j.updated_at, j.submit_intent_at, j.prepared_at, j.started_at], now, missing);
+    const draftSha = dsSha(j.draft_sha256 || j.prompt_hash);
+    const jState = dsCode(j.state);
+    const failedFrom = dsCode(j.failed_from);
+    const cleanup = DRAFT_CLEANUP_VALUES.has(j.draft_cleanup) ? j.draft_cleanup : null;
+    const failureCode = dsCode(j.failure_code);
+    const base = {
+      kind: 'FOCUS_FREE_JOURNAL',
+      at: ts.at, at_ms: ts.at_ms,
+      conversation_id: dsUuid(j.conversation_id),
+      generation_id: dsUuid(j.generation_id),
+      draft_sha256: draftSha,
+      draft_cleanup: cleanup,
+      user_draft_protected: true,
+      mismatched_event: false
+    };
+    if (jState === 'CONFIRMED' && typeof j.confirmed_at === 'string' &&
+        FOCUS_FREE_CONFIRMATIONS.has(j.confirmation) && j.independent_receipt === true) {
+      push({ ...base, classified_state: DISPATCH_STATES.SENT_OR_RUNNING, sub_status: 'CONFIRMED',
+        send_attempted: true, draft_written: true, composer_matches_machine_draft: null,
+        composer_ownership: 'NONE', independent_receipt: true });
+    } else if (jState === 'SUBMITTING' || jState === 'AMBIGUOUS_NO_RETRY' ||
+        (typeof j.submit_intent_at === 'string' && j.submit_intent_at)) {
+      addMissing(missing, 'INDEPENDENT_SEND_RECEIPT_MISSING');
+      push({ ...base, classified_state: DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN,
+        sub_status: jState || 'AMBIGUOUS_NO_RETRY', send_attempted: true,
+        draft_written: j.draft_written === true ? true : (draftSha ? true : null),
+        composer_matches_machine_draft: typeof j.composer_matches_machine_draft === 'boolean'
+          ? j.composer_matches_machine_draft : null,
+        composer_ownership: 'UNKNOWN', independent_receipt: false });
+    } else if (FOCUS_FREE_DRAFT_STATES.has(jState) ||
+        (jState === 'PAUSED_NO_RETRY' && FOCUS_FREE_DRAFT_STATES.has(failedFrom))) {
+      const sendAttempted = j.send_attempted === true ? true
+        : (j.send_attempted === false ? false : null);
+      if (sendAttempted !== false) {
+        addMissing(missing, 'SEND_ATTEMPT_STATE_UNKNOWN');
+        push({ ...base, classified_state: DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN,
+          sub_status: failureCode || jState || 'PAUSED_NO_RETRY',
+          send_attempted: sendAttempted, draft_written: j.draft_written === true ? true : null,
+          composer_matches_machine_draft: null, composer_ownership: 'UNKNOWN', independent_receipt: false });
+      } else if (!draftSha) {
+        addMissing(missing, 'ORIGINAL_DRAFT_HASH_MISSING');
+        push({ ...base, classified_state: DISPATCH_STATES.UNKNOWN,
+          sub_status: failureCode || jState || 'DRAFT_HASH_MISSING',
+          send_attempted: false, draft_written: j.draft_written === true ? true : null,
+          composer_matches_machine_draft: null, composer_ownership: 'UNKNOWN', independent_receipt: false });
+      } else {
+        const mismatch = j.composer_matches_machine_draft === false ||
+          cleanup === 'NOT_EXACT_DRAFT_PRESERVED' || cleanup === 'CLEAR_FAILED' ||
+          cleanup === 'CLEAR_READBACK_FAILED' ||
+          failureCode === 'PROMPT_VERIFY_FAILED' || failureCode === 'PRE_SUBMIT_EDITOR_CHANGED';
+        const cleared = cleanup === 'CLEARED' && j.composer_matches_machine_draft === false;
+        const hashMismatch = Boolean(expectedDraftSha && draftSha !== expectedDraftSha);
+        const ownership = cleared ? 'CLEARED_BY_EXACT_MATCH'
+          : (mismatch || hashMismatch) ? 'UNKNOWN_OR_USER'
+          : (failedFrom === 'COMPOSER_WRITE_INTENT' && j.draft_written === null) ? 'UNKNOWN'
+          : 'PROVEN_MACHINE_DRAFT';
+        push({ ...base, classified_state: DISPATCH_STATES.PROVEN_MACHINE_DRAFT_NOT_SENT,
+          sub_status: failureCode || jState || 'PAUSED_NO_RETRY',
+          send_attempted: false, draft_written: typeof j.draft_written === 'boolean' ? j.draft_written : true,
+          composer_matches_machine_draft: typeof j.composer_matches_machine_draft === 'boolean'
+            ? j.composer_matches_machine_draft : (mismatch ? false : null),
+          draft_cleanup: cleanup || (mismatch && !cleared ? 'NOT_EXACT_DRAFT_PRESERVED' : null),
+          composer_ownership: ownership, independent_receipt: false });
+      }
+    } else if (FOCUS_FREE_PRE_DRAFT_STATES.has(jState) ||
+        (jState === 'PAUSED_NO_RETRY' && FOCUS_FREE_PRE_DRAFT_STATES.has(failedFrom))) {
+      const sendAttempted = j.send_attempted === true ? true
+        : (j.send_attempted === false ? false : null);
+      push({ ...base,
+        classified_state: sendAttempted === false ? DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL : DISPATCH_STATES.UNKNOWN,
+        sub_status: failureCode || jState || 'PAUSED_NO_RETRY',
+        send_attempted: sendAttempted, draft_written: false, composer_matches_machine_draft: null,
+        composer_ownership: 'UNKNOWN', independent_receipt: false });
+    } else {
+      addMissing(missing, 'FOCUS_FREE_JOURNAL_INCOMPLETE');
+      push({ ...base, classified_state: DISPATCH_STATES.UNKNOWN, sub_status: jState || 'UNKNOWN',
+        send_attempted: typeof j.send_attempted === 'boolean' ? j.send_attempted : null,
+        draft_written: typeof j.draft_written === 'boolean' ? j.draft_written : null,
+        composer_matches_machine_draft: null, composer_ownership: 'UNKNOWN', independent_receipt: false });
+    }
+  }
+
+  for (const inv of Array.isArray(input.buildInvocations) ? input.buildInvocations : []) {
+    if (!checkIdentity(inv)) continue;
+    const ts = pickTimestamp([inv.completed_at, inv.updated_at, inv.submitted_at, inv.build_intent_at, inv.created_at], now, missing);
+    const invStatus = dsCode(inv.status);
+    const base = {
+      kind: 'BUILD_INVOCATION',
+      at: ts.at, at_ms: ts.at_ms,
+      conversation_id: dsUuid(inv.conversation_id),
+      generation_id: dsUuid(inv.generation_id || inv.plan_generation_id),
+      draft_written: null,
+      draft_sha256: null,
+      composer_matches_machine_draft: null,
+      draft_cleanup: null,
+      composer_ownership: 'NONE',
+      user_draft_protected: true,
+      mismatched_event: false
+    };
+    if (invStatus === 'BUILD_CLICK_SUBMITTED' && inv.click_evidence?.clicked === true) {
+      push({ ...base, classified_state: DISPATCH_STATES.SENT_OR_RUNNING, sub_status: 'BUILD_CLICK_SUBMITTED',
+        send_attempted: true, independent_receipt: true });
+    } else if (invStatus === 'BUILD_CLICK_UNCERTAIN_NO_RETRY') {
+      addMissing(missing, 'INDEPENDENT_SEND_RECEIPT_MISSING');
+      push({ ...base, classified_state: DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN,
+        sub_status: 'BUILD_CLICK_UNCERTAIN_NO_RETRY', send_attempted: true, independent_receipt: false });
+    } else {
+      addMissing(missing, 'INVOCATION_EVIDENCE_INCOMPLETE');
+      push({ ...base, classified_state: DISPATCH_STATES.UNKNOWN,
+        sub_status: invStatus || 'INVOCATION_EVIDENCE_INCOMPLETE',
+        send_attempted: null, independent_receipt: false });
+    }
+  }
+
+  for (const c of Array.isArray(input.wakeClaims) ? input.wakeClaims : []) {
+    if (!checkIdentity(c, { checkConv: true, checkThread: true })) continue;
+    const ts = pickTimestamp([c.completed_at, c.retry_started_at, c.claimed_at, c.event?.timestamp], now, missing);
+    const stages = stageSet(c);
+    const sendStarted = [...SEND_STAGES].some(s => stages.has(s));
+    const draftSha = dsSha(c.receiver_machine_message_sha256);
+    const cleanup = DRAFT_CLEANUP_VALUES.has(c.receiver_draft_cleanup) ? c.receiver_draft_cleanup : null;
+    const status = dsCode(c.status || c.receiver_status);
+    const conv = dsUuid(c.event?.conversation_id || c.conversation_id);
+    const gen = dsUuid(c.event?.generation_id || c.generation_id);
+    const base = {
+      kind: 'WAKE_CLAIM',
+      at: ts.at, at_ms: ts.at_ms,
+      conversation_id: conv, generation_id: gen,
+      draft_sha256: draftSha, draft_cleanup: cleanup,
+      user_draft_protected: true, mismatched_event: false
+    };
+    if (c.status === 'WAKE_CONFIRMED' && c.receiver_status === 'UIA_WAKE_CONFIRMED' &&
+        c.receiver_ok === true && c.receiver_exit_code === 0 &&
+        (stages.has('message_marker_readback_verified') || c.receiver_send_attempted === true)) {
+      push({ ...base, classified_state: DISPATCH_STATES.SENT_OR_RUNNING, sub_status: 'WAKE_CONFIRMED',
+        send_attempted: true, draft_written: true, composer_matches_machine_draft: null,
+        composer_ownership: 'NONE', independent_receipt: stages.has('message_marker_readback_verified') });
+    } else if (UNKNOWN_RECEIVER_STATUSES.has(c.status) || UNKNOWN_RECEIVER_STATUSES.has(c.receiver_status) ||
+        (c.receiver_send_attempted === true && c.status !== 'WAKE_CONFIRMED' && !stages.has('message_marker_readback_verified')) ||
+        (sendStarted && c.status !== 'WAKE_CONFIRMED') ||
+        c.status === 'WAKE_RECEIVER_RUNNING_NO_RETRY') {
+      addMissing(missing, 'INDEPENDENT_SEND_RECEIPT_MISSING');
+      push({ ...base, classified_state: DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN,
+        sub_status: status || 'SEND_ATTEMPT_UNKNOWN',
+        send_attempted: c.receiver_send_attempted === true || sendStarted ? true : null,
+        draft_written: stages.has('draft_written') ? true : null,
+        composer_matches_machine_draft: typeof c.receiver_current_composer_matches_machine_message === 'boolean'
+          ? c.receiver_current_composer_matches_machine_message : null,
+        composer_ownership: 'UNKNOWN', independent_receipt: false });
+    } else if (stages.has('draft_written') || c.status === 'DRAFT_READBACK_MISMATCH_NO_SEND' ||
+        c.status === 'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND' ||
+        c.receiver_status === 'DRAFT_READBACK_MISMATCH_NO_SEND' ||
+        c.receiver_status === 'SEND_BUTTON_INVOKE_UNAVAILABLE_NO_SEND') {
+      if (c.no_retry !== true || c.receiver_send_attempted !== false || sendStarted || c.receiver_ok === true) {
+        addMissing(missing, 'SEND_ATTEMPT_STATE_UNKNOWN');
+        push({ ...base, classified_state: DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN,
+          sub_status: status || 'DRAFT_SEND_STATE_UNKNOWN',
+          send_attempted: c.receiver_send_attempted === true ? true : null,
+          draft_written: true,
+          composer_matches_machine_draft: typeof c.receiver_current_composer_matches_machine_message === 'boolean'
+            ? c.receiver_current_composer_matches_machine_message : null,
+          composer_ownership: 'UNKNOWN', independent_receipt: false });
+      } else if (!draftSha) {
+        addMissing(missing, 'ORIGINAL_DRAFT_HASH_MISSING');
+        push({ ...base, classified_state: DISPATCH_STATES.UNKNOWN,
+          sub_status: status || 'ORIGINAL_DRAFT_HASH_MISSING',
+          send_attempted: false, draft_written: true,
+          composer_matches_machine_draft: typeof c.receiver_current_composer_matches_machine_message === 'boolean'
+            ? c.receiver_current_composer_matches_machine_message : null,
+          composer_ownership: 'UNKNOWN', independent_receipt: false });
+      } else {
+        const matches = typeof c.receiver_current_composer_matches_machine_message === 'boolean'
+          ? c.receiver_current_composer_matches_machine_message : null;
+        const hashMismatch = Boolean(expectedDraftSha && draftSha !== expectedDraftSha);
+        const ownership = (cleanup === 'CLEARED' && matches === false) ? 'CLEARED_BY_EXACT_MATCH'
+          : (cleanup === 'NOT_EXACT_DRAFT_PRESERVED' || cleanup === 'CLEAR_FAILED' ||
+             cleanup === 'CLEAR_READBACK_FAILED' || hashMismatch || matches === false) ? 'UNKNOWN_OR_USER'
+          : matches === true ? 'PROVEN_MACHINE_DRAFT' : 'UNKNOWN';
+        push({ ...base, classified_state: DISPATCH_STATES.PROVEN_MACHINE_DRAFT_NOT_SENT,
+          sub_status: status || 'PROVEN_MACHINE_DRAFT_NOT_SENT',
+          send_attempted: false, draft_written: true,
+          composer_matches_machine_draft: matches,
+          composer_ownership: ownership, independent_receipt: false });
+      }
+    } else if (provenPreSendRefusal(c) ||
+        (COMPOSER_BLOCKING_STATUSES.has(c.status) && c.receiver_send_attempted === false &&
+          !sendStarted && c.no_retry === true)) {
+      push({ ...base, classified_state: DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL,
+        sub_status: status || 'PRE_SEND_REFUSAL', send_attempted: false, draft_written: false,
+        composer_matches_machine_draft: null, composer_ownership: 'UNKNOWN', independent_receipt: false });
+    } else {
+      addMissing(missing, 'WAKE_CLAIM_UNCLASSIFIED');
+      push({ ...base, classified_state: DISPATCH_STATES.UNKNOWN, sub_status: status || 'UNKNOWN',
+        send_attempted: typeof c.receiver_send_attempted === 'boolean' ? c.receiver_send_attempted : null,
+        draft_written: null, composer_matches_machine_draft: null,
+        composer_ownership: 'UNKNOWN', independent_receipt: false });
+    }
+  }
+
+  for (const s of Array.isArray(input.stoppedBuilds) ? input.stoppedBuilds : []) {
+    if (!checkIdentity(s)) continue;
+    if ((s.kind !== 'STOPPED_CURSOR_BUILD_ARCHIVE_ONLY_NO_RETRY' &&
+         s.source !== 'ARCHIVED_NATIVE_BUILD_TERMINAL') ||
+        s.no_retry !== true || s.terminal_status !== 'SUCCESS') continue;
+    const ts = pickTimestamp([s.response_at, s.observed_at], now, missing);
+    push({
+      kind: 'STOPPED_BUILD_TERMINAL',
+      classified_state: DISPATCH_STATES.TERMINAL,
+      sub_status: 'ARCHIVED_NATIVE_BUILD_TERMINAL',
+      at: ts.at, at_ms: ts.at_ms,
+      conversation_id: dsUuid(s.conversation_id),
+      generation_id: dsUuid(s.generation_id),
+      send_attempted: null,
+      draft_written: null,
+      draft_sha256: null,
+      composer_matches_machine_draft: null,
+      draft_cleanup: null,
+      composer_ownership: 'NONE',
+      user_draft_protected: true,
+      independent_receipt: false,
+      mismatched_event: false
+    });
+  }
+
+  for (const s of Array.isArray(input.settlements) ? input.settlements : []) {
+    if (!s || s.no_retry !== true) continue;
+    const tok = s.task_token || s.evidence?.task_token;
+    if (expectedToken && tok && tok !== expectedToken) continue;
+    if (s.review?.decision !== 'ACCEPTED' && !/REVIEWED|SETTLED|ACCEPTED/.test(s.status || '')) continue;
+    const ts = pickTimestamp([s.settled_at, s.review?.settled_at, s.observed_at], now, missing);
+    push({
+      kind: 'SETTLEMENT',
+      classified_state: DISPATCH_STATES.TERMINAL,
+      sub_status: dsCode(s.status) || 'REVIEWED_SETTLEMENT',
+      at: ts.at, at_ms: ts.at_ms,
+      conversation_id: dsUuid(s.evidence?.conversation_id || s.conversation_id),
+      generation_id: dsUuid(s.evidence?.generation_id || s.generation_id),
+      send_attempted: null,
+      draft_written: null,
+      draft_sha256: null,
+      composer_matches_machine_draft: null,
+      draft_cleanup: null,
+      composer_ownership: 'NONE',
+      user_draft_protected: true,
+      independent_receipt: true,
+      mismatched_event: false
+    });
+  }
+
+  for (const r of Array.isArray(input.responses) ? input.responses : []) {
+    if (!r || r.hook_event_name !== 'afterAgentResponse') continue;
+    const rConv = dsUuid(r.conversation_id);
+    const rGen = dsUuid(r.generation_id);
+    if (!rConv || !rGen) continue;
+    if (expectedConv && rConv !== expectedConv) continue;
+    const ts = pickTimestamp([r.timestamp], now, missing);
+    push({
+      kind: 'AGENT_RESPONSE',
+      classified_state: DISPATCH_STATES.SENT_OR_RUNNING,
+      sub_status: 'AGENT_RESPONSE_OBSERVED',
+      at: ts.at, at_ms: ts.at_ms,
+      conversation_id: rConv, generation_id: rGen,
+      send_attempted: true,
+      draft_written: true,
+      draft_sha256: null,
+      composer_matches_machine_draft: null,
+      draft_cleanup: null,
+      composer_ownership: 'NONE',
+      user_draft_protected: true,
+      independent_receipt: false,
+      mismatched_event: false
+    });
+  }
+
+  const timed = timeline.filter(x => x.at_ms !== null)
+    .sort((a, b) => a.at_ms - b.at_ms || DISPATCH_STATE_RANK[a.classified_state] - DISPATCH_STATE_RANK[b.classified_state]);
+  const untimed = timeline.filter(x => x.at_ms === null);
+
+  let winner = null;
+  let sequenceStatus = 'NONE';
+  let conflict = false;
+
+  if (timeline.length === 1) {
+    winner = timeline[0];
+    sequenceStatus = 'SINGLE';
+  } else if (timed.length === 0 && untimed.length > 0) {
+    sequenceStatus = 'TIE_OR_MISSING_TIMESTAMP';
+    addMissing(missing, 'EVIDENCE_TIMESTAMP_MISSING');
+    const states = new Set(untimed.map(x => x.classified_state));
+    if (states.size === 1) {
+      winner = untimed.at(-1);
+    } else if (states.has(DISPATCH_STATES.UNKNOWN) || states.has(DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN)) {
+      winner = untimed.find(x => x.classified_state === DISPATCH_STATES.UNKNOWN) ||
+        untimed.find(x => x.classified_state === DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN);
+    } else {
+      winner = [...untimed].sort((a, b) =>
+        DISPATCH_STATE_RANK[b.classified_state] - DISPATCH_STATE_RANK[a.classified_state])[0];
+    }
+  } else if (timed.length > 0) {
+    const validNonRefusal = timed.filter(x =>
+      x.classified_state !== DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL &&
+      x.classified_state !== DISPATCH_STATES.UNKNOWN);
+    const maxMs = timed.at(-1).at_ms;
+    let latestGroup = timed.filter(x => x.at_ms === maxMs);
+    const matchingLatest = latestGroup.filter(x => !x.mismatched_event);
+    if (matchingLatest.length > 0) {
+      latestGroup = matchingLatest;
+    } else if (validNonRefusal.length > 0) {
+      const altMax = validNonRefusal.at(-1).at_ms;
+      latestGroup = validNonRefusal.filter(x => x.at_ms === altMax);
+    }
+    const nonRefusalLatest = latestGroup.filter(x => x.classified_state !== DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL);
+    const distinctNonRefusalStates = new Set(nonRefusalLatest.map(x => x.classified_state));
+    const distinctNonRefusalGens = new Set(nonRefusalLatest.map(x => x.generation_id).filter(Boolean));
+    if (distinctNonRefusalStates.size > 1 && distinctNonRefusalGens.size > 1) {
+      conflict = true;
+      sequenceStatus = 'CONFLICT';
+      addMissing(missing, 'SEQUENCE_CONFLICT_DETECTED');
+    } else {
+      winner = [...latestGroup].sort((a, b) =>
+        DISPATCH_STATE_RANK[b.classified_state] - DISPATCH_STATE_RANK[a.classified_state])[0];
+      sequenceStatus = untimed.length > 0 ? 'TIE_OR_MISSING_TIMESTAMP' : 'ORDERED';
+    }
+    if (!conflict && untimed.some(x =>
+        x.classified_state === DISPATCH_STATES.UNKNOWN ||
+        x.classified_state === DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN)) {
+      const untimedBlocker = untimed.find(x => x.classified_state === DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN) ||
+        untimed.find(x => x.classified_state === DISPATCH_STATES.UNKNOWN);
+      if (winner && (winner.classified_state === DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL ||
+          winner.classified_state === DISPATCH_STATES.PROVEN_MACHINE_DRAFT_NOT_SENT)) {
+        winner = untimedBlocker;
+      }
+      sequenceStatus = 'TIE_OR_MISSING_TIMESTAMP';
+    }
+  }
+
+  let finalState = conflict ? DISPATCH_STATES.UNKNOWN : (winner ? winner.classified_state : DISPATCH_STATES.UNKNOWN);
+  if ((identityConflict || poolAmbiguous) &&
+      finalState !== DISPATCH_STATES.TERMINAL && finalState !== DISPATCH_STATES.SENT_OR_RUNNING) {
+    finalState = DISPATCH_STATES.UNKNOWN;
+    if (poolAmbiguous) addMissing(missing, 'POOL_TARGET_AMBIGUOUS');
+  }
+  if (!timeline.length) addMissing(missing, 'NO_DISPATCH_EVIDENCE');
+
+  const supersededHistory = [];
+  if (winner && !conflict && (
+      winner.classified_state === DISPATCH_STATES.SENT_OR_RUNNING ||
+      winner.classified_state === DISPATCH_STATES.TERMINAL ||
+      winner.classified_state === DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN ||
+      winner.classified_state === DISPATCH_STATES.PROVEN_MACHINE_DRAFT_NOT_SENT)) {
+    for (const r of timeline) {
+      if (r === winner) continue;
+      const isHistoricalRefusal = r.classified_state === DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL ||
+        r.kind === 'PRE_CLICK_REFUSAL' || r.kind === 'EVENT_REJECTION';
+      if (!isHistoricalRefusal) continue;
+      if (r.at_ms !== null && winner.at_ms !== null && r.at_ms > winner.at_ms) continue;
+      if (supersededHistory.length >= MAX_SUPERSEDED_HISTORY) break;
+      supersededHistory.push({
+        kind: r.kind,
+        sub_status: r.sub_status,
+        at: r.at,
+        generation_id: r.generation_id,
+        superseded_by_kind: winner.kind,
+        superseded_by_state: winner.classified_state,
+        superseded_by_at: winner.at,
+        superseded_by_generation_id: winner.generation_id
+      });
+    }
+  }
+
+  const sendAttempted = conflict ? null : (winner ? winner.send_attempted : null);
+  const independentReceipt = conflict ? false : Boolean(winner?.independent_receipt);
+  const deliveryOutcome = (finalState === DISPATCH_STATES.SENT_OR_RUNNING)
+    ? (independentReceipt ? 'CONFIRMED' : 'UNKNOWN')
+    : (finalState === DISPATCH_STATES.TERMINAL)
+      ? (winner?.kind === 'STOPPED_BUILD_TERMINAL' ? 'UNKNOWN' : (independentReceipt ? 'CONFIRMED' : 'UNKNOWN'))
+      : (finalState === DISPATCH_STATES.PROVEN_MACHINE_DRAFT_NOT_SENT ||
+         finalState === DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL)
+        ? (sendAttempted === false ? 'NOT_SENT' : 'UNKNOWN')
+        : 'UNKNOWN';
+
+  const observedAt = winner?.at || (timed.length ? timed.at(-1).at : null);
+  let freshness = 'UNKNOWN';
+  if (Number.isFinite(now) && observedAt) {
+    const obsMs = Date.parse(observedAt);
+    freshness = obsMs > now ? 'UNKNOWN' : (now - obsMs <= freshMs ? 'FRESH' : 'STALE');
+  }
+  if (freshness === 'STALE') addMissing(missing, 'EVIDENCE_EXPIRED');
+  const evidenceKind = (freshness === 'FRESH' &&
+      finalState !== DISPATCH_STATES.TERMINAL && finalState !== DISPATCH_STATES.UNKNOWN)
+    ? 'LIVE_EVIDENCE'
+    : (freshness === 'STALE' || finalState === DISPATCH_STATES.TERMINAL) ? 'SAVED_HISTORY' : 'UNKNOWN';
+  const isLive = freshness === 'FRESH' && evidenceKind === 'LIVE_EVIDENCE';
+
+  const draftSha = winner?.draft_sha256 || null;
+  const expectedDraftShaMatch = (expectedDraftSha && draftSha) ? (draftSha === expectedDraftSha) : null;
+  const composerOwnership = conflict ? 'UNKNOWN' : (winner?.composer_ownership || 'UNKNOWN');
+  const userDraftProtected = winner ? winner.user_draft_protected !== false : true;
+  const hasUnknownSendAttempt = timeline.some(r =>
+    r !== winner && r.classified_state === DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN);
+  const hasLaterAttemptOrUnknown = hasUnknownSendAttempt || timeline.some(r => r !== winner && (
+    r.send_attempted === true ||
+    r.classified_state === DISPATCH_STATES.SENT_OR_RUNNING ||
+    r.classified_state === DISPATCH_STATES.TERMINAL
+  ) && (r.at_ms === null || winner?.at_ms === null || r.at_ms >= winner.at_ms));
+  const uniqueTarget = (poolAmbiguous || identityConflict) ? false : explicitUniqueTarget;
+
+  let recoverySuggestion = {
+    allowed: false,
+    auto_replay: false,
+    max_attempts: 0,
+    action: null,
+    via: null,
+    reason_code: 'EVIDENCE_INSUFFICIENT_NO_RETRY'
+  };
+  if (conflict) recoverySuggestion.reason_code = 'SEQUENCE_CONFLICT_NO_RETRY';
+  else if (identityConflict) recoverySuggestion.reason_code = 'TARGET_IDENTITY_CONFLICT_NO_RETRY';
+  else if (poolAmbiguous || uniqueTarget === false) recoverySuggestion.reason_code = 'TARGET_NOT_UNIQUE_NO_RETRY';
+  else if (finalState === DISPATCH_STATES.SEND_ATTEMPT_UNKNOWN) recoverySuggestion.reason_code = 'SEND_ATTEMPT_UNKNOWN_NO_REPLAY';
+  else if (finalState === DISPATCH_STATES.SENT_OR_RUNNING) recoverySuggestion.reason_code = 'ALREADY_SENT_OR_RUNNING';
+  else if (finalState === DISPATCH_STATES.TERMINAL) recoverySuggestion.reason_code = 'ALREADY_TERMINAL';
+  else if (finalState === DISPATCH_STATES.UNKNOWN) recoverySuggestion.reason_code = 'EVIDENCE_INSUFFICIENT_NO_RETRY';
+  else if (sendAttempted !== false) recoverySuggestion.reason_code = 'SEND_ATTEMPT_STATE_NOT_FALSE';
+  else if (!expectedToken) recoverySuggestion.reason_code = 'TASK_TOKEN_MISSING';
+  else if (freshness !== 'FRESH') {
+    recoverySuggestion.reason_code = freshness === 'STALE' ? 'EVIDENCE_STALE_NO_RECOVERY' : 'EVIDENCE_TIMESTAMP_UNKNOWN';
+  } else if (hasLaterAttemptOrUnknown) recoverySuggestion.reason_code = 'LATER_ATTEMPT_EXISTS_NO_REPLAY';
+  else if (uniqueTarget !== true || !expectedTaskId || !expectedThread || !expectedWs)
+    recoverySuggestion.reason_code = 'TARGET_NOT_PROVEN_UNIQUE_NO_RETRY';
+  else if (finalState === DISPATCH_STATES.PROVEN_MACHINE_DRAFT_NOT_SENT) {
+    if (!draftSha) recoverySuggestion.reason_code = 'ORIGINAL_DRAFT_HASH_MISSING';
+    else if (expectedDraftShaMatch === false) recoverySuggestion.reason_code = 'DRAFT_HASH_MISMATCH_USER_DRAFT_PROTECTED';
+    else if (expectedDraftShaMatch !== true) recoverySuggestion.reason_code = 'DRAFT_HASH_UNPROVEN_USER_DRAFT_PROTECTED';
+    else if (composerOwnership !== 'PROVEN_MACHINE_DRAFT' && composerOwnership !== 'CLEARED_BY_EXACT_MATCH') {
+      recoverySuggestion.reason_code = 'USER_DRAFT_PROTECTED_NO_OVERWRITE';
+    } else {
+      recoverySuggestion = {
+        allowed: true,
+        auto_replay: false,
+        max_attempts: 1,
+        action: 'CONTROLLER_REVIEW_AND_SINGLE_SUPPORTED_RECOVERY',
+        via: 'EXISTING_SUPPORTED_RUNNER_OR_SINGLE_FORMAL_HANDOFF',
+        reason_code: 'PROVEN_MACHINE_DRAFT_NOT_SENT_UNIQUE_TARGET'
+      };
+    }
+  } else if (finalState === DISPATCH_STATES.PROVEN_PRE_SEND_REFUSAL) {
+    if (COMPOSER_BLOCKING_STATUSES.has(winner?.sub_status)) {
+      recoverySuggestion.reason_code = 'USER_DRAFT_PROTECTED_NO_OVERWRITE';
+    } else if (winner?.kind === 'EVENT_REJECTION') {
+      recoverySuggestion.reason_code = 'EVENT_REJECTION_NO_AUTO_RECOVERY';
+    } else {
+      recoverySuggestion = {
+        allowed: true,
+        auto_replay: false,
+        max_attempts: 1,
+        action: 'CONTROLLER_REVIEW_AND_SINGLE_SUPPORTED_RECOVERY',
+        via: 'EXISTING_SUPPORTED_RUNNER_OR_SINGLE_FORMAL_HANDOFF',
+        reason_code: 'PROVEN_PRE_SEND_REFUSAL_UNIQUE_TARGET'
+      };
+    }
+  }
+
+  const orderedRecords = [...timed, ...untimed].slice(-MAX_TIMELINE_RECORDS).map(r => ({
+    kind: r.kind,
+    state: r.classified_state,
+    sub_status: r.sub_status,
+    at: r.at,
+    generation_id: r.generation_id,
+    send_attempted: r.send_attempted
+  }));
+
+  return {
+    schema_version: 1,
+    contract_id: DISPATCH_STATE_CONTRACT_ID,
+    read_only: true,
+    no_retry: true,
+    state: finalState,
+    sub_status: conflict ? 'SEQUENCE_CONFLICT' : (winner?.sub_status || null),
+    delivery_outcome: deliveryOutcome,
+    send_attempted: sendAttempted,
+    independent_receipt: independentReceipt,
+    observed_at: observedAt,
+    freshness,
+    evidence_kind: evidenceKind,
+    is_live: isLive,
+    target_identity: {
+      task_id: expectedTaskId,
+      task_token: expectedToken,
+      conversation_id: dsUuid(winner?.conversation_id || expectedConv),
+      generation_id: dsUuid(winner?.generation_id || expectedGen),
+      target_thread_id: expectedThread,
+      unique_target: uniqueTarget,
+      identity_conflict: identityConflict
+    },
+    draft_protection: {
+      draft_written: winner ? winner.draft_written : null,
+      machine_draft_sha256: draftSha,
+      expected_draft_sha256_match: expectedDraftShaMatch,
+      composer_matches_machine_draft: winner ? winner.composer_matches_machine_draft : null,
+      draft_cleanup: winner ? winner.draft_cleanup : null,
+      composer_ownership: composerOwnership,
+      user_draft_protected: userDraftProtected
+    },
+    ordering: {
+      basis: 'VERIFIED_EVIDENCE_TIMESTAMP_AND_GENERATION',
+      sequence_status: sequenceStatus,
+      earliest_evidence_at: timed.length ? timed[0].at : null,
+      latest_evidence_at: timed.length ? timed.at(-1).at : null,
+      record_count: timeline.length,
+      superseded_count: supersededHistory.length,
+      records: orderedRecords
+    },
+    superseded_history: supersededHistory,
+    missing_evidence: missing,
+    recovery_suggestion: recoverySuggestion
+  };
+}
+
 module.exports = {
   claimIdFor, provenPreSendRefusal, unconfirmedSend, settledByReview, matchesRegisteredTarget,
   classifyContinuation, observedRealTerminal, buildContinuationDetails,
   verifiedIdentity, planArtifactIdentity, selectActualWorkGeneration, observedFallback,
   classifyObservedContinuation, buildObservedContinuationDetails, observedEventMessageId,
   registeredTargetFromBinding,
+  classifyDispatchState, DISPATCH_STATE_CONTRACT_ID, DISPATCH_STATE_FRESH_MS, DISPATCH_STATES,
   DRAFT_STAGES, UNCLAIMED_REAL_TERMINAL
 };

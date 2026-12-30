@@ -264,3 +264,67 @@ test('panel queue rows link to same task/run event filtering without rendering p
   assert.equal(elements['task-log-list'].children.length, 1);
   assert.doesNotMatch(JSON.stringify(elements), /PRIVATE_/);
 });
+
+test('queue read model exposes contract id, supersedes historical refusals, and never marks stale records live', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'control-queue-311-'));
+  const tokenSuperseded = 'DOT_INFRA_311_SUPERSEDED_20261230';
+  const taskSuperseded = 'DOT-INFRA-311-SUPERSEDED-20261230';
+  const tokenUnknown = 'DOT_INFRA_311_UNKNOWN_SEND_20261230';
+  const taskUnknown = 'DOT-INFRA-311-UNKNOWN-SEND-20261230';
+  const tokenDraft = 'DOT_INFRA_311_DRAFT_NOT_SENT_20261230';
+  const taskDraft = 'DOT-INFRA-311-DRAFT-NOT-SENT-20261230';
+  try {
+    writeJson(root, 'state/cursor-build-refusals/' + tokenSuperseded + '.json', {
+      task_id: taskSuperseded, task_token: tokenSuperseded, record_kind: 'PRE_CLICK_REFUSAL',
+      attempt: 'PRE_CLICK', no_retry: true, status: 'PRIMARY_CDP_VERIFY_FAILED', observed_at: time(-10)
+    });
+    writeJson(root, 'state/cursor-build-invocations/' + tokenSuperseded + '.json', {
+      task_id: taskSuperseded, task_token: tokenSuperseded, status: 'BUILD_CLICK_SUBMITTED',
+      click_evidence: { clicked: true }, submitted_at: time(-1), no_retry: true
+    });
+    writeJson(root, 'state/cursor-focus-free/' + tokenUnknown + '.json', {
+      schema_version: 1, task_id: taskUnknown, task_token: tokenUnknown, state: 'AMBIGUOUS_NO_RETRY',
+      submit_intent_at: time(-1), updated_at: time(-1), no_retry: true, prompt: 'SECRET_PROMPT_BODY'
+    });
+    writeJson(root, 'state/cursor-wake-event-claims/draft.json', {
+      schema_version: 1, status: 'DRAFT_READBACK_MISMATCH_NO_SEND', no_retry: true,
+      task_id: taskDraft, task_token: tokenDraft, phase: 'PlanReady',
+      receiver_status: 'DRAFT_READBACK_MISMATCH_NO_SEND', receiver_exit_code: 4,
+      receiver_ok: false, receiver_send_attempted: false,
+      receiver_stages: ['draft_written', 'draft_cleanup_cleared'],
+      receiver_machine_message_sha256: 'D'.repeat(64),
+      receiver_current_composer_matches_machine_message: false,
+      receiver_draft_cleanup: 'CLEARED',
+      completed_at: time(-1)
+    });
+    writeJson(root, 'state/cursor-build-refusals/broken.json', '{not-json');
+
+    const result = readControlQueue({ dataRoot: root, now: NOW });
+    assert.equal(result.read_only_contract, 'DISPATCH_STATE_READ_MODEL_V1');
+    const sup = result.items.find(x => x.task_token === tokenSuperseded);
+    assert.equal(sup.dispatch_state.state, 'SENT_OR_RUNNING');
+    assert.equal(sup.dispatch_state.superseded_history.length, 1);
+    assert.equal(sup.dispatch_state.superseded_history[0].kind, 'PRE_CLICK_REFUSAL');
+    assert.equal(sup.dispatch_state.recovery_suggestion.allowed, false);
+
+    const unk = result.items.find(x => x.task_token === tokenUnknown);
+    assert.equal(unk.dispatch_state.state, 'SEND_ATTEMPT_UNKNOWN');
+    assert.equal(unk.dispatch_state.send_attempted, true);
+    assert.equal(unk.dispatch_state.recovery_suggestion.allowed, false);
+    assert.equal(JSON.stringify(result).includes('SECRET_PROMPT_BODY'), false);
+
+    const draft = result.items.find(x => x.task_token === tokenDraft);
+    assert.equal(draft.dispatch_state.state, 'PROVEN_MACHINE_DRAFT_NOT_SENT');
+    assert.equal(draft.dispatch_state.delivery_outcome, 'NOT_SENT');
+    // The queue has not independently verified a unique live target or draft hash.
+    assert.equal(draft.dispatch_state.recovery_suggestion.allowed, false);
+    assert.equal(draft.dispatch_state.recovery_suggestion.auto_replay, false);
+
+    const stale = readControlQueue({ dataRoot: root, now: NOW + 10 * 60000 });
+    const staleDraft = stale.items.find(x => x.task_token === tokenDraft);
+    assert.equal(staleDraft.dispatch_state.freshness, 'STALE');
+    assert.equal(staleDraft.dispatch_state.is_live, false);
+    assert.equal(staleDraft.dispatch_state.evidence_kind, 'SAVED_HISTORY');
+    assert.equal(staleDraft.dispatch_state.recovery_suggestion.allowed, false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

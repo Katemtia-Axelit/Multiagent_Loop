@@ -365,5 +365,79 @@ test('pre-click evidence remains task scoped and never proves draft ownership or
     assert.equal(r.draft_ownership, 'UNKNOWN');
     writeJson(root, 'state/cursor-build-invocations/' + token + '.json', {});
     assert.equal(readBuildRefusal(root, token, task).delivery, 'UNKNOWN');
+    const staleRefusal = readBuildRefusal(root, token, task, { now: Date.parse('2026-12-30T08:30:00Z') });
+    assert.equal(staleRefusal.freshness, 'STALE');
+    assert.equal(staleRefusal.evidence_kind, 'SAVED_HISTORY');
+    assert.equal(staleRefusal.delivery, 'UNKNOWN');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('control-status exposes read-only dispatch_state_contract and marks historical refusals superseded', async () => {
+  const crypto = require('node:crypto');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'control-status-311-'));
+  const codeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'control-status-311-code-'));
+  const token = 'DOT_INFRA_311_STATUS_TEST_20261230';
+  const taskId = 'DOT-INFRA-311-STATUS-TEST-20261230';
+  const gen = '44444444-4444-4444-8444-444444444444';
+  const now = Date.parse('2026-12-30T09:00:00.000Z');
+  const at = (m) => new Date(now + m * 60000).toISOString();
+  try {
+    fs.mkdirSync(path.join(codeRoot, 'src', 'dispatcher'), { recursive: true });
+    fs.mkdirSync(path.join(codeRoot, 'src', 'dispatch'), { recursive: true });
+    fs.writeFileSync(path.join(codeRoot, 'src', 'dispatcher', 'dispatcher-cli.js'), '');
+    fs.writeFileSync(path.join(codeRoot, 'src', 'dispatch', 'controller-dispatch-task.js'), '');
+    writeJson(root, 'state/cursor-build-refusals/' + token + '.json', {
+      task_id: taskId, task_token: token, record_kind: 'PRE_CLICK_REFUSAL',
+      attempt: 'PRE_CLICK', no_retry: true, status: 'PRIMARY_CDP_VERIFY_FAILED', observed_at: at(-10)
+    });
+    writeJson(root, 'state/cursor-build-invocations/' + token + '.json', {
+      task_id: taskId, task_token: token, status: 'BUILD_CLICK_SUBMITTED',
+      click_evidence: { clicked: true }, submitted_at: at(-1), no_retry: true
+    });
+    const status = await readControlStatus({
+      dataRoot: root, codeRoot, now, env: {},
+      mihomoStatusReader: async () => ({ state: 'UNKNOWN', reason: 'TEST_NO_MIHOMO' })
+    });
+    assert.deepEqual(status.dispatch_state_contract, {
+      contract_id: 'DISPATCH_STATE_READ_MODEL_V1',
+      schema_version: 1,
+      read_only: true,
+      fresh_ms: 120000,
+      observed_at: at(0)
+    });
+    const slot = status.dynamic_slots.slots.find(s => s.task_token === token);
+    assert.ok(slot);
+    assert.equal(slot.dispatch_state.state, 'SENT_OR_RUNNING');
+    assert.equal(slot.build_refusal.superseded, true);
+    assert.equal(slot.build_refusal.superseded_by, 'SENT_OR_RUNNING');
+
+    const proofObj = {
+      kind: 'STOPPED_CURSOR_BUILD_ARCHIVE_ONLY_NO_RETRY', task_id: taskId, task_token: token,
+      generation_id: gen, response_at: at(-1), terminal_status: 'SUCCESS',
+      delivery_outcome: 'UNKNOWN', no_retry: true
+    };
+    const proofText = JSON.stringify(proofObj);
+    const proofSha = crypto.createHash('sha256').update(proofText).digest('hex').toUpperCase();
+    const recDir = path.join(root, 'state', 'worker-pool', 'recovery-evidence');
+    fs.mkdirSync(recDir, { recursive: true });
+    fs.writeFileSync(path.join(recDir, token + '.stopped-build.json'), proofText);
+    writeJson(root, 'state/worker-pool/recovery-evidence/' + token + '.stopped-build-status.json', {
+      ...proofObj, evidence_sha256: proofSha
+    });
+    const termSlots = readDynamicSlots({
+      now, dataRoot: root,
+      queue: { items: [{ task_token: token, task_id: taskId, source: 'dispatches/x.json', source_at: at(-1) }] },
+      runSummaries: { projects: [] }, events: { items: [] }, taskLog: { tasks: [] },
+      system: { active_task_routes: { tasks: [] } }
+    });
+    const termSlot = termSlots.slots.find(s => s.task_token === token);
+    assert.equal(termSlot.dispatch_state.state, 'TERMINAL');
+    assert.equal(termSlot.evidence_kind, 'SAVED_HISTORY');
+    assert.equal(termSlot.dispatch_state.is_live, false);
+    assert.equal(termSlot.build_refusal.superseded, true);
+    assert.equal(termSlot.build_refusal.superseded_by, 'TERMINAL');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(codeRoot, { recursive: true, force: true });
+  }
 });
