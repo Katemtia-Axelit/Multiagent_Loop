@@ -251,6 +251,13 @@ function canAdmit(config, leases, workspaceLocks, request, { registeredWorkspace
       .map(l => l.target_key).filter(Boolean));
     if (activeTargets.has(target.target_key))
       return { ok: false, code: 'POOL_SLOT_BUSY_OR_UNKNOWN', no_retry: true };
+    // A different logical target key does not prove a different physical browser target.
+    const physicalConflict = record => target.browser_key && record.browser_key === target.browser_key &&
+      ((target.window_id && record.window_id === target.window_id) ||
+       (target.cdp_page_id && record.cdp_page_id === target.cdp_page_id));
+    if (leases.some(l => ['RESERVED', 'ACTIVE', 'UNKNOWN', 'DRAINING'].includes(l.state) && physicalConflict(l)) ||
+        workspaceLocks.some(physicalConflict))
+      return { ok: false, code: 'POOL_SLOT_BUSY_OR_UNKNOWN', no_retry: true };
   }
   const workspace = normalizeWorkspace(candidate.workspace_path);
   const active = leases.filter(l =>

@@ -816,3 +816,23 @@ test('same controller can register separate AGY slots and hold independent exact
   assert.equal(store.acquireSlotLease(root, leaseReq('shared-worker-a', '000204')).code, 'POOL_SLOT_BUSY_OR_UNKNOWN');
   assert.equal(store.acquireSlotLease(root, { ...leaseReq('shared-worker-b', '000205'), executor: 'cursor' }).ok, false);
 });
+
+test('cross-executor leases reject reused physical Cursor windows or pages across distinct AGY slots', () => {
+  const root = newRoot(), a = mk('physical-a'), b = mk('physical-b');
+  const req = (id, dir, worker) => ({ ...request(id, dir, worker),
+    resource: { worker_id: worker, project_id: 'proj-agy', controller_id: 'ctl-shared' },
+    capabilities: { executors: ['agy-cli', 'cursor'] } });
+  assert.equal(store.registerDynamicWorkspace(root, req('physical-slot-a', a, 'physical-worker-a'), guard(0)).ok, true);
+  assert.equal(store.registerDynamicWorkspace(root, req('physical-slot-b', b, 'physical-worker-b'), guard(1)).ok, true);
+  const obs = (worker_id, workspace_path, window_id, cdp_page_id) => ({
+    worker_id, workspace_path, window_id, cdp_page_id, evidence: true });
+  const first = store.acquireSlotLease(root, { ...leaseReq('physical-worker-a', '000301'), executor: 'cursor' },
+    { observationsByWorker: [obs('physical-worker-a', a, '123456', 'PAGE_AAAAAAAA')] });
+  assert.equal(first.ok, true);
+  const attempt = (window, page) => store.acquireSlotLease(root,
+    { ...leaseReq('physical-worker-b', '000302'), executor: 'cursor' },
+    { observationsByWorker: [obs('physical-worker-b', b, window, page)] });
+  assert.equal(attempt('123456', 'PAGE_BBBBBBBB').code, 'POOL_SLOT_BUSY_OR_UNKNOWN');
+  assert.equal(attempt('654321', 'PAGE_AAAAAAAA').code, 'POOL_SLOT_BUSY_OR_UNKNOWN');
+  assert.equal(attempt('654321', 'PAGE_BBBBBBBB').ok, true);
+});
