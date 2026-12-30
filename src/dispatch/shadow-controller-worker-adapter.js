@@ -54,6 +54,14 @@ const DEFAULT_MAX_DECISION_AGE_MS = 5 * 60 * 1000;
 const DEFAULT_MAX_FUTURE_SKEW_MS = 60 * 1000;
 const DEFAULT_RECEIPT_WAIT_TIMEOUT_MS = 90 * 1000;
 const DEFAULT_RECEIPT_POLL_INTERVAL_MS = 250;
+const CALLER_CALLBACK_CLAIM_FIELDS = Object.freeze([
+  'callback_verified',
+  'real_cursor_receipt_claimed',
+  'real_cursor_received',
+  'recipient_received',
+  'recipient_processed',
+  'wake_confirmed'
+]);
 
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
 
@@ -365,18 +373,12 @@ function validateShadowOriginProof(switchEvidence, origin, {
   return { ok: true, normalized };
 }
 
-/**
- * Verify identity, origin preservation (allowing an active production Codex
- * origin), structured AGY decision binding, independently verifiable isolated
- * target/lease quiescence, and AGY Gemini quota policy.
- */
-function verifyIsolatedDeputyAdmission({
+function verifyIsolatedDeputyIdentityAndDecision({
   request,
   controlState = null,
   switchEvidence,
   dataRoot,
   targetWorkspace = null,
-  workerId = null,
   now = () => new Date(),
   maxDecisionAgeMs = DEFAULT_MAX_DECISION_AGE_MS,
   maxFutureSkewMs = DEFAULT_MAX_FUTURE_SKEW_MS,
@@ -475,20 +477,6 @@ function verifyIsolatedDeputyAdmission({
     return originProofCheck;
   }
 
-  const quiescenceCheck = verifyIsolatedTargetQuiescence({
-    dataRoot,
-    targetWorkspace: targetWorkspace || request.target_workspace,
-    workerId,
-    taskToken: request.task_token,
-    now,
-    isolatedQuiescenceEvidence: switchEvidence.isolated_quiescence,
-    maxAgeMs: maxDecisionAgeMs,
-    maxFutureSkewMs
-  });
-  if (!quiescenceCheck.ok) {
-    return quiescenceCheck;
-  }
-
   const quotaEval = evaluateControllerAction({
     action: 'EVALUATE_ORDINARY_WORKER_DISPATCH',
     requestedModel: modelSpec.model,
@@ -519,14 +507,73 @@ function verifyIsolatedDeputyAdmission({
 
   return {
     ok: true,
-    code: 'ISOLATED_DEPUTY_ADMISSION_VERIFIED',
     origin_controller: origin,
     deputy_controller: deputy,
     quota_evaluation: quotaEval,
     origin_proof: originProofCheck.normalized,
-    isolated_quiescence: quiescenceCheck,
     decision_sha256: decisionCheck.decision_sha256,
     decision_issued_at: new Date(issuedMs).toISOString()
+  };
+}
+
+/**
+ * Verify identity, origin preservation (allowing an active production Codex
+ * origin), structured AGY decision binding, independently verifiable isolated
+ * target/lease quiescence, and AGY Gemini quota policy.
+ */
+function verifyIsolatedDeputyAdmission({
+  request,
+  controlState = null,
+  switchEvidence,
+  dataRoot,
+  targetWorkspace = null,
+  workerId = null,
+  now = () => new Date(),
+  maxDecisionAgeMs = DEFAULT_MAX_DECISION_AGE_MS,
+  maxFutureSkewMs = DEFAULT_MAX_FUTURE_SKEW_MS,
+  publicAgyEvidence = undefined,
+  publicAgyJournal = undefined,
+  publicEvidenceFilter = undefined
+} = {}) {
+  const verified = verifyIsolatedDeputyIdentityAndDecision({
+    request,
+    controlState,
+    switchEvidence,
+    dataRoot,
+    targetWorkspace,
+    now,
+    maxDecisionAgeMs,
+    maxFutureSkewMs,
+    publicAgyEvidence,
+    publicAgyJournal,
+    publicEvidenceFilter
+  });
+  if (!verified.ok) return verified;
+
+  const quiescenceCheck = verifyIsolatedTargetQuiescence({
+    dataRoot,
+    targetWorkspace: targetWorkspace || request.target_workspace,
+    workerId,
+    taskToken: request.task_token,
+    now,
+    isolatedQuiescenceEvidence: switchEvidence.isolated_quiescence,
+    maxAgeMs: maxDecisionAgeMs,
+    maxFutureSkewMs
+  });
+  if (!quiescenceCheck.ok) {
+    return quiescenceCheck;
+  }
+
+  return {
+    ok: true,
+    code: 'ISOLATED_DEPUTY_ADMISSION_VERIFIED',
+    origin_controller: verified.origin_controller,
+    deputy_controller: verified.deputy_controller,
+    quota_evaluation: verified.quota_evaluation,
+    origin_proof: verified.origin_proof,
+    isolated_quiescence: quiescenceCheck,
+    decision_sha256: verified.decision_sha256,
+    decision_issued_at: verified.decision_issued_at
   };
 }
 
@@ -648,6 +695,338 @@ async function waitForDetachedReceipt({
   }
 }
 
+function verifyDeputyManifestBinding({
+  messageId,
+  manifest,
+  route,
+  effectiveSwitchEvidence
+}) {
+  const targetWorkspace = manifest.workspace === undefined ? WORKSPACE : manifest.workspace;
+  if (manifest.schema_version !== 1 ||
+      manifest.task_id !== route.task_id ||
+      manifest.task_token !== route.task_token ||
+      manifest.batch_id !== route.target_batch_id ||
+      (manifest.plan_token !== undefined && manifest.plan_token !== route.plan_token) ||
+      canonicalWorkspacePath(targetWorkspace) !== canonicalWorkspacePath(route.target_workspace) ||
+      (manifest.executor || 'cursor') !== 'cursor' ||
+      manifest.codex_thread_id !== route.origin_controller.session_id ||
+      !controllerIdentityEqual(manifest.controller_identity, route.deputy_controller)) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_MANIFEST_BINDING_MISMATCH_NO_SEND',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+
+  if (computeRunnerManifestSha256(manifest) !== route.runner_manifest_sha256) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_MANIFEST_HASH_MISMATCH_NO_SEND',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+
+  const expectedIsoBinding = {
+    schema_version: 1,
+    mode: 'ISOLATED_DEPUTY_DISPATCH',
+    message_id: messageId,
+    request_id: route.request_id,
+    task_id: route.task_id,
+    task_token: route.task_token,
+    plan_token: route.plan_token,
+    decision_sha256: route.decision_sha256
+  };
+  if (manifest.isolated_deputy_dispatch !== undefined) {
+    const actualIso = manifest.isolated_deputy_dispatch;
+    const expectedKeys = Object.keys(expectedIsoBinding);
+    const matchesIso = actualIso && typeof actualIso === 'object' && !Array.isArray(actualIso) &&
+      Object.keys(actualIso).length === expectedKeys.length &&
+      expectedKeys.every((k) => actualIso[k] === expectedIsoBinding[k]);
+    if (!matchesIso) {
+      return {
+        ok: false,
+        code: 'ISOLATED_DEPUTY_MANIFEST_BINDING_MISMATCH_NO_SEND',
+        message_id: messageId,
+        no_retry: true
+      };
+    }
+  }
+
+  const manifestToWrite = {
+    ...manifest,
+    controller_switch_evidence: effectiveSwitchEvidence,
+    isolated_deputy_dispatch: expectedIsoBinding
+  };
+  if (computeRunnerManifestSha256(manifestToWrite) !== route.runner_manifest_sha256) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_MANIFEST_HASH_MISMATCH_NO_SEND',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+  return { ok: true, manifestToWrite, expectedIsoBinding };
+}
+
+function hasCallerCallbackClaims(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  return CALLER_CALLBACK_CLAIM_FIELDS.some((field) =>
+    Object.prototype.hasOwnProperty.call(obj, field)
+  );
+}
+
+/**
+ * Explicitly, idempotently, and transactionally provision the isolated
+ * workspace hook config and registration for an accepted deputy dispatch
+ * without triggering Runner preflight/execution or claiming Cursor receipt.
+ */
+function provisionIsolatedDeputyHookBinding(options = {}) {
+  const {
+    provision = false,
+    messageId,
+    dataRoot,
+    manifest,
+    promptBody,
+    switchEvidence,
+    workerId,
+    identitySha256,
+    leaseEpoch,
+    runtimeRoot,
+    runtimeCommit,
+    hookAdapter = null,
+    browserKey = undefined,
+    targetKey = undefined,
+    windowId = undefined,
+    cdpPageId = undefined,
+    trustedRepo = undefined,
+    verifyPinnedRuntimeFn = verifyPinnedRuntime,
+    productionRoot = undefined,
+    registryView = undefined,
+    requirePoolResource = true,
+    requireActiveLease = true,
+    requireTaskBinding = false,
+    checkRuntimeQuiescence = true,
+    codeRoot = CODE_ROOT,
+    now = () => new Date(),
+    maxDecisionAgeMs = DEFAULT_MAX_DECISION_AGE_MS,
+    publicAgyEvidence = undefined,
+    publicAgyJournal = undefined,
+    publicEvidenceFilter = undefined
+  } = options;
+
+  if (provision !== true) {
+    return { ok: false, code: 'ISOLATED_HOOK_PROVISION_OPT_IN_REQUIRED_NO_SEND', no_retry: true };
+  }
+  if (hasCallerCallbackClaims(options) || hasCallerCallbackClaims(manifest) ||
+      hasCallerCallbackClaims(manifest?.isolated_deputy_dispatch)) {
+    return { ok: false, code: 'ISOLATED_HOOK_CALLER_CLAIM_FORBIDDEN_NO_SEND', no_retry: true };
+  }
+
+  let isolatedRoot;
+  try {
+    isolatedRoot = assertIsolatedDataRoot(dataRoot);
+  } catch (error) {
+    return { ok: false, code: error.code || 'ISOLATED_DATA_ROOT_REQUIRED_NO_SEND', no_retry: true };
+  }
+
+  if (typeof messageId !== 'string' || !UUID_RE.test(messageId)) {
+    return { ok: false, code: 'MESSAGE_ID_INVALID', no_retry: true };
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_MANIFEST_INVALID_NO_SEND', no_retry: true };
+  }
+  if (typeof promptBody !== 'string' || !promptBody.length) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_BODY_INVALID_NO_SEND', no_retry: true };
+  }
+  if (typeof workerId !== 'string' || !workerId.trim() ||
+      !SHA256_RE.test(identitySha256 || '') ||
+      !Number.isSafeInteger(leaseEpoch) || leaseEpoch < 1) {
+    return { ok: false, code: 'ISOLATED_HOOK_IDENTITY_CONFLICT_NO_SEND', message_id: messageId, no_retry: true };
+  }
+  if (manifest.worker_id !== undefined && manifest.worker_id !== workerId) {
+    return { ok: false, code: 'ISOLATED_DEPUTY_MANIFEST_BINDING_MISMATCH_NO_SEND', message_id: messageId, no_retry: true };
+  }
+
+  const loaded = readIsolatedDeputyDispatch(messageId, {
+    dataRoot: isolatedRoot,
+    now,
+    ...(publicAgyEvidence !== undefined ? { publicAgyEvidence } : {}),
+    ...(publicAgyJournal !== undefined ? { publicAgyJournal } : {}),
+    ...(publicEvidenceFilter !== undefined ? { publicEvidenceFilter } : {})
+  });
+  if (!loaded.ok) return { ...loaded, no_retry: true };
+  const record = loaded.record;
+  const route = record.isolated_deputy_route;
+
+  if (record.delivery_state !== 'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT') {
+    return {
+      ok: false,
+      code: 'MESSAGE_ALREADY_ATTEMPTED_NO_RETRY',
+      message_id: messageId,
+      delivery_state: record.delivery_state,
+      no_retry: true
+    };
+  }
+  if (promptBody !== record.original_body || sha256(promptBody) !== route.body_sha256) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_BODY_HASH_MISMATCH_NO_SEND',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+
+  const effectiveSwitchEvidence = switchEvidence !== undefined
+    ? switchEvidence
+    : manifest.controller_switch_evidence;
+  if (manifest.controller_switch_evidence !== undefined && switchEvidence !== undefined &&
+      JSON.stringify(manifest.controller_switch_evidence) !== JSON.stringify(switchEvidence)) {
+    return {
+      ok: false,
+      code: 'ISOLATED_DEPUTY_SWITCH_EVIDENCE_MISMATCH_NO_SEND',
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+
+  const controlRes = readControllerControlState(route.deputy_controller.logical_controller_id, {
+    dataRoot: isolatedRoot,
+    now
+  });
+  if (!controlRes.ok) return { ...controlRes, message_id: messageId, no_retry: true };
+
+  const verified = verifyIsolatedDeputyIdentityAndDecision({
+    request: {
+      mode: 'ISOLATED_DEPUTY_DISPATCH',
+      task_id: route.task_id,
+      task_token: route.task_token,
+      plan_token: route.plan_token,
+      request_id: route.request_id,
+      target_workspace: route.target_workspace,
+      target_batch_id: route.target_batch_id,
+      body: record.original_body,
+      body_sha256: route.body_sha256,
+      runner_manifest_sha256: route.runner_manifest_sha256,
+      decision_sha256: route.decision_sha256,
+      structured_decision: route.structured_decision,
+      origin_controller: route.origin_controller,
+      deputy_controller: route.deputy_controller,
+      decision_issued_at: route.decision_issued_at
+    },
+    controlState: controlRes.record,
+    switchEvidence: effectiveSwitchEvidence,
+    dataRoot: isolatedRoot,
+    targetWorkspace: route.target_workspace,
+    now,
+    maxDecisionAgeMs,
+    ...(publicAgyEvidence !== undefined ? { publicAgyEvidence } : {}),
+    ...(publicAgyJournal !== undefined ? { publicAgyJournal } : {}),
+    ...(publicEvidenceFilter !== undefined ? { publicEvidenceFilter } : {})
+  });
+  if (!verified.ok) return { ...verified, message_id: messageId };
+
+  const manifestBinding = verifyDeputyManifestBinding({
+    messageId,
+    manifest,
+    route,
+    effectiveSwitchEvidence
+  });
+  if (!manifestBinding.ok) return manifestBinding;
+
+  const { parseManifest } = require('./controller-dispatch-task.js');
+  try {
+    parseManifest(JSON.stringify(manifestBinding.manifestToWrite), route.task_token);
+  } catch (error) {
+    return {
+      ok: false,
+      code: extractSafeErrorCode(error, 'ISOLATED_DEPUTY_CONTRACT_INVALID_NO_SEND'),
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+
+  try {
+    const selectedAdapter = hookAdapter || path.join(codeRoot, 'src', 'watchers', 'cursor-lifecycle-hook.js');
+    const effectiveTrustedRepo = trustedRepo !== undefined
+      ? trustedRepo
+      : workspaceRegistry.workspacePath('multiagent-loop');
+    const verifiedRuntime = verifyPinnedRuntimeFn(
+      runtimeRoot,
+      runtimeCommit,
+      selectedAdapter,
+      effectiveTrustedRepo
+    );
+    const nowMs = parseNowMs(now);
+    const registeredAt = new Date(nowMs !== null ? nowMs : Date.now()).toISOString();
+    const registration = {
+      schema_version: isolatedHookBinding.SCHEMA_VERSION,
+      mode: isolatedHookBinding.ISOLATED_MODE,
+      state: 'REGISTERED',
+      no_retry: true,
+      data_root: isolatedRoot,
+      workspace: route.target_workspace,
+      task_id: route.task_id,
+      task_token: route.task_token,
+      plan_token: route.plan_token,
+      codex_thread_id: route.origin_controller.session_id,
+      controller_identity: route.deputy_controller,
+      origin_controller: route.origin_controller,
+      isolated_deputy_dispatch: {
+        ...manifestBinding.expectedIsoBinding,
+        production_handover_committed: false
+      },
+      worker_id: workerId,
+      controller_id: route.origin_controller.session_id,
+      identity_sha256: identitySha256,
+      lease_epoch: leaseEpoch,
+      ...(browserKey !== undefined ? { browser_key: browserKey } : {}),
+      ...(targetKey !== undefined ? { target_key: targetKey } : {}),
+      ...(windowId !== undefined ? { window_id: windowId } : {}),
+      ...(cdpPageId !== undefined ? { cdp_page_id: cdpPageId } : {}),
+      hook_adapter: selectedAdapter,
+      adapter_sha256: verifiedRuntime.adapter_sha256,
+      hooks_file: path.join(route.target_workspace, '.cursor', 'hooks.json'),
+      consumer: verifiedRuntime.consumer,
+      consumer_sha256: verifiedRuntime.consumer_sha256,
+      runtime_root: runtimeRoot,
+      runtime_commit: runtimeCommit,
+      runtime_consumer_sha256: verifiedRuntime.consumer_sha256,
+      registered_at: registeredAt
+    };
+
+    const provRes = isolatedHookBinding.provisionIsolatedHookBinding({
+      confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+      dataRoot: isolatedRoot,
+      workspace: route.target_workspace,
+      registration,
+      ...(productionRoot !== undefined ? { productionRoot } : {}),
+      trustedRepo: effectiveTrustedRepo,
+      ...(registryView !== undefined ? { registryView } : {}),
+      verifyPinnedRuntimeFn,
+      now,
+      requirePoolResource,
+      requireActiveLease,
+      requireTaskBinding,
+      checkRuntimeQuiescence
+    });
+    return {
+      ...provRes,
+      message_id: messageId,
+      callback_verified: false,
+      real_cursor_receipt_claimed: false
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: extractSafeErrorCode(error, 'ISOLATED_HOOK_PROVISION_FAILED_NO_SEND'),
+      message_id: messageId,
+      no_retry: true
+    };
+  }
+}
+
 /**
  * Opt-in single-shot dispatch of an accepted isolated AGY deputy request to
  * the registered Cursor Runner inside `dataRoot` (never production DATA_ROOT).
@@ -669,6 +1048,8 @@ async function dispatchIsolatedDeputyTask({
   trustedRepo = undefined,
   verifyPinnedRuntimeFn = verifyPinnedRuntime,
   requirePinnedRuntime = false,
+  requireHookRegistration = false,
+  requireRegistrationSha256 = requireHookRegistration,
   productionRoot = undefined,
   publicAgyEvidence = undefined,
   publicAgyJournal = undefined,
@@ -775,72 +1156,14 @@ async function dispatchIsolatedDeputyTask({
   });
   if (!admission.ok) return { ...admission, message_id: messageId };
 
-  const targetWorkspace = manifest.workspace === undefined ? WORKSPACE : manifest.workspace;
-  if (manifest.schema_version !== 1 ||
-      manifest.task_id !== route.task_id ||
-      manifest.task_token !== route.task_token ||
-      manifest.batch_id !== route.target_batch_id ||
-      (manifest.plan_token !== undefined && manifest.plan_token !== route.plan_token) ||
-      canonicalWorkspacePath(targetWorkspace) !== canonicalWorkspacePath(route.target_workspace) ||
-      (manifest.executor || 'cursor') !== 'cursor' ||
-      manifest.codex_thread_id !== route.origin_controller.session_id ||
-      !controllerIdentityEqual(manifest.controller_identity, route.deputy_controller)) {
-    return {
-      ok: false,
-      code: 'ISOLATED_DEPUTY_MANIFEST_BINDING_MISMATCH_NO_SEND',
-      message_id: messageId,
-      no_retry: true
-    };
-  }
-
-  if (computeRunnerManifestSha256(manifest) !== route.runner_manifest_sha256) {
-    return {
-      ok: false,
-      code: 'ISOLATED_DEPUTY_MANIFEST_HASH_MISMATCH_NO_SEND',
-      message_id: messageId,
-      no_retry: true
-    };
-  }
-
-  const expectedIsoBinding = {
-    schema_version: 1,
-    mode: 'ISOLATED_DEPUTY_DISPATCH',
-    message_id: messageId,
-    request_id: route.request_id,
-    task_id: route.task_id,
-    task_token: route.task_token,
-    plan_token: route.plan_token,
-    decision_sha256: route.decision_sha256
-  };
-  if (manifest.isolated_deputy_dispatch !== undefined) {
-    const actualIso = manifest.isolated_deputy_dispatch;
-    const expectedKeys = Object.keys(expectedIsoBinding);
-    const matchesIso = actualIso && typeof actualIso === 'object' && !Array.isArray(actualIso) &&
-      Object.keys(actualIso).length === expectedKeys.length &&
-      expectedKeys.every((k) => actualIso[k] === expectedIsoBinding[k]);
-    if (!matchesIso) {
-      return {
-        ok: false,
-        code: 'ISOLATED_DEPUTY_MANIFEST_BINDING_MISMATCH_NO_SEND',
-        message_id: messageId,
-        no_retry: true
-      };
-    }
-  }
-
-  const manifestToWrite = {
-    ...manifest,
-    controller_switch_evidence: effectiveSwitchEvidence,
-    isolated_deputy_dispatch: expectedIsoBinding
-  };
-  if (computeRunnerManifestSha256(manifestToWrite) !== route.runner_manifest_sha256) {
-    return {
-      ok: false,
-      code: 'ISOLATED_DEPUTY_MANIFEST_HASH_MISMATCH_NO_SEND',
-      message_id: messageId,
-      no_retry: true
-    };
-  }
+  const manifestBinding = verifyDeputyManifestBinding({
+    messageId,
+    manifest,
+    route,
+    effectiveSwitchEvidence
+  });
+  if (!manifestBinding.ok) return manifestBinding;
+  const manifestToWrite = manifestBinding.manifestToWrite;
 
   try {
     const registeredRoot = workspaceRegistry.workspacePath('multiagent-loop');
@@ -862,19 +1185,82 @@ async function dispatchIsolatedDeputyTask({
         }
       } catch {}
     }
+
+    const regPath = isolatedHookBinding.registrationPath(isolatedRoot, route.task_token);
+    let regPresent = false;
+    try {
+      fs.lstatSync(regPath);
+      regPresent = true;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') regPresent = true;
+    }
+
+    let expectedRegSha = null;
+    if (requireHookRegistration || regPresent) {
+      const regRead = isolatedHookBinding.readIsolatedHookRegistration(
+        isolatedRoot,
+        route.task_token,
+        productionRoot ? { productionRoot } : {}
+      );
+      const reg = regRead.registration;
+      if (isolatedHookBinding.normPlatformPath(reg.data_root) !==
+          isolatedHookBinding.normPlatformPath(isolatedRoot) ||
+          isolatedHookBinding.normalizeWorkspace(reg.workspace) !==
+          isolatedHookBinding.normalizeWorkspace(route.target_workspace) ||
+          reg.task_token !== route.task_token ||
+          reg.task_id !== route.task_id ||
+          reg.plan_token !== route.plan_token ||
+          reg.codex_thread_id !== route.origin_controller.session_id ||
+          reg.controller_id !== route.origin_controller.session_id ||
+          !controllerIdentityEqual(reg.controller_identity, route.deputy_controller) ||
+          !controllerIdentityEqual(reg.origin_controller, route.origin_controller) ||
+          reg.isolated_deputy_dispatch.message_id !== messageId ||
+          reg.isolated_deputy_dispatch.request_id !== route.request_id ||
+          reg.isolated_deputy_dispatch.decision_sha256 !== route.decision_sha256 ||
+          reg.isolated_deputy_dispatch.production_handover_committed !== false ||
+          (manifest.worker_id !== undefined && reg.worker_id !== manifest.worker_id) ||
+          isolatedHookBinding.normPlatformPath(reg.hook_adapter) !==
+          isolatedHookBinding.normPlatformPath(selectedAdapter)) {
+        const mismatchErr = new Error('ISOLATED_HOOK_REGISTRATION_MISMATCH_NO_SEND');
+        mismatchErr.code = 'ISOLATED_HOOK_REGISTRATION_MISMATCH_NO_SEND';
+        throw mismatchErr;
+      }
+      const verifiedRegRt = verifyPinnedRuntimeFn(
+        reg.runtime_root,
+        reg.runtime_commit,
+        selectedAdapter,
+        trustedRepo !== undefined ? trustedRepo : registeredRoot
+      );
+      if (!verifiedRegRt ||
+          isolatedHookBinding.normPlatformPath(verifiedRegRt.consumer) !==
+          isolatedHookBinding.normPlatformPath(reg.consumer) ||
+          verifiedRegRt.consumer_sha256 !== reg.consumer_sha256 ||
+          verifiedRegRt.consumer_sha256 !== reg.runtime_consumer_sha256 ||
+          verifiedRegRt.adapter_sha256 !== reg.adapter_sha256) {
+        const rtErr = new Error('ISOLATED_HOOK_CONSUMER_MISMATCH_NO_SEND');
+        rtErr.code = 'ISOLATED_HOOK_CONSUMER_MISMATCH_NO_SEND';
+        throw rtErr;
+      }
+      expectedRegSha = reg.registration_sha256;
+    }
+
     isolatedHookBinding.verifyWorkspaceIsolatedHookConfig(
       route.target_workspace,
       selectedAdapter,
       {
         dataRoot: isolatedRoot,
         workspace: route.target_workspace,
-        taskToken: route.task_token
+        taskToken: route.task_token,
+        ...(expectedRegSha ? { registrationSha256: expectedRegSha } : {})
       },
-      productionRoot ? { productionRoot } : {}
+      {
+        ...(productionRoot ? { productionRoot } : {}),
+        requireRegistrationSha256: Boolean(requireRegistrationSha256)
+      }
     );
     const sameRoot = isolatedHookBinding.normPlatformPath(selectedAdapter) ===
       isolatedHookBinding.normPlatformPath(path.join(codeRoot, 'src', 'watchers', 'cursor-lifecycle-hook.js'));
-    if (!sameRoot || requirePinnedRuntime) {
+    if (!regPresent && (!sameRoot || requirePinnedRuntime)) {
       const commit = cp.execFileSync('git', ['-C', codeRoot, 'rev-parse', 'HEAD'], {
         encoding: 'utf8',
         windowsHide: true,
@@ -1119,6 +1505,7 @@ module.exports = {
   assertIsolatedDataRoot,
   verifyIsolatedTargetQuiescence,
   verifyIsolatedDeputyAdmission,
+  provisionIsolatedDeputyHookBinding,
   dispatchIsolatedDeputyTask,
   computeRunnerManifestSha256,
   computeIsolatedDeputyRequestSha256,
