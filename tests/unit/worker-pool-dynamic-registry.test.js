@@ -800,3 +800,19 @@ test('registerDynamicWorkspace rejects malformed, contradictory capabilities and
     capabilities: { executors: ['cursor', 'agy-cli'] } }), 'DYNAMIC_REGISTRATION_ACTIVE_LEASE');
   assert.equal(fs.existsSync(sidecar(root)), false);
 });
+
+test('same controller can register separate AGY slots and hold independent exact leases', () => {
+  const root = newRoot(), a = mk('shared-a'), b = mk('shared-b');
+  const req = (id, dir, worker) => ({ ...request(id, dir, worker),
+    resource: { worker_id: worker, project_id: 'proj-agy', controller_id: 'ctl-shared' } });
+  assert.equal(store.registerDynamicWorkspace(root, req('shared-slot-a', a, 'shared-worker-a'), guard(0)).ok, true);
+  assert.equal(store.registerDynamicWorkspace(root, req('shared-slot-b', b, 'shared-worker-b'), guard(1)).ok, true);
+  const first = store.acquireSlotLease(root, leaseReq('shared-worker-a', '000201'));
+  assert.equal(first.ok, true);
+  const second = store.acquireSlotLease(root, leaseReq('shared-worker-b', '000202'));
+  assert.equal(second.ok, true);
+  assert.notEqual(first.lease.target_key, second.lease.target_key);
+  assert.equal(store.acquireSlotLease(root, { ...leaseReq('shared-worker-b', '000203'), workspace_path: a }).ok, false);
+  assert.equal(store.acquireSlotLease(root, leaseReq('shared-worker-a', '000204')).code, 'POOL_SLOT_BUSY_OR_UNKNOWN');
+  assert.equal(store.acquireSlotLease(root, { ...leaseReq('shared-worker-b', '000205'), executor: 'cursor' }).ok, false);
+});

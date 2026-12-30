@@ -93,3 +93,21 @@ test('unknown workspace, wrong workspace path and duplicate workspace/controller
     /POOL_TARGET_NOT_REGISTERED/);
 });
 
+
+test('independent AGY slots may share a controller while ambiguous targets remain forbidden', () => {
+  const agyRegistry = { ...registry, toolPath: id => id === 'agy' ? 'D:\\tools\\agy.exe' : 'D:\\tools\\Cursor.exe' };
+  const a = { ...resource('worker-one', 'main', workspace, 'controller-shared'), executor: 'agy-cli' };
+  const b = { ...resource('worker-two', 'other', other, 'controller-shared'), executor: 'agy-cli' };
+  const config = { resources: [a, b] };
+  assert.equal(contract.validateTargets(config, agyRegistry).resources.length, 2);
+  for (const change of [
+    { project_id: 'different-project' }, { target_controller_id: 'different-owner' },
+    { source_controller_id: 'different-source' }, { workspace_id: 'main', workspace_path: workspace },
+    { slot_id: 'worker-one' }, { target_key: contract.validateTarget(a, agyRegistry).target_key }
+  ]) assert.throws(() => contract.validateTargets({ resources: [a, { ...b, ...change }] }, agyRegistry));
+  assert.equal(contract.resolveRunTargets(config, agyRegistry, 'worker-two', 'cursor',
+    observed('worker-two', 22222, 'PAGE_BBBBBBBB', other))[1].identity_observed, true);
+  assert.throws(() => contract.validateTargets({ resources: [
+    { ...a, executor: 'cursor' }, { ...b, executor: 'cursor' }
+  ] }, agyRegistry), /POOL_TARGET_DUPLICATE_CONTROLLER/);
+});

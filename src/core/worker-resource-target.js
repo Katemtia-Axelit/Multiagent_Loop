@@ -215,17 +215,28 @@ function validateTargets(config, registry = {}, observationsByWorker = null) {
   }
   const resources = config.resources.map(r => validateTarget(r, registry, byWorker.get(r.worker_id) || null));
   const seenWorkspace = new Set();
-  const seenController = new Set();
+  const seenController = new Map();
   const seenSlot = new Set();
   const seenKey = new Set();
   const seenWindow = new Set();
   const seenPage = new Set();
-  for (const target of resources) {
+  for (const [index, target] of resources.entries()) {
+    const source = config.resources[index];
     const workspaceKey = norm(target.workspace_path) + '|' + target.browser_key;
     const controllerKey = target.controller_id + '|' + target.browser_key;
     const slotKey = target.slot_id + '|' + target.browser_key;
     check(!seenWorkspace.has(workspaceKey), 'POOL_TARGET_DUPLICATE_WORKSPACE');
-    check(!seenController.has(controllerKey), 'POOL_TARGET_DUPLICATE_CONTROLLER');
+    const prior = seenController.get(controllerKey);
+    if (prior) {
+      // One logical controller may own independent native AGY slots in the same project.
+      // Cursor and differing ownership remain unique, and all target guards still apply.
+      const sameOwner = (a, b) => bounded(a.project_id, 120) && a.project_id === b.project_id &&
+        (a.source_controller_id || a.controller_id) === (b.source_controller_id || b.controller_id) &&
+        (a.target_controller_id || a.controller_id) === (b.target_controller_id || b.controller_id) &&
+        (a.session_scope || null) === (b.session_scope || null);
+      check(prior.target.executor === 'agy-cli' && target.executor === 'agy-cli' &&
+        sameOwner(prior.source, source), 'POOL_TARGET_DUPLICATE_CONTROLLER');
+    }
     check(!seenSlot.has(slotKey), 'POOL_TARGET_DUPLICATE_SLOT');
     check(!seenKey.has(target.target_key), 'POOL_TARGET_DUPLICATE_KEY');
     if (target.identity_observed) {
@@ -237,7 +248,7 @@ function validateTargets(config, registry = {}, observationsByWorker = null) {
       seenPage.add(pageKey);
     }
     seenWorkspace.add(workspaceKey);
-    seenController.add(controllerKey);
+    if (!prior) seenController.set(controllerKey, { target, source });
     seenSlot.add(slotKey);
     seenKey.add(target.target_key);
   }

@@ -285,15 +285,9 @@ function acquireSlotLease(root, request, { now = () => new Date(), observationsB
     const config = readConfig(root);
     const view = registry.forRoot(root);
     const leases = readLeases(root), locks = readWorkspaceLocks(root);
-    const requestedWorkspace = pool.normalizeWorkspace(request?.workspace_path) ||
-      pool.normalizeWorkspace(request?.workspace);
-    const candidate = config.resources.find(r =>
-      (request?.worker_id === undefined || r.worker_id === request.worker_id) &&
-      (requestedWorkspace === null || pool.normalizeWorkspace(r.workspace_path) === requestedWorkspace)) || null;
-    if (!candidate) {
-      const targets = targetContract.validateTargets(config, view, observationsByWorker).resources;
-      return pool.canAdmit(config, leases, locks, request, { registeredWorkspaces: view.workspaceIds(), targets });
-    }
+    const selection = pool.resolveResourceCandidate(config, request);
+    if (!selection.ok) return selection;
+    const candidate = selection.resource;
     const resolvedExec = pool.resolveRunExecutor(candidate, request?.executor);
     if (!resolvedExec.ok) return resolvedExec;
     const defaultExecutor = candidate.executor || 'cursor';

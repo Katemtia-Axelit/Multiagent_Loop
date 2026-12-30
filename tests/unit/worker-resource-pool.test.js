@@ -322,3 +322,16 @@ test('opted-in workspace slot admits cursor and agy-cli sequentially and blocks 
     env.cleanup();
   }
 });
+test('resource admission rejects controller-only or conflicting selectors', () => {
+  const resources = ['one', 'two'].map(x => ({
+    worker_id: 'worker-' + x, project_id: 'project-test', workspace_id: 'workspace-' + x,
+    workspace_path: 'D:\\synthetic\\' + x, controller_id: 'controller-shared', executor: 'agy-cli'
+  }));
+  const config = { schema_version: 1, capacity: 2, resources };
+  const options = { registeredWorkspaces: resources.map(r => r.workspace_id) };
+  assert.equal(pool.canAdmit(config, [], [], { controller_id: 'controller-shared' }, options).ok, false);
+  assert.equal(pool.canAdmit(config, [], [], { worker_id: 'worker-two', workspace_path: resources[0].workspace_path }, options).ok, false);
+  assert.equal(pool.canAdmit(config, [], [], { worker_id: 'worker-two', controller_id: 'other-controller' }, options).ok, false);
+  const ok = pool.canAdmit(config, [], [], { worker_id: 'worker-two', workspace_path: resources[1].workspace_path }, options);
+  assert.equal(ok.ok, true); assert.equal(ok.resource.worker_id, 'worker-two');
+});
