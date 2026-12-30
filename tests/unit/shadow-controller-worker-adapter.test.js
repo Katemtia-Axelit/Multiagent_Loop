@@ -1643,3 +1643,397 @@ test('public AGY decision binding: valid disk journal accepted without verified 
     assertFailClosed(ingestIsolatedDeputyRequest(nonPublicFx.request, { dataRoot: root, now: NOW_FN }));
   });
 });
+
+function makeSyntheticProvisionRuntimeRepo(t) {
+  const cp = require('node:child_process');
+  const repo = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'iso-deputy-rt-')));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const watchersDir = path.join(repo, 'src', 'watchers');
+  fs.mkdirSync(watchersDir, { recursive: true });
+  const adapter = path.join(watchersDir, 'cursor-lifecycle-hook.js');
+  const consumer = path.join(watchersDir, 'cursor-hook-wake-consumer.js');
+  fs.writeFileSync(adapter, fs.readFileSync(path.join(CODE_ROOT, 'src', 'watchers', 'cursor-lifecycle-hook.js')));
+  fs.writeFileSync(consumer, fs.readFileSync(path.join(CODE_ROOT, 'src', 'watchers', 'cursor-hook-wake-consumer.js')));
+  const git = (...args) => cp.execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'core.autocrlf', 'false');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'released');
+  const commit = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/master', commit);
+  return { repo, commit, adapter, consumer };
+}
+
+function setupPoolAndLeaseForProvision(root, { taskToken, taskId, workerId = 'main-cursor-1', leaseEpoch = 3 }) {
+  const poolStore = require('../../src/core/worker-pool-store.js');
+  const identitySha = sha256(taskToken + '|' + workerId);
+  fs.mkdirSync(path.dirname(poolStore.configPath(root)), { recursive: true });
+  fs.writeFileSync(poolStore.configPath(root), JSON.stringify({
+    schema_version: 1,
+    capacity: 1,
+    resources: [{
+      worker_id: workerId,
+      project_id: 'Multiagent_Loop',
+      workspace_id: 'main',
+      workspace_path: root,
+      controller_id: ORIGIN_SESSION,
+      executor: 'cursor',
+      browser_key: 'edge-main',
+      target_key: 'cursor-main',
+      slot_id: 'slot-1',
+      cdp_host: '127.0.0.1',
+      cdp_port: 9222
+    }]
+  }, null, 2) + '\n', 'utf8');
+  const leaseFile = path.join(root, 'state', 'worker-pool', 'leases', workerId + '.json');
+  fs.mkdirSync(path.dirname(leaseFile), { recursive: true });
+  const lease = {
+    schema_version: 1,
+    state: 'ACTIVE',
+    lease_epoch: leaseEpoch,
+    worker_id: workerId,
+    project_id: 'Multiagent_Loop',
+    workspace_id: 'main',
+    workspace_path: root,
+    controller_id: ORIGIN_SESSION,
+    executor: 'cursor',
+    browser_key: 'edge-main',
+    target_key: 'cursor-main',
+    window_id: 'win-100',
+    cdp_page_id: 'page-200',
+    task_id: taskId,
+    task_token: taskToken,
+    identity_sha256: identitySha,
+    acquired_at: OBS_ISO
+  };
+  fs.writeFileSync(leaseFile, JSON.stringify(lease, null, 2) + '\n', 'utf8');
+  return { workerId, leaseEpoch, identitySha, leaseFile, lease };
+}
+
+test('provisionIsolatedDeputyHookBinding provisions idempotently without Runner writes and dispatchIsolatedDeputyTask enforces registration SHA cross-check', async (t) => {
+  const { provisionIsolatedDeputyHookBinding } = require('../../src/dispatch/shadow-controller-worker-adapter.js');
+  const rt = makeSyntheticProvisionRuntimeRepo(t);
+  await withIsolatedRootAndWorkspace(async (root) => {
+    const fx = makeFixture(root, {
+      task_token: 'DOT_INFRA_311_PROV_ADP_20261230_01',
+      task_id: 'DOT-INFRA-311-PROV-ADP-20261230-01',
+      plan_token: 'DOT_INFRA_311_PROV_ADP_PLAN_20261230_01',
+      request_id: 'DOT_ISO_REQ_20261230_0201',
+      manifestOverrides: { worker_id: 'main-cursor-1' }
+    });
+    const pool = setupPoolAndLeaseForProvision(root, {
+      taskToken: fx.request.task_token,
+      taskId: fx.request.task_id
+    });
+    const accepted = ingestFixtureRequest(fx, root);
+    assert.equal(accepted.ok, true);
+
+    const provRes = provisionIsolatedDeputyHookBinding({
+      provision: true,
+      messageId: accepted.message_id,
+      dataRoot: root,
+      manifest: fx.manifest,
+      promptBody: fx.body,
+      switchEvidence: fx.switchEvidence,
+      workerId: pool.workerId,
+      identitySha256: pool.identitySha,
+      leaseEpoch: pool.leaseEpoch,
+      browserKey: 'edge-main',
+      targetKey: 'cursor-main',
+      windowId: 'win-100',
+      cdpPageId: 'page-200',
+      runtimeRoot: rt.repo,
+      runtimeCommit: rt.commit,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      now: NOW_FN
+    });
+    assert.equal(provRes.ok, true);
+    assert.equal(provRes.code, 'ISOLATED_HOOK_PROVISIONED');
+    assert.equal(provRes.created, true);
+    assert.equal(provRes.callback_verified, false);
+    assert.equal(provRes.real_cursor_receipt_claimed, false);
+    assert.equal(
+      readIsolatedDeputyDispatch(accepted.message_id, { dataRoot: root }).record.delivery_state,
+      'ISOLATED_DEPUTY_ACCEPTED_NOT_SENT'
+    );
+    assert.equal(fs.existsSync(path.join(root, 'dispatch-plans', fx.request.task_token + '.json')), false);
+    assert.equal(fs.existsSync(path.join(root, 'dispatch-prompts', fx.request.task_token + '.md')), false);
+
+    // Idempotent second provision
+    const provReplay = provisionIsolatedDeputyHookBinding({
+      provision: true,
+      messageId: accepted.message_id,
+      dataRoot: root,
+      manifest: fx.manifest,
+      promptBody: fx.body,
+      switchEvidence: fx.switchEvidence,
+      workerId: pool.workerId,
+      identitySha256: pool.identitySha,
+      leaseEpoch: pool.leaseEpoch,
+      browserKey: 'edge-main',
+      targetKey: 'cursor-main',
+      windowId: 'win-100',
+      cdpPageId: 'page-200',
+      runtimeRoot: rt.repo,
+      runtimeCommit: rt.commit,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      now: NOW_FN
+    });
+    assert.equal(provReplay.ok, true);
+    assert.equal(provReplay.code, 'ISOLATED_HOOK_ALREADY_PROVISIONED');
+    assert.equal(provReplay.idempotent, true);
+    assert.equal(provReplay.callback_verified, false);
+    assert.equal(provReplay.real_cursor_receipt_claimed, false);
+
+    // Settle lease before Runner dispatch quiescence check
+    // The supported pool release removes the lease; SETTLED is not a pool lease state.
+    fs.unlinkSync(pool.leaseFile);
+
+    // Removing --isolated-registration-sha256 from hooks.json fails closed when requireHookRegistration is true
+    const hooksFile = path.join(root, '.cursor', 'hooks.json');
+    const savedHooks = fs.readFileSync(hooksFile, 'utf8');
+    fs.writeFileSync(hooksFile, JSON.stringify(
+      isolatedBinding.buildIsolatedHookConfig(rt.adapter, {
+        dataRoot: root,
+        workspace: root,
+        taskToken: fx.request.task_token
+      }),
+      null,
+      2
+    ) + '\n', 'utf8');
+    const missingShaDispatch = await dispatchIsolatedDeputyTask({
+      messageId: accepted.message_id,
+      dataRoot: root,
+      manifest: fx.manifest,
+      promptBody: fx.body,
+      switchEvidence: fx.switchEvidence,
+      execute: true,
+      now: NOW_FN,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      requireHookRegistration: true,
+      runRunnerFn: () => { throw new Error('must not run preflight when hooks.json omits registrationSha256'); }
+    });
+    assert.equal(missingShaDispatch.ok, false);
+    assert.equal(missingShaDispatch.code, 'ISOLATED_HOOK_CONFIG_MISMATCH_NO_SEND');
+    assert.equal(missingShaDispatch.stage, 'HOOK_REGISTRATION_INVALID_NO_SEND');
+    fs.writeFileSync(hooksFile, savedHooks, 'utf8');
+
+    // Normal read-only preflight failure never writes or alters hook registration
+    const preFail = await dispatchIsolatedDeputyTask({
+      messageId: accepted.message_id,
+      dataRoot: root,
+      manifest: fx.manifest,
+      promptBody: fx.body,
+      switchEvidence: fx.switchEvidence,
+      execute: true,
+      now: NOW_FN,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      requireHookRegistration: true,
+      runRunnerFn: ({ action }) => {
+        assert.equal(action, 'preflight');
+        return { ok: false, stage: 'PREFLIGHT', code: 'PRIMARY_CDP_UNAVAILABLE' };
+      }
+    });
+    assert.equal(preFail.ok, false);
+    assert.equal(preFail.stage, 'PREFLIGHT_FAILED_NO_SEND');
+    assert.equal(fs.readFileSync(hooksFile, 'utf8'), savedHooks);
+
+    // Full dispatch with provisioned hook & requireHookRegistration: true succeeds cleanly
+    const dispOk = await dispatchIsolatedDeputyTask({
+      messageId: accepted.message_id,
+      dataRoot: root,
+      manifest: fx.manifest,
+      promptBody: fx.body,
+      switchEvidence: fx.switchEvidence,
+      execute: true,
+      now: NOW_FN,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      requireHookRegistration: true,
+      runRunnerFn: ({ action, token, dataRoot, envelopeSha256 }) => {
+        if (action === 'preflight') {
+          return { ok: true, stage: 'PREFLIGHT', code: 'READY_FOR_FOCUS_FREE_DISPATCH', sha256: envelopeSha256 };
+        }
+        const receiptFile = path.join(dataRoot, 'dispatches', token + '.json');
+        fs.mkdirSync(path.dirname(receiptFile), { recursive: true });
+        fs.writeFileSync(receiptFile, JSON.stringify({
+          schema_version: 1,
+          status: 'SUBMITTED',
+          task_token: token,
+          task_id: fx.request.task_id,
+          workspace: root,
+          envelope_sha256: envelopeSha256,
+          submission_proof: 'CURSOR_DOM_SUBMISSION_ACK',
+          conversation_id: null,
+          no_retry: true
+        }, null, 2) + '\n', 'utf8');
+        return { ok: true, stage: 'PRIMARY_DISPATCH_CONFIRMED', receipt_file: receiptFile };
+      }
+    });
+    assert.equal(dispOk.ok, true);
+    assert.equal(dispOk.code, 'ISOLATED_DEPUTY_DISPATCHED_RECEIPT_BOUND');
+    assert.equal(dispOk.recipient_received, false);
+    assert.equal(dispOk.production_handover_committed, false);
+  });
+});
+
+test('provisionIsolatedDeputyHookBinding and dispatchIsolatedDeputyTask fail closed on opt-out, caller claims, unsupported Cursor Luna model, unsafe hook merge, and missing registration', async (t) => {
+  const { provisionIsolatedDeputyHookBinding } = require('../../src/dispatch/shadow-controller-worker-adapter.js');
+  const rt = makeSyntheticProvisionRuntimeRepo(t);
+  await withIsolatedRootAndWorkspace(async (root) => {
+    const fx = makeFixture(root, {
+      task_token: 'DOT_INFRA_311_PROV_NEG_20261230_02',
+      task_id: 'DOT-INFRA-311-PROV-NEG-20261230-02',
+      plan_token: 'DOT_INFRA_311_PROV_NEG_PLAN_20261230_02',
+      request_id: 'DOT_ISO_REQ_20261230_0202',
+      manifestOverrides: { worker_id: 'main-cursor-1' }
+    });
+    const pool = setupPoolAndLeaseForProvision(root, {
+      taskToken: fx.request.task_token,
+      taskId: fx.request.task_id
+    });
+    const accepted = ingestFixtureRequest(fx, root);
+    assert.equal(accepted.ok, true);
+
+    // 1. provision !== true rejected
+    const noOpt = provisionIsolatedDeputyHookBinding({
+      provision: false,
+      messageId: accepted.message_id,
+      dataRoot: root,
+      manifest: fx.manifest,
+      promptBody: fx.body,
+      switchEvidence: fx.switchEvidence,
+      workerId: pool.workerId,
+      identitySha256: pool.identitySha,
+      leaseEpoch: pool.leaseEpoch,
+      runtimeRoot: rt.repo,
+      runtimeCommit: rt.commit,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      now: NOW_FN
+    });
+    assert.equal(noOpt.ok, false);
+    assert.equal(noOpt.code, 'ISOLATED_HOOK_PROVISION_OPT_IN_REQUIRED_NO_SEND');
+    assert.equal(fs.existsSync(path.join(root, '.cursor', 'hooks.json')), false);
+
+    // 2. Caller-claimed callback fields rejected
+    const claimAttempt = provisionIsolatedDeputyHookBinding({
+      provision: true,
+      callback_verified: true,
+      messageId: accepted.message_id,
+      dataRoot: root,
+      manifest: fx.manifest,
+      promptBody: fx.body,
+      switchEvidence: fx.switchEvidence,
+      workerId: pool.workerId,
+      identitySha256: pool.identitySha,
+      leaseEpoch: pool.leaseEpoch,
+      runtimeRoot: rt.repo,
+      runtimeCommit: rt.commit,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      now: NOW_FN
+    });
+    assert.equal(claimAttempt.ok, false);
+    assert.equal(claimAttempt.code, 'ISOLATED_HOOK_CALLER_CLAIM_FORBIDDEN_NO_SEND');
+
+    // 3. Unsupported GPT-6 Luna High stays rejected (no Sol/Max/XHigh substitution or slug guessing)
+    const lunaFx = makeFixture(root, {
+      task_token: 'DOT_INFRA_311_LUNA_REJ_20261230_03',
+      task_id: 'DOT-INFRA-311-LUNA-REJ-20261230-03',
+      plan_token: 'DOT_INFRA_311_LUNA_REJ_PLAN_20261230_03',
+      request_id: 'DOT_ISO_REQ_20261230_0203',
+      manifestOverrides: {
+        worker_id: 'main-cursor-1',
+        model_profile: { model: 'GPT-6 Luna', context: '272K', reasoning: 'High', fast: false }
+      }
+    });
+    const acceptedLuna = ingestFixtureRequest(lunaFx, root);
+    assert.equal(acceptedLuna.ok, true);
+    const lunaRes = provisionIsolatedDeputyHookBinding({
+      provision: true,
+      messageId: acceptedLuna.message_id,
+      dataRoot: root,
+      manifest: lunaFx.manifest,
+      promptBody: lunaFx.body,
+      switchEvidence: lunaFx.switchEvidence,
+      workerId: pool.workerId,
+      identitySha256: sha256(lunaFx.request.task_token + '|' + pool.workerId),
+      leaseEpoch: pool.leaseEpoch,
+      runtimeRoot: rt.repo,
+      runtimeCommit: rt.commit,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      now: NOW_FN
+    });
+    assert.equal(lunaRes.ok, false);
+    assert.equal(lunaRes.code, 'MODEL_PROFILE_UNSUPPORTED');
+    assert.equal(fs.existsSync(path.join(root, '.cursor', 'hooks.json')), false);
+
+    // 4. Existing user hooks in .cursor/hooks.json rejected with zero overwrite
+    const hooksFile = path.join(root, '.cursor', 'hooks.json');
+    fs.mkdirSync(path.dirname(hooksFile), { recursive: true });
+    const userHooks = JSON.stringify({
+      version: 1,
+      hooks: { beforeShellExecution: [{ command: 'node "./keep-me.js"', timeout: 60 }] }
+    }, null, 2) + '\n';
+    fs.writeFileSync(hooksFile, userHooks, 'utf8');
+    const mergeRej = provisionIsolatedDeputyHookBinding({
+      provision: true,
+      messageId: accepted.message_id,
+      dataRoot: root,
+      manifest: fx.manifest,
+      promptBody: fx.body,
+      switchEvidence: fx.switchEvidence,
+      workerId: pool.workerId,
+      identitySha256: pool.identitySha,
+      leaseEpoch: pool.leaseEpoch,
+      browserKey: 'edge-main',
+      targetKey: 'cursor-main',
+      windowId: 'win-100',
+      cdpPageId: 'page-200',
+      runtimeRoot: rt.repo,
+      runtimeCommit: rt.commit,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      now: NOW_FN
+    });
+    assert.equal(mergeRej.ok, false);
+    assert.equal(mergeRej.code, 'ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
+    assert.equal(fs.readFileSync(hooksFile, 'utf8'), userHooks);
+    assert.equal(fs.existsSync(isolatedBinding.registrationPath(root, fx.request.task_token)), false);
+
+    // 5. dispatchIsolatedDeputyTask with requireHookRegistration: true fails closed when registration is missing
+    fs.unlinkSync(pool.leaseFile);
+    fs.writeFileSync(hooksFile, JSON.stringify(
+      isolatedBinding.buildIsolatedHookConfig(rt.adapter, {
+        dataRoot: root,
+        workspace: root,
+        taskToken: fx.request.task_token
+      }),
+      null,
+      2
+    ) + '\n', 'utf8');
+    const noRegDisp = await dispatchIsolatedDeputyTask({
+      messageId: accepted.message_id,
+      dataRoot: root,
+      manifest: fx.manifest,
+      promptBody: fx.body,
+      switchEvidence: fx.switchEvidence,
+      execute: true,
+      now: NOW_FN,
+      hookAdapter: rt.adapter,
+      trustedRepo: rt.repo,
+      requireHookRegistration: true,
+      runRunnerFn: () => { throw new Error('must not run without registration when requireHookRegistration is true'); }
+    });
+    assert.equal(noRegDisp.ok, false);
+    assert.equal(noRegDisp.code, 'ISOLATED_HOOK_REGISTRATION_MISSING_NO_SEND');
+    assert.equal(noRegDisp.stage, 'HOOK_REGISTRATION_INVALID_NO_SEND');
+    assert.equal(fs.existsSync(isolatedBinding.registrationPath(root, fx.request.task_token)), false);
+  });
+});

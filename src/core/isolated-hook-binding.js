@@ -17,7 +17,9 @@ const crypto = require('node:crypto');
 
 const { verifyPinnedRuntime } = require('./registered-hook-runtime.js');
 const poolStore = require('./worker-pool-store.js');
+const poolContract = require('./worker-resource-pool.js');
 const bindingStore = require('./cursor-wake-binding-store.js');
+const runtimeQuiescence = require('./runtime-quiescence.js');
 const { controllerIdentityEqual } = require('./controller-client-identity.js');
 const workspaceRegistry = require('./workspace-registry.js');
 
@@ -38,6 +40,14 @@ const ISOLATED_FLAGS = Object.freeze({
 });
 const ISOLATED_FLAG_SET = new Set(Object.values(ISOLATED_FLAGS));
 const LEASE_TARGET_FIELDS = Object.freeze(['browser_key', 'target_key', 'window_id', 'cdp_page_id']);
+const CALLER_CALLBACK_CLAIM_FIELDS = Object.freeze([
+  'callback_verified',
+  'real_cursor_receipt_claimed',
+  'real_cursor_received',
+  'recipient_received',
+  'recipient_processed',
+  'wake_confirmed'
+]);
 
 function fail(code) {
   const err = new Error(code);
@@ -314,7 +324,8 @@ function buildIsolatedHookConfig(adapterPath, spec) {
 }
 
 function verifyWorkspaceIsolatedHookConfig(workspace, hookAdapter, expected, {
-  productionRoot = DEFAULT_PRODUCTION_DATA_ROOT
+  productionRoot = DEFAULT_PRODUCTION_DATA_ROOT,
+  requireRegistrationSha256 = false
 } = {}) {
   if (typeof workspace !== 'string' || !path.isAbsolute(workspace)) {
     fail('ISOLATED_HOOK_WORKSPACE_INVALID_NO_SEND');
@@ -329,6 +340,9 @@ function verifyWorkspaceIsolatedHookConfig(workspace, hookAdapter, expected, {
   const expectedWsNorm = normalizeWorkspace(expected?.workspace || workspace);
   if (!expectedWsNorm || !TOKEN_RE.test(expected?.taskToken || '')) {
     fail('ISOLATED_HOOK_ARGS_INVALID_NO_SEND');
+  }
+  if (requireRegistrationSha256 && !SHA256_RE.test(expected?.registrationSha256 || '')) {
+    fail('ISOLATED_HOOK_REGISTRATION_SHA_INVALID_NO_SEND');
   }
   const hooksFile = path.join(workspace, '.cursor', 'hooks.json');
   let config;
@@ -371,11 +385,14 @@ function verifyWorkspaceIsolatedHookConfig(workspace, hookAdapter, expected, {
         productionRoot,
         requireExists: false
       });
+      const regShaMissingOrMismatch = requireRegistrationSha256
+        ? parsedIso.registrationSha256 !== expected.registrationSha256
+        : Boolean(expected.registrationSha256 && parsedIso.registrationSha256 &&
+            parsedIso.registrationSha256 !== expected.registrationSha256);
       if (normPlatformPath(cmdRoot) !== normPlatformPath(expectedRoot) ||
           normalizeWorkspace(parsedIso.workspace) !== expectedWsNorm ||
           parsedIso.taskToken !== expected.taskToken ||
-          (expected.registrationSha256 && parsedIso.registrationSha256 &&
-           parsedIso.registrationSha256 !== expected.registrationSha256)) {
+          regShaMissingOrMismatch) {
         fail('ISOLATED_HOOK_CONFIG_MISMATCH_NO_SEND');
       }
       matchedCount++;
@@ -700,6 +717,761 @@ function validateIsolatedHookContext({
   };
 }
 
+function provisionTransactionPath(dataRoot, taskToken) {
+  if (!TOKEN_RE.test(taskToken || '')) fail('ISOLATED_HOOK_TASK_TOKEN_INVALID_NO_SEND');
+  return path.join(dataRoot, 'state', 'isolated-hook-bindings', 'transactions', taskToken + '.json');
+}
+
+function readBoundedJsonNoSymlink(filePath, maxBytes, invalidCode) {
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { exists: false, value: null, raw: null };
+    fail(invalidCode);
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0 || stat.size > maxBytes) {
+    fail(invalidCode);
+  }
+  const raw = fs.readFileSync(filePath, 'utf8');
+  try {
+    return { exists: true, value: JSON.parse(raw), raw };
+  } catch {
+    fail(invalidCode);
+  }
+}
+
+function writeAtomicJsonNoSymlink(filePath, value) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const serialized = typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n';
+  const temp = filePath + '.' + process.pid + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, serialized, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.renameSync(temp, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(temp); } catch {}
+    throw error;
+  }
+}
+
+function acquireExclusiveLock(lockFile, metadata) {
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const payload = JSON.stringify({
+    schema_version: 1,
+    pid: process.pid,
+    nonce,
+    created_at: new Date().toISOString(),
+    ...metadata
+  }, null, 2) + '\n';
+  let fd;
+  try {
+    fd = fs.openSync(lockFile, 'wx', 0o600);
+  } catch (error) {
+    if (error?.code === 'EEXIST') fail('ISOLATED_HOOK_WRITER_BUSY_NO_SEND');
+    throw error;
+  }
+  try {
+    fs.writeFileSync(fd, payload, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return {
+    release() {
+      try {
+        const stat = fs.lstatSync(lockFile);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 32 * 1024) return;
+        const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+        if (parsed?.nonce === nonce) fs.unlinkSync(lockFile);
+      } catch {}
+    }
+  };
+}
+
+function assertRealDirectoryNoSymlink(dirPath, errorCode) {
+  if (typeof dirPath !== 'string' || !path.isAbsolute(dirPath)) fail(errorCode);
+  let stat;
+  try {
+    stat = fs.lstatSync(dirPath);
+  } catch {
+    fail(errorCode);
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) fail(errorCode);
+  let real;
+  try {
+    real = fs.realpathSync.native(dirPath);
+  } catch {
+    fail(errorCode);
+  }
+  if (normalizeWorkspace(real) !== normalizeWorkspace(dirPath)) fail(errorCode);
+  return real;
+}
+
+function assertUniqueRegisteredWorkspace(workspace, resolvedRoot, registryView) {
+  const wsReal = assertRealDirectoryNoSymlink(workspace, 'ISOLATED_HOOK_WORKSPACE_INVALID_NO_SEND');
+  const wsNorm = normalizeWorkspace(workspace);
+  const view = registryView || workspaceRegistry.forRoot(resolvedRoot);
+  const wsId = view.workspaceIdFor(workspace);
+  if (!wsId) fail('ISOLATED_HOOK_WORKSPACE_NOT_REGISTERED_NO_SEND');
+  const matchingIds = [];
+  for (const id of view.workspaceIds()) {
+    const candidate = view.workspacePath(id);
+    if (!candidate) continue;
+    const candReal = resolveExistingPrefixRealpath(candidate);
+    if (isSameOrDescendantPath(workspace, candidate) ||
+        isSameOrDescendantPath(candidate, workspace) ||
+        isSameOrDescendantPath(wsReal, candReal) ||
+        isSameOrDescendantPath(candReal, wsReal)) {
+      matchingIds.push(id);
+    }
+  }
+  if (matchingIds.length !== 1 || matchingIds[0] !== wsId ||
+      normalizeWorkspace(view.workspacePath(wsId)) !== wsNorm) {
+    fail('ISOLATED_HOOK_WORKSPACE_NOT_UNIQUE_NO_SEND');
+  }
+  const descriptor = view.describe(wsId);
+  if (descriptor?.kind === 'worktree') {
+    const issues = view.validateWorkspaceBinding(workspace);
+    if (Array.isArray(issues) && issues.length > 0) {
+      fail('ISOLATED_HOOK_WORKSPACE_NOT_REGISTERED_NO_SEND');
+    }
+  }
+  return { wsId, wsReal, wsNorm, descriptor };
+}
+
+function assertNoActiveOrUnknownWriters(resolvedRoot, taskToken, { checkRuntimeQuiescence = true } = {}) {
+  const lockCandidates = [
+    path.join(resolvedRoot, 'state', 'worker-pool', '.pool.lock'),
+    path.join(resolvedRoot, 'state', 'cursor-wake-binding.json.lock'),
+    path.join(resolvedRoot, 'state', 'cursor-wake-bindings', taskToken + '.json.lock'),
+    runtimeQuiescence.lockPath(resolvedRoot)
+  ];
+  for (const lockFile of lockCandidates) {
+    try {
+      fs.lstatSync(lockFile);
+      fail('ISOLATED_HOOK_WRITER_BUSY_NO_SEND');
+    } catch (error) {
+      if (error?.code === 'ISOLATED_HOOK_WRITER_BUSY_NO_SEND') throw error;
+      if (error?.code !== 'ENOENT') fail('ISOLATED_HOOK_WRITER_BUSY_NO_SEND');
+    }
+  }
+  if (!checkRuntimeQuiescence) return;
+  let status;
+  try {
+    status = runtimeQuiescence.inspect(resolvedRoot);
+  } catch {
+    fail('ISOLATED_HOOK_WRITER_ACTIVE_OR_UNKNOWN_NO_SEND');
+  }
+  if (status.state !== 'OPEN') fail('ISOLATED_HOOK_RUNTIME_QUIESCING_NO_SEND');
+  if (status.admission_lock !== 'ABSENT' ||
+      status.shared_ui_lock_file !== 'ABSENT' ||
+      (process.platform === 'win32' && status.shared_ui_lease !== 'ABSENT')) {
+    fail('ISOLATED_HOOK_WRITER_BUSY_NO_SEND');
+  }
+  if (status.active_send_records > 0 || status.unreadable_send_records > 0 ||
+      status.running_receiver_claims > 0 || status.unreadable_receiver_claims > 0 ||
+      status.active_agy_executions > 0 || status.unreadable_agy_executions > 0 ||
+      status.unmatched_send_intents > 0 || status.unreadable_send_intents > 0) {
+    fail('ISOLATED_HOOK_WRITER_ACTIVE_OR_UNKNOWN_NO_SEND');
+  }
+}
+
+function scanPoolDirBounded(dirPath) {
+  let names;
+  try {
+    names = fs.readdirSync(dirPath).filter((n) => n.endsWith('.json')).sort();
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    fail('ISOLATED_HOOK_POOL_STATE_UNREADABLE_NO_SEND');
+  }
+  const records = [];
+  for (const name of names) {
+    const read = readBoundedJsonNoSymlink(
+      path.join(dirPath, name),
+      256 * 1024,
+      'ISOLATED_HOOK_POOL_STATE_UNREADABLE_NO_SEND'
+    );
+    if (read.exists) records.push(read.value);
+  }
+  return records;
+}
+
+function assertExclusivePoolAndLease(resolvedRoot, wsNorm, candidateRecord, {
+  requirePoolResource = true,
+  requireActiveLease = true
+} = {}) {
+  const poolCfgPresent = fs.existsSync(poolStore.configPath(resolvedRoot));
+  if (!poolCfgPresent) {
+    if (requirePoolResource) fail('ISOLATED_HOOK_POOL_REQUIRED_NO_SEND');
+  } else {
+    let poolCfg;
+    try {
+      poolCfg = poolStore.readConfig(resolvedRoot);
+    } catch {
+      fail('ISOLATED_HOOK_POOL_STATE_UNREADABLE_NO_SEND');
+    }
+    const resources = Array.isArray(poolCfg?.resources) ? poolCfg.resources : [];
+    const matching = resources.filter((r) =>
+      normalizeWorkspace(r.workspace_path) === wsNorm ||
+      r.worker_id === candidateRecord.worker_id
+    );
+    if (matching.length !== 1) fail('ISOLATED_HOOK_RESOURCE_CONFLICT_NO_SEND');
+    const res = matching[0];
+    if (normalizeWorkspace(res.workspace_path) !== wsNorm ||
+        res.worker_id !== candidateRecord.worker_id ||
+        res.controller_id !== candidateRecord.controller_id ||
+        !poolContract.supportsExecutor(res, 'cursor')) {
+      fail('ISOLATED_HOOK_RESOURCE_CONFLICT_NO_SEND');
+    }
+    for (const other of resources) {
+      if (other.worker_id === res.worker_id) continue;
+      if (isSameOrDescendantPath(other.workspace_path, candidateRecord.workspace) ||
+          isSameOrDescendantPath(candidateRecord.workspace, other.workspace_path)) {
+        fail('ISOLATED_HOOK_RESOURCE_CONFLICT_NO_SEND');
+      }
+    }
+  }
+
+  const rawLeases = scanPoolDirBounded(path.join(resolvedRoot, 'state', 'worker-pool', 'leases'));
+  const rawLocks = scanPoolDirBounded(path.join(resolvedRoot, 'state', 'worker-pool', 'workspace-locks'));
+  let leases;
+  let locks;
+  try {
+    leases = poolStore.readLeases(resolvedRoot);
+    locks = poolStore.readWorkspaceLocks(resolvedRoot);
+  } catch {
+    fail('ISOLATED_HOOK_POOL_STATE_UNREADABLE_NO_SEND');
+  }
+  if (rawLeases.length !== leases.length || rawLocks.length !== locks.length) {
+    fail('ISOLATED_HOOK_POOL_STATE_UNREADABLE_NO_SEND');
+  }
+
+  const matchingLeases = [];
+  for (const lease of leases) {
+    const sameWs = normalizeWorkspace(lease.workspace_path) === wsNorm;
+    const sameWorker = lease.worker_id === candidateRecord.worker_id;
+    if (!sameWs && !sameWorker) continue;
+    if (['UNKNOWN', 'DRAINING'].includes(lease.state)) {
+      fail('ISOLATED_HOOK_LEASE_UNSAFE_NO_SEND');
+    }
+    if (lease.state === 'SETTLED') continue;
+    if (!sameWs || !sameWorker ||
+        lease.task_token !== candidateRecord.task_token ||
+        lease.task_id !== candidateRecord.task_id ||
+        lease.controller_id !== candidateRecord.controller_id ||
+        lease.controller_id !== candidateRecord.codex_thread_id ||
+        lease.identity_sha256 !== candidateRecord.identity_sha256 ||
+        lease.lease_epoch !== candidateRecord.lease_epoch) {
+      fail('ISOLATED_HOOK_LEASE_CONFLICT_NO_SEND');
+    }
+    for (const field of LEASE_TARGET_FIELDS) {
+      if (candidateRecord[field] && lease[field] !== candidateRecord[field]) {
+        fail('ISOLATED_HOOK_LEASE_CONFLICT_NO_SEND');
+      }
+    }
+    matchingLeases.push(lease);
+  }
+  if (requireActiveLease && matchingLeases.length !== 1) {
+    fail('ISOLATED_HOOK_LEASE_MISSING_OR_AMBIGUOUS_NO_SEND');
+  }
+
+  for (const lock of locks) {
+    const sameWs = normalizeWorkspace(lock.workspace_path) === wsNorm;
+    const sameWorker = lock.worker_id === candidateRecord.worker_id;
+    if (!sameWs && !sameWorker) continue;
+    if (!sameWs || !sameWorker ||
+        lock.task_token !== candidateRecord.task_token ||
+        lock.lease_epoch !== candidateRecord.lease_epoch) {
+      fail('ISOLATED_HOOK_WORKSPACE_LOCK_CONFLICT_NO_SEND');
+    }
+    for (const field of LEASE_TARGET_FIELDS) {
+      if (candidateRecord[field] && lock[field] && lock[field] !== candidateRecord[field]) {
+        fail('ISOLATED_HOOK_WORKSPACE_LOCK_CONFLICT_NO_SEND');
+      }
+    }
+  }
+
+  return { lease: matchingLeases[0] || null };
+}
+
+function classifyExistingHooksConfig(parsed, expectedHooksConfig) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
+  }
+  if (JSON.stringify(parsed) === JSON.stringify(expectedHooksConfig)) {
+    return { identical: true };
+  }
+  const topKeys = Object.keys(parsed);
+  if (parsed.version !== 1 || topKeys.some((k) => k !== 'version' && k !== 'hooks') ||
+      !parsed.hooks || typeof parsed.hooks !== 'object' || Array.isArray(parsed.hooks)) {
+    fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
+  }
+  const hookKeys = Object.keys(parsed.hooks);
+  if (hookKeys.some((k) => !HOOK_EVENTS.includes(k))) {
+    fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
+  }
+  for (const eventName of HOOK_EVENTS) {
+    const entries = parsed.hooks[eventName];
+    if (entries === undefined) continue;
+    if (!Array.isArray(entries) || entries.length > 1) {
+      fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
+    }
+    if (entries.length === 1) {
+      const cmd = entries[0]?.command;
+      if (typeof cmd !== 'string') fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
+      const expectedEntry = expectedHooksConfig.hooks[eventName][0];
+      const parsedCmd = parseHookCommand(cmd, '.');
+      const expectedCmd = parseHookCommand(expectedEntry.command, '.');
+      if (!parsedCmd || !expectedCmd ||
+          path.basename(parsedCmd.targetPath).toLowerCase() !==
+          path.basename(expectedCmd.targetPath).toLowerCase()) {
+        fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
+      }
+    }
+  }
+  fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+}
+
+function resolveProvisionNowIso(nowOption) {
+  const raw = typeof nowOption === 'function' ? nowOption() : nowOption;
+  if (raw instanceof Date && Number.isFinite(raw.getTime())) return raw.toISOString();
+  if (typeof raw === 'number' && Number.isFinite(raw)) return new Date(raw).toISOString();
+  if (typeof raw === 'string' && Number.isFinite(Date.parse(raw))) return new Date(Date.parse(raw)).toISOString();
+  return new Date().toISOString();
+}
+
+/**
+ * Explicitly, idempotently, and transactionally provision an isolated
+ * workspace `.cursor/hooks.json` and `DATA_ROOT` hook binding registration.
+ * Fails closed on any ambiguity, unsafe merge, active writer, or conflict.
+ */
+function provisionIsolatedHookBinding({
+  confirm = null,
+  execute = undefined,
+  dataRoot,
+  workspace,
+  registration,
+  productionRoot = DEFAULT_PRODUCTION_DATA_ROOT,
+  trustedRepo = undefined,
+  registryView = undefined,
+  verifyPinnedRuntimeFn = verifyPinnedRuntime,
+  now = () => new Date(),
+  requirePoolResource = true,
+  requireActiveLease = true,
+  requireTaskBinding = false,
+  checkRuntimeQuiescence = true
+} = {}) {
+  if (execute === false || (execute !== true && confirm !== 'PROVISION_ISOLATED_HOOK_BINDING')) {
+    fail('ISOLATED_HOOK_PROVISION_OPT_IN_REQUIRED_NO_SEND');
+  }
+  if (!registration || typeof registration !== 'object' || Array.isArray(registration)) {
+    fail('ISOLATED_HOOK_REGISTRATION_INVALID_NO_SEND');
+  }
+  for (const field of CALLER_CALLBACK_CLAIM_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(registration, field)) {
+      fail('ISOLATED_HOOK_CALLER_CLAIM_FORBIDDEN_NO_SEND');
+    }
+  }
+
+  const resolvedRoot = assertIsolatedHookDataRoot(dataRoot, { productionRoot });
+  const { wsReal, wsNorm } = assertUniqueRegisteredWorkspace(workspace, resolvedRoot, registryView);
+
+  const candidateRecord = { ...registration };
+  const suppliedRegSha = candidateRecord.registration_sha256;
+  delete candidateRecord.registration_sha256;
+  if (!validateRegistrationShape(candidateRecord) ||
+      normPlatformPath(candidateRecord.data_root) !== normPlatformPath(resolvedRoot) ||
+      normalizeWorkspace(candidateRecord.workspace) !== wsNorm) {
+    fail('ISOLATED_HOOK_REGISTRATION_INVALID_NO_SEND');
+  }
+  if (candidateRecord.controller_identity?.client_kind !== 'agy-cli' ||
+      candidateRecord.origin_controller?.client_kind !== 'codex' ||
+      candidateRecord.controller_identity.logical_controller_id !==
+        candidateRecord.origin_controller.logical_controller_id ||
+      candidateRecord.controller_identity.session_id === candidateRecord.origin_controller.session_id ||
+      candidateRecord.origin_controller.session_id !== candidateRecord.codex_thread_id) {
+    fail('ISOLATED_HOOK_IDENTITY_CONFLICT_NO_SEND');
+  }
+  const expectedHooksFile = path.join(wsReal, '.cursor', 'hooks.json');
+  if (normPlatformPath(candidateRecord.hooks_file) !== normPlatformPath(expectedHooksFile)) {
+    fail('ISOLATED_HOOK_REGISTRATION_INVALID_NO_SEND');
+  }
+  const computedRegSha = computeRegistrationSha256(candidateRecord);
+  if (suppliedRegSha !== undefined && suppliedRegSha !== computedRegSha) {
+    fail('ISOLATED_HOOK_REGISTRATION_SHA_MISMATCH_NO_SEND');
+  }
+
+  const taskLockFile = path.join(resolvedRoot, 'state', 'isolated-hook-bindings', candidateRecord.task_token + '.lock');
+  const taskLock = acquireExclusiveLock(taskLockFile, {
+    operation: 'PROVISION_ISOLATED_HOOK_BINDING',
+    task_token: candidateRecord.task_token,
+    workspace: wsReal
+  });
+
+  try {
+    assertNoActiveOrUnknownWriters(resolvedRoot, candidateRecord.task_token, { checkRuntimeQuiescence });
+
+    if (sha256File(candidateRecord.hook_adapter) !== candidateRecord.adapter_sha256 ||
+        sha256File(candidateRecord.consumer) !== candidateRecord.consumer_sha256) {
+      fail('ISOLATED_HOOK_RUNTIME_FILE_MISMATCH_NO_SEND');
+    }
+    const effectiveTrustedRepo = trustedRepo !== undefined
+      ? trustedRepo
+      : workspaceRegistry.workspacePath('multiagent-loop');
+    const verifiedRuntime = verifyPinnedRuntimeFn(
+      candidateRecord.runtime_root,
+      candidateRecord.runtime_commit,
+      candidateRecord.hook_adapter,
+      effectiveTrustedRepo
+    );
+    if (!verifiedRuntime ||
+        normPlatformPath(verifiedRuntime.consumer) !== normPlatformPath(candidateRecord.consumer) ||
+        verifiedRuntime.consumer_sha256 !== candidateRecord.consumer_sha256 ||
+        verifiedRuntime.consumer_sha256 !== candidateRecord.runtime_consumer_sha256 ||
+        verifiedRuntime.adapter_sha256 !== candidateRecord.adapter_sha256) {
+      fail('ISOLATED_HOOK_CONSUMER_MISMATCH_NO_SEND');
+    }
+
+    assertExclusivePoolAndLease(resolvedRoot, wsNorm, candidateRecord, {
+      requirePoolResource,
+      requireActiveLease
+    });
+
+    const fullRecord = { ...candidateRecord, registration_sha256: computedRegSha };
+    const serializedRegistration = JSON.stringify(fullRecord, null, 2) + '\n';
+    const expectedRegShaHex = sha256Hex(serializedRegistration);
+    const expectedHooksConfig = buildIsolatedHookConfig(candidateRecord.hook_adapter, {
+      dataRoot: resolvedRoot,
+      workspace: wsReal,
+      taskToken: candidateRecord.task_token,
+      registrationSha256: computedRegSha,
+      productionRoot
+    });
+    const expectedHooksText = JSON.stringify(expectedHooksConfig, null, 2) + '\n';
+    const expectedHooksSha256 = sha256Hex(expectedHooksText);
+
+    const regFile = registrationPath(resolvedRoot, candidateRecord.task_token);
+    const existingReg = readBoundedJsonNoSymlink(regFile, 128 * 1024, 'ISOLATED_HOOK_REGISTRATION_CONFLICT_NO_SEND');
+    if (existingReg.exists && existingReg.raw !== serializedRegistration) {
+      fail('ISOLATED_HOOK_REGISTRATION_CONFLICT_NO_SEND');
+    }
+
+    const hooksDir = path.join(wsReal, '.cursor');
+    let hooksDirPreexisted = false;
+    try {
+      fs.lstatSync(hooksDir);
+      hooksDirPreexisted = true;
+      assertRealDirectoryNoSymlink(hooksDir, 'ISOLATED_HOOK_DIR_UNSAFE_NO_SEND');
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+
+    let hooksNeedsWrite = true;
+    if (hooksDirPreexisted) {
+      const existingHooks = readBoundedJsonNoSymlink(
+        expectedHooksFile,
+        256 * 1024,
+        'ISOLATED_HOOK_CONFIG_UNSAFE_NO_SEND'
+      );
+      if (existingHooks.exists) {
+        classifyExistingHooksConfig(existingHooks.value, expectedHooksConfig);
+        hooksNeedsWrite = false;
+      }
+    }
+
+    const txFile = provisionTransactionPath(resolvedRoot, candidateRecord.task_token);
+    const existingTx = readBoundedJsonNoSymlink(txFile, 128 * 1024, 'ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND');
+    if (existingTx.exists) {
+      const tx = existingTx.value;
+      if (tx?.schema_version !== 1 ||
+          tx.mode !== 'ISOLATED_CALLBACK_PROVISION' ||
+          tx.state !== 'PROVISIONED' ||
+          tx.no_retry !== true ||
+          tx.registration_sha256 !== computedRegSha ||
+          tx.hooks_sha256 !== expectedHooksSha256 ||
+          normPlatformPath(tx.data_root) !== normPlatformPath(resolvedRoot) ||
+          normalizeWorkspace(tx.workspace) !== wsNorm ||
+          tx.task_id !== candidateRecord.task_id ||
+          tx.task_token !== candidateRecord.task_token ||
+          tx.worker_id !== candidateRecord.worker_id ||
+          tx.controller_id !== candidateRecord.controller_id ||
+          tx.lease_epoch !== candidateRecord.lease_epoch) {
+        fail('ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND');
+      }
+      if (!existingReg.exists || hooksNeedsWrite) {
+        fail('ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND');
+      }
+      readIsolatedHookRegistration(resolvedRoot, candidateRecord.task_token, { productionRoot });
+      verifyWorkspaceIsolatedHookConfig(wsReal, candidateRecord.hook_adapter, {
+        dataRoot: resolvedRoot,
+        workspace: wsReal,
+        taskToken: candidateRecord.task_token,
+        registrationSha256: computedRegSha
+      }, { productionRoot, requireRegistrationSha256: true });
+      if (requireTaskBinding) {
+        validateIsolatedHookContext({
+          dataRoot: resolvedRoot,
+          workspace: wsReal,
+          taskToken: candidateRecord.task_token,
+          registrationSha256: computedRegSha,
+          consumerPath: candidateRecord.consumer,
+          installedAdapter: candidateRecord.hook_adapter,
+          trustedRepo: effectiveTrustedRepo,
+          verifyPinnedRuntimeFn,
+          productionRoot,
+          requireHooksConfig: true
+        });
+      }
+      const txSha = sha256Hex(existingTx.raw);
+      return {
+        ok: true,
+        code: 'ISOLATED_HOOK_ALREADY_PROVISIONED',
+        created: false,
+        idempotent: true,
+        data_root: resolvedRoot,
+        workspace: wsReal,
+        task_id: candidateRecord.task_id,
+        task_token: candidateRecord.task_token,
+        plan_token: candidateRecord.plan_token,
+        worker_id: candidateRecord.worker_id,
+        controller_id: candidateRecord.controller_id,
+        lease_epoch: candidateRecord.lease_epoch,
+        registration_file: regFile,
+        registration_sha256: computedRegSha,
+        hooks_file: expectedHooksFile,
+        hooks_sha256: expectedHooksSha256,
+        transaction_file: txFile,
+        transaction_sha256: txSha,
+        registration_created: false,
+        hooks_created: false,
+        task_binding_state: requireTaskBinding ? 'ARMED_VERIFIED' : 'PENDING_ARMED_BINDING',
+        callback_verified: false,
+        real_cursor_receipt_claimed: false
+      };
+    }
+
+    for (const rel of [
+      path.join('dispatches', candidateRecord.task_token + '.json'),
+      path.join('state', 'dispatch-auto', candidateRecord.task_token + '.json'),
+      path.join('state', 'dispatch-auto-runtime', candidateRecord.task_token + '.json'),
+      path.join('state', 'cursor-focus-free', candidateRecord.task_token + '.json')
+    ]) {
+      try {
+        fs.lstatSync(path.join(resolvedRoot, rel));
+        fail('ISOLATED_HOOK_TASK_ALREADY_ATTEMPTED_NO_SEND');
+      } catch (error) {
+        if (error?.code === 'ISOLATED_HOOK_TASK_ALREADY_ATTEMPTED_NO_SEND') throw error;
+        if (error?.code !== 'ENOENT') fail('ISOLATED_HOOK_TASK_ALREADY_ATTEMPTED_NO_SEND');
+      }
+    }
+
+    if (!hooksDirPreexisted) {
+      fs.mkdirSync(hooksDir, { recursive: true });
+      assertRealDirectoryNoSymlink(hooksDir, 'ISOLATED_HOOK_DIR_UNSAFE_NO_SEND');
+    }
+
+    const hooksLock = acquireExclusiveLock(path.join(hooksDir, 'hooks.json.lock'), {
+      operation: 'PROVISION_ISOLATED_HOOK_CONFIG',
+      task_token: candidateRecord.task_token,
+      workspace: wsReal
+    });
+
+    let regCreated = false;
+    let hooksCreated = false;
+    const nowIso = resolveProvisionNowIso(now);
+    const intentTx = {
+      schema_version: 1,
+      mode: 'ISOLATED_CALLBACK_PROVISION',
+      state: 'PROVISION_INTENT',
+      no_retry: true,
+      data_root: resolvedRoot,
+      workspace: wsReal,
+      task_id: candidateRecord.task_id,
+      task_token: candidateRecord.task_token,
+      plan_token: candidateRecord.plan_token,
+      worker_id: candidateRecord.worker_id,
+      controller_id: candidateRecord.controller_id,
+      identity_sha256: candidateRecord.identity_sha256,
+      lease_epoch: candidateRecord.lease_epoch,
+      registration_file: regFile,
+      registration_sha256: computedRegSha,
+      hooks_file: expectedHooksFile,
+      hooks_sha256: expectedHooksSha256,
+      previous_registration_present: existingReg.exists,
+      previous_hooks_present: !hooksNeedsWrite,
+      callback_verified: false,
+      real_cursor_receipt_claimed: false,
+      created_at: nowIso
+    };
+
+    try {
+      const recheckHooks = readBoundedJsonNoSymlink(
+        expectedHooksFile,
+        256 * 1024,
+        'ISOLATED_HOOK_CONFIG_UNSAFE_NO_SEND'
+      );
+      if (recheckHooks.exists) {
+        classifyExistingHooksConfig(recheckHooks.value, expectedHooksConfig);
+        hooksNeedsWrite = false;
+      } else {
+        hooksNeedsWrite = true;
+      }
+
+      fs.mkdirSync(path.dirname(txFile), { recursive: true });
+      try {
+        const txFd = fs.openSync(txFile, 'wx', 0o600);
+        try {
+          fs.writeFileSync(txFd, JSON.stringify(intentTx, null, 2) + '\n', 'utf8');
+          fs.fsyncSync(txFd);
+        } finally {
+          fs.closeSync(txFd);
+        }
+      } catch (error) {
+        if (error?.code === 'EEXIST') fail('ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND');
+        throw error;
+      }
+
+      try {
+        const regWrite = writeIsolatedHookRegistration(resolvedRoot, candidateRecord, { productionRoot });
+        regCreated = regWrite.created === true;
+
+        if (hooksNeedsWrite) {
+          let hooksFd;
+          try {
+            hooksFd = fs.openSync(expectedHooksFile, 'wx', 0o600);
+          } catch (error) {
+            if (error?.code === 'EEXIST') fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+            throw error;
+          }
+          try {
+            fs.writeFileSync(hooksFd, expectedHooksText, 'utf8');
+            fs.fsyncSync(hooksFd);
+          } finally {
+            fs.closeSync(hooksFd);
+          }
+          hooksCreated = true;
+        }
+
+        const verifiedReg = readIsolatedHookRegistration(resolvedRoot, candidateRecord.task_token, {
+          productionRoot
+        });
+        if (verifiedReg.registration.registration_sha256 !== computedRegSha) {
+          fail('ISOLATED_HOOK_REGISTRATION_SHA_MISMATCH_NO_SEND');
+        }
+        verifyWorkspaceIsolatedHookConfig(wsReal, candidateRecord.hook_adapter, {
+          dataRoot: resolvedRoot,
+          workspace: wsReal,
+          taskToken: candidateRecord.task_token,
+          registrationSha256: computedRegSha
+        }, { productionRoot, requireRegistrationSha256: true });
+
+        if (requireTaskBinding) {
+          validateIsolatedHookContext({
+            dataRoot: resolvedRoot,
+            workspace: wsReal,
+            taskToken: candidateRecord.task_token,
+            registrationSha256: computedRegSha,
+            consumerPath: candidateRecord.consumer,
+            installedAdapter: candidateRecord.hook_adapter,
+            trustedRepo: effectiveTrustedRepo,
+            verifyPinnedRuntimeFn,
+            productionRoot,
+            requireHooksConfig: true
+          });
+        }
+
+        const completedAt = resolveProvisionNowIso(now);
+        const committedTx = {
+          ...intentTx,
+          state: 'PROVISIONED',
+          registration_created: regCreated,
+          hooks_created: hooksCreated,
+          task_binding_state: requireTaskBinding ? 'ARMED_VERIFIED' : 'PENDING_ARMED_BINDING',
+          completed_at: completedAt
+        };
+        const txText = JSON.stringify(committedTx, null, 2) + '\n';
+        writeAtomicJsonNoSymlink(txFile, txText);
+
+        return {
+          ok: true,
+          code: 'ISOLATED_HOOK_PROVISIONED',
+          created: true,
+          idempotent: false,
+          data_root: resolvedRoot,
+          workspace: wsReal,
+          task_id: candidateRecord.task_id,
+          task_token: candidateRecord.task_token,
+          plan_token: candidateRecord.plan_token,
+          worker_id: candidateRecord.worker_id,
+          controller_id: candidateRecord.controller_id,
+          lease_epoch: candidateRecord.lease_epoch,
+          registration_file: regFile,
+          registration_sha256: computedRegSha,
+          hooks_file: expectedHooksFile,
+          hooks_sha256: expectedHooksSha256,
+          transaction_file: txFile,
+          transaction_sha256: sha256Hex(txText),
+          registration_created: regCreated,
+          hooks_created: hooksCreated,
+          task_binding_state: committedTx.task_binding_state,
+          callback_verified: false,
+          real_cursor_receipt_claimed: false
+        };
+      } catch (error) {
+        const errorCode = String(error?.code || error?.message || 'ISOLATED_HOOK_PROVISION_FAILED_NO_SEND');
+        let rollbackError = null;
+        try {
+          if (hooksCreated) {
+            const hStat = fs.lstatSync(expectedHooksFile);
+            if (!hStat.isFile() || hStat.isSymbolicLink() ||
+                sha256File(expectedHooksFile) !== expectedHooksSha256) {
+              throw new Error('HOOKS_ROLLBACK_HASH_MISMATCH');
+            }
+            fs.unlinkSync(expectedHooksFile);
+          }
+          if (regCreated) {
+            const rStat = fs.lstatSync(regFile);
+            if (!rStat.isFile() || rStat.isSymbolicLink() ||
+                sha256File(regFile) !== expectedRegShaHex) {
+              throw new Error('REGISTRATION_ROLLBACK_HASH_MISMATCH');
+            }
+            fs.unlinkSync(regFile);
+          }
+        } catch (rbErr) {
+          rollbackError = String(rbErr?.message || rbErr).slice(0, 160);
+        }
+        try {
+          const failedAt = resolveProvisionNowIso(now);
+          writeAtomicJsonNoSymlink(txFile, {
+            ...intentTx,
+            state: rollbackError
+              ? 'PROVISION_OUTCOME_UNKNOWN_NO_RETRY'
+              : 'PROVISION_FAILED_ROLLED_BACK_NO_SEND',
+            error_code: errorCode.slice(0, 120),
+            ...(rollbackError ? { rollback_error: rollbackError } : {}),
+            registration_created: regCreated,
+            hooks_created: hooksCreated,
+            failed_at: failedAt
+          });
+        } catch {}
+        if (error && typeof error === 'object') error.no_retry = true;
+        throw error;
+      }
+    } finally {
+      hooksLock.release();
+    }
+  } finally {
+    taskLock.release();
+  }
+}
+
 module.exports = {
   SCHEMA_VERSION,
   ISOLATED_MODE,
@@ -719,8 +1491,10 @@ module.exports = {
   buildIsolatedHookConfig,
   verifyWorkspaceIsolatedHookConfig,
   registrationPath,
+  provisionTransactionPath,
   computeRegistrationSha256,
   writeIsolatedHookRegistration,
   readIsolatedHookRegistration,
-  validateIsolatedHookContext
+  validateIsolatedHookContext,
+  provisionIsolatedHookBinding
 };
