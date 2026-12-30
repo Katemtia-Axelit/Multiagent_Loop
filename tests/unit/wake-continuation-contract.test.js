@@ -507,3 +507,42 @@ test('dispatch-state read model fails closed on stale, future, missing timestamp
   assert.ok(conflict.missing_evidence.includes('SEQUENCE_CONFLICT_DETECTED'));
   assert.equal(conflict.recovery_suggestion.allowed, false);
 });
+
+test('dispatch-state preserves top-level UNKNOWN on incomplete BUILD_CLICK_INTENT/RETURNED while exposing read-only external_action', () => {
+  const NOW = Date.parse('2026-12-30T09:00:00.000Z');
+  const at = (min) => new Date(NOW + min * 60000).toISOString();
+
+  for (const status of ['BUILD_CLICK_INTENT_NO_RETRY', 'BUILD_CLICK_RETURNED_NO_RETRY']) {
+    const out = continuation.classifyDispatchState({
+      task_id: TASK_ID,
+      task_token: TOKEN,
+      conversation_id: CONV,
+      target_thread_id: THREAD,
+      expected_workspace: WORKSPACE,
+      now: NOW,
+      ui_bubble_present: true,
+      caller_confirmed: true,
+      buildInvocations: [{
+        task_id: TASK_ID,
+        task_token: TOKEN,
+        conversation_id: CONV,
+        status,
+        build_intent_at: at(-1),
+        created_at: at(-1),
+        no_retry: true
+      }]
+    });
+    assert.equal(out.state, continuation.DISPATCH_STATES.UNKNOWN);
+    assert.ok(out.missing_evidence.includes('INVOCATION_EVIDENCE_INCOMPLETE'));
+    assert.equal(out.no_retry, true);
+    assert.equal(out.external_action.contract_id, 'EXTERNAL_ACTION_EVIDENCE_V1');
+    assert.equal(out.external_action.read_only, true);
+    assert.equal(out.external_action.action_state, 'CLICK_INTENT_OR_UNKNOWN');
+    assert.equal(out.external_action.confirmed_delivery, false);
+    assert.equal(out.external_action.authorizes_send, false);
+    assert.equal(out.external_action.authorizes_write, false);
+    assert.equal(out.external_action.reason_code, 'BUILD_CLICK_INCOMPLETE_NO_RETRY');
+    assert.ok(out.external_action.provenance_gaps.includes('UI_BUBBLE_NOT_AUTHORITATIVE'));
+    assert.ok(out.external_action.provenance_gaps.includes('CALLER_BOOLEAN_NOT_AUTHORITATIVE'));
+  }
+});

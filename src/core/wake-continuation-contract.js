@@ -5,6 +5,7 @@
 const crypto = require('node:crypto');
 const path = require('node:path');
 const firstHook = require('./first-hook-profile.js');
+const externalActionEvidence = require('./external-action-evidence.js');
 
 const TOKEN = /^[A-Z0-9_]{12,110}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -1208,6 +1209,44 @@ function classifyDispatchState(input = {}) {
     send_attempted: r.send_attempted
   }));
 
+  const externalAction = externalActionEvidence.summarizeExternalAction({
+    state: finalState,
+    sub_status: conflict ? 'SEQUENCE_CONFLICT' : (winner?.sub_status || null),
+    delivery_outcome: deliveryOutcome,
+    send_attempted: sendAttempted,
+    independent_receipt: independentReceipt,
+    no_retry: true,
+    observed_at: observedAt,
+    freshness,
+    evidence_kind: evidenceKind,
+    is_live: isLive,
+    target_identity: {
+      task_id: expectedTaskId,
+      task_token: expectedToken,
+      conversation_id: dsUuid(winner?.conversation_id || expectedConv),
+      generation_id: dsUuid(winner?.generation_id || expectedGen),
+      target_thread_id: expectedThread,
+      unique_target: uniqueTarget,
+      identity_conflict: identityConflict
+    },
+    draft_protection: {
+      draft_written: winner ? winner.draft_written : null,
+      machine_draft_sha256: draftSha,
+      expected_draft_sha256_match: expectedDraftShaMatch,
+      composer_matches_machine_draft: winner ? winner.composer_matches_machine_draft : null,
+      draft_cleanup: winner ? winner.draft_cleanup : null,
+      composer_ownership: composerOwnership,
+      user_draft_protected: userDraftProtected
+    },
+    ordering: {
+      sequence_status: sequenceStatus
+    },
+    winner_kind: winner?.kind || null,
+    winner_sub_status: winner?.sub_status || null,
+    ui_bubble_present: input.ui_bubble_present === true,
+    caller_confirmed: input.caller_confirmed === true
+  });
+
   return {
     schema_version: 1,
     contract_id: DISPATCH_STATE_CONTRACT_ID,
@@ -1251,7 +1290,8 @@ function classifyDispatchState(input = {}) {
     },
     superseded_history: supersededHistory,
     missing_evidence: missing,
-    recovery_suggestion: recoverySuggestion
+    recovery_suggestion: recoverySuggestion,
+    external_action: externalAction
   };
 }
 
