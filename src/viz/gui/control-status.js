@@ -202,7 +202,25 @@ function continuationProjection(event) {
 
 // Bounded, whitelisted dynamic-slot view derived only from existing projections.
 // No new I/O or authority; a receipt or saved history never becomes active evidence.
-function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system }) {
+// A recorded pre-click refusal is not a draft ownership or delivery proof.
+function readBuildRefusal(dataRoot, token, taskId) {
+  if (!dataRoot || !/^[A-Z0-9_]{12,110}$/.test(token || '') || !taskId) return null;
+  try {
+    const file = path.join(dataRoot, 'state', 'cursor-build-refusals', token + '.json');
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 32768) return null;
+    const r = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (r.task_token !== token || r.task_id !== taskId || r.record_kind !== 'PRE_CLICK_REFUSAL' ||
+        r.attempt !== 'PRE_CLICK' || r.no_retry !== true) return null;
+    const invocation = fs.existsSync(path.join(dataRoot, 'state', 'cursor-build-invocations', token + '.json'));
+    return { source: 'CURSOR_BUILD_REFUSAL', observed_at: safeSlotTimestamp(r.observed_at),
+      reason: safeSlotCode(String(r.status || '').split(':').slice(0, 2).join(':')), attempt: 'PRE_CLICK', no_retry: true,
+      build_invocation_recorded: invocation, draft_ownership: 'UNKNOWN',
+      delivery: invocation ? 'UNKNOWN' : 'PRE_CLICK_REFUSAL_RECORDED' };
+  } catch { return null; }
+}
+
+function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system, dataRoot = null }) {
   const queueItems = Array.isArray(queue?.items) ? queue.items : [];
   const runProjects = Array.isArray(runSummaries?.projects) ? runSummaries.projects : [];
   const eventItems = Array.isArray(events?.items) ? events.items : [];
@@ -322,6 +340,8 @@ function readDynamicSlots({ now, queue, runSummaries, events, taskLog, system })
       const continuation = (slot.task_token && contByToken.get(slot.task_token)) ||
         (slot.task_id && contByTask.get(slot.task_id)) || null;
       if (continuation) slot.continuation = continuation;
+      const refusal = readBuildRefusal(dataRoot, slot.task_token, slot.task_id);
+      if (refusal) slot.build_refusal = refusal;
       const freshness = slotFreshness(slot.source_at, now);
       const terminal = Boolean(run && /TERMINAL|RECEIPT|ACK/i.test(String(run.phase || ''))) ||
         (task?.evidence_kind === 'SAVED_HISTORY' && freshness === 'STALE');
@@ -429,10 +449,10 @@ async function readControlStatus(options = {}) {
   };
   result.system = readControlSystem({ dataRoot, now, controlStatus: result,
     osProvider: options.osProvider, statfsProvider: options.statfsProvider });
-  result.dynamic_slots = readDynamicSlots({ now, queue, runSummaries, events: recentEvents,
+  result.dynamic_slots = readDynamicSlots({ now, dataRoot, queue, runSummaries, events: recentEvents,
     taskLog, system: result.system });
   return result;
 }
 
 module.exports = { STATUS_MAX_AGE_MS, parseProxyConfiguration, probeLoopback, readRuntimeServiceAttestations,
-  readDynamicSlots, readControlStatus };
+  readBuildRefusal, readDynamicSlots, readControlStatus };
