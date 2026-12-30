@@ -198,6 +198,12 @@ function readEffectiveAgyPlan(root, token, task) {
     record.events_sha256 === verified.events_sha256 && record.plan_sha256 === verified.sha256 &&
     record.plan_file === planFile && hash(fs.readFileSync(planFile)) === verified.sha256,
   'AGY_PUBLIC_PLAN_RECOVERY_CHANGED');
+  if (record.workspace_baseline_sha256) {
+    readBoundAgyBaseline(root, token, {
+      expected_workspace: task.workspace,
+      derived_scope_base: { head: journal.baseline_head, sha256: record.workspace_baseline_sha256 }
+    });
+  }
   return { ...journal, status: 'COMPLETED', submission_state: 'SUBMITTED',
     response_sha256: verified.sha256, response_chars: verified.body.length,
     plan_file: planFile, plan_sha256: verified.sha256, recovery_evidence_file: file };
@@ -232,6 +238,36 @@ function readEffectiveAgyDispatch(root, token, task) {
     task_id: task.task_id, task_token: token, conversation_id: journal.conversation_id,
     envelope_sha256: envelopeSha, evidence_file: recovery, no_retry: true };
 }
+// A dirty workspace is recoverable only against the exact pre-dispatch snapshot
+// already bound to this task. Git status alone cannot establish content identity.
+function readBoundAgyBaseline(root, token, binding) {
+  check(/^[A-Z0-9_]{12,110}$/.test(token || ''), 'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
+  const file = path.join(root, 'state', 'frozen-build-scopes', token + '.base.json');
+  const bytes = readRegularBoundedFile(file, 2 * 1024 * 1024, 'AGY_PUBLIC_PLAN_BASELINE');
+  check(hash(bytes) === binding?.derived_scope_base?.sha256, 'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
+  const frozen = JSON.parse(bytes.toString('utf8'));
+  check(frozen.task_token === token && frozen.head === binding.derived_scope_base.head &&
+    normalizeWorkspace(frozen.workspace) === normalizeWorkspace(binding.expected_workspace),
+  'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
+  return frozen;
+}
+
+function verifyAgyRecoveryWorkspace(root, token, binding, current, expectedHead) {
+  check(current && current.head === expectedHead && Array.isArray(current.dirty),
+    'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
+  if (!binding?.derived_scope_base) {
+    check(current.dirty.length === 0, 'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
+    return null;
+  }
+  const frozen = readBoundAgyBaseline(root, token, binding);
+  check(frozen.head === expectedHead && Array.isArray(frozen.dirty) &&
+    frozen.dirty.every(item => typeof item.path === 'string' &&
+      SHA256_RE.test(item.sha256 || '')) &&
+    JSON.stringify(frozen.dirty) === JSON.stringify(current.dirty),
+  'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
+  return binding.derived_scope_base.sha256;
+}
+
 function recoverAgyPublicPlan(root, token, task, binding, baseline, confirmedSha) {
   check(binding?.executor === 'agy-cli' && binding.state === 'ARMED' && binding.phase === 'PlanReady' &&
     binding.task_id === task.task_id && binding.task_token === token && binding.plan_token === task.plan_token &&
@@ -243,7 +279,7 @@ function recoverAgyPublicPlan(root, token, task, binding, baseline, confirmedSha
   const journal = json(journalFile), verified = verifyPublicPlan(root, token, task, journal);
   check(confirmedSha === verified.sha256, 'AGY_PUBLIC_PLAN_REVIEW_HASH_MISMATCH');
   const base = baseline(task.workspace);
-  check(base.head === journal.baseline_head && base.dirty.length === 0, 'AGY_PUBLIC_PLAN_WORKSPACE_CHANGED');
+  const baselineSha = verifyAgyRecoveryWorkspace(root, token, binding, base, journal.baseline_head);
   const planFile = path.join(root, 'state', 'agy-plans', token + '.plan.md');
   const file = recoveryPath(root, token);
   check(!fs.existsSync(file) && !fs.existsSync(planFile), 'AGY_PUBLIC_PLAN_RECOVERY_EXISTS_NO_RETRY');
@@ -253,6 +289,7 @@ function recoverAgyPublicPlan(root, token, task, binding, baseline, confirmedSha
   const record = { kind: 'VERIFIED_PUBLIC_PLAN_PROJECTION_RECOVERY', task_id: task.task_id,
     task_token: token, journal_sha256: hash(fs.readFileSync(journalFile)),
     events_sha256: verified.events_sha256, plan_sha256: verified.sha256, plan_file: planFile,
+    ...(baselineSha ? { workspace_baseline_sha256: baselineSha } : {}),
     no_retry: true, reviewed_at: new Date().toISOString() };
   fs.writeFileSync(file, JSON.stringify(record, null, 2) + '\n', { flag: 'wx' });
   return record;
@@ -650,6 +687,7 @@ module.exports = {
   PARTIAL_HANDOFF_CLASSIFICATIONS,
   MAX_PARTIAL_EXCERPT_CHARS,
   verifyPublicPlan,
+  verifyAgyRecoveryWorkspace,
   readEffectiveAgyPlan,
   readEffectiveAgyDispatch,
   recoverAgyPublicPlan,

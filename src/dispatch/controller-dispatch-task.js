@@ -27,8 +27,10 @@ const fs=require('fs'),path=require('path'),cp=require('child_process'),crypto=r
 const { DATA_ROOT: ROOT, CODE_ROOT, TRACE_ROOT, PROJECTS_ROOT } = require('../core/paths.js');
 const { MAX_WRITE_SCOPE_FILES } = require('../core/scope-policy.js');
 const derivedScope=require('../transport/derived-build-scope-store.js');
+const existingScope=require('../transport/approved-frozen-existing-scope.js');
 const {
  readEffectiveAgyPlan,
+ verifyAgyRecoveryWorkspace,
  readEffectiveAgyDispatch,
  recoverAgyPublicPlan,
  classifyAgyPublicOutput,
@@ -83,6 +85,8 @@ const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','i
  'ack-manual-plan-ready','record-recipient-wake','inspect-failed-build','settle-failed-build',
  'inspect-pre-submit-failure','settle-pre-submit-failure','inspect-binding-scope','resolve-task-token',
  'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','inspect-stopped-direct-agent','release-stopped-direct-agent','settle-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
+ACTIONS.add('inspect-frozen-existing-scope');
+ACTIONS.add('review-frozen-existing-scope');
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -510,6 +514,60 @@ function inheritedBaseOptions(e){
    ...(e.run_artifact_inheritance.partial_artifacts||[])
   ].map(a=>({path:a.path,sha256:a.sha256,intent:a.intent}))
  };
+}
+// Reuse an original frozen baseline only after explicit, hash-bound controller review.
+// This never changes the original task, Plan, review, baseline, or lease.
+function frozenExistingContext(root,m,e,binding){
+ const token=m.task_token;
+ assert(e.executor==='agy-cli'&&m.mode==='Plan'&&m.build_mutation==='ALLOW'&&
+  !m.build_scope_policy&&!e.run_artifact_inheritance&&binding?.executor==='agy-cli'&&
+  binding.task_token===token&&binding.task_id===m.task_id&&binding.no_retry===true&&
+  binding.derived_scope_base&&['PlanReady','BuildComplete'].includes(binding.phase)&&
+  canonicalWorkspacePath(binding.expected_workspace)===canonicalWorkspacePath(e.workspace),
+  'EXISTING_SCOPE_BINDING_INVALID');
+ const journal=readEffectiveAgyPlan(root,token,m);
+ const collectionFile=path.join(root,'collections',token+'.json');
+ const reviewFile=path.join(root,'reviews',token+'.json');
+ const state=readMaybe(path.join(root,'state',token+'.json')),review=readMaybe(reviewFile);
+ const collection=readMaybe(collectionFile);
+ assert(journal?.status==='COMPLETED'&&journal.submission_state==='SUBMITTED'&&
+  fs.existsSync(journal.plan_file)&&shaFile(journal.plan_file)===journal.plan_sha256&&
+  state?.state==='CONTROLLER_READY'&&state.collection_commit?.status==='COMMITTED'&&
+  state.collection_sha256===shaFile(collectionFile)&&review?.decision==='ACCEPTED'&&
+  review.task_token===token&&review.task_id===m.task_id&&review.collection_sha256===state.collection_sha256&&
+  collection?.task_token===token&&collection.envelope?.task_id===m.task_id&&
+  collection.identity?.conversation_id===journal.conversation_id&&
+  collection.identity?.generation_id===(journal.provider_generation_id??null)&&
+  collection.plan_artifact?.sha256===journal.plan_sha256&&
+  !fs.existsSync(path.join(root,'state','agy-build-invocations',token+'.json')),
+  'EXISTING_SCOPE_PLAN_NOT_PROVEN');
+ const base=derivedScope.readBase(root,token,binding),paths=m.build_allowed_write_files||[];
+ const facts={task_id:m.task_id,task_token:token,workspace:e.workspace,base_sha256:binding.derived_scope_base.sha256,
+  plan_token:m.plan_token,conversation_id:journal.conversation_id,local_invocation_id:journal.local_invocation_id,
+  generation_id:journal.provider_generation_id??null,
+  plan_sha256:journal.plan_sha256,review_sha256:shaFile(reviewFile),collection_sha256:state.collection_sha256};
+ return {base,paths,facts};
+}
+function frozenExistingOptions(root,m,e,binding){
+ if(!fs.existsSync(existingScope.proofPath(root,m.task_token)))return inheritedBaseOptions(e);
+ const {base,paths,facts}=frozenExistingContext(root,m,e,binding);
+ const proof=existingScope.readApproval(root,m.task_token,base,paths,facts);
+ return {inheritedArtifacts:proof.entries.map(x=>({...x,intent:'MODIFY'}))};
+}
+function reviewFrozenExistingScope(root,m,e,reviewSha,scopeSha,write){
+ const binding=readTaskBinding(root,m.task_token);
+ const {base,paths,facts}=frozenExistingContext(root,m,e,binding);
+ assert(binding.phase==='PlanReady'&&binding.state==='ARMED'&&poolEnabled(root), 'EXISTING_SCOPE_NOT_EXCLUSIVE');
+ const lease=assertPoolLease(root,e,{requireActive:true});
+ assert(lease?.lease?.task_token===m.task_token,'EXISTING_SCOPE_LEASE_MISMATCH');
+ existingScope.verifyUnchanged(base,e.workspace);
+ const selected=existingScope.describe(base,paths);
+ if(!write)return {stage:'EXISTING_SCOPE_REVIEW_REQUIRED',task_token:m.task_token,
+  base_head:base.head,base_sha256:facts.base_sha256,plan_sha256:facts.plan_sha256,
+  review_sha256:facts.review_sha256,collection_sha256:facts.collection_sha256,
+  scope_sha256:selected.sha256,allowed_write_scope:paths,entries:selected.entries};
+ assert(reviewSha===facts.review_sha256,'EXISTING_SCOPE_REVIEW_HASH_MISMATCH');
+ return existingScope.approve(root,m.task_token,base,paths,facts,scopeSha);
 }
 function prepare(m,e,{root=ROOT}={}){
  guardUnused(m.task_token,e);
@@ -4372,7 +4430,7 @@ function armBuildWakeBindingUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=()
   const approvedScope=derived?derived.write_scope:(m.build_mutation==='ALLOW'?(m.build_allowed_write_files||[]):[]);
   if(!derived&&m.build_mutation==='ALLOW'&&binding.derived_scope_base){
    const base=derivedScope.readBase(root,m.task_token,binding);
-   derivedScope.verifyBase(normalizedWorkspace,base,explicitAgyBuildFiles(normalizedWorkspace,approvedScope),null,inheritedBaseOptions(e));
+   derivedScope.verifyBase(normalizedWorkspace,base,explicitAgyBuildFiles(normalizedWorkspace,approvedScope),null,frozenExistingOptions(root,m,e,binding));
   }
   const buildSpec=agyContract.resolveAgyProfile(buildProfile(m));
   const armedAt=now().toISOString();
@@ -4601,7 +4659,7 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    approvedFiles=explicitAgyBuildFiles(normalizedWorkspace,m.build_allowed_write_files||[]);
    if(binding.derived_scope_base){
     base=derivedScope.readBase(root,m.task_token,binding);
-    derivedScope.verifyBase(normalizedWorkspace,base,approvedFiles,null,inheritedBaseOptions(e));
+    derivedScope.verifyBase(normalizedWorkspace,base,approvedFiles,null,frozenExistingOptions(root,m,e,binding));
    }
   }
   const inheritanceCheck=verifyTaskInheritance(root,e,{requireSuccessorOwnership:true});
@@ -5212,8 +5270,8 @@ async function main(argv,options={}){
      !fs.existsSync(path.join(ROOT,'collections',token+'.build.json'))&&claimRows(ROOT,token).length===0,
      'ACCEPTED_RECOVERED_AGY_LEASE_PROOF_MISMATCH');
     const base=derivedScope.baseline(e.workspace),occupancy=probeOperatorArchiveOccupancy(ROOT,token);
-    assert(base.head===journal.baseline_head&&base.dirty.length===0&&
-     occupancy.matching_task_process_count===0&&occupancy.shared_ui_lease_available===true,
+    verifyAgyRecoveryWorkspace(ROOT,token,binding,base,journal.baseline_head);
+    assert(occupancy.matching_task_process_count===0&&occupancy.shared_ui_lease_available===true,
      'ACCEPTED_RECOVERED_AGY_LEASE_NOT_STOPPED');
     return {task_id:m.task_id,task_token:token,plan_sha256:journal.plan_sha256,
      conversation_id:journal.conversation_id,local_invocation_id:journal.local_invocation_id,
@@ -5307,9 +5365,32 @@ async function main(argv,options={}){
   assert(TOKEN.test(token||'')&&argv.length===4&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
    argv[3]==='CONTROLLER_CONFIRMED','USAGE: recover-agy-visible-plan TOKEN RESPONSE_SHA CONTROLLER_CONFIRMED');
   const {m,e}=load(token);
-  return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:recover-agy-visible-plan',()=>
-   ({ok:true,token,...recoverAgyPublicPlan(ROOT,token,{...m,workspace:e.workspace},
-    readTaskBinding(ROOT,token),derivedScope.baseline,argv[2])}));
+  return runtimeQuiescence.withAdmission(ROOT,'controller-dispatch-task:recover-agy-visible-plan',()=>{
+   const binding=readTaskBinding(ROOT,token);
+   if(binding?.derived_scope_base){
+    const frozen=derivedScope.readBase(ROOT,token,binding);
+    if(frozen.dirty.length){
+     const {lease}=assertPoolLease(ROOT,e);
+     const locks=poolStore.readWorkspaceLocks(ROOT).filter(l=>
+      l.worker_id===lease.worker_id||canonicalWorkspacePath(l.workspace_path)===canonicalWorkspacePath(e.workspace));
+     const runtime=readMaybe(path.join(ROOT,'state','dispatch-auto-runtime',token+'.json'));
+     const intent=readMaybe(path.join(ROOT,'state','dispatch-auto',token+'.json'));
+     const occupancy=probeOperatorArchiveOccupancy(ROOT,token);
+     assert(lease.state==='UNKNOWN'&&lease.no_retry===true&&lease.unknown_reason_code==='AGY_RESPONSE_TOKEN_MISMATCH'&&
+      locks.length===1&&locks[0].worker_id===lease.worker_id&&locks[0].task_token===token&&
+      locks[0].lease_epoch===lease.lease_epoch&&runtime?.task_token===token&&runtime.task_id===m.task_id&&
+      runtime.status==='DECISION_REQUIRED'&&runtime.runner_exit_code===2&&runtime.runner_exited_at&&
+      runtime.no_retry===true&&runtime.receipt_missing===true&&intent?.task_id===m.task_id&&
+      intent.status==='SEND_INTENT_NO_AUTO_RETRY'&&intent.worker_id===lease.worker_id&&
+      runtime.envelope_sha256===shaFile(path.join(ROOT,'envelopes',token+'.json'))&&
+      intent.envelope_sha256===runtime.envelope_sha256&&
+      occupancy.matching_task_process_count===0,
+      'AGY_DIRTY_RECOVERY_STOPPED_LEASE_NOT_PROVEN');
+    }
+   }
+   return {ok:true,token,...recoverAgyPublicPlan(ROOT,token,{...m,workspace:e.workspace},
+    binding,derivedScope.baseline,argv[2])};
+  });
  }
  if(action==='recover-agy-build-tool-error'){
   assert(TOKEN.test(token||'')&&argv.length===4&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
@@ -5353,6 +5434,18 @@ async function main(argv,options={}){
    actions:['plan <TOKEN>','prepare <TOKEN>','preflight <TOKEN>','run <TOKEN>'],
    distinction:'task_id is the human-readable hyphenated ID; Runner commands use the exact registered task_token.'},
   dispatch:'Use mode in manifest only for a task needing formal Batch/Token; omit mode for legacy Agent. Do not submit example tokens.'};
+ if(action==='inspect-frozen-existing-scope'){
+  assert(TOKEN.test(token||'')&&argv.length===2,'USAGE: inspect-frozen-existing-scope TOKEN');
+  const {m,e}=load(token);
+  return {ok:true,...reviewFrozenExistingScope(ROOT,m,e,null,null,false)};
+ }
+ if(action==='review-frozen-existing-scope'){
+  assert(TOKEN.test(token||'')&&argv.length===5&&/^[A-F0-9]{64}$/.test(argv[2]||'')&&
+   /^[A-F0-9]{64}$/.test(argv[3]||'')&&argv[4]==='CONTROLLER_REVIEWED_FROZEN_EXISTING_SCOPE',
+   'USAGE: review-frozen-existing-scope TOKEN REVIEW_SHA SCOPE_SHA CONTROLLER_REVIEWED_FROZEN_EXISTING_SCOPE');
+  const {m,e}=load(token);
+  return {ok:true,stage:'FROZEN_EXISTING_SCOPE_APPROVED',proof:reviewFrozenExistingScope(ROOT,m,e,argv[2],argv[3],true)};
+ }
  if(action==='review-frozen-driver-bootstrap'){
   assert(TOKEN.test(token||'')&&argv.length===5&&/^[0-9a-f]{40}$/.test(argv[2]||'')&&
    /^[0-9a-f]{64}$/i.test(argv[3]||'')&&argv[4]==='CONTROLLER_REVIEWED_DRIVER_BOOTSTRAP',
