@@ -3,6 +3,17 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const {CursorModelProfileController}=require('../../src/core/cursor-model-profile.js');
 
+test('Luna execution accepts the observed High profile without treating Max as High',()=>{
+ const {checkProfile,label,MODELS}=require('../../src/core/cursor-model-profile.js');
+ const {knownHookModelId}=require('../../src/dispatch/controller-dispatch-task.js');
+ const profile={model:'GPT-6 Luna',context:'272K',reasoning:'High',fast:false};
+ assert.equal(checkProfile(profile),profile);
+ assert.equal(label(profile),'GPT-6 Luna High');
+ assert.equal(MODELS[profile.model].menuName,'gpt-6-luna parameters');
+ assert.throws(()=>checkProfile({...profile,reasoning:'Max'}),/MODEL_PROFILE_UNSUPPORTED/);
+ assert.equal(knownHookModelId(profile),null,'native model ID needs first-hook evidence');
+});
+
 test('model picker menu uses its unique visible DOM control without Puppeteer mouse click',async()=>{
  let menuOpen=false,domClicks=0,mouseClicks=0;
  const trigger={

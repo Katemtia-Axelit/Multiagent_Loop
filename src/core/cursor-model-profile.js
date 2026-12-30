@@ -48,6 +48,10 @@ const MODELS={
   efforts:['None','Low','Medium','High','Extra High','Max'],effortHeader:'Reasoning',fastControl:true},
  'GPT-6 Sol':{menuName:'gpt-6-sol parameters',contexts:['272K','1M'],
   efforts:['None','Low','Medium','High','Extra High','Max'],effortHeader:'Reasoning',fastControl:true},
+ // Live picker: model-item-gpt-6-luna, High / 272K / Fast off.
+ // Native hook identity still requires the task-scoped first-hook review.
+ 'GPT-6 Luna':{menuName:'gpt-6-luna parameters',contexts:['272K','1M'],
+  efforts:['High'],effortHeader:'Reasoning',fastControl:true},
  'Claude Opus 5':{contexts:['1M'],efforts:['High'],contextMenu:false,effortHeader:null,
   contextInLabel:true,reasoningInLabel:true,fastControl:false,editable:false},
  // These model rows were visible in the live picker but had no Edit control.
@@ -61,7 +65,7 @@ const MODELS={
 const OBSERVED_PICKER_LABELS=Object.freeze({
  'GPT-6.2 Astra':'GPT-6.2 Astra Max','Claude Opus 5.6':'Claude Opus 5.6 High',
  'GPT-6.2 Sol':'GPT-6.2 Sol High','Claude Sonnet 5.6':'Claude Sonnet 5.6 Low',
- 'GPT-6.1 Sol':'GPT-6.1 Sol Medium','GPT-6 Luna':'GPT-6 Luna Max'
+ 'GPT-6.1 Sol':'GPT-6.1 Sol Medium','GPT-6 Luna':'GPT-6 Luna High'
 });
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 function checkProfile(p){
