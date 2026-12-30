@@ -349,3 +349,21 @@ test('AGY original-controller continuation metadata projects four-stage delivery
     fs.rmSync(codeRoot, { recursive: true, force: true });
   }
 });
+
+test('pre-click evidence remains task scoped and never proves draft ownership or delivery', () => {
+  const { readBuildRefusal } = require('../../src/viz/gui/control-status.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'status-refusal-'));
+  const token = 'DOT_TEST_TASK_20261230', task = 'DOT-TEST-TASK';
+  try {
+    const record = { task_id: task, task_token: token, record_kind: 'PRE_CLICK_REFUSAL',
+      attempt: 'PRE_CLICK', no_retry: true, status: 'PRIMARY_CDP_VERIFY_FAILED',
+      observed_at: '2026-12-30T07:53:49Z' };
+    writeJson(root, 'state/cursor-build-refusals/' + token + '.json', record);
+    assert.equal(readBuildRefusal(root, token, 'OTHER'), null);
+    const r = readBuildRefusal(root, token, task);
+    assert.equal(r.delivery, 'PRE_CLICK_REFUSAL_RECORDED');
+    assert.equal(r.draft_ownership, 'UNKNOWN');
+    writeJson(root, 'state/cursor-build-invocations/' + token + '.json', {});
+    assert.equal(readBuildRefusal(root, token, task).delivery, 'UNKNOWN');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
