@@ -48,6 +48,19 @@ const CALLER_CALLBACK_CLAIM_FIELDS = Object.freeze([
   'recipient_processed',
   'wake_confirmed'
 ]);
+const STANDARD_LIFECYCLE_COMMAND = 'node src/watchers/cursor-lifecycle-hook.js';
+const STANDARD_LIFECYCLE_TIMEOUT = 900;
+const STANDARD_LIFECYCLE_REL_PATH = path.join('src', 'watchers', 'cursor-lifecycle-hook.js');
+const MAX_MIGRATABLE_HOOKS_BYTES = 16 * 1024;
+const STANDARD_LIFECYCLE_HOOKS_CONFIG = Object.freeze({
+  version: 1,
+  hooks: Object.freeze({
+    afterAgentResponse: Object.freeze([Object.freeze({ command: STANDARD_LIFECYCLE_COMMAND, timeout: STANDARD_LIFECYCLE_TIMEOUT })]),
+    stop: Object.freeze([Object.freeze({ command: STANDARD_LIFECYCLE_COMMAND, timeout: STANDARD_LIFECYCLE_TIMEOUT })]),
+    sessionEnd: Object.freeze([Object.freeze({ command: STANDARD_LIFECYCLE_COMMAND, timeout: STANDARD_LIFECYCLE_TIMEOUT })])
+  })
+});
+const CANONICAL_STANDARD_HOOKS_JSON = JSON.stringify(STANDARD_LIFECYCLE_HOOKS_CONFIG, null, 2);
 
 function fail(code) {
   const err = new Error(code);
@@ -727,15 +740,19 @@ function readBoundedJsonNoSymlink(filePath, maxBytes, invalidCode) {
   try {
     stat = fs.lstatSync(filePath);
   } catch (error) {
-    if (error?.code === 'ENOENT') return { exists: false, value: null, raw: null };
+    if (error?.code === 'ENOENT') return { exists: false, value: null, raw: null, rawBytes: null };
     fail(invalidCode);
   }
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0 || stat.size > maxBytes) {
     fail(invalidCode);
   }
-  const raw = fs.readFileSync(filePath, 'utf8');
+  const rawBytes = fs.readFileSync(filePath);
+  if (rawBytes.length === 0 || rawBytes.length > maxBytes) {
+    fail(invalidCode);
+  }
+  const raw = rawBytes.toString('utf8');
   try {
-    return { exists: true, value: JSON.parse(raw), raw };
+    return { exists: true, value: JSON.parse(raw), raw, rawBytes };
   } catch {
     fail(invalidCode);
   }
@@ -743,11 +760,13 @@ function readBoundedJsonNoSymlink(filePath, maxBytes, invalidCode) {
 
 function writeAtomicJsonNoSymlink(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const serialized = typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n';
+  const isBuf = Buffer.isBuffer(value);
+  const serialized = isBuf ? value : (typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n');
   const temp = filePath + '.' + process.pid + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
   const fd = fs.openSync(temp, 'wx', 0o600);
   try {
-    fs.writeFileSync(fd, serialized, 'utf8');
+    if (isBuf) fs.writeFileSync(fd, serialized);
+    else fs.writeFileSync(fd, serialized, 'utf8');
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -1001,12 +1020,89 @@ function assertExclusivePoolAndLease(resolvedRoot, wsNorm, candidateRecord, {
   return { lease: matchingLeases[0] || null };
 }
 
-function classifyExistingHooksConfig(parsed, expectedHooksConfig) {
+function matchCanonicalStandardLifecycleHooks(parsed, { rawBytes, workspace, adapterSha256 } = {}) {
+  if (!Buffer.isBuffer(rawBytes) || rawBytes.length === 0 || rawBytes.length > MAX_MIGRATABLE_HOOKS_BYTES) {
+    return null;
+  }
+  const rawText = rawBytes.toString('utf8');
+  if (rawText.charCodeAt(0) === 0xFEFF) return null;
+  if (rawText.replace(/\r\n/g, '\n').replace(/\n$/, '') !== CANONICAL_STANDARD_HOOKS_JSON) {
+    return null;
+  }
+  const topKeys = Object.keys(parsed);
+  if (parsed.version !== 1 || topKeys.length !== 2 ||
+      topKeys[0] !== 'version' || topKeys[1] !== 'hooks' ||
+      !parsed.hooks || typeof parsed.hooks !== 'object' || Array.isArray(parsed.hooks)) {
+    return null;
+  }
+  const hookKeys = Object.keys(parsed.hooks);
+  if (hookKeys.length !== HOOK_EVENTS.length ||
+      HOOK_EVENTS.some((eventName, idx) => hookKeys[idx] !== eventName)) {
+    return null;
+  }
+  for (const eventName of HOOK_EVENTS) {
+    const entries = parsed.hooks[eventName];
+    if (!Array.isArray(entries) || entries.length !== 1) return null;
+    const entry = entries[0];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    const entryKeys = Object.keys(entry);
+    if (entryKeys.length !== 2 || entryKeys[0] !== 'command' || entryKeys[1] !== 'timeout') {
+      return null;
+    }
+    if (entry.command !== STANDARD_LIFECYCLE_COMMAND || entry.timeout !== STANDARD_LIFECYCLE_TIMEOUT) {
+      return null;
+    }
+  }
+
+  // Canonical standard three-event lifecycle text matched; verify workspace adapter identity.
+  if (typeof workspace !== 'string' || !path.isAbsolute(workspace) || !SHA256_RE.test(adapterSha256 || '')) {
+    fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+  }
+  const parsedCmd = parseHookCommand(STANDARD_LIFECYCLE_COMMAND, workspace);
+  const expectedAdapterPath = path.join(workspace, STANDARD_LIFECYCLE_REL_PATH);
+  if (!parsedCmd || parsedCmd.restArgs.length !== 0 ||
+      normPlatformPath(parsedCmd.targetPath) !== normPlatformPath(expectedAdapterPath)) {
+    fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+  }
+  assertRealDirectoryNoSymlink(path.join(workspace, 'src'), 'ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+  assertRealDirectoryNoSymlink(path.join(workspace, 'src', 'watchers'), 'ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+  let adapterDigest;
+  try {
+    const stat = fs.lstatSync(expectedAdapterPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+    }
+    const realAdapter = fs.realpathSync.native(expectedAdapterPath);
+    if (normPlatformPath(realAdapter) !== normPlatformPath(expectedAdapterPath)) {
+      fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+    }
+    adapterDigest = sha256File(realAdapter);
+  } catch (error) {
+    if (String(error?.code || '').startsWith('ISOLATED_HOOK_')) throw error;
+    fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+  }
+  if (adapterDigest !== adapterSha256) {
+    fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+  }
+  return {
+    kind: 'STANDARD_MIGRATABLE',
+    adapterPath: expectedAdapterPath,
+    adapterSha256: adapterDigest,
+    rawBytes,
+    rawSha256: sha256Hex(rawBytes)
+  };
+}
+
+function classifyExistingHooksConfig(parsed, expectedHooksConfig, options = {}) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
   }
   if (JSON.stringify(parsed) === JSON.stringify(expectedHooksConfig)) {
-    return { identical: true };
+    return { kind: 'IDENTICAL' };
+  }
+  const standardMatch = matchCanonicalStandardLifecycleHooks(parsed, options);
+  if (standardMatch) {
+    return standardMatch;
   }
   const topKeys = Object.keys(parsed);
   if (parsed.version !== 1 || topKeys.some((k) => k !== 'version' && k !== 'hooks') ||
@@ -1024,7 +1120,8 @@ function classifyExistingHooksConfig(parsed, expectedHooksConfig) {
       fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
     }
     if (entries.length === 1) {
-      const cmd = entries[0]?.command;
+      const entry = entries[0];
+      const cmd = entry?.command;
       if (typeof cmd !== 'string') fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
       const expectedEntry = expectedHooksConfig.hooks[eventName][0];
       const parsedCmd = parseHookCommand(cmd, '.');
@@ -1032,6 +1129,9 @@ function classifyExistingHooksConfig(parsed, expectedHooksConfig) {
       if (!parsedCmd || !expectedCmd ||
           path.basename(parsedCmd.targetPath).toLowerCase() !==
           path.basename(expectedCmd.targetPath).toLowerCase()) {
+        fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
+      }
+      if (Object.keys(entry).some((k) => k !== 'command' && k !== 'timeout')) {
         fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
       }
     }
@@ -1163,6 +1263,13 @@ function provisionIsolatedHookBinding({
       fail('ISOLATED_HOOK_REGISTRATION_CONFLICT_NO_SEND');
     }
 
+    const txFile = provisionTransactionPath(resolvedRoot, candidateRecord.task_token);
+    const existingTx = readBoundedJsonNoSymlink(txFile, 128 * 1024, 'ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND');
+    // An unresolved transaction must not be reclassified as a new configuration.
+    if (existingTx.exists && existingTx.value?.state !== 'PROVISIONED') {
+      fail('ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND');
+    }
+
     const hooksDir = path.join(wsReal, '.cursor');
     let hooksDirPreexisted = false;
     try {
@@ -1174,6 +1281,11 @@ function provisionIsolatedHookBinding({
     }
 
     let hooksNeedsWrite = true;
+    let hooksNeedsMigration = false;
+    let previousHooksBytes = null;
+    let previousHooksSha256 = null;
+    let previousHooksAdapterPath = null;
+    let previousHooksAdapterSha256 = null;
     if (hooksDirPreexisted) {
       const existingHooks = readBoundedJsonNoSymlink(
         expectedHooksFile,
@@ -1181,13 +1293,26 @@ function provisionIsolatedHookBinding({
         'ISOLATED_HOOK_CONFIG_UNSAFE_NO_SEND'
       );
       if (existingHooks.exists) {
-        classifyExistingHooksConfig(existingHooks.value, expectedHooksConfig);
-        hooksNeedsWrite = false;
+        const hooksClass = classifyExistingHooksConfig(existingHooks.value, expectedHooksConfig, {
+          rawBytes: existingHooks.rawBytes,
+          workspace: wsReal,
+          adapterSha256: candidateRecord.adapter_sha256
+        });
+        if (hooksClass.kind === 'IDENTICAL') {
+          hooksNeedsWrite = false;
+        } else if (hooksClass.kind === 'STANDARD_MIGRATABLE') {
+          hooksNeedsWrite = true;
+          hooksNeedsMigration = true;
+          previousHooksBytes = hooksClass.rawBytes;
+          previousHooksSha256 = hooksClass.rawSha256;
+          previousHooksAdapterPath = hooksClass.adapterPath;
+          previousHooksAdapterSha256 = hooksClass.adapterSha256;
+        } else {
+          fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+        }
       }
     }
 
-    const txFile = provisionTransactionPath(resolvedRoot, candidateRecord.task_token);
-    const existingTx = readBoundedJsonNoSymlink(txFile, 128 * 1024, 'ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND');
     if (existingTx.exists) {
       const tx = existingTx.value;
       if (tx?.schema_version !== 1 ||
@@ -1204,6 +1329,15 @@ function provisionIsolatedHookBinding({
           tx.controller_id !== candidateRecord.controller_id ||
           tx.lease_epoch !== candidateRecord.lease_epoch) {
         fail('ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND');
+      }
+      if (tx.hooks_migrated === true) {
+        if (tx.previous_hooks_present !== true ||
+            !SHA256_RE.test(tx.previous_hooks_sha256 || '') ||
+            typeof tx.previous_hooks_bytes_base64 !== 'string' ||
+            !tx.previous_hooks_bytes_base64.length ||
+            sha256Hex(Buffer.from(tx.previous_hooks_bytes_base64, 'base64')) !== tx.previous_hooks_sha256) {
+          fail('ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND');
+        }
       }
       if (!existingReg.exists || hooksNeedsWrite) {
         fail('ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND');
@@ -1251,6 +1385,10 @@ function provisionIsolatedHookBinding({
         transaction_sha256: txSha,
         registration_created: false,
         hooks_created: false,
+        hooks_migrated: false,
+        ...(tx.hooks_migrated === true && tx.previous_hooks_sha256
+          ? { previous_hooks_sha256: tx.previous_hooks_sha256 }
+          : {}),
         task_binding_state: requireTaskBinding ? 'ARMED_VERIFIED' : 'PENDING_ARMED_BINDING',
         callback_verified: false,
         real_cursor_receipt_claimed: false
@@ -1285,6 +1423,8 @@ function provisionIsolatedHookBinding({
 
     let regCreated = false;
     let hooksCreated = false;
+    let hooksMigrated = false;
+    let hooksConflict = false;
     const nowIso = resolveProvisionNowIso(now);
     const intentTx = {
       schema_version: 1,
@@ -1305,7 +1445,16 @@ function provisionIsolatedHookBinding({
       hooks_file: expectedHooksFile,
       hooks_sha256: expectedHooksSha256,
       previous_registration_present: existingReg.exists,
-      previous_hooks_present: !hooksNeedsWrite,
+      previous_hooks_present: hooksNeedsMigration ? true : !hooksNeedsWrite,
+      ...(hooksNeedsMigration ? {
+        hooks_migration: true,
+        previous_hooks_mode: 'STANDARD_LIFECYCLE',
+        previous_hooks_sha256: previousHooksSha256,
+        previous_hooks_size: previousHooksBytes.length,
+        previous_hooks_bytes_base64: previousHooksBytes.toString('base64'),
+        previous_hooks_adapter_path: previousHooksAdapterPath,
+        previous_hooks_adapter_sha256: previousHooksAdapterSha256
+      } : {}),
       callback_verified: false,
       real_cursor_receipt_claimed: false,
       created_at: nowIso
@@ -1317,8 +1466,27 @@ function provisionIsolatedHookBinding({
         256 * 1024,
         'ISOLATED_HOOK_CONFIG_UNSAFE_NO_SEND'
       );
-      if (recheckHooks.exists) {
-        classifyExistingHooksConfig(recheckHooks.value, expectedHooksConfig);
+      if (hooksNeedsMigration) {
+        if (!recheckHooks.exists || sha256Hex(recheckHooks.rawBytes) !== previousHooksSha256) {
+          fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+        }
+        const recheckClass = classifyExistingHooksConfig(recheckHooks.value, expectedHooksConfig, {
+          rawBytes: recheckHooks.rawBytes,
+          workspace: wsReal,
+          adapterSha256: candidateRecord.adapter_sha256
+        });
+        if (recheckClass.kind !== 'STANDARD_MIGRATABLE') {
+          fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+        }
+      } else if (recheckHooks.exists) {
+        const recheckClass = classifyExistingHooksConfig(recheckHooks.value, expectedHooksConfig, {
+          rawBytes: recheckHooks.rawBytes,
+          workspace: wsReal,
+          adapterSha256: candidateRecord.adapter_sha256
+        });
+        if (recheckClass.kind !== 'IDENTICAL') {
+          fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+        }
         hooksNeedsWrite = false;
       } else {
         hooksNeedsWrite = true;
@@ -1343,20 +1511,40 @@ function provisionIsolatedHookBinding({
         regCreated = regWrite.created === true;
 
         if (hooksNeedsWrite) {
-          let hooksFd;
-          try {
-            hooksFd = fs.openSync(expectedHooksFile, 'wx', 0o600);
-          } catch (error) {
-            if (error?.code === 'EEXIST') fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
-            throw error;
+          if (hooksNeedsMigration) {
+            let preReplace;
+            try {
+              preReplace = readBoundedJsonNoSymlink(
+                expectedHooksFile,
+                MAX_MIGRATABLE_HOOKS_BYTES,
+                'ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND'
+              );
+            } catch (error) {
+              hooksConflict = true;
+              throw error;
+            }
+            if (!preReplace.exists || sha256Hex(preReplace.rawBytes) !== previousHooksSha256) {
+              hooksConflict = true;
+              fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+            }
+            writeAtomicJsonNoSymlink(expectedHooksFile, expectedHooksText);
+            hooksMigrated = true;
+          } else {
+            let hooksFd;
+            try {
+              hooksFd = fs.openSync(expectedHooksFile, 'wx', 0o600);
+            } catch (error) {
+              if (error?.code === 'EEXIST') fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+              throw error;
+            }
+            try {
+              fs.writeFileSync(hooksFd, expectedHooksText, 'utf8');
+              fs.fsyncSync(hooksFd);
+            } finally {
+              fs.closeSync(hooksFd);
+            }
+            hooksCreated = true;
           }
-          try {
-            fs.writeFileSync(hooksFd, expectedHooksText, 'utf8');
-            fs.fsyncSync(hooksFd);
-          } finally {
-            fs.closeSync(hooksFd);
-          }
-          hooksCreated = true;
         }
 
         const verifiedReg = readIsolatedHookRegistration(resolvedRoot, candidateRecord.task_token, {
@@ -1371,6 +1559,11 @@ function provisionIsolatedHookBinding({
           taskToken: candidateRecord.task_token,
           registrationSha256: computedRegSha
         }, { productionRoot, requireRegistrationSha256: true });
+        if ((hooksCreated || hooksMigrated) &&
+            sha256File(expectedHooksFile) !== expectedHooksSha256) {
+          hooksConflict = true;
+          fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
+        }
 
         if (requireTaskBinding) {
           validateIsolatedHookContext({
@@ -1393,6 +1586,7 @@ function provisionIsolatedHookBinding({
           state: 'PROVISIONED',
           registration_created: regCreated,
           hooks_created: hooksCreated,
+          hooks_migrated: hooksMigrated,
           task_binding_state: requireTaskBinding ? 'ARMED_VERIFIED' : 'PENDING_ARMED_BINDING',
           completed_at: completedAt
         };
@@ -1420,6 +1614,8 @@ function provisionIsolatedHookBinding({
           transaction_sha256: sha256Hex(txText),
           registration_created: regCreated,
           hooks_created: hooksCreated,
+          hooks_migrated: hooksMigrated,
+          ...(hooksMigrated ? { previous_hooks_sha256: previousHooksSha256 } : {}),
           task_binding_state: committedTx.task_binding_state,
           callback_verified: false,
           real_cursor_receipt_claimed: false
@@ -1427,6 +1623,8 @@ function provisionIsolatedHookBinding({
       } catch (error) {
         const errorCode = String(error?.code || error?.message || 'ISOLATED_HOOK_PROVISION_FAILED_NO_SEND');
         let rollbackError = null;
+        let hooksRestored = false;
+        let outcomeUnknown = hooksConflict;
         try {
           if (hooksCreated) {
             const hStat = fs.lstatSync(expectedHooksFile);
@@ -1435,6 +1633,17 @@ function provisionIsolatedHookBinding({
               throw new Error('HOOKS_ROLLBACK_HASH_MISMATCH');
             }
             fs.unlinkSync(expectedHooksFile);
+          } else if (hooksMigrated) {
+            const hStat = fs.lstatSync(expectedHooksFile);
+            if (!hStat.isFile() || hStat.isSymbolicLink() ||
+                sha256File(expectedHooksFile) !== expectedHooksSha256) {
+              throw new Error('HOOKS_ROLLBACK_HASH_MISMATCH');
+            }
+            writeAtomicJsonNoSymlink(expectedHooksFile, previousHooksBytes);
+            if (sha256File(expectedHooksFile) !== previousHooksSha256) {
+              throw new Error('HOOKS_RESTORE_HASH_MISMATCH');
+            }
+            hooksRestored = true;
           }
           if (regCreated) {
             const rStat = fs.lstatSync(regFile);
@@ -1445,19 +1654,22 @@ function provisionIsolatedHookBinding({
             fs.unlinkSync(regFile);
           }
         } catch (rbErr) {
+          outcomeUnknown = true;
           rollbackError = String(rbErr?.message || rbErr).slice(0, 160);
         }
         try {
           const failedAt = resolveProvisionNowIso(now);
           writeAtomicJsonNoSymlink(txFile, {
             ...intentTx,
-            state: rollbackError
+            state: outcomeUnknown
               ? 'PROVISION_OUTCOME_UNKNOWN_NO_RETRY'
               : 'PROVISION_FAILED_ROLLED_BACK_NO_SEND',
             error_code: errorCode.slice(0, 120),
             ...(rollbackError ? { rollback_error: rollbackError } : {}),
             registration_created: regCreated,
             hooks_created: hooksCreated,
+            hooks_migrated: hooksMigrated,
+            ...(hooksMigrated ? { hooks_restored: hooksRestored } : {}),
             failed_at: failedAt
           });
         } catch {}

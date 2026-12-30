@@ -11,6 +11,7 @@ const crypto = require('node:crypto');
 const { CODE_ROOT } = require('../../src/core/paths.js');
 const poolStore = require('../../src/core/worker-pool-store.js');
 const bindingStore = require('../../src/core/cursor-wake-binding-store.js');
+const { verifyPinnedRuntime } = require('../../src/core/registered-hook-runtime.js');
 const isolatedBinding = require('../../src/core/isolated-hook-binding.js');
 
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
@@ -919,4 +920,443 @@ test('provisionIsolatedHookBinding rejects unsafe merges, conflicts, production/
       trustedRepo: sx1.runtime.repo
     }), /ISOLATED_HOOK_WORKSPACE_INVALID_NO_SEND/);
   }
+});
+
+function makeStandardLifecycleHooksBytes({ eol = '\n', trailingNewline = true } = {}) {
+  const canonical = JSON.stringify({
+    version: 1,
+    hooks: {
+      afterAgentResponse: [{ command: 'node src/watchers/cursor-lifecycle-hook.js', timeout: 900 }],
+      stop: [{ command: 'node src/watchers/cursor-lifecycle-hook.js', timeout: 900 }],
+      sessionEnd: [{ command: 'node src/watchers/cursor-lifecycle-hook.js', timeout: 900 }]
+    }
+  }, null, 2);
+  const text = canonical.replace(/\n/g, eol) + (trailingNewline ? eol : '');
+  return Buffer.from(text, 'utf8');
+}
+
+function installWorkspaceAdapter(sx, content = fs.readFileSync(sx.runtime.adapter)) {
+  const adapterPath = path.join(sx.workspace, 'src', 'watchers', 'cursor-lifecycle-hook.js');
+  fs.mkdirSync(path.dirname(adapterPath), { recursive: true });
+  fs.writeFileSync(adapterPath, content);
+  return adapterPath;
+}
+
+function writeArmedBindingForScenario(sx, registrationSha256) {
+  const regFile = isolatedBinding.registrationPath(sx.dataRoot, sx.taskToken);
+  bindingStore.writeTaskBinding(sx.dataRoot, {
+    schema_version: 1,
+    state: 'ARMED',
+    no_retry: true,
+    task_id: sx.taskId,
+    task_token: sx.taskToken,
+    plan_token: sx.planToken,
+    phase: 'PlanReady',
+    expected_workspace: sx.workspace,
+    expected_model: 'gpt-6.2-astra-high',
+    codex_thread_id: ORIGIN_SESSION,
+    codex_thread_title: 'infra-codex-origin',
+    controller_identity: sx.deputy,
+    origin_controller: sx.origin,
+    plans_directory: path.join(sx.dataRoot, 'plans'),
+    conversation_id: CONV_ID,
+    task_started_utc: '2026-12-30T00:00:02.000Z',
+    isolated_callback_registration_sha256: registrationSha256,
+    preflight: {
+      hook_config: sx.hooksFile,
+      consumer: sx.runtime.consumer,
+      consumer_sha256: sx.registration.consumer_sha256,
+      runtime_root: sx.runtime.repo,
+      runtime_commit: sx.runtime.commit,
+      runtime_consumer_sha256: sx.registration.consumer_sha256,
+      isolated_callback_registration_file: regFile,
+      isolated_callback_registration_sha256: registrationSha256
+    }
+  }, { skipCompatPointer: true });
+}
+
+test('provisionIsolatedHookBinding migrates canonical standard hooks.json with exact byte evidence, idempotency, and revert rejection', (t) => {
+  const sx = makeProvisionScenario(t, {
+    taskToken: 'DOT_INFRA_311_MIG_OK_20261230_01',
+    taskId: 'DOT-INFRA-311-MIG-OK-20261230-01',
+    planToken: 'DOT_INFRA_311_MIG_OK_PLAN_20261230_01',
+    requestId: 'DOT_ISO_MIG_REQ_20261230_0001'
+  });
+  const wsAdapter = installWorkspaceAdapter(sx);
+  const origBytes = makeStandardLifecycleHooksBytes({ eol: '\r\n', trailingNewline: false });
+  const origSha = sha256(origBytes);
+  fs.mkdirSync(path.dirname(sx.hooksFile), { recursive: true });
+  fs.writeFileSync(sx.hooksFile, origBytes);
+
+  const res1 = isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sx.dataRoot,
+    workspace: sx.workspace,
+    registration: sx.registration,
+    productionRoot: sx.prodRoot,
+    trustedRepo: sx.runtime.repo,
+    now: () => new Date('2026-12-30T02:00:00.000Z')
+  });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.code, 'ISOLATED_HOOK_PROVISIONED');
+  assert.equal(res1.created, true);
+  assert.equal(res1.idempotent, false);
+  assert.equal(res1.registration_created, true);
+  assert.equal(res1.hooks_created, false);
+  assert.equal(res1.hooks_migrated, true);
+  assert.equal(res1.previous_hooks_sha256, origSha);
+  assert.equal(res1.callback_verified, false);
+  assert.equal(res1.real_cursor_receipt_claimed, false);
+
+  const tx1 = JSON.parse(fs.readFileSync(res1.transaction_file, 'utf8'));
+  assert.equal(tx1.state, 'PROVISIONED');
+  assert.equal(tx1.no_retry, true);
+  assert.equal(tx1.hooks_migration, true);
+  assert.equal(tx1.hooks_migrated, true);
+  assert.equal(tx1.previous_hooks_present, true);
+  assert.equal(tx1.previous_hooks_mode, 'STANDARD_LIFECYCLE');
+  assert.equal(tx1.previous_hooks_sha256, origSha);
+  assert.equal(tx1.previous_hooks_size, origBytes.length);
+  assert.equal(Buffer.from(tx1.previous_hooks_bytes_base64, 'base64').equals(origBytes), true);
+  assert.equal(isolatedBinding.normPlatformPath(tx1.previous_hooks_adapter_path), isolatedBinding.normPlatformPath(wsAdapter));
+  assert.equal(tx1.previous_hooks_adapter_sha256, sx.registration.adapter_sha256);
+
+  isolatedBinding.verifyWorkspaceIsolatedHookConfig(sx.workspace, sx.runtime.adapter, {
+    dataRoot: sx.dataRoot,
+    workspace: sx.workspace,
+    taskToken: sx.taskToken,
+    registrationSha256: res1.registration_sha256
+  }, { productionRoot: sx.prodRoot, requireRegistrationSha256: true });
+
+  // Idempotent re-entry succeeds without re-migrating
+  const res2 = isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sx.dataRoot,
+    workspace: sx.workspace,
+    registration: sx.registration,
+    productionRoot: sx.prodRoot,
+    trustedRepo: sx.runtime.repo
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.code, 'ISOLATED_HOOK_ALREADY_PROVISIONED');
+  assert.equal(res2.created, false);
+  assert.equal(res2.idempotent, true);
+  assert.equal(res2.hooks_created, false);
+  assert.equal(res2.hooks_migrated, false);
+  assert.equal(res2.previous_hooks_sha256, origSha);
+
+  // Full context validation passes once ARMED binding is written
+  writeArmedBindingForScenario(sx, res1.registration_sha256);
+  const ctx = isolatedBinding.validateIsolatedHookContext({
+    dataRoot: sx.dataRoot,
+    workspace: sx.workspace,
+    taskToken: sx.taskToken,
+    registrationSha256: res1.registration_sha256,
+    consumerPath: sx.runtime.consumer,
+    installedAdapter: sx.runtime.adapter,
+    trustedRepo: sx.runtime.repo,
+    productionRoot: sx.prodRoot
+  });
+  assert.equal(ctx.ok, true);
+
+  // Reverting hooks.json back to standard config after PROVISIONED must fail closed (no silent re-migration)
+  const isolatedBytes = fs.readFileSync(sx.hooksFile);
+  fs.writeFileSync(sx.hooksFile, origBytes);
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sx.dataRoot,
+    workspace: sx.workspace,
+    registration: sx.registration,
+    productionRoot: sx.prodRoot,
+    trustedRepo: sx.runtime.repo
+  }), /ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND/);
+  assert.equal(fs.readFileSync(sx.hooksFile).equals(origBytes), true);
+
+  // Tampered transaction backup bytes must fail idempotency check
+  fs.writeFileSync(sx.hooksFile, isolatedBytes);
+  fs.writeFileSync(
+    res1.transaction_file,
+    JSON.stringify({ ...tx1, previous_hooks_bytes_base64: Buffer.from('{}', 'utf8').toString('base64') }, null, 2) + '\n',
+    'utf8'
+  );
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sx.dataRoot,
+    workspace: sx.workspace,
+    registration: sx.registration,
+    productionRoot: sx.prodRoot,
+    trustedRepo: sx.runtime.repo
+  }), /ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND/);
+});
+
+test('provisionIsolatedHookBinding rejects non-standard, custom, duplicate-key, and drifted hooks.json without mutating files', (t) => {
+  const sx = makeProvisionScenario(t, {
+    taskToken: 'DOT_INFRA_311_MIG_REJ_20261230_02',
+    taskId: 'DOT-INFRA-311-MIG-REJ-20261230-02',
+    planToken: 'DOT_INFRA_311_MIG_REJ_PLAN_20261230_02',
+    requestId: 'DOT_ISO_MIG_REQ_20261230_0002'
+  });
+  const wsAdapter = installWorkspaceAdapter(sx);
+  fs.mkdirSync(path.dirname(sx.hooksFile), { recursive: true });
+  const txFile = isolatedBinding.provisionTransactionPath(sx.dataRoot, sx.taskToken);
+  const regFile = isolatedBinding.registrationPath(sx.dataRoot, sx.taskToken);
+
+  const stdObj = () => ({
+    version: 1,
+    hooks: {
+      afterAgentResponse: [{ command: 'node src/watchers/cursor-lifecycle-hook.js', timeout: 900 }],
+      stop: [{ command: 'node src/watchers/cursor-lifecycle-hook.js', timeout: 900 }],
+      sessionEnd: [{ command: 'node src/watchers/cursor-lifecycle-hook.js', timeout: 900 }]
+    }
+  });
+
+  const extraEvent = stdObj();
+  extraEvent.hooks.beforeShellExecution = [{ command: 'node src/watchers/cursor-lifecycle-hook.js', timeout: 900 }];
+  const extraEntryField = stdObj();
+  extraEntryField.hooks.stop[0].env = { FOO: '1' };
+  const extraTopKey = { ...stdObj(), extra: true };
+  const wrongVersion = { ...stdObj(), version: 2 };
+  const dupEntry = stdObj();
+  dupEntry.hooks.stop.push({ command: 'node src/watchers/cursor-lifecycle-hook.js', timeout: 900 });
+  const missingEvent = stdObj();
+  delete missingEvent.hooks.sessionEnd;
+  const extraArg = stdObj();
+  extraArg.hooks.afterAgentResponse[0].command = 'node src/watchers/cursor-lifecycle-hook.js --foo';
+  const wrongTimeout = stdObj();
+  wrongTimeout.hooks.stop[0].timeout = 720;
+
+  const cases = [
+    ['extra event key', JSON.stringify(extraEvent, null, 2) + '\n', /ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND/],
+    ['extra entry field', JSON.stringify(extraEntryField, null, 2) + '\n', /ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND/],
+    ['extra top-level key', JSON.stringify(extraTopKey, null, 2) + '\n', /ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND/],
+    ['wrong version', JSON.stringify(wrongVersion, null, 2) + '\n', /ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND/],
+    ['duplicate event entry', JSON.stringify(dupEntry, null, 2) + '\n', /ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND/],
+    ['missing sessionEnd', JSON.stringify(missingEvent, null, 2) + '\n', /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/],
+    ['extra command arg', JSON.stringify(extraArg, null, 2) + '\n', /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/],
+    ['non-900 timeout', JSON.stringify(wrongTimeout, null, 2) + '\n', /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/],
+    ['duplicate stop key', '{"version":1,"hooks":{"afterAgentResponse":[{"command":"node src/watchers/cursor-lifecycle-hook.js","timeout":900}],"stop":[{"command":"node ./evil.js","timeout":1}],"stop":[{"command":"node src/watchers/cursor-lifecycle-hook.js","timeout":900}],"sessionEnd":[{"command":"node src/watchers/cursor-lifecycle-hook.js","timeout":900}]}}', /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/],
+    ['duplicate command key', '{"version":1,"hooks":{"afterAgentResponse":[{"command":"node ./evil.js","command":"node src/watchers/cursor-lifecycle-hook.js","timeout":900}],"stop":[{"command":"node src/watchers/cursor-lifecycle-hook.js","timeout":900}],"sessionEnd":[{"command":"node src/watchers/cursor-lifecycle-hook.js","timeout":900}]}}', /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/],
+    ['non-canonical compact json', JSON.stringify(stdObj()), /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/]
+  ];
+
+  for (const [, rawText, pattern] of cases) {
+    const rawBytes = Buffer.from(rawText, 'utf8');
+    fs.writeFileSync(sx.hooksFile, rawBytes);
+    assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+      confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+      dataRoot: sx.dataRoot,
+      workspace: sx.workspace,
+      registration: sx.registration,
+      productionRoot: sx.prodRoot,
+      trustedRepo: sx.runtime.repo
+    }), pattern);
+    assert.equal(fs.readFileSync(sx.hooksFile).equals(rawBytes), true);
+    assert.equal(fs.existsSync(txFile), false);
+    assert.equal(fs.existsSync(regFile), false);
+  }
+
+  // Canonical standard hooks.json with drifted workspace adapter SHA -> rejected
+  const canonicalBytes = makeStandardLifecycleHooksBytes();
+  fs.writeFileSync(sx.hooksFile, canonicalBytes);
+  fs.writeFileSync(wsAdapter, Buffer.concat([fs.readFileSync(sx.runtime.adapter), Buffer.from('\n// drifted\n')]));
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sx.dataRoot,
+    workspace: sx.workspace,
+    registration: sx.registration,
+    productionRoot: sx.prodRoot,
+    trustedRepo: sx.runtime.repo
+  }), /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/);
+  assert.equal(fs.readFileSync(sx.hooksFile).equals(canonicalBytes), true);
+  assert.equal(fs.existsSync(txFile), false);
+
+  // Missing workspace adapter -> rejected
+  fs.rmSync(wsAdapter, { force: true });
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sx.dataRoot,
+    workspace: sx.workspace,
+    registration: sx.registration,
+    productionRoot: sx.prodRoot,
+    trustedRepo: sx.runtime.repo
+  }), /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/);
+  assert.equal(fs.readFileSync(sx.hooksFile).equals(canonicalBytes), true);
+  assert.equal(fs.existsSync(txFile), false);
+});
+
+test('provisionIsolatedHookBinding rejects symlinked hooks.json during migration', (t) => {
+  const sx = makeProvisionScenario(t, {
+    taskToken: 'DOT_INFRA_311_MIG_SYM_20261230_03',
+    taskId: 'DOT-INFRA-311-MIG-SYM-20261230-03',
+    planToken: 'DOT_INFRA_311_MIG_SYM_PLAN_20261230_03',
+    requestId: 'DOT_ISO_MIG_REQ_20261230_0003'
+  });
+  installWorkspaceAdapter(sx);
+  const symTarget = path.join(sx.workspace, 'real-hooks.json');
+  fs.writeFileSync(symTarget, makeStandardLifecycleHooksBytes());
+  fs.mkdirSync(path.dirname(sx.hooksFile), { recursive: true });
+  let symOk = false;
+  try {
+    fs.symlinkSync(symTarget, sx.hooksFile, 'file');
+    symOk = true;
+  } catch (error) {
+    t.skip('host does not permit file symlink creation: ' + (error?.code || error?.message));
+    return;
+  }
+  if (symOk) {
+    assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+      confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+      dataRoot: sx.dataRoot,
+      workspace: sx.workspace,
+      registration: sx.registration,
+      productionRoot: sx.prodRoot,
+      trustedRepo: sx.runtime.repo
+    }), /ISOLATED_HOOK_CONFIG_UNSAFE_NO_SEND/);
+  }
+});
+
+test('provisionIsolatedHookBinding restores exact original bytes on rollback, keeps UNKNOWN on rollback hash conflict, and rejects concurrent writers', (t) => {
+  // 1. Exact byte rollback when current hash still matches written isolated config
+  const sxRb = makeProvisionScenario(t, {
+    taskToken: 'DOT_INFRA_311_MIG_RB_20261230_04',
+    taskId: 'DOT-INFRA-311-MIG-RB-20261230-04',
+    planToken: 'DOT_INFRA_311_MIG_RB_PLAN_20261230_04',
+    requestId: 'DOT_ISO_MIG_REQ_20261230_0004'
+  });
+  installWorkspaceAdapter(sxRb);
+  const rbOrigBytes = makeStandardLifecycleHooksBytes({ eol: '\r\n', trailingNewline: false });
+  const rbOrigSha = sha256(rbOrigBytes);
+  fs.mkdirSync(path.dirname(sxRb.hooksFile), { recursive: true });
+  fs.writeFileSync(sxRb.hooksFile, rbOrigBytes);
+
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sxRb.dataRoot,
+    workspace: sxRb.workspace,
+    registration: sxRb.registration,
+    productionRoot: sxRb.prodRoot,
+    trustedRepo: sxRb.runtime.repo,
+    requireTaskBinding: true
+  }), /ISOLATED_HOOK_TASK_BINDING_MISMATCH_NO_SEND/);
+  assert.equal(fs.readFileSync(sxRb.hooksFile).equals(rbOrigBytes), true);
+  assert.equal(fs.existsSync(isolatedBinding.registrationPath(sxRb.dataRoot, sxRb.taskToken)), false);
+  const rbTx = JSON.parse(fs.readFileSync(isolatedBinding.provisionTransactionPath(sxRb.dataRoot, sxRb.taskToken), 'utf8'));
+  assert.equal(rbTx.state, 'PROVISION_FAILED_ROLLED_BACK_NO_SEND');
+  assert.equal(rbTx.no_retry, true);
+  assert.equal(rbTx.hooks_migrated, true);
+  assert.equal(rbTx.hooks_restored, true);
+  assert.equal(rbTx.previous_hooks_sha256, rbOrigSha);
+  assert.equal(Buffer.from(rbTx.previous_hooks_bytes_base64, 'base64').equals(rbOrigBytes), true);
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sxRb.dataRoot,
+    workspace: sxRb.workspace,
+    registration: sxRb.registration,
+    productionRoot: sxRb.prodRoot,
+    trustedRepo: sxRb.runtime.repo,
+    requireTaskBinding: false
+  }), /ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND/);
+
+  // 2. Rollback hash conflict keeps PROVISION_OUTCOME_UNKNOWN_NO_RETRY without overwriting concurrent bytes
+  const sxUnk = makeProvisionScenario(t, {
+    taskToken: 'DOT_INFRA_311_MIG_UNK_20261230_05',
+    taskId: 'DOT-INFRA-311-MIG-UNK-20261230-05',
+    planToken: 'DOT_INFRA_311_MIG_UNK_PLAN_20261230_05',
+    requestId: 'DOT_ISO_MIG_REQ_20261230_0005'
+  });
+  installWorkspaceAdapter(sxUnk);
+  fs.mkdirSync(path.dirname(sxUnk.hooksFile), { recursive: true });
+  fs.writeFileSync(sxUnk.hooksFile, makeStandardLifecycleHooksBytes());
+  const expectedRegSha = isolatedBinding.computeRegistrationSha256(sxUnk.registration);
+  writeArmedBindingForScenario(sxUnk, expectedRegSha);
+  const concurrentBytes = Buffer.from('{"version":1,"hooks":{"stop":[{"command":"node ./external.js","timeout":10}]}}\n', 'utf8');
+  let verifyCalls = 0;
+  const conflictingVerify = (...args) => {
+    verifyCalls++;
+    if (verifyCalls === 1) return verifyPinnedRuntime(...args);
+    fs.writeFileSync(sxUnk.hooksFile, concurrentBytes);
+    throw new Error('CONCURRENT_RUNTIME_ABORT');
+  };
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sxUnk.dataRoot,
+    workspace: sxUnk.workspace,
+    registration: sxUnk.registration,
+    productionRoot: sxUnk.prodRoot,
+    trustedRepo: sxUnk.runtime.repo,
+    verifyPinnedRuntimeFn: conflictingVerify,
+    requireTaskBinding: true
+  }), /CONCURRENT_RUNTIME_ABORT/);
+  assert.equal(verifyCalls, 2);
+  assert.equal(fs.readFileSync(sxUnk.hooksFile).equals(concurrentBytes), true);
+  const unkTx = JSON.parse(fs.readFileSync(isolatedBinding.provisionTransactionPath(sxUnk.dataRoot, sxUnk.taskToken), 'utf8'));
+  assert.equal(unkTx.state, 'PROVISION_OUTCOME_UNKNOWN_NO_RETRY');
+  assert.equal(unkTx.no_retry, true);
+  assert.equal(unkTx.hooks_migrated, true);
+  assert.equal(unkTx.hooks_restored, false);
+  assert.equal(unkTx.rollback_error, 'HOOKS_ROLLBACK_HASH_MISMATCH');
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sxUnk.dataRoot,
+    workspace: sxUnk.workspace,
+    registration: sxUnk.registration,
+    productionRoot: sxUnk.prodRoot,
+    trustedRepo: sxUnk.runtime.repo
+  }), /ISOLATED_HOOK_PROVISION_CONFLICT_NO_SEND/);
+  assert.equal(fs.readFileSync(sxUnk.hooksFile).equals(concurrentBytes), true);
+
+  // 3. Existing hooks.json.lock rejects migration without mutating standard config
+  const sxLock = makeProvisionScenario(t, {
+    taskToken: 'DOT_INFRA_311_MIG_LCK_20261230_06',
+    taskId: 'DOT-INFRA-311-MIG-LCK-20261230-06',
+    planToken: 'DOT_INFRA_311_MIG_LCK_PLAN_20261230_06',
+    requestId: 'DOT_ISO_MIG_REQ_20261230_0006'
+  });
+  installWorkspaceAdapter(sxLock);
+  const lockOrigBytes = makeStandardLifecycleHooksBytes();
+  fs.mkdirSync(path.dirname(sxLock.hooksFile), { recursive: true });
+  fs.writeFileSync(sxLock.hooksFile, lockOrigBytes);
+  const hooksLockPath = path.join(path.dirname(sxLock.hooksFile), 'hooks.json.lock');
+  fs.writeFileSync(hooksLockPath, '{"operation":"OTHER_WRITER"}\n', 'utf8');
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sxLock.dataRoot,
+    workspace: sxLock.workspace,
+    registration: sxLock.registration,
+    productionRoot: sxLock.prodRoot,
+    trustedRepo: sxLock.runtime.repo
+  }), /ISOLATED_HOOK_WRITER_BUSY_NO_SEND/);
+  assert.equal(fs.readFileSync(sxLock.hooksFile).equals(lockOrigBytes), true);
+  assert.equal(fs.existsSync(isolatedBinding.provisionTransactionPath(sxLock.dataRoot, sxLock.taskToken)), false);
+  assert.equal(fs.existsSync(isolatedBinding.registrationPath(sxLock.dataRoot, sxLock.taskToken)), false);
+
+  // 4. Concurrent rewrite between initial read and lock-acquired recheck fails closed without intent/write
+  const sxRace = makeProvisionScenario(t, {
+    taskToken: 'DOT_INFRA_311_MIG_RAC_20261230_07',
+    taskId: 'DOT-INFRA-311-MIG-RAC-20261230-07',
+    planToken: 'DOT_INFRA_311_MIG_RAC_PLAN_20261230_07',
+    requestId: 'DOT_ISO_MIG_REQ_20261230_0007'
+  });
+  installWorkspaceAdapter(sxRace);
+  fs.mkdirSync(path.dirname(sxRace.hooksFile), { recursive: true });
+  fs.writeFileSync(sxRace.hooksFile, makeStandardLifecycleHooksBytes());
+  const racedBytes = Buffer.from('{"version":1,"hooks":{"stop":[{"command":"node ./raced.js","timeout":5}]}}\n', 'utf8');
+  let nowCalls = 0;
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING',
+    dataRoot: sxRace.dataRoot,
+    workspace: sxRace.workspace,
+    registration: sxRace.registration,
+    productionRoot: sxRace.prodRoot,
+    trustedRepo: sxRace.runtime.repo,
+    now: () => {
+      nowCalls++;
+      if (nowCalls === 1) fs.writeFileSync(sxRace.hooksFile, racedBytes);
+      return new Date('2026-12-30T03:00:00.000Z');
+    }
+  }), /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/);
+  assert.equal(nowCalls, 1);
+  assert.equal(fs.readFileSync(sxRace.hooksFile).equals(racedBytes), true);
+  assert.equal(fs.existsSync(isolatedBinding.provisionTransactionPath(sxRace.dataRoot, sxRace.taskToken)), false);
+  assert.equal(fs.existsSync(isolatedBinding.registrationPath(sxRace.dataRoot, sxRace.taskToken)), false);
 });
