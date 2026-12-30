@@ -14,6 +14,16 @@ test('Luna execution accepts the observed High profile without treating Max as H
  assert.equal(knownHookModelId(profile),null,'native model ID needs first-hook evidence');
 });
 
+test('reviewed DirectAgent settlement recognizes only the evidenced Luna High tuple',()=>{
+ const {reviewedDirectAgentHookModelId,knownHookModelId}=require('../../src/dispatch/controller-dispatch-task.js');
+ const p={model:'GPT-6 Luna',context:'272K',reasoning:'High',fast:false};
+ assert.equal(reviewedDirectAgentHookModelId(p),'gpt-6-luna-high');
+ assert.equal(reviewedDirectAgentHookModelId({...p,context:'1M'}),null);
+ assert.equal(reviewedDirectAgentHookModelId({...p,fast:true}),null);
+ assert.throws(()=>reviewedDirectAgentHookModelId({...p,reasoning:'Max'}),/MODEL_PROFILE_UNSUPPORTED/);
+ assert.equal(knownHookModelId(p),null,'Plan/Build first-hook gates remain unchanged');
+});
+
 test('model picker menu uses its unique visible DOM control without Puppeteer mouse click',async()=>{
  let menuOpen=false,domClicks=0,mouseClicks=0;
  const trigger={
