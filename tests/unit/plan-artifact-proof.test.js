@@ -195,3 +195,105 @@ test('probeUnboundTypoPlan binds unique CreatePlan with 1-char typo while keepin
   assert.equal(probeUnboundTypoPlan(token,tx,opts),null);
  }finally{fs.rmSync(tmp,{recursive:true,force:true})}
 });
+
+test('hasExactTokenAndMissingTaskId and probeUnboundMissingTaskIdPlan bind only exact-token missing-task-id CreatePlan artifacts',()=>{
+ const {probeUnboundMissingTaskIdPlan,hasExactTokenAndMissingTaskId}=require('../../src/core/plan-artifact-proof.js');
+ const crypto=require('node:crypto');
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'unbound-missing-id-proof-'));
+ try{
+  const token='DOT_INFRA_MISSING_ID_20261230_1440';
+  const id='DOT-INFRA-MISSING-ID-20261230-1440';
+  const planToken='DOT_INFRA_MISSING_ID_PLAN_20261230_1440';
+  const conv='11111111-1111-4111-8111-111111111111';
+  const gen='22222222-2222-4222-8222-222222222222';
+  const dataRoot=path.join(tmp,'data'),traceRoot=path.join(tmp,'traces'),plansDir=path.join(tmp,'plans');
+  const workspace=path.join(tmp,'ws','proj');
+  const prompt=`TASK_ID: ${id}\nTASK_TOKEN: ${token}\nPLAN_TOKEN: ${planToken}\n`;
+  const sent=new Date(Date.now()-10000).toISOString(),respAt=new Date(Date.now()-2000).toISOString();
+  const put=(f,v)=>{fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,typeof v==='string'?v:JSON.stringify(v))};
+  const taskFile=path.join(dataRoot,'tasks',token+'.json');
+  put(taskFile,{task_token:token,task_id:id,mode:'Plan',mutation:'READ_ONLY',workspace,prompt,
+   phase_model_profiles:{plan:{model:'Gemini Helium',reasoning:'High',fast:false,context:'default'}}});
+  const envHash=crypto.createHash('sha256').update(fs.readFileSync(taskFile)).digest('hex').toUpperCase();
+  const dispatchFile=path.join(dataRoot,'dispatches',token+'.json');
+  const baseDispatch={status:'SUBMITTED',task_token:token,task_id:id,requested_mode:'Plan',verified_mode:'Plan',
+   no_retry:true,conversation_id:conv,envelope_sha256:envHash,updated_at:sent};
+  put(dispatchFile,baseDispatch);
+  const tx=path.join(tmp,'projects','proj','agent-transcripts',conv,conv+'.jsonl');
+  const planBody=`# Plan\nTASK_TOKEN: ${token}\nPLAN_TOKEN: ${planToken}`;
+  const fullPlan='---\nname: Native Missing Id Plan\nisProject: false\n---\n\n'+planBody+'\n';
+  assert.equal(hasExactTokenAndMissingTaskId(fullPlan,token,id,planToken),true);
+  assert.equal(hasExactTokenAndMissingTaskId(fullPlan.replace('# Plan','# Plan\nTASK_ID: '+id),token,id,planToken),false);
+  assert.equal(hasExactTokenAndMissingTaskId(fullPlan.replace('# Plan','# Plan\nTASK_ID: OTHER-ID'),token,id,planToken),false);
+  assert.equal(hasExactTokenAndMissingTaskId(fullPlan.replace(token,token.replace('1440','1441')),token,id,planToken),false);
+  assert.equal(hasExactTokenAndMissingTaskId(fullPlan.replace('# Plan','# Plan\nTASK_TOKEN: '+token.replace('1440','1441')),token,id,planToken),false);
+  assert.equal(hasExactTokenAndMissingTaskId(fullPlan.replace(planToken,'OTHER_PLAN'),token,id,planToken),false);
+  assert.equal(hasExactTokenAndMissingTaskId(fullPlan.replace('isProject: false','isProject: true'),token,id,planToken),false);
+
+  const planFile=path.join(plansDir,'missing-id.plan.md');
+  put(planFile,fullPlan);
+  const writeTx=(toolItem)=>put(tx,[
+   JSON.stringify({role:'user',message:{content:[{type:'text',text:'<user_query>\n'+prompt+'</user_query>'}]}}),
+   JSON.stringify({role:'assistant',message:{content:[toolItem]}}),
+   JSON.stringify({type:'turn_ended',status:'success'})
+  ].join('\n')+'\n');
+  const createCall={type:'tool_use',name:'CreatePlan',input:{name:'Native Missing Id Plan',plan:planBody}};
+  writeTx(createCall);
+  const traceDir=path.join(traceRoot,'proj',conv);
+  const respFile=path.join(traceDir,'responses.jsonl');
+  const writeResp=(r)=>put(respFile,JSON.stringify({hook_event_name:'afterAgentResponse',conversation_id:conv,
+   generation_id:gen,model:'gemini-helium-high',workspace_root:workspace,transcript_path:tx,timestamp:respAt,text:'',...r})+'\n');
+  writeResp({});
+  const handoffFile=path.join(traceDir,'handoffs','h.md');
+  put(handoffFile,`| Conversation ID | ${conv} |\n| Generation ID | ${gen} |\n`);
+  const opts={expectedTaskId:id,expectedPlanToken:planToken,dataRoot,traceRoot,plansDir};
+  const proof=probeUnboundMissingTaskIdPlan(token,tx,opts);
+  assert.equal(proof?.type,'CURSOR_UNBOUND_MISSING_TASK_ID_PLAN_ARTIFACT');
+  assert.equal(proof.accepted,false);
+  assert.equal(proof.token_in_plan,true);
+  assert.equal(proof.task_id_in_plan,false);
+  assert.equal(proof.missing_kind,'MISSING_TASK_ID');
+  assert.equal(proof.original_collection_absent,true);
+  assert.equal(proof.plan_path,planFile);
+  // Dynamic CreatePlan equivalence works.
+  writeTx({type:'tool_use',name:'CallDynamicTool',input:{namespace:'cursor',toolName:'CreatePlan',
+   arguments:{name:'Native Missing Id Plan',plan:planBody}}});
+  assert.equal(probeUnboundMissingTaskIdPlan(token,tx,opts)?.plan_path,planFile);
+  writeTx(createCall);
+  // Negative cases: Write-only, non-empty response, wrong model, wrong/null workspace, wrong envelope hash, extra candidate, complete plan present, wrong TASK_ID.
+  writeTx({type:'tool_use',name:'Write',input:{path:planFile,contents:planBody}});
+  assert.equal(probeUnboundMissingTaskIdPlan(token,tx,opts),null);
+  writeTx(createCall);
+  writeResp({text:'non-empty'});assert.equal(probeUnboundMissingTaskIdPlan(token,tx,opts),null);
+  writeResp({model:'other-model'});assert.equal(probeUnboundMissingTaskIdPlan(token,tx,opts),null);
+  writeResp({workspace_root:path.join(tmp,'other')});assert.equal(probeUnboundMissingTaskIdPlan(token,tx,opts),null);
+  writeResp({workspace_root:null});assert.equal(probeUnboundMissingTaskIdPlan(token,tx,opts),null);
+  writeResp({});
+  put(dispatchFile,{...baseDispatch,envelope_sha256:'0'.repeat(64)});
+  assert.equal(probeUnboundMissingTaskIdPlan(token,tx,opts),null);
+  put(dispatchFile,baseDispatch);
+  const extra=path.join(plansDir,'extra.plan.md');
+  put(extra,fullPlan);
+  assert.equal(probeUnboundMissingTaskIdPlan(token,tx,opts),null);
+  fs.unlinkSync(extra);
+  const complete=path.join(plansDir,'complete.plan.md');
+  put(complete,fullPlan.replace('# Plan','# Plan\nTASK_ID: '+id));
+  assert.equal(probeUnboundMissingTaskIdPlan(token,tx,opts),null);
+  fs.unlinkSync(complete);
+  put(planFile,fullPlan.replace('# Plan','# Plan\nTASK_ID: WRONG-ID'));
+  assert.equal(probeUnboundMissingTaskIdPlan(token,tx,opts),null);
+ }finally{fs.rmSync(tmp,{recursive:true,force:true})}
+});
+test('missing exact task ID permits only the final separator variant in a native header',()=>{
+ const {hasExactTokenAndMissingTaskId:check}=require('../../src/core/plan-artifact-proof.js');
+ const id='DOT-LEARN-M05-SIM-CURSOR-20261230-1345';
+ const token='DOT_LEARN_M05_SIM_CURSOR_20261230_1345';
+ const planToken='DOT_LEARN_M05_SIM_CURSOR_PLAN_20261230_1345';
+ const plan=header=>'isProject: false\n'+header+'\nPLAN_TOKEN: '+planToken;
+ const header='# TASK_ID: DOT-LEARN-M05-SIM-CURSOR-20261230_1345 | TASK_TOKEN: '+token;
+ assert.equal(check(plan(header),token,id,planToken),true);
+ assert.equal(check(plan(header+'\nTASK_ID: OTHER-ID'),token,id,planToken),false);
+ assert.equal(check(plan(header.replace('_1345','_1346')),token,id,planToken),false);
+ assert.equal(check(plan(header.replace('DOT-LEARN','OTHER-LEARN')),token,id,planToken),false);
+ assert.equal(check(plan('TASK_ID: '+id+' | TASK_TOKEN: '+token),token,id,planToken),false);
+});
