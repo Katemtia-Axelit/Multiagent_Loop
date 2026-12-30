@@ -1713,6 +1713,16 @@ function continuationDecision({claim,claimFile,binding,lease,settlements,respons
  }
  return {...decision,settlement_excluded:decision.status==='CONTINUATION_SETTLED_NO_SEND'};
 }
+// Existing Luna High contracts predate the first-hook opt-in. Observe the
+// native Build response rather than inventing a Hook ID or editing the
+// reviewed manifest. The normal picker proof and independent review still
+// gate capture/replay; other profiles retain their explicit opt-in.
+function firstHookEnabled(m,phase){
+ if(m.first_hook_observation?.includes(phase))return true;
+ if(m.executor!=='cursor'||m.mode!=='Plan'||phase!=='BuildComplete')return false;
+ const p=buildProfile(m);
+ return p.model==='GPT-6 Luna'&&p.reasoning==='High'&&p.context==='272K'&&p.fast===false&&p.thinking===undefined;
+}
 function hookFor(m,phase,root=ROOT,allowPending=false){
  const profile=phase==='PlanReady'?(m.plan_model_profile||m.model_profile||m.build_model_profile):
   (m.build_model_profile||m.model_profile||m.plan_model_profile);
@@ -1720,7 +1730,7 @@ function hookFor(m,phase,root=ROOT,allowPending=false){
  if(known)return known;
  const approved=firstHook.approvedModel(root,profile);
  if(approved)return approved;
- if(allowPending&&m.first_hook_observation?.includes(phase))return firstHook.PENDING;
+ if(allowPending&&firstHookEnabled(m,phase))return firstHook.PENDING;
  return hookModelId(profile);
 }
 function modelProfileDigest(profile){
@@ -4229,7 +4239,7 @@ function frozenBuildProfile(root,m,e,binding,expected,{checkBase=true}={}){
 function resolveBuildToolbarModel(root,m,e,binding,{driverFactory=opts=>new PrimaryCursorCDPDriver(opts)}={}){
  const profile=buildProfile(m),expectedToolbar=require('../core/cursor-model-profile.js').label(profile);
  const known=knownHookModelId(profile),approved=firstHook.approvedModel(root,profile);
- const expectedModel=approved||known||(m.first_hook_observation?.includes('BuildComplete')?firstHook.PENDING:null);
+ const expectedModel=approved||known||(firstHookEnabled(m,'BuildComplete')?firstHook.PENDING:null);
  if(expectedModel)return {expectedModel,expectedToolbar,modelProfileSha256:firstHook.profileHash(profile)};
  if(!driverFactory)return {expectedModel:null,expectedToolbar,modelProfileSha256:firstHook.profileHash(profile)};
  // The reviewed driver reads the actual Plan Build toolbar label before any click.
@@ -4804,7 +4814,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
    await driver.configureModelProfile();
   }else assert(JSON.stringify(buildProfile(m))===JSON.stringify(planProfile(m)),
    'BUILD_MODEL_SWITCH_UNSUPPORTED');
-  if(m.first_hook_observation?.includes('BuildComplete')){
+  if(firstHookEnabled(m,'BuildComplete')){
    assert(typeof driver.verifyTaskModel==='function','FIRST_HOOK_PICKER_UNSUPPORTED');
    firstPickerProof=firstHook.verifyApprovedPicker(root,buildProfile(m),
     firstHook.pickerProof(buildProfile(m),await driver.verifyTaskModel('plan-build')));
@@ -4976,7 +4986,7 @@ function reviewFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generatio
  consumeFn=consumeReviewedHook,reviewOnly=false}){
  const prepared=runtimeQuiescence.withAdmission(root,'controller-dispatch-task:review-first-hook',()=>{
  const b=bindingForTask(root,m.task_token);
-  assert(b?.codex_thread_id===threadId&&m.first_hook_observation?.includes(phase),'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
+  assert(b?.codex_thread_id===threadId&&firstHookEnabled(m,phase),'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
   assert(claimRows(root,m.task_token).filter(c=>c.phase===phase).length===0,'FIRST_HOOK_CLAIM_EXISTS_NO_RETRY');
   const proof=firstHook.reviewEvidence({root,traceRoot,m,e,b,phase,conversationId,generationId,
    reviewTurnId:turnId,controllerConfirmed});
@@ -5023,7 +5033,7 @@ function continueFirstHook(m,e,{root=ROOT,traceRoot,phase,conversationId,generat
  const prepared=runtimeQuiescence.withAdmission(root,'controller-dispatch-task:continue-first-hook',()=>{
  const b=bindingForTask(root,m.task_token),profile=phase==='PlanReady'?planProfile(m):buildProfile(m);
   assert(controllerConfirmed===true&&UUID.test(turnId||'')&&b?.codex_thread_id===threadId&&
-   m.first_hook_observation?.includes(phase)&&b.phase===phase&&b.task_token===m.task_token,
+   firstHookEnabled(m,phase)&&b.phase===phase&&b.task_token===m.task_token,
    'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
   const model=firstHook.approvedModel(root,profile),mapping=readMaybe(firstHook.mappingFile(root,profile));
   assert(model&&mapping.task_id===m.task_id&&mapping.task_token===m.task_token&&mapping.plan_token===m.plan_token&&
@@ -5345,14 +5355,14 @@ async function main(argv,options={}){
    'USAGE: notify-first-hook TOKEN PHASE CONVERSATION GENERATION');
    const {m}=load(token),b=bindingForTask(ROOT,token);
   assert(b?.task_token===token&&b.task_id===m.task_id&&b.phase===argv[2]&&
-   m.first_hook_observation?.includes(argv[2]),'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
+   firstHookEnabled(m,argv[2]),'FIRST_HOOK_REVIEW_TARGET_MISMATCH');
   return {ok:true,...require('../dispatcher/first-hook-notice.js').notifyFirstHook(ROOT,b,argv[2],argv[3],argv[4])};
  }
  if(action==='inspect-first-hook'){
   assert(argv.length===5&&TOKEN.test(token||'')&&['PlanReady','BuildComplete'].includes(argv[2]),
    'USAGE: inspect-first-hook TOKEN PHASE CONVERSATION GENERATION');
    const {m,e}=load(token),b=bindingForTask(ROOT,token);
-  assert(m.first_hook_observation?.includes(argv[2]),'FIRST_HOOK_OPT_IN_REQUIRED');
+  assert(firstHookEnabled(m,argv[2]),'FIRST_HOOK_OPT_IN_REQUIRED');
   const p=firstHook.reviewEvidence({root:ROOT,m,e,b,phase:argv[2],conversationId:argv[3],generationId:argv[4],inspectOnly:true});
   return {ok:true,stage:'FIRST_HOOK_REVIEW_REQUIRED_NO_SEND',model:p.model,profile:p.profile,
    picker:p.picker,model_family_matches:p.familyMatches,candidate_sha256:firstHook.sha(JSON.stringify(p.candidate)),evidence_sha256:p.evidence_sha256,no_retry:true};
@@ -5540,7 +5550,7 @@ module.exports={inspectAgyPartialHandoff,retainAgyPartialHandoffRecord,stoppedAg
  preparePlanWakeBinding,recordManualPlanReadyAck,recordRecipientWakeReceipt,armBuildWakeBinding,freezeBuildScope,
  invokeBuildOnce,reviewFirstHook,continueFirstHook,observedBuildDeviationEvidence,settleObservedBuild,hookModelId,matchesBuildHookBinding,modelProfileDigest,verifyWakeHook,inspectFailedBuild,settleFailedBuild,
  inspectPreSubmitFailure,settlePreSubmitFailure,preSubmitDispatchFailureEvidence,
- inspectBindingScope,hookFor,knownHookModelId,
+ inspectBindingScope,hookFor,knownHookModelId,firstHookEnabled,
  resolveTaskToken,
  terminalBuildModelMismatchEvidence,previousBindingSettled,forceArchiveStoppedUnknownBinding,stoppedAgyPlanEvidence,stoppedAgyRegistrationEvidence,stoppedAgyDirectAgentEvidence,explicitAgyBuildFiles,
  preClickMenuRecoveryEvidence,acceptedPlanClaimsAllowBuild,stoppedUnboundSendEvidence,probeOperatorArchiveOccupancy,verifyOperatorArchive,archiveSettledBinding,bindingRotationTargetSha,activePredecessorBinding,activePoolScopeBinding,continuationDecision,settledPredecessorForVerification,assertControllerDispatchAuthorized};
