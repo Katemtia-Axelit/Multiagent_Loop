@@ -257,7 +257,7 @@ function probeReviewedRevision(token,{conversation,generation,marker,planSha,rev
    intent.original_plan_path.endsWith('.plan.md')&&planSha!==intent.plan_sha256,'REVISION_UNBOUND_ORIGIN_INVALID');
   const origClaim=readUniqueMissingBindingClaim(root,{
    m:{task_id:task.task_id,task_token:token,plan_token:planToken},e:task,binding,expectedModel,
-   conversationId:conversation,generationId:intent.original_generation_id
+   conversationId:conversation,generationId:intent.original_generation_id,claimSha256:intent.original_claim_sha256
   });
   check(origClaim&&origClaim.sha256===intent.original_claim_sha256,'REVISION_ORIGINAL_CLAIM_MISMATCH');
   const backupBody=backupBytes.toString('utf8');
