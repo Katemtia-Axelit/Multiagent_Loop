@@ -67,8 +67,14 @@ function fixture(kind, run) {
       put(file('state'), { task_token: token, state: 'TIMEOUT', prior_state: 'RUNNING' });
     } else if (kind === 'archive') {
       put(file('state'), { task_token: token, state: 'DISPATCHED' });
+      const planToken = 'SYNTHETIC_PLAN_TOKEN_0001', plans = path.join(dir, 'plans');
+      const plan = path.join(plans, 'plan.md');
+      const planSha = put(plan, taskId + '\n' + token + '\nPLAN_TOKEN: ' + planToken);
+      put(file('collections'), { task_token: token, identity: { conversation_id: uuid, generation_id: uuid },
+        plan_artifact: { mode: 'Plan', token_verified: true, final_response_empty: true, path: plan, sha256: planSha } });
       const b = { task_id: taskId, task_token: token, state: 'ARMED', no_retry: true,
-        phase: 'PlanReady', expected_workspace: workspace };
+        phase: 'PlanReady', expected_workspace: workspace, conversation_id: uuid, generation_id: uuid,
+        plans_directory: plans, plan_token: planToken };
       bindings.writeActiveBinding(root, b);
       const files = { task: file('tasks'), dispatch_intent: file('state/dispatch-auto'),
         runtime: file('state/dispatch-auto-runtime'), dispatch_receipt: file('dispatches'), worker_log: log };
@@ -104,6 +110,13 @@ function fixture(kind, run) {
     }
     run({ root, workspace, lease, lock, file, put });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+for (const kind of ['archive', 'preflight']) {
+  test(kind + ' refuses live dirty files without an independent retained snapshot', () => fixture(kind, ({ root, workspace, lease, lock }) => {
+    fs.writeFileSync(path.join(workspace, 'unretained.txt'), 'not independently preserved');
+    assert.throws(() => evidence.inspectStoppedWriter(root, lease, lock, { processInventory: inventory, workspaceScope: scope }),
+      /UNPRESERVED_WORKSPACE_ARTIFACTS/);
+  }));
 }
 for (const [kind, expected] of [['agent', 'AGY_SUCCESS_RUNNER_TIMEOUT'],
   ['archive', 'ARCHIVED_PLAN_UNKNOWN'], ['preflight', 'LOCAL_BUILD_PREFLIGHT_REJECTED']]) {

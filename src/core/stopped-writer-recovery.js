@@ -3,37 +3,63 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const TOKEN = /^[A-Z0-9_]{12,110}$/;
-function fencePath(root, token) {
+function fenceDirectory(root, token) {
   if (!TOKEN.test(token || '')) throw Error('STOPPED_WRITER_TOKEN_INVALID');
   return path.join(root, 'state', 'worker-pool', 'stopped-writer-fences', token + '.json');
 }
+function fencePath(root, token) { return path.join(fenceDirectory(root, token), 'record.json'); }
 function assertTaskNotFenced(root, token) {
-  if (TOKEN.test(token || '') && fs.existsSync(fencePath(root, token))) throw Error('STOPPED_WRITER_FENCED_NO_RETRY');
+  if (TOKEN.test(token || '') && fs.existsSync(fenceDirectory(root, token))) throw Error('STOPPED_WRITER_FENCED_NO_RETRY');
 }
 function digest(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase(); }
 function readFence(root, token) {
+  const directory = fenceDirectory(root, token);
   const file = fencePath(root, token);
+  let stat;
+  try { stat = fs.lstatSync(directory); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error('STOPPED_WRITER_FENCE_INVALID');
   try {
-    const stat = fs.lstatSync(file);
+    stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) throw Error('STOPPED_WRITER_FENCE_INVALID');
     const value = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (value.schema_version !== 1 || value.task_token !== token ||
         value.kind !== 'STOPPED_WRITER_FENCE_NO_RETRY' || value.no_retry !== true)
       throw Error('STOPPED_WRITER_FENCE_INVALID');
     return value;
-  } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  } catch (error) {
+    if (error.code === 'ENOENT') throw Error('STOPPED_WRITER_FENCE_INCOMPLETE');
+    throw error;
+  }
+}
+function syncDirectory(directory) {
+  // Windows does not generally allow opening directory handles via Node.
+  if (process.platform === 'win32') return;
+  const fd = fs.openSync(directory, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 function writeFence(root, token, value) {
+  const directory = fenceDirectory(root, token);
   const file = fencePath(root, token);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temp = file + '.' + crypto.randomUUID() + '.tmp';
-  const fd = fs.openSync(temp, 'wx', 0o600);
+  const parent = path.dirname(directory);
+  fs.mkdirSync(parent, { recursive: true });
+  const temp = directory + '.' + crypto.randomUUID() + '.tmp';
+  fs.mkdirSync(temp);
+  const record = path.join(temp, 'record.json');
   try {
+    const fd = fs.openSync(record, 'wx', 0o600);
     try { fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
-    // Publish a complete fence without replacing an existing generation.
-    fs.linkSync(temp, file);
-  } finally { try { fs.unlinkSync(temp); } catch {} }
+    syncDirectory(temp);
+    // Published directories always contain a record. A rename cannot replace
+    // a nonempty directory. The caller also holds the canonical pool lock.
+    if (fs.existsSync(directory)) throw Error('STOPPED_WRITER_FENCE_EXISTS');
+    fs.renameSync(temp, directory);
+    syncDirectory(parent);
+  } finally {
+    try { fs.unlinkSync(record); } catch {}
+    try { fs.rmdirSync(temp); } catch {}
+  }
   return file;
 }
 

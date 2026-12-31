@@ -2,6 +2,39 @@
  const test = require('node:test');
  const assert = require('node:assert/strict');
  const { decideStoppedWriter } = require('../../src/core/stopped-writer-recovery.js');
+ test('fence publication works without hard links and never replaces a published fence', t => {
+   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+   const recovery = require('../../src/core/stopped-writer-recovery.js');
+   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fence-publication-'));
+   const token = 'TOKEN_FENCE_TEST_000001';
+   const link = t.mock.method(fs, 'linkSync', () => { throw Object.assign(Error('hard links denied'), { code: 'EPERM' }); });
+   try {
+     const value = { schema_version: 1, task_token: token, kind: 'STOPPED_WRITER_FENCE_NO_RETRY', no_retry: true };
+     recovery.writeFence(root, token, value);
+     assert.deepEqual(recovery.readFence(root, token), value);
+     assert.throws(() => recovery.writeFence(root, token, { ...value, changed: true }));
+     assert.deepEqual(recovery.readFence(root, token), value);
+   } finally { link.mock.restore(); fs.rmSync(root, { recursive: true, force: true }); }
+ });
+ test('an incomplete fence blocks writes and failed publication cannot release a slot', t => {
+   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+   const recovery = require('../../src/core/stopped-writer-recovery.js');
+   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fence-incomplete-'));
+   const token = 'TOKEN_FENCE_TEST_000002';
+   const value = { schema_version: 1, task_token: token, kind: 'STOPPED_WRITER_FENCE_NO_RETRY', no_retry: true };
+   const rename = t.mock.method(fs, 'renameSync', () => { throw Error('SIMULATED_PUBLISH_FAILURE'); });
+   try {
+     assert.throws(() => recovery.writeFence(root, token, value), /SIMULATED_PUBLISH_FAILURE/);
+     assert.equal(recovery.readFence(root, token), null);
+     rename.mock.restore();
+     const dir = path.dirname(recovery.fencePath(root, token));
+     fs.mkdirSync(dir);
+     assert.throws(() => recovery.readFence(root, token), /FENCE_INCOMPLETE/);
+     assert.throws(() => recovery.assertTaskNotFenced(root, token), /FENCED_NO_RETRY/);
+     assert.throws(() => recovery.writeFence(root, token, value), /FENCE_EXISTS/);
+     assert.equal(fs.existsSync(recovery.fencePath(root, token)), false);
+   } finally { rename.mock.restore(); fs.rmSync(root, { recursive: true, force: true }); }
+ });
  const hash = 'A'.repeat(64);
  const identity = { task_id: 'TASK-123', task_token: 'TASK_TOKEN_123', worker_id: 'worker-1',
    controller_id: 'controller-1', workspace_id: 'workspace-1', workspace_path: 'D:\\work',
@@ -97,6 +130,20 @@
      writers = 0;
      assert.equal(pool.stoppedWriterSlot(root, identity, { ...opts,
        expected: { ...preview.expected, lease_epoch: 99 } }).code, 'STOPPED_WRITER_CAS_MISMATCH');
+     const publishFailure = t.mock.method(fs, 'renameSync', () => { throw Error('SIMULATED_PUBLISH_FAILURE'); });
+     assert.throws(() => pool.stoppedWriterSlot(root, identity, opts), /SIMULATED_PUBLISH_FAILURE/);
+     publishFailure.mock.restore();
+     assert.ok(pool.readLease(root, req.worker_id));
+     assert.ok(pool.readWorkspaceLock(root, ws));
+     assert.equal(recovery.readFence(root, req.task_token), null);
+     const partial = recovery.fencePath(root, req.task_token);
+     fs.mkdirSync(path.dirname(partial));
+     fs.writeFileSync(partial, '{"schema_version":');
+     assert.throws(() => pool.stoppedWriterSlot(root, identity, opts));
+     assert.ok(pool.readLease(root, req.worker_id));
+     assert.ok(pool.readWorkspaceLock(root, ws));
+     assert.equal(fs.readFileSync(partial, 'utf8'), '{"schema_version":');
+     fs.unlinkSync(partial); fs.rmdirSync(path.dirname(partial));
      const unlink = fs.unlinkSync, leaseFile = pool.leasePath(root, req.worker_id);
      const failure = t.mock.method(fs, 'unlinkSync', file => {
        if (file === leaseFile) throw Error('SIMULATED_CRASH_AFTER_LOCK_REMOVAL');

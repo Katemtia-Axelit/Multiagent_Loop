@@ -94,6 +94,10 @@ function inspectStoppedWriter(root, lease, lock, { processInventory = inventory,
       absent(path.join(root, 'state', 'agy-cli', token + '.build.events.jsonl')), 'PREFLIGHT_UNPROVEN');
     const live = scope.baseline(env.workspace);
     check(live.dirty.every(x => /^[A-F0-9]{64}$/.test(x.sha256) || x.sha256 === 'ABSENT'), 'WORKSPACE_UNREADABLE');
+    // A hash of a live dirty file is not a retained artifact. This narrow
+    // route cannot establish independent preservation for dirty workspaces.
+    check(live.dirty.length === 0, 'UNPRESERVED_WORKSPACE_ARTIFACTS');
+    sources.plan = p.plan_sha256;
     workspaceSnapshot = { head: live.head, dirty: live.dirty, artifacts: [] };
     kind = 'LOCAL_BUILD_PREFLIGHT_REJECTED'; outcome = 'UNKNOWN'; external = 'BUILD_NOT_SENT';
   } else if (env.mode === 'Plan' && env.mutation === 'READ_ONLY' && (lease.executor || 'cursor') === 'cursor') {
@@ -120,6 +124,19 @@ function inspectStoppedWriter(root, lease, lock, { processInventory = inventory,
       runtime.runner_exit_code === 0, 'BUILD_OR_RUNTIME_UNPROVEN');
     const live = scope.baseline(env.workspace);
     check(live.dirty.every(x => /^[A-F0-9]{64}$/.test(x.sha256) || x.sha256 === 'ABSENT'), 'WORKSPACE_UNREADABLE');
+    check(live.dirty.length === 0, 'UNPRESERVED_WORKSPACE_ARTIFACTS');
+    const collection = read('collection', file('collections')), plan = collection.plan_artifact;
+    check(collection.task_token === token && collection.identity?.conversation_id &&
+      collection.identity.conversation_id === b.conversation_id &&
+      collection.identity.generation_id && collection.identity.generation_id === b.generation_id &&
+      plan?.mode === 'Plan' && plan.token_verified === true && plan.final_response_empty === true &&
+      typeof plan.path === 'string' && canonical(path.dirname(plan.path)) === canonical(b.plans_directory) &&
+      digest(bytes(plan.path, 200000)) === plan.sha256, 'ARCHIVED_PLAN_ARTIFACT_NOT_PROVEN');
+    const planText = bytes(plan.path, 200000).toString('utf8');
+    check(planText.includes(lease.task_id) && planText.includes(token) && b.plan_token &&
+      planText.trimEnd().split(/\r?\n/).at(-1) === 'PLAN_TOKEN: ' + b.plan_token,
+    'ARCHIVED_PLAN_IDENTITY_NOT_PROVEN');
+    sources.plan = plan.sha256;
     workspaceSnapshot = { head: live.head, dirty: live.dirty, artifacts: [] };
     const claims = path.join(root, 'state', 'cursor-wake-event-claims');
     if (!absent(claims)) for (const name of fs.readdirSync(claims).filter(n => n.endsWith('.json'))) {
