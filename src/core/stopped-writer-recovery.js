@@ -9,6 +9,7 @@ function fenceDirectory(root, token) {
 }
 function fencePath(root, token) { return path.join(fenceDirectory(root, token), 'record.json'); }
 function assertTaskNotFenced(root, token) {
+  require('./runtime-disaster-recovery.js').assertNotQuarantined(root, token);
   if (TOKEN.test(token || '') && fs.existsSync(fenceDirectory(root, token))) throw Error('STOPPED_WRITER_FENCED_NO_RETRY');
 }
 function digest(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase(); }

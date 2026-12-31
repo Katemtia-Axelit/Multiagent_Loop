@@ -57,6 +57,8 @@ function fixture(kind, run) {
         .map(x => JSON.stringify(x)).join('\n') + '\n';
       const eventsSha = put(eventsFile, events);
       put(path.join(root, 'state', 'agy-cli', token + '.agent.json'), {
+        schema_version: 1, executor: 'agy-cli', phase: 'agent', submission_state: 'SUBMITTED',
+        completed_at: '2026-12-31T00:00:01Z',
         task_id: taskId, task_token: token, worker_id: lease.worker_id, pool_identity_sha256: lease.identity_sha256,
         workspace, runner_pid: 123, status: 'COMPLETED', no_retry: true, model_verified: true, requested_model: model,
         observed_model: model, local_invocation_id: 'agy_inv_' + uuid, conversation_id: uuid,
@@ -111,6 +113,8 @@ function fixture(kind, run) {
     run({ root, workspace, lease, lock, file, put });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
+module.exports = { fixture };
+if (require.main === module) {
 for (const kind of ['archive', 'preflight']) {
   test(kind + ' refuses live dirty files without an independent retained snapshot', () => fixture(kind, ({ root, workspace, lease, lock }) => {
     fs.writeFileSync(path.join(workspace, 'unretained.txt'), 'not independently preserved');
@@ -128,4 +132,5 @@ for (const [kind, expected] of [['agent', 'AGY_SUCCESS_RUNNER_TIMEOUT'],
     put(file('state/dispatch-auto'), { task_id: 'wrong' });
     assert.throws(() => evidence.inspectStoppedWriter(root, lease, lock, { processInventory: inventory, workspaceScope: scope }));
   }));
+}
 }

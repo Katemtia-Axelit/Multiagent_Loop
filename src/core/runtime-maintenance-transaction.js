@@ -317,6 +317,7 @@ function maintenanceGate(root, maintenanceId, { processProbe = require('./cutove
   cursorProcessProbe = cursorProcessInventory.inspect, isPidAlive, archivedSendChecks } = {}) {
   const transaction = readTransaction(root, maintenanceId);
   if (!transaction) throw Error('MAINTENANCE_TRANSACTION_NOT_PREPARED');
+  require('./runtime-disaster-recovery.js').assertHandoverReady(root, transaction);
   const probeOpts = quiescenceInspectOptions({ isPidAlive });
   const latch = quiescence.inspect(root, probeOpts);
   if (latch.state !== 'DRAINING' || latch.maintenance_id !== maintenanceId) throw Error('MAINTENANCE_LATCH_NOT_BOUND');
@@ -453,7 +454,8 @@ function verifyStarted(root, options = {}) {
     transaction: evidence.transaction, isPidAlive: probeOpts.isPidAlive, archivedSendChecks: options.archivedSendChecks
   });
   const isolation = legacyTaskIsolation.read(root);
-  const isolated = legacyTaskIsolation.isBoundForTransaction(root, evidence.transaction);
+  const handover = require('./runtime-disaster-recovery.js').bound(root, evidence.transaction);
+  const isolated = !!handover || legacyTaskIsolation.isBoundForTransaction(root, evidence.transaction);
   if (active.errors?.length || active.count !== 0 || !isolated) throw Error('NEW_RUNTIME_TASK_ISOLATION_NOT_VERIFIED');
   const at = (options.now || (() => new Date()))().toISOString();
   const transactionFile = transactionPath(root, options.maintenanceId);
@@ -462,7 +464,7 @@ function verifyStarted(root, options = {}) {
       started_at: row.started_at || null, source: runtimeServices.byId(row.id).source,
       loaded_source_sha256: row.runtime_version.source_sha256,
       runtime_instance_id: row.runtime_version.instance_id })), cursor_process_count: 0,
-    legacy_task_isolation_sha256: isolation.record.record_sha256 };
+    legacy_task_isolation_sha256: handover ? null : isolation.record.record_sha256 };
   quiescence.writeAtomic(transactionFile, updated);
   return { ok: true, stage: updated.phase, maintenance_id: options.maintenanceId,
     verified_at: at, services: updated.cutover_services, admission: 'CLOSED',
@@ -478,7 +480,8 @@ function startPreflight(root, { maintenanceId, processProbe = require('./cutover
     throw Error('MAINTENANCE_ACTIVE_TASK_SCAN_NOT_CLEAR');
   }
   const isolation = legacyTaskIsolation.read(root);
-  if (isolation.status !== 'VALID' || !legacyTaskIsolation.isBoundForTransaction(root, evidence.transaction)) {
+  const handover = require('./runtime-disaster-recovery.js').bound(root, evidence.transaction);
+  if (!handover && (isolation.status !== 'VALID' || !legacyTaskIsolation.isBoundForTransaction(root, evidence.transaction))) {
     throw Error('MAINTENANCE_EXACT_LEGACY_ISOLATION_NOT_PROVEN');
   }
   const expected = runtimeServices.SERVICES.map((service) => service.id).sort();
@@ -723,7 +726,8 @@ function ensureRuntimePreflight(root, { maintenanceId, processProbe = require('.
     throw Error('RUNTIME_ENSURE_CUTOVER_NOT_VERIFIED');
   }
   const isolation = legacyTaskIsolation.read(root);
-  if (isolation.status !== 'VALID' || !legacyTaskIsolation.isBoundForTransaction(root, transaction))
+  const handover = require('./runtime-disaster-recovery.js').bound(root, transaction);
+  if (!handover && (isolation.status !== 'VALID' || !legacyTaskIsolation.isBoundForTransaction(root, transaction)))
     throw Error('RUNTIME_ENSURE_LEGACY_ISOLATION_NOT_BOUND');
   if (latch.admission_lock !== 'ABSENT' || latch.active_send_records || latch.unreadable_send_records ||
       latch.running_receiver_claims || latch.unreadable_receiver_claims || latch.unreadable_send_intents) {
@@ -806,7 +810,8 @@ function inspect(root, { maintenanceId, processProbe = require('./cutover-cli.js
   const lateEventFenceConfigured = hookFenceConfigured();
   const legacyIsolation = legacyTaskIsolation.read(root);
   const authorizationVerified = transaction.authorization_reference_status === 'INDEPENDENTLY_VERIFIED' ||
-    legacyTaskIsolation.isBoundForTransaction(root, transaction);
+    legacyTaskIsolation.isBoundForTransaction(root, transaction) ||
+    !!require('./runtime-disaster-recovery.js').bound(root, transaction);
   let cursorProcessTree;
   try { cursorProcessTree = cursorProcessProbe(); }
   catch { cursorProcessTree = { status: 'INCOMPLETE', process_count: null, root_count: null }; }
