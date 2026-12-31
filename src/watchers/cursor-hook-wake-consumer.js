@@ -592,6 +592,8 @@ function runClaim(claimFile,options={}){
     let boundaryFailure=null;
     try{
       boundaryFailure=runtimeQuiescence.withAdmission(options.dataRoot,'cursor-hook-send-boundary',()=>{
+        try{require('../core/stopped-writer-recovery.js').assertTaskNotFenced(options.dataRoot,claim.task_token)}
+        catch{return 'STOPPED_WRITER_FENCED_NO_RETRY'}
         if(isIsolatedClaim){
           const isoClaim=claim.isolated_callback;
           if(!isoClaim||!isoClaim.workspace||!isoClaim.task_token||!isoClaim.registration_sha256){
@@ -860,6 +862,8 @@ function prepareConsumeTransition(raw,options={}){
   const hookEntry=recordHookIngress(root,event,event.hook_event_name==='afterAgentResponse'?'HOOK_ENTRY_AFTER_AGENT_RESPONSE':'HOOK_ENTRY_IGNORED',null,options.now);
   const selected=loadBindingForEvent(root,event,options);
   const binding=selected.binding;
+  try{require('../core/stopped-writer-recovery.js').assertTaskNotFenced(root,binding?.task_token)}
+  catch{return {kind:'DONE',result:{status:'STOPPED_WRITER_FENCED_NO_RETRY',no_retry:true}}}
   if(validatedIsolated&&(!binding||!selected.lease||
      binding.task_token!==validatedIsolated.registration.task_token||
      selected.lease.lease_epoch!==validatedIsolated.lease.lease_epoch)){

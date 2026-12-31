@@ -4732,8 +4732,28 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    'TASK_TOKEN: '+m.task_token
   ].join('\n');
   // Validate the complete prompt before persisting the irreversible send intent.
-  agyContract.buildAgyArgs({phase:'build',model:buildSpec.model,effort:buildSpec.effort,
-   conversationId:binding.conversation_id,prompt:buildPrompt,promptDelivery});
+  try {
+   agyContract.buildAgyArgs({phase:'build',model:buildSpec.model,effort:buildSpec.effort,
+    conversationId:binding.conversation_id,prompt:buildPrompt,promptDelivery});
+  } catch (error) {
+   // This is a local validation failure before the irreversible intent. Keep
+   // the original outcome unknown and record only what this boundary proves.
+   if(error.message==='AGY_PROMPT_EXCEEDS_BOUND'&&poolLease?.lease&&
+      !fs.existsSync(intentFile)&&!fs.existsSync(path.join(root,'state','agy-cli',m.task_token+'.build.events.jsonl'))){
+    const file=path.join(root,'state','agy-build-preflight',m.task_token+'.json');
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    const record={schema_version:1,kind:'LOCAL_BUILD_PREFLIGHT_REJECTED',no_retry:true,
+     task_id:m.task_id,task_token:m.task_token,worker_id:poolLease.lease.worker_id,
+     lease_epoch:poolLease.lease.lease_epoch,identity_sha256:poolLease.lease.identity_sha256,
+     binding_sha256:bindingDigest(binding),plan_sha256:binding.build_plan_sha256,
+     review_sha256:binding.plan_review_sha256,prompt_sha256:sha(buildPrompt),
+     prompt_chars:buildPrompt.length,limit:agyContract.MAX_BUILD_PROMPT_CHARS,
+     error_code:error.message,recorded_at:now().toISOString()};
+    const fd=fs.openSync(file,'wx',0o600);
+    try{fs.writeFileSync(fd,JSON.stringify(record,null,2)+'\n','utf8');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+   }
+   throw error;
+  }
   let fd;
   try{fd=fs.openSync(intentFile,'wx',0o600);fs.writeFileSync(fd,JSON.stringify(intent,null,2)+'\n','utf8');fs.fsyncSync(fd)}
   catch(error){if(error.code==='EEXIST')throw Error('BUILD_EXEC_ALREADY_CLAIMED_NO_RETRY');throw error}
@@ -5148,6 +5168,8 @@ function routingAdvice(m,e){
 }
 async function main(argv,options={}){
  const [action,token]=argv;
+ if(!/^(inspect|validate|check|list|read)(-|$)/.test(action||'')&&action!=='settle-stopped-writer-slot')
+  require('../core/stopped-writer-recovery.js').assertTaskNotFenced(ROOT,token);
  if(action==='isolated-deputy-dispatch'){
   if((argv.length!==2&&!(argv.length===3&&argv[2]==='--execute'))||
      typeof token!=='string'||!token.trim()){
@@ -5562,6 +5584,22 @@ async function main(argv,options={}){
    stoppedDirectAgent:true,verifyDirectAgent:verify});
   assert(result.ok,result.code);
   return {ok:true,token,...result,no_retry:true};
+ }
+ if(action==='inspect-stopped-writer-slot'||action==='settle-stopped-writer-slot'){
+  const inspectOnly=action==='inspect-stopped-writer-slot';
+  assert(TOKEN.test(token||'')&&TASK_ID.test(argv[2]||'')&&/^[a-z0-9-]{1,80}$/.test(argv[3]||'')&&
+   (inspectOnly?argv.length===4:argv.length===8&&/^[1-9][0-9]*$/.test(argv[4]||'')&&
+    /^[A-F0-9]{64}$/.test(argv[5]||'')&&/^[A-F0-9]{64}$/.test(argv[6]||'')&&
+    argv[7]==='USER_CONFIRMED_STOPPED_WRITER_NO_RETRY'),
+   'USAGE: inspect-stopped-writer-slot TOKEN TASK_ID WORKSPACE_ID | settle-stopped-writer-slot TOKEN TASK_ID WORKSPACE_ID EPOCH LEASE_SHA LOCK_SHA USER_CONFIRMED_STOPPED_WRITER_NO_RETRY');
+  const {m,e}=load(token),workspace=workspacePath(argv[3]);
+  assert(m.task_id===argv[2]&&workspace&&canonicalWorkspacePath(workspace)===canonicalWorkspacePath(e.workspace),
+   'STOPPED_WRITER_TASK_IDENTITY_MISMATCH');
+  const query=poolQuery(e,m),resource=selectPoolResource(ROOT,query);
+  assert(resource,'POOL_WORKSPACE_NOT_REGISTERED');
+  return poolStore.stoppedWriterSlot(ROOT,poolIdentityFromManifest(ROOT,query,resource),{
+   inspectOnly,workspaceScope:derivedScope,confirmation:argv[7],expected:inspectOnly?undefined:{
+    lease_epoch:Number(argv[4]),lease_sha256:argv[5],lock_sha256:argv[6]}});
  }
  if(action==='release-archived-task-slot'){
   assert(TOKEN.test(token||'')&&argv.length===5&&TASK_ID.test(argv[2]||'')&&
