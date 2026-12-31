@@ -173,6 +173,12 @@ function inspectActiveTasks(dataRoot, options = {}) {
   const stateByToken = new Map();
   const archivedTokens = new Set();
   const stateDir = path.join(dataRoot, 'state');
+  if (options.transaction) {
+    try {
+      const handover = require('./runtime-disaster-recovery.js').bound(dataRoot, options.transaction);
+      if (handover) for (const task of handover.tasks) archivedTokens.add(task.task_token);
+    } catch { errors.push('DISASTER_HANDOVER_BINDING_INVALID'); }
+  }
   const isolation = legacyTaskIsolation.read(dataRoot);
   if (isolation.status === 'INVALID') errors.push('LEGACY_TASK_ISOLATION_RECORD_INVALID');
   if (isolation.status === 'VALID' && legacyTaskIsolation.isBound(dataRoot, isolation.record)) {

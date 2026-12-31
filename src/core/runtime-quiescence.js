@@ -139,6 +139,7 @@ function resume(root,maintenanceId,{now=()=>new Date()}={}){
   const prior=readState(root);
   if(!prior||prior.state!=='DRAINING')throw Error('RUNTIME_NOT_QUIESCING');
   if(prior.maintenance_id!==maintenanceId)throw Error('RUNTIME_QUIESCENCE_ID_MISMATCH');
+  require('./runtime-disaster-recovery.js').assertResumeAllowed(root,maintenanceId);
   const resumedAt=now().toISOString();
   recordAdmissionRollbackBoundary(root,maintenanceId,resumedAt);
   const record={...prior,state:'OPEN',admission:'OPEN',resumed_at:resumedAt,
