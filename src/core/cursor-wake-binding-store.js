@@ -76,6 +76,7 @@ function syncCompatibilityPointer(root,binding){
   writeAtomic(file,active);
 }
 function writeTaskSnapshot(root,active,updatedAt){
+ require('./stopped-writer-recovery.js').assertTaskNotFenced(root,active.task_token);
  const file=taskBindingPath(root,active.task_token);
  const record=makeRecord(active,updatedAt);
  writeAtomic(file,record);
@@ -111,6 +112,7 @@ function writeTaskBinding(root,binding,{expectedTaskSha256,skipCompatPointer=fal
   throw error;
  }
  try{
+  require('./stopped-writer-recovery.js').assertTaskNotFenced(root,binding.task_token);
   const previous=readTaskBinding(root,binding.task_token);
   if(expectedTaskSha256!==undefined&&bindingDigest(previous)!==expectedTaskSha256)
    throw Error('TASK_WAKE_BINDING_CHANGED_NO_RETRY');
@@ -151,6 +153,7 @@ function writeActiveBinding(root,binding,{expectedActiveSha256}={}){
   throw error;
  }
  try{
+  require('./stopped-writer-recovery.js').assertTaskNotFenced(root,binding.task_token);
   const current=readActiveBinding(root,{duringWrite:true});
   if(expectedActiveSha256!==undefined&&bindingDigest(current) !== expectedActiveSha256)
    throw Error('ACTIVE_WAKE_BINDING_CHANGED_NO_RETRY');
@@ -168,6 +171,7 @@ function writeActiveBinding(root,binding,{expectedActiveSha256}={}){
 }
 function preserveTaskBinding(root,binding){
  if(!binding||!TOKEN.test(binding.task_token||''))throw Error('WAKE_BINDING_TASK_TOKEN_INVALID');
+ require('./stopped-writer-recovery.js').assertTaskNotFenced(root,binding.task_token);
  const existing=readTaskBinding(root,binding.task_token);
  if(existing){
   const normalizedExisting={...existing};delete normalizedExisting.binding_scope_version;
@@ -220,6 +224,7 @@ function archiveActiveBinding(root,{taskId,taskToken,expectedWorkspace,expectedA
  }
  try{
   const current=scopedMode?readTaskBinding(root,taskToken):readMaybe(activeFile,16*1024);
+  require('./stopped-writer-recovery.js').assertTaskNotFenced(root,taskToken);
   if(!current||current.task_id!==taskId||current.task_token!==taskToken||
     path.resolve(current.expected_workspace||'').toLowerCase()!==path.resolve(expectedWorkspace).toLowerCase()||
     current.no_retry!==true)throw Error('OPERATOR_BINDING_ARCHIVE_TARGET_MISMATCH');

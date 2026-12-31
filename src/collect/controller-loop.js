@@ -248,6 +248,7 @@ function transitionAllowed(from, to, context = {}) {
   return !!STATE_EDGES[from]?.has(to);
 }
 function writeStateUnlocked(token, state, detail, context = {}) {
+  require('../core/stopped-writer-recovery.js').assertTaskNotFenced(ROOT, token);
   const p = statePath(token);
   const prior = readStateIfExists(token);
   const from = prior?.state || null;

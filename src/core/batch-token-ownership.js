@@ -114,6 +114,8 @@ function withLedgerMutationLock(root, metadata, fn) {
   try {
     fs.writeFileSync(fd, JSON.stringify(record, null, 2) + '\n', 'utf8');
     fs.fsyncSync(fd);
+    if (metadata?.operation !== 'POOL:SETTLE_STOPPED_WRITER')
+      require('./stopped-writer-recovery.js').assertTaskNotFenced(root, metadata?.task_token);
     result = fn({ lock_path: lockPath, nonce, metadata: record });
     if (result && typeof result.then === 'function') {
       throw new Error('ASYNC_CALLBACK_NOT_SUPPORTED_BY_LIFECYCLE_LOCK');

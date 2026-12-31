@@ -1543,6 +1543,7 @@ async function executeBuild({
 }
 
 async function runUnlocked(action, token, { root = DEFAULT_ROOT, agyExe = null, promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY, now = () => new Date() } = {}) {
+  if (action === 'send') require('../core/stopped-writer-recovery.js').assertTaskNotFenced(root, token);
   check(['validate', 'preflight', 'send'].includes(action), 'USAGE: validate|preflight|send TASK_TOKEN');
   const { e, digest } = readEnvelope(root, token);
   gateBatch(e);

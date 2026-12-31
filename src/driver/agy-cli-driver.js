@@ -462,6 +462,8 @@ function executeAgyRun({
   if (!agyContract.isValidLocalInvocationId(localInvocationId)) {
     return Promise.reject(new Error('AGY_LOCAL_INVOCATION_ID_INVALID'));
   }
+  try { require('../core/stopped-writer-recovery.js').assertTaskNotFenced(root, taskToken); }
+  catch (error) { return Promise.reject(error); }
 
   const exe = resolveAgyExecutable(agyExe);
   const built = agyContract.buildAgyArgs({

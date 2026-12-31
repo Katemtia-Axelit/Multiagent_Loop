@@ -558,6 +558,104 @@ function durableNew(file, value) {
   finally { fs.closeSync(fd); }
 }
 
+// A stopped result and a released writer are separate facts. The pool owns
+// this fence, under the same ledger/pool locks as admission and settlement.
+function stoppedWriterSlot(root, request, { confirmation, expected, inspectOnly = false, workspaceScope } = {}) {
+  const recovery = require('./stopped-writer-recovery.js');
+  const evidence = require('./stopped-writer-evidence.js');
+  if (!inspectOnly && confirmation !== 'USER_CONFIRMED_STOPPED_WRITER_NO_RETRY')
+    throw Error('STOPPED_WRITER_CONFIRMATION_REQUIRED');
+  function receiptFor(fence) {
+    const dir = path.join(poolDir(root), 'recovery-evidence');
+    fs.mkdirSync(dir, { recursive: true });
+    const receipt = path.join(dir, fence.task_token + '.stopped-writer.receipt.json');
+    const fenceSha = sha(fs.readFileSync(recovery.fencePath(root, fence.task_token)));
+    const prior = readJsonMaybe(receipt);
+    if (prior && (prior.fence_sha256 !== fenceSha || prior.code !== 'STOPPED_WRITER_SLOT_RELEASED_NO_RETRY'))
+      throw Error('STOPPED_WRITER_RECEIPT_CONFLICT');
+    if (!prior) durableNew(receipt, { schema_version: 1, code: 'STOPPED_WRITER_SLOT_RELEASED_NO_RETRY',
+      task_id: fence.task_id, task_token: fence.task_token, worker_id: fence.lease.worker_id,
+      lease_epoch: fence.lease.lease_epoch, fence_sha256: fenceSha, released_at: new Date().toISOString(),
+      no_retry: true, task_records_changed: false });
+    return receipt;
+  }
+  return quiescence.withAdmission(root, 'stopped-writer-settlement', () =>
+    withPoolTransaction(root, { operation: 'SETTLE_STOPPED_WRITER', task_token: request?.task_token,
+      worker_id: request?.worker_id }, () => {
+      const token = request.task_token;
+      const previous = recovery.readFence(root, token);
+      const verified = verifyIdentity(root, request);
+      if (!verified.ok) {
+        if (!inspectOnly && previous && !readLease(root, request.worker_id) &&
+            !readWorkspaceLock(root, request.workspace_path) && previous.lease.task_id === request.task_id &&
+            previous.lease.worker_id === request.worker_id && previous.lease.workspace_path === request.workspace_path &&
+            expected?.lease_sha256 === previous.expected.lease_sha256 &&
+            expected?.lock_sha256 === previous.expected.lock_sha256 &&
+            expected?.lease_epoch === previous.lease.lease_epoch)
+          return { ok: true, code: 'STOPPED_WRITER_ALREADY_RELEASED_NO_RETRY', receipt: receiptFor(previous), no_retry: true };
+        return verified;
+      }
+      const lease = verified.lease, lock = readWorkspaceLock(root, lease.workspace_path);
+      const leaseBytes = fs.readFileSync(leasePath(root, lease.worker_id));
+      const leaseSha = sha(leaseBytes);
+      const lockSha = lock ? sha(fs.readFileSync(workspaceLockPath(root, lease.workspace_path))) : previous?.expected.lock_sha256;
+      const cas = { lease_epoch: lease.lease_epoch, lease_sha256: leaseSha, lock_sha256: lockSha };
+      if ((!lock && !previous) || (!inspectOnly && (!expected ||
+          Object.keys(cas).some(k => expected[k] !== cas[k]))) ||
+          (previous && (previous.expected.lease_sha256 !== leaseSha ||
+            previous.expected.lock_sha256 !== lockSha || previous.lease.task_id !== lease.task_id)))
+        return { ok: false, code: 'STOPPED_WRITER_CAS_MISMATCH', no_retry: true };
+      const currentLock = lock || previous.lock;
+      // Binding writers take these locks. Refuse a competing writer rather
+      // than waiting while holding the canonical ledger lock.
+      const files = [require('./cursor-wake-binding-store.js').activeBindingPath(root) + '.lock',
+        require('./cursor-wake-binding-store.js').taskBindingPath(root, token) + '.lock'];
+      const held = [];
+      try {
+        for (const file of files) {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          held.push([file, fs.openSync(file, 'wx', 0o600)]);
+        }
+        const facts = evidence.inspectStoppedWriter(root, lease, currentLock, { workspaceScope });
+        // Evaluate eligibility for a fence; no deletion occurs until the
+        // complete immutable fence is published and independently reread.
+        const decision = recovery.decideStoppedWriter({ ...facts, lease, lock: currentLock, fence_verified: false });
+        if (!decision.eligible_for_fence) return { ok: false, code: decision.code, no_retry: true };
+        if (previous && JSON.stringify(previous.sources) !== JSON.stringify(facts.sources))
+          return { ok: false, code: 'STOPPED_WRITER_SOURCE_CHANGED', no_retry: true };
+        if (inspectOnly) return { ok: true, code: 'STOPPED_WRITER_REVIEW_REQUIRED', expected: cas,
+          evidence_kind: facts.evidence_kind, outcome: facts.outcome, sources: facts.sources, no_retry: true };
+        evidence.preserveArtifacts(root, token, lease.workspace_path, facts.workspace_snapshot, workspaceScope);
+        if (!previous) recovery.writeFence(root, token, { schema_version: 1,
+          kind: 'STOPPED_WRITER_FENCE_NO_RETRY', task_id: lease.task_id, task_token: token,
+          lease, lock: currentLock, expected: cas, sources: facts.sources,
+          workspace_snapshot: facts.workspace_snapshot, evidence_kind: facts.evidence_kind,
+          outcome: facts.outcome, provider_outcome: facts.provider_outcome, external_action: facts.external_action, no_retry: true,
+            confirmation, authorization_scope: 'EXACT_STOPPED_WRITER_FENCE_AND_RELEASE',
+          authorizes_new_release: false, fenced_at: new Date().toISOString() });
+        const fence = recovery.readFence(root, token);
+        if (!fence || fence.expected.lease_sha256 !== leaseSha || fence.expected.lock_sha256 !== lockSha ||
+            JSON.stringify(fence.sources) !== JSON.stringify(facts.sources))
+          throw Error('STOPPED_WRITER_FENCE_CHANGED_NO_RELEASE');
+        if (!recovery.decideStoppedWriter({ ...facts, lease, lock: currentLock, fence_verified: true }).release)
+          throw Error('STOPPED_WRITER_FENCE_NOT_PROVEN');
+        const rechecked = evidence.inspectStoppedWriter(root, lease, currentLock, { workspaceScope });
+        if (JSON.stringify(rechecked.sources) !== JSON.stringify(fence.sources) ||
+            rechecked.writer_inventory?.complete !== true || rechecked.writer_inventory.matching_writers !== 0 ||
+            rechecked.writer_inventory.ui_send_active !== false)
+          throw Error('STOPPED_WRITER_CHANGED_AFTER_FENCE_NO_RELEASE');
+        // The lock is removed first. A crash leaves the old lease blocking
+        // admission; the same fenced CAS can finish without touching a new owner.
+        if (lock) fs.unlinkSync(workspaceLockPath(root, lease.workspace_path));
+        fs.unlinkSync(leasePath(root, lease.worker_id));
+        const receipt = receiptFor(fence);
+        return { ok: true, code: 'STOPPED_WRITER_SLOT_RELEASED_NO_RETRY', receipt, no_retry: true };
+      } finally {
+        for (const [file, fd] of held.reverse()) { try { fs.closeSync(fd); } finally { fs.unlinkSync(file); } }
+      }
+    }));
+}
+
 function resourceDigest(resource) {
   return crypto.createHash('sha256').update(JSON.stringify(resource)).digest('hex').toUpperCase();
 }
@@ -1213,7 +1311,7 @@ module.exports = {
   readConfig, readLegacyConfig, writeConfig, registerDynamicWorkspace, retireDynamicWorkspace,
   readLeases, readLease, readWorkspaceLocks, readWorkspaceLock,
   withPoolLock, withPoolTransaction, acquireSlotLease, verifyIdentity, renewSlotLease,
-  releaseSlotLease, settleTaskSlot, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,
+  releaseSlotLease, settleTaskSlot, stoppedWriterSlot, markSlotUnknown, acquireWorkspaceWriteLock, releaseWorkspaceWriteLock,
   inspectPool, readBindingForTask, drainAndRecover, releaseArchivedTaskSlot, archivedAgyRegistrationLeaseEvidence,
   archivedAgyUninvokedBuildEvidence, archivedReviewedRevisionNoSendEvidence, resumeReviewedAgyLease
 };
