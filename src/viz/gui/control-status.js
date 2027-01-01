@@ -17,6 +17,7 @@ const { readRecentControlEvents } = require('./control-events.js');
 const { readRunSummaries } = require('./control-run-summary.js');
 const { readControlTaskLogs } = require('./control-task-log.js');
 const { readControlSystem } = require('./control-system.js');
+const { readAuthorizedDomainSlots } = require('./control-authorized-domains.js');
 
 const STATUS_MAX_AGE_MS = 2 * 60 * 1000;
 const SOCKET_TIMEOUT_MS = 500;
@@ -531,6 +532,13 @@ async function readControlStatus(options = {}) {
     osProvider: options.osProvider, statfsProvider: options.statfsProvider });
   result.dynamic_slots = readDynamicSlots({ now, dataRoot, queue, runSummaries, events: recentEvents,
     taskLog, system: result.system });
+  const extra = readAuthorizedDomainSlots({ now, primaryRoot: dataRoot, projectSlots: readDynamicSlots });
+  result.authorized_domain_projection = { state: extra.state, domains: extra.domains };
+  if (extra.slots.length) {
+    const slots = [...result.dynamic_slots.slots, ...extra.slots];
+    result.dynamic_slots = { ...result.dynamic_slots, state: 'OBSERVED', reason: null,
+      count: slots.length, slots };
+  }
   return result;
 }
 

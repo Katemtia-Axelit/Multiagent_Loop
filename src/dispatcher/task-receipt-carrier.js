@@ -104,4 +104,4 @@ function receiptAwareRoute(record, repo, issue, root, options = {}) {
   }
   return require('../core/dispatcher-notification-route.js').messageRoute(record, repo, issue, options);
 }
-module.exports = { isProjectTaskReceipt, resolveTaskReceiptCarrier, receiptAwareRoute };
+module.exports = { projectTaskReceiptCarrier: project => Object.hasOwn(carriers, project) ? carriers[project] : null, isProjectTaskReceipt, resolveTaskReceiptCarrier, receiptAwareRoute };
