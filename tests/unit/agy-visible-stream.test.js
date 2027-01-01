@@ -660,6 +660,8 @@ test('0200-shaped 1844-event stream preserves first tool error at seq 32 as UNKN
     step_type: 'tool',
     tool_name: 'read_file',
     state: 'ERROR',
+    target_path_rel: null,
+    target_path_evidence: 'NOT_PROVIDED',
     error_stage: 'TOOL_EXECUTION',
     error_type: null,
     error_code: null,
