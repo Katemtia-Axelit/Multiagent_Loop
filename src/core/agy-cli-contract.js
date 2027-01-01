@@ -696,19 +696,32 @@ function buildAgyArgs({
   };
 }
 
-function normalizeTargetPathRel(rawPath, workspace) {
-  if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
-  const trimmed = rawPath.trim();
-  const norm = (s) => s.replace(/\\/g, '/').replace(/\/+$/, '');
-  const ws = workspace ? norm(workspace).toLowerCase() : null;
-  const candidate = norm(trimmed);
-  if (ws && candidate.toLowerCase().startsWith(ws + '/')) {
-    return candidate.slice(ws.length + 1);
+// Only project a complete, lexical workspace-relative path. Do not truncate a
+// path into a different identity or expose an external/secret-bearing value.
+function inspectTargetPath(rawPath, workspace) {
+  const result = (path, evidence) => ({ target_path_rel: path, target_path_evidence: evidence });
+  if (rawPath === null || rawPath === undefined || rawPath === '') return result(null, 'NOT_PROVIDED');
+  if (typeof rawPath !== 'string' || rawPath.length > 4096 ||
+      rawPath !== rawPath.trim() || /[\x00-\x1f\x7f]/.test(rawPath))
+    return result(null, 'INVALID_REDACTED');
+  const slash = s => s.split(String.fromCharCode(92)).join('/');
+  const candidate = slash(rawPath);
+  if (candidate.split('/').some(part => part === '.' || part === '..'))
+    return result(null, 'INVALID_REDACTED');
+  const absolute = /^[a-z]:\//i.test(candidate) || candidate.startsWith('/');
+  let relative = candidate;
+  if (absolute) {
+    const root = typeof workspace === 'string' ? slash(workspace).replace(/\/+$/, '') : '';
+    const windows = /^[a-z]:/i.test(candidate);
+    const compare = s => windows ? s.toLowerCase() : s;
+    if (!root || !compare(candidate).startsWith(compare(root + '/')))
+      return result('[EXTERNAL_PATH]', 'EXTERNAL_REDACTED');
+    relative = candidate.slice(root.length + 1);
   }
-  if (!/^[a-z]:\//i.test(candidate) && !candidate.startsWith('/')) {
-    return candidate.slice(0, 190);
-  }
-  return '[EXTERNAL_PATH]';
+  if (!relative || relative.length > 190 || /[<>:"|?*]/.test(relative) ||
+      relative.split('/').some(part => !part) || redactVisibleText(relative) !== relative)
+    return result(null, 'INVALID_REDACTED');
+  return result(relative, workspace ? 'WORKSPACE_RELATIVE' : 'RELATIVE_UNVERIFIED');
 }
 
 function sanitizeUsage(rawUsage) {
@@ -769,7 +782,8 @@ function extractSafeStepToolError(stepObj, stepType, isError) {
   const providerReasonPresent = Boolean(errorType || errorCode || genericReasonPresent);
   let errorClassification = 'UNKNOWN';
   if (providerReasonPresent) {
-    const known = classifyErrorText(errorCode || '', errorType || '');
+    const known = errorCode === 'PERMISSION_DENIED' || errorType === 'PERMISSION_DENIED'
+      ? 'PERMISSION_DENIED' : classifyErrorText(errorCode || '', errorType || '');
     if (known !== 'UNKNOWN_OUTCOME') {
       errorClassification = known;
     } else if ((errorCode && !GENERIC_STEP_ERROR_IDENT_RE.test(errorCode)) ||
@@ -847,7 +861,7 @@ function parseStreamJsonLine(line, { workspace = null, seq = 0, nowIso = () => n
     const state = typeof stepObj.state === 'string' && stepObj.state.trim()
       ? stepObj.state.trim().slice(0, 64)
       : null;
-    const targetPath = normalizeTargetPathRel(stepObj.target_path || stepObj.path || stepObj.file_path || null, workspace);
+    const targetPath = inspectTargetPath(stepObj.target_path ?? stepObj.path ?? stepObj.file_path ?? null, workspace);
     const isError = stepObj.is_error === true || Boolean(stepObj.tool_info?.error) || /fail|error/i.test(state || '');
     const safeToolError = extractSafeStepToolError(stepObj, stepType, isError);
     // Only the documented visible response field is eligible. Never project
@@ -863,7 +877,7 @@ function parseStreamJsonLine(line, { workspace = null, seq = 0, nowIso = () => n
       step_type: stepType,
       tool_name: toolName,
       state,
-      target_path_rel: targetPath,
+      ...targetPath,
       is_error: isError,
       ...(safeToolError || {}),
       _visible_delta: delta === null ? null : delta.slice(0, MAX_VISIBLE_STREAM_CHARS),
@@ -1040,6 +1054,7 @@ function reduceStreamEvents(parsedEvents, {
         tool_name: ev.tool_name,
         state: ev.state,
         target_path_rel: ev.target_path_rel,
+        target_path_evidence: ev.target_path_evidence ?? 'LEGACY_UNKNOWN',
         is_error: ev.is_error === true,
         ...(ev.is_error === true ? {
           error_stage: ev.error_stage ?? 'UNKNOWN',
@@ -1218,12 +1233,17 @@ function summarizeStreamAnomaly(parsedEvents, reduced, {
     }
   }
   const firstRaw = errorSteps[0] || null;
+  const firstTarget = firstRaw && ['WORKSPACE_RELATIVE', 'RELATIVE_UNVERIFIED'].includes(firstRaw.target_path_evidence)
+    ? inspectTargetPath(firstRaw.target_path_rel, null) : null;
   const firstToolError = firstRaw ? {
     seq: Number.isInteger(firstRaw.seq) ? firstRaw.seq : null,
     step_index: Number.isInteger(firstRaw.step_index) ? firstRaw.step_index : null,
     step_type: firstRaw.step_type ?? null,
     tool_name: firstRaw.tool_name ?? null,
     state: firstRaw.state ?? null,
+    target_path_rel: firstTarget?.target_path_evidence === 'RELATIVE_UNVERIFIED'
+      ? firstTarget.target_path_rel : null,
+    target_path_evidence: firstRaw.target_path_evidence ?? 'LEGACY_UNKNOWN',
     error_stage: firstRaw.error_stage ?? 'UNKNOWN',
     error_type: firstRaw.error_type ?? null,
     error_code: firstRaw.error_code ?? null,
@@ -1600,6 +1620,8 @@ function classifyRecoveredIntermediateEditToolError(parsedEvents, reduced = null
     if (/^(?:tool|tool_call)$/i.test(stepType)) {
       if (!ALLOWED_EDIT_RECOVERY_STREAM_TOOLS.has(toolName)) {
         addReject('UNKNOWN_OR_DISALLOWED_TOOL_PRESENT');
+      } else if (['INVALID_REDACTED', 'EXTERNAL_REDACTED'].includes(ev.target_path_evidence)) {
+        addReject('EDIT_TARGET_PATH_INVALID');
       } else if (ev.target_path_rel !== null && ev.target_path_rel !== undefined &&
           !isSafeEditTargetRelPath(ev.target_path_rel)) {
         addReject('EDIT_TARGET_PATH_INVALID');
