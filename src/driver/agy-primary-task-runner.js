@@ -751,7 +751,7 @@ function buildAgyPlanCliPrompt(canonicalPrompt, taskToken, planToken) {
   const trimmed = canonicalPrompt.trimEnd();
   const expectedFooter = '\nTASK_TOKEN: ' + taskToken;
   check(trimmed.endsWith(expectedFooter), 'AGY_PLAN_PROMPT_FOOTER_INVALID');
-  return trimmed.slice(0, -expectedFooter.length) + '\nPLAN_TOKEN: ' + planToken;
+  return trimmed.slice(0, -expectedFooter.length) + '\n' + require('../core/agy-read-path-guidance.js').READ_PATH_GUIDANCE + '\nPLAN_TOKEN: ' + planToken;
 }
 
 async function executeSend(root, token, { agyExe = null, promptDelivery = agyContract.DEFAULT_PROMPT_DELIVERY, timeoutMs = agyDriver.DEFAULT_TIMEOUT_MS, runQueue = null, originalControllerQueue = true, continuationOfflineBlock, now = () => new Date() } = {}) {
