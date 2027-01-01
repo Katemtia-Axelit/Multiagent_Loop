@@ -12,7 +12,7 @@ const { ingestEnvelope, readMessage, queueMarker, queueAgyContinuation,
   recordAgyControllerContinuationProcessed, ingestShadowDeputyRequest,
   recordShadowDeputyReceipt, ingestIsolatedDeputyRequest, readIsolatedDeputyDispatch } = require('./message-store.js');
 const { publishSystemEvent, reconcileSystemEvent } = require('./system-event-outbox.js');
-const { isRegisteredReceiptCandidate, resolveTaskReceiptCarrier } = require('./task-receipt-carrier.js');
+const { isProjectTaskReceipt, resolveTaskReceiptCarrier } = require('./task-receipt-carrier.js');
 const { recordDotReadback, recordDotTaskReceiptReadback } = require('./recipient-receipt.js');
 const { preflightTaskHandoffRoute } = require('../core/dispatcher-notification-route.js');
 const { validateHandoverRecord } = require('../core/controller-client-identity.js');
@@ -28,6 +28,15 @@ function publishQueuedTaskReceipt(id, root, options = {}) {
   const route = resolveTaskReceiptCarrier(loaded.record, root);
   if (!route) return { ok: false, code: 'TASK_RECEIPT_CARRIER_NOT_PROVEN_NO_SEND', message_id: id };
   return publishSystemEvent(id, route.repo, route.issue, { ...(options.receiptPublishOptions || {}), dataRoot: root });
+}
+
+function receiptPublicationState(id, root) {
+  const loaded = readMessage(id, { dataRoot: root });
+  if (!loaded.ok) return 'RECORD_UNREADABLE_OUTCOME_UNKNOWN_NO_RETRY';
+  const delivery = loaded.record.system_event_delivery;
+  if (delivery?.state === 'GITHUB_COMMENT_CREATED_UNREAD') return delivery.state;
+  if (delivery) return 'SEND_INTENT_OR_OUTCOME_UNKNOWN_NO_RETRY';
+  return loaded.record.task_receipt_outbox ? 'PENDING_NO_SEND' : 'LEGACY_STORED_NO_SEND';
 }
 
 function main(argv, options = {}) {
@@ -54,14 +63,22 @@ function main(argv, options = {}) {
       if (!route.ok) return route;
     }
     const root = options.dataRoot || DATA_ROOT;
-    const queueTaskReceipt = isRegisteredReceiptCandidate(envelope, root);
-    const accepted = ingestEnvelope(envelope, { dataRoot: root, queueTaskReceipt });
+    const projectReceipt = isProjectTaskReceipt(envelope);
+    const accepted = ingestEnvelope(envelope, { dataRoot: root });
     // Never publish a replay, even if an earlier invocation stopped after
     // persistence. An operator can inspect the exact UUID and use the explicit
     // recovery command for a still-pending, never-attempted record.
-    if (!queueTaskReceipt || !accepted.ok || accepted.code !== 'ACCEPTED_LOCAL_NOT_SENT') return accepted;
+    if (!projectReceipt || !accepted.ok) return accepted;
+    if (accepted.code !== 'ACCEPTED_LOCAL_NOT_SENT')
+      return { ...accepted, code: 'TASK_RECEIPT_ALREADY_STORED_NO_RETRY', local_record: 'PERSISTED',
+        publication_state: receiptPublicationState(envelope.message_id, root), retry_policy: 'RETAIN_UUID_NO_REPOST' };
     const publication = publishQueuedTaskReceipt(accepted.message_id, root, options);
-    return { ...accepted, ok: publication.ok, receipt_outbox: publication };
+    const state = receiptPublicationState(accepted.message_id, root);
+    const created = publication.ok && state === 'GITHUB_COMMENT_CREATED_UNREAD';
+    return { ...accepted, ok: created,
+      code: created ? 'TASK_RECEIPT_COMMENT_CREATED_UNREAD' : 'TASK_RECEIPT_STORED_DELIVERY_UNVERIFIED_NO_RETRY',
+      local_record: 'PERSISTED', publication_state: state, retry_policy: 'RETAIN_UUID_NO_REPOST',
+      receipt_outbox: publication };
   }
   if (action === 'read' && value && !extra)
     return readMessage(value, options.dataRoot ? { dataRoot: options.dataRoot } : {});

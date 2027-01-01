@@ -66,6 +66,14 @@ After an interruption, inspect the original UUID in the same data root.
 `publish-task-receipt MESSAGE_UUID` is the explicit recovery entry for a
 queued record with no prior send intent. An ambiguous or already attempted send
 must be reconciled by the existing read-only procedure, never reposted.
+All newly stored receipts for these projects receive the new outbox marker,
+even if registration is missing, corrupt, or mismatched. They cannot fall back
+to a legacy route. The CLI returns the original UUID, local persistence status,
+publication state and `RETAIN_UUID_NO_REPOST` on both success and failure.
+`PENDING_NO_SEND` requires inspection of the exact record before explicit
+recovery; a send intent or unknown outcome requires read-only reconciliation.
+An unread comment does not establish recipient processing.
+
 The carrier is fixed per project. The resolver requires the exact registered
 controller, task and worker, matching task/envelope hashes and pool identity,
 and the original local message identity and body hashes. Missing or ambiguous

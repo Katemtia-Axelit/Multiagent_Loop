@@ -15,20 +15,10 @@ const carriers = Object.freeze({
     title_marker: 'DOT-INFRA-86-DISPATCHER-20261222' })
 });
 const sha = data => crypto.createHash('sha256').update(data).digest('hex').toUpperCase();
-function isRegisteredReceiptCandidate(record, root) {
-  if (record?.kind !== 'task_receipt' || record.source?.role !== 'sub_controller' ||
-      record.target?.role !== 'dot' || record.target.id !== 'main-controller' ||
-      !Object.hasOwn(carriers, record.project_id)) return false;
-  try {
-    const reg = registry.readDynamicRegistry(root);
-    if (!reg.present || reg.issues.length) return false;
-    const config = store.readConfig(root);
-    return !config.dynamic_issues?.length && config.resources.some(r =>
-      r.project_id === record.project_id && r.controller_id === record.source.id &&
-      (r.target_controller_id || r.controller_id) === record.source.id &&
-      (r.source_controller_id || 'main-controller') === 'main-controller' &&
-      Object.hasOwn(reg.workspaces, r.workspace_id));
-  } catch { return false; }
+// Select the new contract by project, before consulting mutable registration.
+// A missing/corrupt registry or wrong controller must not select the legacy path.
+function isProjectTaskReceipt(record) {
+  return record?.kind === 'task_receipt' && Object.hasOwn(carriers, record.project_id);
 }
 function readFile(file) {
   const st = fs.lstatSync(file);
@@ -98,9 +88,20 @@ function receiptAwareRoute(record, repo, issue, root, options = {}) {
     // records predating the new outbox contract. Queued records never fall
     // back when their registered task evidence fails.
     if (record.task_receipt_outbox || record.project_id !== 'super-automation-learning-tool') return null;
+    // A caller cannot remove the marker from its in-memory copy to obtain the
+    // legacy route. Only an actual pre-existing stored record can use it.
+    try {
+      const loaded = require('./message-store.js').readMessage(record.message_id, { dataRoot: root });
+      const saved = loaded.ok && loaded.record;
+      if (!saved || saved.task_receipt_outbox || saved.identity_sha256 !== record.identity_sha256 ||
+          saved.original_body_sha256 !== record.original_body_sha256 ||
+          saved.final_body_sha256 !== record.final_body_sha256 || saved.source?.id !== record.source?.id ||
+          saved.target?.id !== record.target?.id || saved.task_id !== record.task_id ||
+          saved.project_id !== record.project_id) return null;
+    } catch { return null; }
     const legacy = require('../core/dispatcher-notification-route.js').messageRoute(record, repo, issue, options);
     return legacy && (issue === legacy.issue || legacy.fallback_prs?.includes(issue)) ? legacy : null;
   }
   return require('../core/dispatcher-notification-route.js').messageRoute(record, repo, issue, options);
 }
-module.exports = { isRegisteredReceiptCandidate, resolveTaskReceiptCarrier, receiptAwareRoute };
+module.exports = { isProjectTaskReceipt, resolveTaskReceiptCarrier, receiptAwareRoute };
