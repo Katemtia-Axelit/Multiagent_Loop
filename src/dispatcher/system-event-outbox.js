@@ -401,7 +401,7 @@ function writeRecord(filePath, record) {
 function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
   const lines = [
     `[DOT-WAKE] #${route.issue} ${route.marker} SYSTEM_EVENT`,
-    `project_id: ${route.repo.split('/')[1]}`,
+    `project_id: ${record.project_id === 'Litorbit' ? 'Litorbit' : route.repo.split('/')[1]}`,
     `task_id: ${/^[A-Z0-9_-]{1,110}$/.test(record.task_id || '') ? record.task_id : 'UNKNOWN'}`,
     `source: dispatcher.${eventType}`,
     `event_id: ${record.message_id}:${eventType}`,
