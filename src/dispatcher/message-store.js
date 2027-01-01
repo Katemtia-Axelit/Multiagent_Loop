@@ -301,6 +301,11 @@ function ingestEnvelope(envelope, options = {}) {
     recipient_processed: false,
     no_auto_send: true
   };
+  // Every new project receipt uses the new contract, including when its
+  // registry is unavailable or its controller is invalid. Never downgrade it.
+  // The store only records intent; it does not perform external actions.
+  if (require('./task-receipt-carrier.js').isProjectTaskReceipt(envelope))
+    record.task_receipt_outbox = { schema_version: 1, state: 'PENDING', message_id: envelope.message_id };
 
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -3465,7 +3470,7 @@ function recordIsolatedDeputyDispatchUnknown(messageId, errorCode, diagnostic = 
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
-module.exports = { validateEnvelope, ingestEnvelope, readMessage, nativeTargetObservation, beginNativeSend,
+module.exports = { validateEnvelope, ingestEnvelope, readMessage, messageIdentityDigest: identityDigest, nativeTargetObservation, beginNativeSend,
   recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeSendAccepted, recordNativeSendUnknown,
   recordNativeRecipientReadback, recordNativeHandoffAck, queueMarker, queueAgyContinuation,
   recordQueueContinuationReadback, recordQueueContinuationProcessed, recordPath,

@@ -773,7 +773,7 @@ test('all new forwarded bodies have a visible system-information section without
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('learning #97 receipt uses only the authorized learning PR route and supports exact Dot readback', () => {
+test('registered learning receipt uses its project carrier and supports exact Dot readback', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-learning-route-'));
   const repo = 'Katemtia-Axelit/super-automation-learning-tool';
   try {
@@ -781,6 +781,8 @@ test('learning #97 receipt uses only the authorized learning PR route and suppor
       source: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' }, target: { role: 'dot', id: 'main-controller' },
       project_id: 'super-automation-learning-tool', task_id: 'DOT-LEARN-97-LEGACY-20261223-1805',
       body: 'Actual review and delivery facts belong to the learning project.' };
+    require('../helpers/receipt-task-fixture.cjs').bindReceiptTask(root, {
+      project_id: envelope.project_id, controller_id: envelope.source.id, task_id: envelope.task_id });
     ingestEnvelope(envelope, { dataRoot: root });
     assert.equal(publishSystemEvent(envelope.message_id, 'Katemtia-Axelit/Multiagent_Loop', 101,
       { dataRoot: root }).code, 'SYSTEM_EVENT_PROJECT_ROUTE_NOT_AUTHORIZED');
@@ -790,7 +792,7 @@ test('learning #97 receipt uses only the authorized learning PR route and suppor
         comment = body; return { ok: true, comment_id: 991, url: `https://github.com/${repo}/pull/136#issuecomment-991` };
       } });
     assert.equal(sent.code, 'GITHUB_COMMENT_CREATED_UNREAD');
-    assert.match(comment, /^\[DOT-WAKE\] #97 DOT-LEARN-97-LEGACY-20261223-1805 SYSTEM_EVENT/);
+    assert.match(comment, /^\[DOT-WAKE\] #136 DOT-LEARN-136 SYSTEM_EVENT/);
     assert.match(comment, /project_id: super-automation-learning-tool/);
     assert.ok(comment.endsWith('【系统信息】 无'));
     assert.doesNotMatch(comment, /#86|DOT-INFRA-86/);
@@ -807,7 +809,7 @@ test('learning #97 receipt uses only the authorized learning PR route and suppor
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('learning #114 receipt routes to the authorized learning PR with its exact task identity', () => {
+test('registered learning receipt retains its exact task identity', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-learning-114-route-'));
   const repo = 'Katemtia-Axelit/super-automation-learning-tool';
   const taskId = 'DOT-LEARN-114-AR03-BACKEND-20261223-2112';
@@ -816,6 +818,8 @@ test('learning #114 receipt routes to the authorized learning PR with its exact 
       source: { role: 'sub_controller', id: '01a2a25e-3161-7a01-8e1e-49986b27bed8' },
       target: { role: 'dot', id: 'main-controller' }, project_id: 'super-automation-learning-tool',
       task_id: taskId, body: 'Actual #114 status; PlanReady is still pending.' };
+    require('../helpers/receipt-task-fixture.cjs').bindReceiptTask(root, {
+      project_id: envelope.project_id, controller_id: envelope.source.id, task_id: envelope.task_id });
     ingestEnvelope(envelope, { dataRoot: root });
     assert.equal(publishSystemEvent(envelope.message_id, 'Katemtia-Axelit/Multiagent_Loop', 105,
       { dataRoot: root }).code, 'SYSTEM_EVENT_PROJECT_ROUTE_NOT_AUTHORIZED');
@@ -826,7 +830,7 @@ test('learning #114 receipt routes to the authorized learning PR with its exact 
           url: `https://github.com/${repo}/pull/136#issuecomment-1141` };
       } });
     assert.equal(sent.code, 'GITHUB_COMMENT_CREATED_UNREAD');
-    assert.match(comment, new RegExp(`^\\[DOT-WAKE\\] #114 ${taskId} SYSTEM_EVENT`));
+    assert.match(comment, /^\[DOT-WAKE\] #136 DOT-LEARN-136 SYSTEM_EVENT/);
     assert.match(comment, /project_id: super-automation-learning-tool/);
     assert.match(comment, new RegExp(`task_id: ${taskId}`));
     assert.equal(readMessage(envelope.message_id, { dataRoot: root }).record.source.id,

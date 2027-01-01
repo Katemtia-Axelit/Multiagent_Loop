@@ -9,6 +9,7 @@ const continuationContract = require('../core/wake-continuation-contract.js');
 const { readMessage, recordPath } = require('./message-store.js');
 const { verifyPullRequestTarget, postIssueComment } = require('../transport/github-issue-comment.js');
 const agyContract = require('../core/agy-cli-contract.js');
+const { receiptAwareRoute } = require('./task-receipt-carrier.js');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const AGY_LOCAL_INVOCATION = /^agy_inv_[0-9a-f-]{36}$/i;
@@ -401,7 +402,7 @@ function writeRecord(filePath, record) {
 function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
   const lines = [
     `[DOT-WAKE] #${route.issue} ${route.marker} SYSTEM_EVENT`,
-    `project_id: ${route.repo.split('/')[1]}`,
+    `project_id: ${record.project_id === 'Litorbit' ? 'Litorbit' : route.repo.split('/')[1]}`,
     `task_id: ${/^[A-Z0-9_-]{1,110}$/.test(record.task_id || '') ? record.task_id : 'UNKNOWN'}`,
     `source: dispatcher.${eventType}`,
     `event_id: ${record.message_id}:${eventType}`,
@@ -531,7 +532,7 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
   const current = loaded.record;
   let initialDetails = null;
   try { initialDetails = JSON.parse(current.original_body); } catch {}
-  const route = messageRoute(current, repo, issueNumber,
+  const route = receiptAwareRoute(current, repo, issueNumber, dataRoot,
     initialDetails && typeof initialDetails === 'object' ? { details: initialDetails } : {});
   if (!route) return { ok: false, code: 'SYSTEM_EVENT_PROJECT_ROUTE_NOT_AUTHORIZED' };
   if (!['system_event', 'task_receipt'].includes(current.kind))
@@ -795,7 +796,7 @@ function reconcileSystemEvent(messageId, options = {}) {
   const { target_repo: repo, target_issue: issue, event_message_id: eventId } = delivery;
   let sourceDetails = null;
   try { sourceDetails = JSON.parse(source.original_body); } catch {}
-  const route = messageRoute(source, repo, issue,
+  const route = receiptAwareRoute(source, repo, issue, dataRoot,
     sourceDetails && typeof sourceDetails === 'object' ? { details: sourceDetails } : {});
   if (!route || ![INFRA, LEARNING].includes(repo) || !Number.isSafeInteger(issue) || issue < 1)
     return { ok: false, code: 'SYSTEM_EVENT_RECONCILIATION_ROUTE_INVALID_NO_WRITE' };

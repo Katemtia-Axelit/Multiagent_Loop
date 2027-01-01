@@ -2,9 +2,10 @@
 
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { INFRA, LEARNING, messageRoute } = require('../core/dispatcher-notification-route.js');
+const { INFRA, LEARNING } = require('../core/dispatcher-notification-route.js');
 const { DATA_ROOT } = require('../core/paths.js');
 const { readMessage, recordPath } = require('./message-store.js');
+const { receiptAwareRoute } = require('./task-receipt-carrier.js');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function writeRecord(filePath, record) {
@@ -94,7 +95,8 @@ function recordDotTaskReceiptReadback(sourceMessageId, eventMessageId, commentId
     record.system_event_delivery?.comment_id === commentId &&
     record.system_event_delivery?.comment_url ===
       `https://github.com/${record.system_event_delivery.target_repo}/pull/${record.system_event_delivery.target_issue}#issuecomment-${commentId}`;
-  const routeValid = messageRoute(source, source.system_event_delivery?.target_repo, source.system_event_delivery?.target_issue);
+  const routeValid = receiptAwareRoute(source, source.system_event_delivery?.target_repo,
+    source.system_event_delivery?.target_issue, dataRoot);
   const sourceMatches = !!routeValid && source.kind === 'task_receipt' && source.source?.role === 'sub_controller' &&
     source.target?.role === 'dot' && source.final_body_sha256 === finalBodySha256 &&
     source.system_event_delivery?.event_message_id === eventMessageId &&

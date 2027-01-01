@@ -53,3 +53,40 @@ ownership evidence. They cannot be hot-swapped by these commands. Their first
 upgrade requires the existing authorized maintenance procedure and proof of
 quiescence. This protocol does not stop Cursor, change network settings, or
 authorize a runtime change during an active task.
+# Project task receipt carrier
+
+For a new registered learning or Litorbit task receipt, the normal
+`dispatcher-cli.js ingest ENVELOPE_JSON_PATH` entry persists the original UUID
+and a pending outbox intent, then invokes the guarded publisher. The message
+store itself never sends. Only a newly accepted ingress can trigger publication;
+duplicate ingress never retries it. The result includes `receipt_outbox` when
+publication was attempted. A pending marker is not delivery evidence:
+the separate `system_event_delivery` records SEND_INTENT and the outcome.
+After an interruption, inspect the original UUID in the same data root.
+`publish-task-receipt MESSAGE_UUID` is the explicit recovery entry for a
+queued record with no prior send intent. An ambiguous or already attempted send
+must be reconciled by the existing read-only procedure, never reposted.
+All newly stored receipts for these projects receive the new outbox marker,
+even if registration is missing, corrupt, or mismatched. They cannot fall back
+to a legacy route. The CLI returns the original UUID, local persistence status,
+publication state and `RETAIN_UUID_NO_REPOST` on both success and failure.
+`PENDING_NO_SEND` requires inspection of the exact record before explicit
+recovery; a send intent or unknown outcome requires read-only reconciliation.
+An unread comment does not establish recipient processing.
+
+The carrier is fixed per project. The resolver requires the exact registered
+controller, task and worker, matching task/envelope hashes and pool identity,
+and the original local message identity and body hashes. Missing or ambiguous
+evidence fails closed. No task-family pattern grants authority for the new
+queued path. Pre-existing learning records without an outbox marker retain the
+previous controller-bound, title-verified legacy route; they are not
+automatically published or promoted to the new contract.
+
+The GitHub event remains hash-only. A successful POST is L0 and unread;
+GitHub does not establish a new native turn or anchored acknowledgment. Record
+L3 only after the explicit Dot readback, using the existing ordered readback
+commands. An ambiguous POST is reconciled by authenticated exact-body read, never
+reposted. A manually posted comment is not an exact readback of a different
+local message. Different message UUIDs are distinct intents, so producers must
+retain the original UUID when retrying. This does not start a background
+publisher or enable native thread delivery.

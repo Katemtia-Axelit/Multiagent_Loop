@@ -12,11 +12,32 @@ const { ingestEnvelope, readMessage, queueMarker, queueAgyContinuation,
   recordAgyControllerContinuationProcessed, ingestShadowDeputyRequest,
   recordShadowDeputyReceipt, ingestIsolatedDeputyRequest, readIsolatedDeputyDispatch } = require('./message-store.js');
 const { publishSystemEvent, reconcileSystemEvent } = require('./system-event-outbox.js');
+const { isProjectTaskReceipt, resolveTaskReceiptCarrier } = require('./task-receipt-carrier.js');
 const { recordDotReadback, recordDotTaskReceiptReadback } = require('./recipient-receipt.js');
 const { preflightTaskHandoffRoute } = require('../core/dispatcher-notification-route.js');
 const { validateHandoverRecord } = require('../core/controller-client-identity.js');
 const { evaluateControllerAction } = require('../core/controller-quota-policy.js');
 const { verifyPullRequestTarget } = require('../transport/github-issue-comment.js');
+
+function publishQueuedTaskReceipt(id, root, options = {}) {
+  const loaded = readMessage(id, { dataRoot: root });
+  if (!loaded.ok) return loaded;
+  const queue = loaded.record.task_receipt_outbox;
+  if (queue?.schema_version !== 1 || queue.state !== 'PENDING' || queue.message_id !== id)
+    return { ok: false, code: 'TASK_RECEIPT_NOT_QUEUED_NO_SEND', message_id: id };
+  const route = resolveTaskReceiptCarrier(loaded.record, root);
+  if (!route) return { ok: false, code: 'TASK_RECEIPT_CARRIER_NOT_PROVEN_NO_SEND', message_id: id };
+  return publishSystemEvent(id, route.repo, route.issue, { ...(options.receiptPublishOptions || {}), dataRoot: root });
+}
+
+function receiptPublicationState(id, root) {
+  const loaded = readMessage(id, { dataRoot: root });
+  if (!loaded.ok) return 'RECORD_UNREADABLE_OUTCOME_UNKNOWN_NO_RETRY';
+  const delivery = loaded.record.system_event_delivery;
+  if (delivery?.state === 'GITHUB_COMMENT_CREATED_UNREAD') return delivery.state;
+  if (delivery) return 'SEND_INTENT_OR_OUTCOME_UNKNOWN_NO_RETRY';
+  return loaded.record.task_receipt_outbox ? 'PENDING_NO_SEND' : 'LEGACY_STORED_NO_SEND';
+}
 
 function main(argv, options = {}) {
   const [action, value, extra] = argv;
@@ -41,7 +62,23 @@ function main(argv, options = {}) {
         ...(options.taskRouteOptions || {}) });
       if (!route.ok) return route;
     }
-    return ingestEnvelope(envelope, { ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}) });
+    const root = options.dataRoot || DATA_ROOT;
+    const projectReceipt = isProjectTaskReceipt(envelope);
+    const accepted = ingestEnvelope(envelope, { dataRoot: root });
+    // Never publish a replay, even if an earlier invocation stopped after
+    // persistence. An operator can inspect the exact UUID and use the explicit
+    // recovery command for a still-pending, never-attempted record.
+    if (!projectReceipt || !accepted.ok) return accepted;
+    if (accepted.code !== 'ACCEPTED_LOCAL_NOT_SENT')
+      return { ...accepted, code: 'TASK_RECEIPT_ALREADY_STORED_NO_RETRY', local_record: 'PERSISTED',
+        publication_state: receiptPublicationState(envelope.message_id, root), retry_policy: 'RETAIN_UUID_NO_REPOST' };
+    const publication = publishQueuedTaskReceipt(accepted.message_id, root, options);
+    const state = receiptPublicationState(accepted.message_id, root);
+    const created = publication.ok && state === 'GITHUB_COMMENT_CREATED_UNREAD';
+    return { ...accepted, ok: created,
+      code: created ? 'TASK_RECEIPT_COMMENT_CREATED_UNREAD' : 'TASK_RECEIPT_STORED_DELIVERY_UNVERIFIED_NO_RETRY',
+      local_record: 'PERSISTED', publication_state: state, retry_policy: 'RETAIN_UUID_NO_REPOST',
+      receipt_outbox: publication };
   }
   if (action === 'read' && value && !extra)
     return readMessage(value, options.dataRoot ? { dataRoot: options.dataRoot } : {});
@@ -97,6 +134,10 @@ function main(argv, options = {}) {
     return recordNativeSendUnknown(value, extra, storeOpts);
   if (action === 'native-readback' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6])
     return recordNativeRecipientReadback(value, extra, argv[3], argv[4], argv[5], storeOpts);
+  if (action === 'publish-task-receipt' && value && !extra) {
+    const root = options.dataRoot || DATA_ROOT;
+    return publishQueuedTaskReceipt(value, root, options);
+  }
   if (action === 'publish-system-event' && value && extra && argv[3] && !argv[4]) {
     const issue = Number(argv[3]);
     if (!Number.isSafeInteger(issue)) return { ok: false, code: 'GITHUB_ISSUE_INVALID' };
@@ -210,6 +251,7 @@ function main(argv, options = {}) {
     'node src/dispatcher/dispatcher-cli.js native-send-accepted MESSAGE_UUID TARGET_THREAD_UUID SENDER_TURN_UUID',
     'node src/dispatcher/dispatcher-cli.js native-send-unknown MESSAGE_UUID ERROR_CODE',
     'node src/dispatcher/dispatcher-cli.js native-readback MESSAGE_UUID TARGET_THREAD_UUID SENDER_TURN_UUID RECIPIENT_MESSAGE_UUID FINAL_BODY_SHA256',
+    'node src/dispatcher/dispatcher-cli.js publish-task-receipt MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js publish-system-event MESSAGE_UUID Katemtia-Axelit/Multiagent_Loop PR_NUMBER',
     'node src/dispatcher/dispatcher-cli.js reconcile-system-event MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js record-dot-readback EVENT_MESSAGE_UUID COMMENT_ID DOT_EVENT_UUID',
