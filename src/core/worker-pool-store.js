@@ -280,6 +280,9 @@ function makeIdentity(request, resource, target = null) {
 
 function acquireSlotLease(root, request, { now = () => new Date(), observationsByWorker = null } = {}) {
   return withPoolTransaction(root, { operation: 'ACQUIRE_SLOT_LEASE', task_token: request?.task_token, worker_id: request?.worker_id }, () => {
+    const dynamic = registry.readDynamicRegistry(root);
+    if (!fs.existsSync(configPath(root)) && (dynamic.present || dynamic.issues.length))
+      return { ok: false, code: 'DYNAMIC_POOL_NOT_INITIALIZED_NO_SEND', no_retry: true };
     const state = quiescence.readState(root);
     if (state && state.state !== 'OPEN') return { ok: false, code: 'RUNTIME_QUIESCING_NO_SEND', no_retry: true };
     const config = readConfig(root);
