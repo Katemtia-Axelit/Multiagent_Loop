@@ -2629,7 +2629,7 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
    j.events_file!==eventsFile||shaFile(eventsFile)!==j.events_sha256||
    fs.existsSync(path.join(dir,m.task_token+'.build.json'))||
    fs.existsSync(path.join(root,'state','cursor-build-invocations',m.task_token+'.json'))||
-   fs.existsSync(path.join(root,'state','agy-plans',m.task_token+'.plan.md'))||
+
    fs.existsSync(path.join(root,'collections',m.task_token+'.json'))||
    fs.existsSync(path.join(root,'collections',m.task_token+'.plan.json')))return null;
   const events=fs.readFileSync(eventsFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
@@ -2716,6 +2716,31 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
       !safePlanToken(j.plan_token)||(!ambiguousComplete&&visible.trimEnd().split(/\r?\n/).at(-1)==='PLAN_TOKEN: '+j.plan_token)||
       fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')))return null;
     }
+  // A recovered public Plan is evidence only. The original failed journal and
+  // absent dispatch receipt remain authoritative for the UNKNOWN disposition.
+  const planFile=path.join(root,'state','agy-plans',m.task_token+'.plan.md');
+  const recoveryFile=path.join(root,'state','agy-plan-recoveries',m.task_token+'.json');
+  let recoveryProof=null;
+  if(fs.existsSync(planFile)||fs.existsSync(recoveryFile)){
+   if(!fs.existsSync(planFile)||!fs.existsSync(recoveryFile)||
+    binding.task_id!==m.task_id||binding.task_token!==m.task_token||binding.plan_token!==m.plan_token||
+    canonicalWorkspacePath(binding.expected_workspace)!==canonicalWorkspacePath(e.workspace)||
+    fs.existsSync(path.join(root,'dispatches',m.task_token+'.json'))||
+    fs.existsSync(path.join(root,'state','agy-build-invocations',m.task_token+'.json')))return null;
+   const task={...m,workspace:e.workspace};
+   const effective=readEffectiveAgyPlan(root,m.task_token,task);
+   const dispatch=readEffectiveAgyDispatch(root,m.task_token,task);
+   const record=readMaybe(recoveryFile);
+   const fields=new Set(['kind','task_id','task_token','journal_sha256','events_sha256',
+    'plan_sha256','plan_file','workspace_baseline_sha256','no_retry','reviewed_at']);
+   if(!record||Object.keys(record).some(key=>!fields.has(key))||
+    typeof record.reviewed_at!=='string'||!Number.isFinite(Date.parse(record.reviewed_at))||
+    fs.readFileSync(recoveryFile,'utf8')!==JSON.stringify(record,null,2)+'\n')return null;
+   if(effective?.recovery_evidence_file!==recoveryFile||effective.plan_file!==planFile||
+    dispatch?.evidence_file!==recoveryFile||dispatch.task_id!==m.task_id||
+    (record.workspace_baseline_sha256??null)!==(binding.derived_scope_base?.sha256??null))return null;
+   recoveryProof={file_sha256:shaFile(recoveryFile),plan_sha256:effective.plan_sha256};
+  }
   const baseline=derivedScope.baseline(e.workspace);
   if(baseline.head!==j.baseline_head)return null;
   // A stopped read-only Plan may start with existing workspace changes. Only
@@ -2728,6 +2753,7 @@ function stoppedAgyPlanEvidence(root,m,e,binding,state,runtime,receipt,intent){
      headlessPermissionDenied?'STOPPED_AGY_PLAN_PERMISSION_DENIED_UNKNOWN':
      result.response_chars===0?'STOPPED_AGY_PLAN_EMPTY_TERMINAL_UNKNOWN':'STOPPED_AGY_PLAN_INVALID_TERMINAL_UNKNOWN',conversation_id:j.conversation_id,
    journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,baseline_head:baseline.head,
+   ...(recoveryProof?{recovered_public_plan:recoveryProof}:{}),
    delivery_outcome:'UNKNOWN',no_retry:true};
  }catch{return null}
 }
