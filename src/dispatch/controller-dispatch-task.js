@@ -4717,6 +4717,8 @@ async function invokeAgyBuildOnce(m,e,{root=ROOT,workspace=e.workspace,now=()=>n
    'Execute the '+(supplement?'original Plan with the controller review supplement':'reviewed and accepted Plan')+
     ' (SHA-256 '+binding.build_plan_sha256+') in this same conversation.',
    'Exact approved write scope: '+JSON.stringify(approvedPaths)+'.',
+   require('../core/agy-read-path-guidance.js').renderAgyReadGuidance(
+    require('../core/agy-read-path-guidance.js').inspectAgyReadPaths(normalizedWorkspace,approvedFiles)),
    'Follow the exact file contents and deliverables specified in the approved Plan below.',
    'Preserve all preexisting workspace edits outside the approved write scope. Do not use git reset/clean.',
    ...(inheritanceSection?[inheritanceSection]:[]),
