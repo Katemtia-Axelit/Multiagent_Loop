@@ -330,10 +330,14 @@
       if (slot.domain_id) {
         const e = slot.native_evidence || {};
         line(button, '授权域 ' + slot.domain_id + '；原生投递记录 ' + (e.delivery || 'UNKNOWN') +
-          '；执行记录 ' + (e.execution || 'UNKNOWN') + ' · ' + time(e.execution_at) +
-          '；审查 ' + (e.review || 'UNKNOWN') + ' · ' + time(e.review_at));
+          '；执行记录 ' + (e.execution || 'UNKNOWN') + '，时间 ' + time(e.execution_at) +
+          '；审查 ' + (e.review || 'UNKNOWN') + '，时间 ' + time(e.review_at));
         line(button, '租约 ' + (e.lease || 'UNKNOWN') + '；回执 ' + (e.receipt?.state || 'UNKNOWN') +
           '；历史记录不证明当前活跃。');
+        if (e.receipt?.verified_count) line(button, '窗口内已核回执 ' + e.receipt.verified_count + ' 条' +
+          (e.receipt.truncated || e.receipt.window_truncated ? '，结果范围有限' : ''));
+        for (const r of e.receipt?.receipts || [])
+          line(button, '回执 ' + r.message_id + '，' + r.state + '，时间 ' + time(r.at));
       }
       card.appendChild(button);
       card.appendChild(issueLink(slot.issue_ref?.url));

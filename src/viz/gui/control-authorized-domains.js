@@ -10,7 +10,7 @@ const registry = require('../../core/workspace-registry.js');
 const pool = require('../../core/worker-resource-pool.js');
 const store = require('../../core/worker-pool-store.js');
 const messages = require('../../dispatcher/message-store.js');
-const {projectTaskReceiptCarrier} = require('../../dispatcher/task-receipt-carrier.js');
+const {projectTaskReceiptCarrier, resolveTaskReceiptCarrier} = require('../../dispatcher/task-receipt-carrier.js');
 const { readControlQueue } = require('./control-queue.js');
 const { readRunSummaries } = require('./control-run-summary.js');
 const { readRecentControlEvents } = require('./control-events.js');
@@ -71,8 +71,8 @@ function readDomainsConfig(file, primaryRoot) {
     const root = directory(d.root);
     if ([...roots].some(r => overlaps(r,root)) || ids.has(d.id)) throw Error('DOMAIN_DUPLICATE');
     roots.add(norm(root)); ids.add(d.id);
-    return {id:d.id, root, project_id:d.project_id, controller_id:d.controller_id,
-      receipt_root:d.receipt_root ? directory(d.receipt_root) : null};
+    if (d.receipt_root && norm(directory(d.receipt_root)) !== norm(root)) throw Error('RECEIPT_ROOT_MISMATCH');
+    return {id:d.id, root, project_id:d.project_id, controller_id:d.controller_id};
   });
 }
 function boundNative(root, resource, q) {
@@ -149,20 +149,38 @@ function receiptIndex(root) {
       const r = loaded.record;
       if (r.kind === 'task_receipt' && r.schema_version === 2 && r.identity_sha256 === messages.messageIdentityDigest(r))
         records.push({message_id:r.message_id,kind:r.kind,task_id:r.task_id,project_id:r.project_id,
-          source:r.source,target:r.target,final_body_sha256:r.final_body_sha256,
+          source:r.source,target:r.target,identity_sha256:r.identity_sha256,
+          original_body_sha256:r.original_body_sha256,final_body_sha256:r.final_body_sha256,
+          created_at:r.created_at,receipt_levels:r.receipt_levels,recipient_received:r.recipient_received,
           system_event_delivery:r.system_event_delivery,recipient_receipts:r.recipient_receipts,delivery_state:r.delivery_state});
     }
-    return {state:'BOUNDED', records};
+    return {state:'BOUNDED', records, window_truncated:names.length > 120};
   } catch { return {state:'UNKNOWN', records:[]}; }
 }
-function receiptEvidence(root, index, domain, q, resource) {
+function singleReceiptEvidence(root, source, domain, q, resource) {
   const carrier = projectTaskReceiptCarrier(domain.project_id);
-  if (!root || !carrier) return {state:'UNKNOWN'};
-  const matches = index.records.filter(r => r.task_id === q.task_id && r.project_id === domain.project_id &&
-    r.source?.role === 'sub_controller' && r.source.id === domain.controller_id &&
-    r.target?.role === 'dot' && r.target.id === 'main-controller');
-  if (matches.length !== 1) return {state:'UNKNOWN'};
-  const source = matches[0], d = source.system_event_delivery;
+  if (!root || !carrier || !resource || !UUID.test(source.message_id || '') || !TOKEN.test(q.task_token || '') ||
+      source.task_id !== q.task_id || source.project_id !== domain.project_id ||
+      source.source?.role !== 'sub_controller' || source.source.id !== domain.controller_id ||
+      source.target?.role !== 'dot' || source.target.id !== 'main-controller') return {state:'UNKNOWN'};
+  if (!regular(path.join(root,'dispatcher','messages',source.message_id+'.json'),root,2*1024*1024)) return {state:'UNKNOWN'};
+  const current = messages.readMessage(source.message_id,{dataRoot:root});
+  if (!current.ok || current.record.identity_sha256 !== source.identity_sha256 ||
+      current.record.final_body_sha256 !== source.final_body_sha256) return {state:'UNKNOWN'};
+  source = current.record;
+  const dispatch = regular(path.join(root,'dispatches',q.task_token+'.json'),root)?.value;
+  const id = dispatch?.pool_identity;
+  if (!id || dispatch.task_id !== q.task_id || dispatch.task_token !== q.task_token ||
+      id.worker_id !== resource.worker_id || id.workspace_id !== resource.workspace_id ||
+      id.project_id !== domain.project_id || id.controller_id !== domain.controller_id ||
+      pool.normalizeWorkspace(dispatch.workspace) !== pool.normalizeWorkspace(resource.workspace_path)) return {state:'UNKNOWN'};
+  try {
+    if (pool.poolIdentityKey({...id,task_id:q.task_id,task_token:q.task_token,workspace_path:dispatch.workspace},resource) !== id.identity_sha256)
+      return {state:'UNKNOWN'};
+  } catch { return {state:'UNKNOWN'}; }
+  const resolved = resolveTaskReceiptCarrier(source,root);
+  if (!resolved || resolved.repo !== carrier.repo || resolved.issue !== carrier.issue) return {state:'UNKNOWN'};
+  const d = source.system_event_delivery;
   if (!d || d.target_repo !== carrier.repo || d.target_issue !== carrier.issue || !UUID.test(d.event_message_id || '') || !SHA.test(d.body_sha256 || '')) return {state:'UNKNOWN'};
   if (!regular(path.join(root,'dispatcher','messages',d.event_message_id+'.json'),root,2*1024*1024)) return {state:'UNKNOWN'};
   const loaded = messages.readMessage(d.event_message_id,{dataRoot:root});
@@ -175,11 +193,11 @@ function receiptEvidence(root, index, domain, q, resource) {
       event.identity_sha256 !== messages.messageIdentityDigest(event) ||
       event.original_body_sha256 !== d.body_sha256 || event.final_body_sha256 !== d.body_sha256 ||
       event.system_event_delivery?.event_message_id !== d.event_message_id ||
-      event.system_event_delivery?.comment_id !== d.comment_id ||
+      (event.system_event_delivery?.comment_id ?? event.system_event_delivery?.comment) !== d.comment_id ||
       event.system_event_delivery?.body_sha256 !== d.body_sha256 ||
       !Number.isSafeInteger(d.comment_id) || d.comment_id < 1 ||
       !['GITHUB_COMMENT_CREATED_UNREAD','DOT_TASK_RECEIPT_READBACK_CONFIRMED'].includes(d.state) ||
-      event.receipt_levels?.L0_TOOL_ACCEPTED !== true ||
+      source.receipt_levels?.L0_TOOL_ACCEPTED !== true || event.receipt_levels?.L0_TOOL_ACCEPTED !== true ||
       d.comment_url !== 'https://github.com/' + d.target_repo + '/pull/' + d.target_issue + '#issuecomment-' + d.comment_id)
     return {state:'UNKNOWN'};
   const result = {state:'L0_COMMENT_CREATED', message_id:source.message_id, event_message_id:d.event_message_id,
@@ -189,10 +207,35 @@ function receiptEvidence(root, index, domain, q, resource) {
     r.confirmed_by === 'dot' && UUID.test(r.dot_event_id || '') && r.final_body_sha256 === source.final_body_sha256 &&
     r.receipt_id === sha([source.message_id,d.event_message_id,d.comment_id,r.dot_event_id,source.final_body_sha256,'dot-task-receipt'].join('|')));
   const eventReceipt = receipt && event.recipient_receipts?.some(r => r.confirmed_by === 'dot' &&
-    r.comment_id === d.comment_id && r.source_event_id === receipt.dot_event_id);
-  if (source.delivery_state === 'DOT_TASK_RECEIPT_READBACK_CONFIRMED' && receipt && eventReceipt)
+    r.comment_id === d.comment_id && r.source_event_id === receipt.dot_event_id &&
+    r.receipt_id === sha([d.event_message_id,d.comment_id,receipt.dot_event_id,'dot'].join('|')) &&
+    event.system_event_delivery?.recipient_receipt_id === r.receipt_id);
+  if (source.delivery_state === 'DOT_TASK_RECEIPT_READBACK_CONFIRMED' &&
+      source.receipt_levels?.L3_EXACT_READBACK === true && source.recipient_received === true &&
+      event.delivery_state === 'DOT_READBACK_CONFIRMED' && event.system_event_delivery?.state === 'DOT_READBACK_CONFIRMED' &&
+      event.recipient_received === true && event.recipient_processed === true && receipt && eventReceipt)
     result.state = 'L3_EXACT_READBACK';
   return result;
+}
+function receiptEvidence(root, index, domain, q, resource) {
+  const unique = new Map(), conflicts = new Set();
+  for (const r of index.records || []) {
+    if (r.task_id !== q.task_id || r.project_id !== domain.project_id || r.source?.id !== domain.controller_id) continue;
+    if (unique.has(r.message_id)) {
+      if (JSON.stringify(unique.get(r.message_id)) !== JSON.stringify(r)) conflicts.add(r.message_id);
+      continue;
+    }
+    unique.set(r.message_id,r);
+  }
+  const rows = [...unique.values()].filter(r => !conflicts.has(r.message_id))
+    .map(r => singleReceiptEvidence(root,r,domain,q,resource))
+    .filter(r => r.state !== 'UNKNOWN')
+    .sort((a,b) => (b.at || '').localeCompare(a.at || '') || a.message_id.localeCompare(b.message_id));
+  if (!rows.length) return {state:'UNKNOWN'};
+  const bounded = rows.slice(0,16);
+  return {...(rows.length === 1 ? rows[0] : {state:'MULTIPLE_VERIFIED_RECEIPTS'}),
+    verified_count:rows.length, receipts:bounded, truncated:rows.length > bounded.length,
+    window_truncated:index.window_truncated === true};
 }
 function readAuthorizedDomainSlots({now, primaryRoot, projectSlots, configFile = process.env.CONTROLLER_LOOP_STATUS_DOMAINS_FILE}) {
   if (!configFile) return {state:'NOT_CONFIGURED', slots:[], domains:[]};
@@ -223,7 +266,7 @@ function readAuthorizedDomainSlots({now, primaryRoot, projectSlots, configFile =
       const events = readRecentControlEvents({dataRoot:d.root,now}).items.filter(x=>ids.has(x.task_token) && ids.get(x.task_token) === x.task_id);
       const projected = projectSlots({now,dataRoot:d.root,queue:{items:accepted.map(x=>x.q)},
         runSummaries:{projects:runs},events:{items:events},taskLog:{tasks:[]},system:{}});
-      const index = receiptIndex(d.receipt_root);
+      const index = receiptIndex(d.root);
       for (const {q,r,native} of accepted) {
         const slot = projected.slots.find(x=>x.task_token === q.task_token && x.task_id === q.task_id);
         if (!slot) continue;
@@ -240,7 +283,7 @@ function readAuthorizedDomainSlots({now, primaryRoot, projectSlots, configFile =
           review:v && ID.test(v.decision || '') ? v.decision : 'UNKNOWN', review_at:stamp(v?.reviewed_at),
           review_freshness:freshness(v?.reviewed_at,now),
           lease:exactLease ? lease.state : lease ? 'OTHER_TASK_OR_UNPROVEN' : 'NO_MATCHING_LEASE_OBSERVED',
-          receipt:receiptEvidence(d.receipt_root,index,d,q,r)
+          receipt:receiptEvidence(d.root,index,d,q,r)
         }});
       }
       reports.push({id:d.id,state:'READ_ONLY',registry_revision:reg.revision,count:accepted.length,receipt_window:index.state});
