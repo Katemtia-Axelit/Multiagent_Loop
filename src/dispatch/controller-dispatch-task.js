@@ -859,6 +859,7 @@ function preflight(m,e,{root=ROOT,prepareFn=prepare,invokeFn=invoke,now=()=>new 
   probeUsageFn=agyDriver.probeUsage,agyExe=null,preverifiedQuotaAuth=null,
   codeRoot=CODE_ROOT,trustedRepo=undefined,verifyPinnedRuntimeFn=undefined,productionRoot=undefined}={}){
  let auth=null;
+ assertDynamicPoolInitialized(root);
  try{auth=assertControllerDispatchAuthorized(root,m,e,{now,probeUsageFn,agyExe,preverifiedQuotaAuth});}
  catch(error){
   const code=/^[A-Z0-9_]{1,80}$/.test(error?.code||error?.message||'')?String(error.code||error.message):'CONTROLLER_IDENTITY_PREFLIGHT_REJECTED';
@@ -1246,7 +1247,15 @@ function validateAgyPoolTarget(root,e,resource){
  return target;
 }
 function poolEnabled(root){return fs.existsSync(poolStore.configPath(root))}
+// A dynamic registry is not an enabled pool. Never fall back to the legacy
+// single-slot path after registration, including when the registry is unreadable.
+function assertDynamicPoolInitialized(root){
+ if(poolEnabled(root))return;
+ const dynamic=registry.readDynamicRegistry(root);
+ assert(!dynamic.present&&!dynamic.issues.length,'DYNAMIC_POOL_NOT_INITIALIZED_NO_SEND');
+}
 function selectPoolResource(root,e){
+ assertDynamicPoolInitialized(root);
  if(!poolEnabled(root))return null;
  const config=poolStore.readConfig(root);
  const workspace=path.resolve(e.workspace);
@@ -1317,6 +1326,7 @@ function poolIdentityFromManifest(root,e,resource,extra={}){
  return out;
 }
 function assertPoolLease(root,e,{requireActive=false,executor}={}){
+ assertDynamicPoolInitialized(root);
  if(!poolEnabled(root))return null;
  const resource=selectPoolResource(root,e);
  if(!resource)throw Error('POOL_WORKSPACE_NOT_REGISTERED');
@@ -1602,6 +1612,7 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
  ensureWindowFn=ensurePoolWorkspaceWindow,now=()=>new Date(),
  probeUsageFn=agyDriver.probeUsage,agyExe=null,
  codeRoot=CODE_ROOT,trustedRepo=undefined,verifyPinnedRuntimeFn=undefined,productionRoot=undefined}={}){
+ assertDynamicPoolInitialized(root);
  // The official primary runner takes the same admission lease for preflight.
  // Do that first, then reacquire admission only for the durable intent. Holding
  // the lease around preflight deadlocks by contract: the child sees EEXIST.
@@ -4598,6 +4609,7 @@ const binding=bindingForTask(root,m.task_token,normalizedWorkspace);
   next_action:'Invoke the matching Cursor Build control once; do not replay on uncertain delivery.'};
 }
 function armBuildWakeBinding(m,e,options={}){
+ assertDynamicPoolInitialized(options.root||ROOT);
  return runtimeQuiescence.withAdmission(options.root||ROOT,'controller-dispatch-task:arm-build',
   ()=>armBuildWakeBindingUnlocked(m,e,options));
 }
@@ -5055,6 +5067,7 @@ async function invokeBuildOnceUnlocked(m,e,{root=ROOT,workspace=e.workspace,now=
  }finally{try{await driver?.close?.()}catch{}}
 }
 async function invokeBuildOnce(m,e,options={}){
+ assertDynamicPoolInitialized(options.root||ROOT);
  if(e?.executor==='agy-cli')return invokeAgyBuildOnce(m,e,options);
  const lease=runtimeQuiescence.acquireAdmission(options.root||ROOT,'controller-dispatch-task:invoke-build');
  try{return await invokeBuildOnceUnlocked(m,e,options)}finally{lease.release()}
