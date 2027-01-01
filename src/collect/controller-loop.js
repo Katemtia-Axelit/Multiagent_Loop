@@ -334,7 +334,8 @@ function writeState(token, state, detail, context = {}) {
   const membership = findCanonicalMembership(ROOT, token);
   const batchId = membership.length === 1 ? membership[0].batch_id : null;
   return withLedgerMutationLock(ROOT, {
-    operation: 'TASK_STATE_TRANSITION', task_token: token, batch_id: batchId
+    operation: 'TASK_STATE_TRANSITION', task_token: token, batch_id: batchId,
+    contention_wait_ms: 5000
   }, () => writeStateUnlocked(token, state, detail, context));
 }
 

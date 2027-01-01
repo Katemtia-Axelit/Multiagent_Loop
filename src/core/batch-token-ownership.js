@@ -95,18 +95,29 @@ function withLedgerMutationLock(root, metadata, fn) {
     batch_id: metadata?.batch_id || null,
     nonce
   };
+  // Waiting is opt-in and covers only exclusive lock acquisition. The callback
+  // is never retried, and no existing lock is removed or inferred to be stale.
+  const waitMs = metadata?.contention_wait_ms ?? 0;
+  if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 5000)
+    throw new Error('LOCK_CONTENTION_WAIT_INVALID');
+  const deadline = performance.now() + waitMs;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
   let fd;
-  try {
-    fd = fs.openSync(lockPath, 'wx', 0o600);
-  } catch (error) {
-    if (error.code === 'EEXIST') {
+  for (;;) {
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      break;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
       const busy = new Error('BATCH_LEDGER_LOCK_BUSY');
       busy.code = 'BATCH_LEDGER_LOCK_BUSY';
       busy.lock_path = lockPath;
       try { busy.lock_metadata = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch {}
-      throw busy;
+      const remaining = deadline - performance.now();
+      // A synchronous nested acquisition cannot make progress in this process.
+      if (remaining <= 0 || busy.lock_metadata?.pid === process.pid) throw busy;
+      Atomics.wait(sleeper, 0, 0, Math.min(remaining, crypto.randomInt(10, 31)));
     }
-    throw error;
   }
 
   let result;
