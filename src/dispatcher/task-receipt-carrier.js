@@ -93,7 +93,7 @@ function resolveTaskReceiptCarrier(record, root) {
 function receiptAwareRoute(record, repo, issue, root, options = {}) {
   if (record?.kind === 'task_receipt' && Object.hasOwn(carriers, record.project_id)) {
     const route = resolveTaskReceiptCarrier(record, root);
-    if (route) return route.repo === repo && route.issue === issue ? route : null;
+    if (route && route.repo === repo && route.issue === issue) return route;
     // Preserve the pre-existing, title-verified learning route only for
     // records predating the new outbox contract. Queued records never fall
     // back when their registered task evidence fails.

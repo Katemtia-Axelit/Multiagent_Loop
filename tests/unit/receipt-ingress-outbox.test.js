@@ -109,5 +109,10 @@ test('legacy learning route remains title constrained; queued and cross-project 
       postComment: () => { posts++; return { ok: true, comment_id: 1,
         url: 'https://github.com/' + LEARNING + '/pull/136#issuecomment-1' }; } });
     assert.equal(result.code, 'GITHUB_COMMENT_CREATED_UNREAD'); assert.equal(posts, 1);
+    // An older receipt can still refer to its original title-bound PR even
+    // when a newer registered carrier for the same task exists.
+    bindReceiptTask(t.root, { project_id: env.project_id, controller_id: controller, task_id: env.task_id });
+    assert.equal(receiptAwareRoute(legacy, LEARNING, 114, t.root).title_marker, 'DOT-LEARN-114');
+    assert.equal(receiptAwareRoute(legacy, LEARNING, 999, t.root), null);
   } finally { t.close(); }
 });
