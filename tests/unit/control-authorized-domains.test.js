@@ -5,7 +5,9 @@ const {readDomainsConfig,boundNative,receiptEvidence,readAuthorizedDomainSlots,p
 const {messageIdentityDigest}=require('../../src/dispatcher/message-store.js');
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 function fixture(t) {
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mal-status-domains-'));
+  // Windows CI may expose TEMP via an 8.3 alias. Production requires canonical
+  // roots, so construct the fixture from the same native real path.
+  const dir=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'mal-status-domains-')));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const write=(parts,value)=>{const f=path.join(dir,...parts);fs.mkdirSync(path.dirname(f),{recursive:true});
     const b=Buffer.from(JSON.stringify(value));fs.writeFileSync(f,b);return sha(b);};
