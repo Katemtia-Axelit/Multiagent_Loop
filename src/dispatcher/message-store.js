@@ -3465,7 +3465,7 @@ function recordIsolatedDeputyDispatchUnknown(messageId, errorCode, diagnostic = 
   } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
 }
 
-module.exports = { validateEnvelope, ingestEnvelope, readMessage, nativeTargetObservation, beginNativeSend,
+module.exports = { validateEnvelope, ingestEnvelope, readMessage, messageIdentityDigest: identityDigest, nativeTargetObservation, beginNativeSend,
   recordNativeIngressReceipt, recordNativeIngressProcessed, recordNativeSendAccepted, recordNativeSendUnknown,
   recordNativeRecipientReadback, recordNativeHandoffAck, queueMarker, queueAgyContinuation,
   recordQueueContinuationReadback, recordQueueContinuationProcessed, recordPath,

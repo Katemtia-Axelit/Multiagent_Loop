@@ -374,23 +374,6 @@ function agyGeminiControllerRoute(record, details = null) {
 }
 
 function messageRoute(record, repo, number, options = {}) {
-  // Project receipts have explicit destinations. A local ingest is not delivery.
-  // Keep these routes narrower than the existing project-wide event routes.
-  if (record?.kind === 'task_receipt' && record.target?.role === 'dot' &&
-      record.target.id === 'main-controller' && record.source?.role === 'sub_controller') {
-    const rules = [
-      { project: 'Litorbit', controller: '01a2c256-8147-7d53-84f4-7bd85d819d8f',
-        task: /^LITORBIT-THEME-(?:DIRECT|FIX)-\d{4}-[A-F0-9]{8}$/, repo: INFRA, issue: 125,
-        marker: 'DOT-INFRA-86-DISPATCHER-20261222' },
-      { project: 'super-automation-learning-tool', controller: '01a2a25e-3161-7a01-8e1e-49986b27bed8',
-        task: /^DOT-LEARN-EXAM-BANK-FIX-\d{8}-\d{4}$/, repo: LEARNING, issue: 136,
-        marker: 'DOT-LEARN-EXAM-BANK-FIX' }
-    ];
-    const rule = rules.find(r => r.project === record.project_id && r.controller === record.source.id &&
-      r.task.test(record.task_id || '') && r.repo === repo && r.issue === number);
-    if (rule) return { repo: rule.repo, issue: rule.issue, marker: rule.marker,
-      title_marker: rule.repo === INFRA ? rule.marker : null, fallback_prs: [rule.issue] };
-  }
   // AGY events are bound to the registered original controller and project.
   // Never fall through to the infrastructure diagnostic route for a learning task,
   // and never misroute an original-controller queue continuation to GitHub comments.

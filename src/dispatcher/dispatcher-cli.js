@@ -12,6 +12,7 @@ const { ingestEnvelope, readMessage, queueMarker, queueAgyContinuation,
   recordAgyControllerContinuationProcessed, ingestShadowDeputyRequest,
   recordShadowDeputyReceipt, ingestIsolatedDeputyRequest, readIsolatedDeputyDispatch } = require('./message-store.js');
 const { publishSystemEvent, reconcileSystemEvent } = require('./system-event-outbox.js');
+const { resolveTaskReceiptCarrier } = require('./task-receipt-carrier.js');
 const { recordDotReadback, recordDotTaskReceiptReadback } = require('./recipient-receipt.js');
 const { preflightTaskHandoffRoute } = require('../core/dispatcher-notification-route.js');
 const { validateHandoverRecord } = require('../core/controller-client-identity.js');
@@ -97,6 +98,13 @@ function main(argv, options = {}) {
     return recordNativeSendUnknown(value, extra, storeOpts);
   if (action === 'native-readback' && value && extra && argv[3] && argv[4] && argv[5] && !argv[6])
     return recordNativeRecipientReadback(value, extra, argv[3], argv[4], argv[5], storeOpts);
+  if (action === 'publish-task-receipt' && value && !extra) {
+    const root = options.dataRoot || DATA_ROOT;
+    const loaded = readMessage(value, { dataRoot: root });
+    const route = loaded.ok && resolveTaskReceiptCarrier(loaded.record, root);
+    if (!route) return { ok: false, code: 'TASK_RECEIPT_CARRIER_NOT_PROVEN_NO_SEND' };
+    return publishSystemEvent(value, route.repo, route.issue, { dataRoot: root });
+  }
   if (action === 'publish-system-event' && value && extra && argv[3] && !argv[4]) {
     const issue = Number(argv[3]);
     if (!Number.isSafeInteger(issue)) return { ok: false, code: 'GITHUB_ISSUE_INVALID' };
@@ -210,6 +218,7 @@ function main(argv, options = {}) {
     'node src/dispatcher/dispatcher-cli.js native-send-accepted MESSAGE_UUID TARGET_THREAD_UUID SENDER_TURN_UUID',
     'node src/dispatcher/dispatcher-cli.js native-send-unknown MESSAGE_UUID ERROR_CODE',
     'node src/dispatcher/dispatcher-cli.js native-readback MESSAGE_UUID TARGET_THREAD_UUID SENDER_TURN_UUID RECIPIENT_MESSAGE_UUID FINAL_BODY_SHA256',
+    'node src/dispatcher/dispatcher-cli.js publish-task-receipt MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js publish-system-event MESSAGE_UUID Katemtia-Axelit/Multiagent_Loop PR_NUMBER',
     'node src/dispatcher/dispatcher-cli.js reconcile-system-event MESSAGE_UUID',
     'node src/dispatcher/dispatcher-cli.js record-dot-readback EVENT_MESSAGE_UUID COMMENT_ID DOT_EVENT_UUID',

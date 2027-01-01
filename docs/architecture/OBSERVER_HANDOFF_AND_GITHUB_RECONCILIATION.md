@@ -53,3 +53,22 @@ ownership evidence. They cannot be hot-swapped by these commands. Their first
 upgrade requires the existing authorized maintenance procedure and proof of
 quiescence. This protocol does not stop Cursor, change network settings, or
 authorize a runtime change during an active task.
+# Project task receipt carrier
+
+For a new registered learning or Litorbit task receipt, use
+`dispatcher-cli.js publish-task-receipt MESSAGE_UUID` in the same independent
+data root as the original message and task records. Ingest alone never sends.
+The carrier is fixed per project. The resolver requires the exact registered
+controller, task and worker, matching task/envelope hashes and pool identity,
+and the original local message identity and body hashes. Missing or ambiguous
+evidence fails closed. No task-family pattern grants routing authority.
+
+The GitHub event remains hash-only. A successful POST is L0 and unread;
+GitHub does not establish a new native turn or anchored acknowledgment. Record
+L3 only after the explicit Dot readback, using the existing ordered readback
+commands. Retry the same message UUID only through the existing guarded
+outbox. An ambiguous POST is reconciled by authenticated exact-body read, never
+reposted. A manually posted comment is not an exact readback of a different
+local message. Different message UUIDs are distinct intents, so producers must
+retain the original UUID when retrying. This does not start a background
+publisher or enable native thread delivery.
