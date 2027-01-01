@@ -997,7 +997,7 @@ function atomicallySettleTaskSlot(root,m,e,{disposition='TASK_SETTLED_SLOT_RELEA
  return poolStore.settleTaskSlot(root,poolIdentityFromManifest(root,query,resource,{...(executor?{executor}:{})}),{archive:{disposition,state}});
 }
 function directAgentReviewDisposition(decision,resolution){
- return (decision==='ACCEPTED'&&resolution==='ACCEPTED')||
+ return (decision==='ACCEPTED'&&['ACCEPTED','ACCEPTED_FINAL'].includes(resolution))||
   (decision==='NEEDS_FOLLOWUP'&&['COMPLETED_WITH_FOLLOWUP','NEEDS_FOLLOWUP'].includes(resolution));
 }
 function directAgentTokenTail(text,token){
@@ -1006,7 +1006,7 @@ function directAgentTokenTail(text,token){
 }
 function closedDirectAgentBatchMatches(root,ledger){
  try{
-  // The legacy spelling is supported only for a single, immutable reviewed task.
+  // Alternate closed dispositions require the exact immutable review snapshot.
   if(ledger?.status!=='CLOSED'||!Array.isArray(ledger.tasks)||ledger.tasks.length!==1||
    !Array.isArray(ledger.closure_snapshot)||ledger.closure_snapshot.length!==1||!ledger.closure_digest||
    sha(JSON.stringify(ledger.closure_snapshot))!==ledger.closure_digest)return false;
@@ -1014,13 +1014,14 @@ function closedDirectAgentBatchMatches(root,ledger){
   const cp=phasePaths.resultPath(root,'collections',token),rp=phasePaths.resultPath(root,'reviews',token);
   const review=readMaybe(rp),state=readMaybe(path.join(root,'state',token+'.json'));
   const collectionSha=shaFile(cp),reviewSha=shaFile(rp);
-  return row.resolution==='NEEDS_FOLLOWUP'&&snapshot.task_token===token&&snapshot.task_id===row.task_id&&
+  const decision=row.resolution==='NEEDS_FOLLOWUP'?'NEEDS_FOLLOWUP':row.resolution==='ACCEPTED_FINAL'?'ACCEPTED':null;
+  return !!decision&&snapshot.task_token===token&&snapshot.task_id===row.task_id&&
    snapshot.resolution===row.resolution&&snapshot.resolution_note===row.resolution_note&&
    snapshot.task_state==='CONTROLLER_READY'&&state?.task_token===token&&state.state==='CONTROLLER_READY'&&
    state.collection_sha256===collectionSha&&snapshot.current_collection_sha256===collectionSha&&
-   snapshot.review_decision==='NEEDS_FOLLOWUP'&&snapshot.review_file_sha256===reviewSha&&
+   snapshot.review_decision===decision&&snapshot.review_file_sha256===reviewSha&&
    snapshot.review_collection_sha256===collectionSha&&review?.task_token===token&&
-   review.task_id===row.task_id&&review.batch_id===ledger.batch_id&&review.decision==='NEEDS_FOLLOWUP'&&
+   review.task_id===row.task_id&&review.batch_id===ledger.batch_id&&review.decision===decision&&
    review.collection_sha256===collectionSha&&path.resolve(review.collection_path||'')===path.resolve(cp)&&
    path.resolve(snapshot.collection_path||'')===path.resolve(cp)&&path.resolve(snapshot.review_path||'')===path.resolve(rp);
  }catch{return false}
@@ -1061,7 +1062,7 @@ function reviewedDirectAgentEvidence(root,m,e,lease){
   // A legacy closed batch can use NEEDS_FOLLOWUP as its disposition. Accept
   // that spelling only when its immutable closure still matches all live evidence.
   const ledger=memberships[0].ledger;
-  if(memberships[0].row.resolution==='NEEDS_FOLLOWUP'){
+  if(['NEEDS_FOLLOWUP','ACCEPTED_FINAL'].includes(memberships[0].row.resolution)){
    if(!closedDirectAgentBatchMatches(root,ledger))return null;
   }
   const occupancy=probeOperatorArchiveOccupancy(root,token);
@@ -1183,7 +1184,7 @@ function reviewedAgyDirectAgentEvidence(root,m,e,lease){
    memberships[0].row.task_id!==m.task_id||
    !directAgentReviewDisposition(review.decision,memberships[0].row.resolution))return null;
   const ledger=memberships[0].ledger;
-  if(memberships[0].row.resolution==='NEEDS_FOLLOWUP'){
+  if(['NEEDS_FOLLOWUP','ACCEPTED_FINAL'].includes(memberships[0].row.resolution)){
    if(!closedDirectAgentBatchMatches(root,ledger))return null;
   }
   const occupancy=probeOperatorArchiveOccupancy(root,token);
