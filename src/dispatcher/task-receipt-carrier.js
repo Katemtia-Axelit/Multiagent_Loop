@@ -15,6 +15,21 @@ const carriers = Object.freeze({
     title_marker: 'DOT-INFRA-86-DISPATCHER-20261222' })
 });
 const sha = data => crypto.createHash('sha256').update(data).digest('hex').toUpperCase();
+function isRegisteredReceiptCandidate(record, root) {
+  if (record?.kind !== 'task_receipt' || record.source?.role !== 'sub_controller' ||
+      record.target?.role !== 'dot' || record.target.id !== 'main-controller' ||
+      !Object.hasOwn(carriers, record.project_id)) return false;
+  try {
+    const reg = registry.readDynamicRegistry(root);
+    if (!reg.present || reg.issues.length) return false;
+    const config = store.readConfig(root);
+    return !config.dynamic_issues?.length && config.resources.some(r =>
+      r.project_id === record.project_id && r.controller_id === record.source.id &&
+      (r.target_controller_id || r.controller_id) === record.source.id &&
+      (r.source_controller_id || 'main-controller') === 'main-controller' &&
+      Object.hasOwn(reg.workspaces, r.workspace_id));
+  } catch { return false; }
+}
 function readFile(file) {
   const st = fs.lstatSync(file);
   if (!st.isFile() || st.isSymbolicLink() || st.size > 2 * 1024 * 1024) throw Error('UNSAFE_RECORD');
@@ -78,8 +93,14 @@ function resolveTaskReceiptCarrier(record, root) {
 function receiptAwareRoute(record, repo, issue, root, options = {}) {
   if (record?.kind === 'task_receipt' && Object.hasOwn(carriers, record.project_id)) {
     const route = resolveTaskReceiptCarrier(record, root);
-    return route && route.repo === repo && route.issue === issue ? route : null;
+    if (route) return route.repo === repo && route.issue === issue ? route : null;
+    // Preserve the pre-existing, title-verified learning route only for
+    // records predating the new outbox contract. Queued records never fall
+    // back when their registered task evidence fails.
+    if (record.task_receipt_outbox || record.project_id !== 'super-automation-learning-tool') return null;
+    const legacy = require('../core/dispatcher-notification-route.js').messageRoute(record, repo, issue, options);
+    return legacy && (issue === legacy.issue || legacy.fallback_prs?.includes(issue)) ? legacy : null;
   }
   return require('../core/dispatcher-notification-route.js').messageRoute(record, repo, issue, options);
 }
-module.exports = { resolveTaskReceiptCarrier, receiptAwareRoute };
+module.exports = { isRegisteredReceiptCandidate, resolveTaskReceiptCarrier, receiptAwareRoute };

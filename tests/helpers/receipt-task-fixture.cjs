@@ -4,8 +4,11 @@ const store = require('../../src/core/worker-pool-store.js');
 const pool = require('../../src/core/worker-resource-pool.js');
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
 function bindReceiptTask(root, { project_id, controller_id, task_id }) {
-  const workspace = path.join(root, 'fixture-workspace');
-  fs.mkdirSync(workspace);
+  const requested = path.join(root, 'fixture-workspace');
+  fs.mkdirSync(requested);
+  // Windows CI may expose TEMP through a short-name or redirected parent.
+  // Registration requires the actual canonical workspace, not that alias.
+  const workspace = fs.realpathSync.native(requested);
   const worker = 'fixture-worker', workspaceId = 'fixture-workspace';
   const reg = store.registerDynamicWorkspace(root, { id: workspaceId, path: workspace,
     purpose: 'synthetic receipt test', resource: { worker_id: worker, project_id, controller_id } },

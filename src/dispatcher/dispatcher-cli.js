@@ -12,12 +12,23 @@ const { ingestEnvelope, readMessage, queueMarker, queueAgyContinuation,
   recordAgyControllerContinuationProcessed, ingestShadowDeputyRequest,
   recordShadowDeputyReceipt, ingestIsolatedDeputyRequest, readIsolatedDeputyDispatch } = require('./message-store.js');
 const { publishSystemEvent, reconcileSystemEvent } = require('./system-event-outbox.js');
-const { resolveTaskReceiptCarrier } = require('./task-receipt-carrier.js');
+const { isRegisteredReceiptCandidate, resolveTaskReceiptCarrier } = require('./task-receipt-carrier.js');
 const { recordDotReadback, recordDotTaskReceiptReadback } = require('./recipient-receipt.js');
 const { preflightTaskHandoffRoute } = require('../core/dispatcher-notification-route.js');
 const { validateHandoverRecord } = require('../core/controller-client-identity.js');
 const { evaluateControllerAction } = require('../core/controller-quota-policy.js');
 const { verifyPullRequestTarget } = require('../transport/github-issue-comment.js');
+
+function publishQueuedTaskReceipt(id, root, options = {}) {
+  const loaded = readMessage(id, { dataRoot: root });
+  if (!loaded.ok) return loaded;
+  const queue = loaded.record.task_receipt_outbox;
+  if (queue?.schema_version !== 1 || queue.state !== 'PENDING' || queue.message_id !== id)
+    return { ok: false, code: 'TASK_RECEIPT_NOT_QUEUED_NO_SEND', message_id: id };
+  const route = resolveTaskReceiptCarrier(loaded.record, root);
+  if (!route) return { ok: false, code: 'TASK_RECEIPT_CARRIER_NOT_PROVEN_NO_SEND', message_id: id };
+  return publishSystemEvent(id, route.repo, route.issue, { ...(options.receiptPublishOptions || {}), dataRoot: root });
+}
 
 function main(argv, options = {}) {
   const [action, value, extra] = argv;
@@ -42,7 +53,15 @@ function main(argv, options = {}) {
         ...(options.taskRouteOptions || {}) });
       if (!route.ok) return route;
     }
-    return ingestEnvelope(envelope, { ...(options.dataRoot ? { dataRoot: options.dataRoot } : {}) });
+    const root = options.dataRoot || DATA_ROOT;
+    const queueTaskReceipt = isRegisteredReceiptCandidate(envelope, root);
+    const accepted = ingestEnvelope(envelope, { dataRoot: root, queueTaskReceipt });
+    // Never publish a replay, even if an earlier invocation stopped after
+    // persistence. An operator can inspect the exact UUID and use the explicit
+    // recovery command for a still-pending, never-attempted record.
+    if (!queueTaskReceipt || !accepted.ok || accepted.code !== 'ACCEPTED_LOCAL_NOT_SENT') return accepted;
+    const publication = publishQueuedTaskReceipt(accepted.message_id, root, options);
+    return { ...accepted, ok: publication.ok, receipt_outbox: publication };
   }
   if (action === 'read' && value && !extra)
     return readMessage(value, options.dataRoot ? { dataRoot: options.dataRoot } : {});
@@ -100,10 +119,7 @@ function main(argv, options = {}) {
     return recordNativeRecipientReadback(value, extra, argv[3], argv[4], argv[5], storeOpts);
   if (action === 'publish-task-receipt' && value && !extra) {
     const root = options.dataRoot || DATA_ROOT;
-    const loaded = readMessage(value, { dataRoot: root });
-    const route = loaded.ok && resolveTaskReceiptCarrier(loaded.record, root);
-    if (!route) return { ok: false, code: 'TASK_RECEIPT_CARRIER_NOT_PROVEN_NO_SEND' };
-    return publishSystemEvent(value, route.repo, route.issue, { dataRoot: root });
+    return publishQueuedTaskReceipt(value, root, options);
   }
   if (action === 'publish-system-event' && value && extra && argv[3] && !argv[4]) {
     const issue = Number(argv[3]);

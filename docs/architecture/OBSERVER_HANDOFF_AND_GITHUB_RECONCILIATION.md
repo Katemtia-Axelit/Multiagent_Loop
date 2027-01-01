@@ -55,19 +55,29 @@ quiescence. This protocol does not stop Cursor, change network settings, or
 authorize a runtime change during an active task.
 # Project task receipt carrier
 
-For a new registered learning or Litorbit task receipt, use
-`dispatcher-cli.js publish-task-receipt MESSAGE_UUID` in the same independent
-data root as the original message and task records. Ingest alone never sends.
+For a new registered learning or Litorbit task receipt, the normal
+`dispatcher-cli.js ingest ENVELOPE_JSON_PATH` entry persists the original UUID
+and a pending outbox intent, then invokes the guarded publisher. The message
+store itself never sends. Only a newly accepted ingress can trigger publication;
+duplicate ingress never retries it. The result includes `receipt_outbox` when
+publication was attempted. A pending marker is not delivery evidence:
+the separate `system_event_delivery` records SEND_INTENT and the outcome.
+After an interruption, inspect the original UUID in the same data root.
+`publish-task-receipt MESSAGE_UUID` is the explicit recovery entry for a
+queued record with no prior send intent. An ambiguous or already attempted send
+must be reconciled by the existing read-only procedure, never reposted.
 The carrier is fixed per project. The resolver requires the exact registered
 controller, task and worker, matching task/envelope hashes and pool identity,
 and the original local message identity and body hashes. Missing or ambiguous
-evidence fails closed. No task-family pattern grants routing authority.
+evidence fails closed. No task-family pattern grants authority for the new
+queued path. Pre-existing learning records without an outbox marker retain the
+previous controller-bound, title-verified legacy route; they are not
+automatically published or promoted to the new contract.
 
 The GitHub event remains hash-only. A successful POST is L0 and unread;
 GitHub does not establish a new native turn or anchored acknowledgment. Record
 L3 only after the explicit Dot readback, using the existing ordered readback
-commands. Retry the same message UUID only through the existing guarded
-outbox. An ambiguous POST is reconciled by authenticated exact-body read, never
+commands. An ambiguous POST is reconciled by authenticated exact-body read, never
 reposted. A manually posted comment is not an exact readback of a different
 local message. Different message UUIDs are distinct intents, so producers must
 retain the original UUID when retrying. This does not start a background

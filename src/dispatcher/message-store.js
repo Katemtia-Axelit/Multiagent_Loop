@@ -301,6 +301,10 @@ function ingestEnvelope(envelope, options = {}) {
     recipient_processed: false,
     no_auto_send: true
   };
+  // Only the ingress coordinator may enqueue a new receipt. Persist the intent
+  // with the original UUID before any external action; duplicates never enqueue.
+  if (options.queueTaskReceipt === true && envelope.kind === 'task_receipt')
+    record.task_receipt_outbox = { schema_version: 1, state: 'PENDING', message_id: envelope.message_id };
 
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
