@@ -128,3 +128,60 @@ test('normal ingress publishes a new supplement once and preserves an unknown PO
   assert.equal(posts, 1);
   assert.equal(messages.readMessage(f.original.message_id, { dataRoot: f.root }).record.system_event_delivery, undefined);
 });
+
+const { recordDotReadback, recordDotTaskReceiptReadback } = require('../../src/dispatcher/recipient-receipt.js');
+const { receiptAwareRoute } = require('../../src/dispatcher/task-receipt-carrier.js');
+function assertSupplementReadback(f, newer, eventId, commentId) {
+  const source = messages.readMessage(newer.message_id, { dataRoot: f.root }).record;
+  assert.equal(receiptAwareRoute(source, INFRA, 125, f.root)?.archived_receipt_proof.original_message_id,
+    f.original.message_id);
+  const dotEvent = crypto.randomUUID();
+  assert.equal(recordDotReadback(eventId, commentId, dotEvent, { dataRoot: f.root }).code,
+    'RECIPIENT_RECEIPT_RECORDED');
+  assert.equal(recordDotTaskReceiptReadback(newer.message_id, eventId, commentId, dotEvent,
+    source.final_body_sha256, { dataRoot: f.root }).code, 'TASK_RECEIPT_READBACK_CONFIRMED');
+  const confirmed = messages.readMessage(newer.message_id, { dataRoot: f.root }).record;
+  assert.equal(confirmed.receipt_levels.L3_EXACT_READBACK, true);
+  assert.equal(confirmed.receipt_levels.L1_NEW_TURN, false);
+  assert.equal(confirmed.receipt_levels.L2_ANCHORED_ACK, false);
+  assert.equal(confirmed.recipient_processed, false);
+  assert.equal(confirmed.recipient_receipts[0].final_body_sha256, source.final_body_sha256);
+  assert.equal(messages.readMessage(f.original.message_id, { dataRoot: f.root }).record.system_event_delivery, undefined);
+  assert.equal(messages.readMessage(f.original.message_id, { dataRoot: f.root }).record.receipt_levels.L3_EXACT_READBACK, false);
+  return confirmed;
+}
+test('archived supplement normal comment retains route through ordered exact L3 readback', t => {
+  const f = fixture(t), newer = f.receipt(f.original.message_id);
+  const originalBytes = fs.readFileSync(messages.recordPath(f.root, f.original.message_id));
+  let posts = 0;
+  const sent = outbox.publishSystemEvent(newer.message_id, INFRA, 125, { dataRoot: f.root,
+    verifyTarget: () => ({ ok: true }), postComment: () => { posts++; return { ok: true, comment_id: 246,
+      url: 'https://github.com/' + INFRA + '/pull/125#issuecomment-246' }; } });
+  assert.equal(sent.code, 'GITHUB_COMMENT_CREATED_UNREAD');
+  const confirmed = assertSupplementReadback(f, newer, sent.system_event_message_id, 246);
+  assert.equal(confirmed.receipt_levels.L0_TOOL_ACCEPTED, true);
+  assert.equal(posts, 1);
+  assert.deepEqual(fs.readFileSync(messages.recordPath(f.root, f.original.message_id)), originalBytes);
+});
+test('ambiguous archived supplement reconciles by authenticated read only and reaches L3 without repost', t => {
+  const f = fixture(t), newer = f.receipt(f.original.message_id);
+  const originalBytes = fs.readFileSync(messages.recordPath(f.root, f.original.message_id));
+  let posts = 0, posted;
+  const sent = outbox.publishSystemEvent(newer.message_id, INFRA, 125, { dataRoot: f.root,
+    verifyTarget: () => ({ ok: true }), postComment: (_repo, _issue, body) => {
+      posts++; posted = body; return { ok: false, code: 'NETWORK_UNKNOWN' }; } });
+  assert.equal(sent.code, 'GITHUB_COMMENT_OUTCOME_UNKNOWN_NO_RETRY');
+  const unknown = messages.readMessage(newer.message_id, { dataRoot: f.root }).record;
+  assert.equal(unknown.receipt_levels.L0_TOOL_ACCEPTED, false);
+  const reconciled = outbox.reconcileSystemEvent(newer.message_id, { dataRoot: f.root,
+    verifyTarget: () => ({ ok: true }), readApi: endpoint => endpoint === 'user'
+      ? { ok: true, data: { id: 9 } }
+      : { ok: true, data: [{ id: 247, user: { id: 9 }, body: posted,
+        html_url: 'https://github.com/' + INFRA + '/pull/125#issuecomment-247' }] } });
+  assert.equal(reconciled.code, 'GITHUB_COMMENT_RECONCILED_UNREAD');
+  assert.equal(reconciled.event_message_id, unknown.system_event_delivery.event_message_id);
+  const confirmed = assertSupplementReadback(f, newer, reconciled.event_message_id, 247);
+  assert.equal(confirmed.receipt_levels.L0_TOOL_ACCEPTED, false);
+  assert.equal(posts, 1);
+  assert.deepEqual(fs.readFileSync(messages.recordPath(f.root, f.original.message_id)), originalBytes);
+});
