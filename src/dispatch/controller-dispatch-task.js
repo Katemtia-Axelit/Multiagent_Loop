@@ -1108,12 +1108,21 @@ function stoppedAgyDirectAgentEvidence(root,m,e,lease){
    !agyContract.isValidLocalInvocationId(j.local_invocation_id)||j.events_file!==eventsFile||
    j.events_truncated===true||j.visible_response_truncated===true||shaFile(eventsFile)!==j.events_sha256||
    j.approved_write_scope_sha256!==scopeSha||intent.allowed_write_scope_sha256!==scopeSha||
-   j.scope_diff_verdict?.status!=='WITHIN_FROZEN_SCOPE'||j.baseline?.dirty?.length!==0)return null;
+   j.scope_diff_verdict?.status!=='WITHIN_FROZEN_SCOPE'||!Array.isArray(j.baseline?.dirty))return null;
   const events=fs.readFileSync(eventsFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
   const init=events.filter(x=>x.type==='init'),result=events.filter(x=>x.type==='result');
   if(init.length!==1||result.length!==1||init[0].model!==model||result[0].status!=='SUCCESS'||result[0].is_error!==false||
    events.some(x=>x.conversation_id&&x.conversation_id!==j.conversation_id)||init[0].conversation_id!==j.conversation_id)return null;
-  const base=derivedScope.baseline(e.workspace),paths=base.dirty.map(x=>x.path).sort();
+  const base=derivedScope.baseline(e.workspace),priorDirty=j.baseline.dirty;
+  // Pre-existing user work is never attributed to this attempt. Only the
+  // zero-change failure case may use an exactly unchanged, bounded baseline.
+  const unchangedPrior=priorDirty.length>0&&priorDirty.length<=256&&
+   JSON.stringify(base.dirty)===JSON.stringify(priorDirty)&&
+   priorDirty.every(x=>typeof x.path==='string'&&(/^[A-F0-9]{64}$/.test(x.sha256)||x.sha256==='ABSENT'))&&
+   new Set(priorDirty.map(x=>x.path)).size===priorDirty.length&&
+   Array.isArray(j.scope_diff_verdict.changed_paths)&&j.scope_diff_verdict.changed_paths.length===0;
+  if(priorDirty.length&&!unchangedPrior)return null;
+  const paths=unchangedPrior?[]:base.dirty.map(x=>x.path).sort();
   const recorded=[...(j.scope_diff_verdict.changed_paths||[])].sort(),allowed=new Set(e.write_scope);
   if(base.head!==j.baseline.head||base.head!==j.scope_diff_verdict.base_head||
    JSON.stringify(paths)!==JSON.stringify(recorded)||paths.some(p=>!allowed.has(p)))return null;
@@ -1121,14 +1130,15 @@ function stoppedAgyDirectAgentEvidence(root,m,e,lease){
   // stream independently confirms the tool failure and empty terminal.
   if(paths.length===0){
    const errors=events.filter(x=>x.type==='step_update'&&x.step_type==='tool'&&x.state==='ERROR');
-   if(base.dirty.length!==0||j.baseline.dirty.length!==0||!errors.length||
+   if((!unchangedPrior&&(base.dirty.length!==0||priorDirty.length!==0))||!errors.length||
     result[0].response_chars!==0||j.stream_anomaly?.outcome_flags?.tool_error!==true||
     !j.stream_anomaly?.reason_codes?.includes('AGY_VISIBLE_STREAM_AMBIGUOUS'))return null;
   }
-  return {kind:paths.length?'STOPPED_AGY_DIRECT_AGENT_PARTIAL_UNKNOWN_NO_RETRY':'STOPPED_AGY_DIRECT_AGENT_CLEAN_UNKNOWN_NO_RETRY',task_id:m.task_id,task_token:token,
+  return {kind:unchangedPrior?'STOPPED_AGY_DIRECT_AGENT_UNCHANGED_BASELINE_UNKNOWN_NO_RETRY':paths.length?'STOPPED_AGY_DIRECT_AGENT_PARTIAL_UNKNOWN_NO_RETRY':'STOPPED_AGY_DIRECT_AGENT_CLEAN_UNKNOWN_NO_RETRY',task_id:m.task_id,task_token:token,
    no_retry:true,delivery_outcome:'UNKNOWN',conversation_id:j.conversation_id,local_invocation_id:j.local_invocation_id,
    observed_model:model,journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,
-   envelope_sha256:envSha,baseline_head:base.head,artifact_snapshot:base.dirty};
+   envelope_sha256:envSha,baseline_head:base.head,artifact_snapshot:base.dirty,
+   ...(unchangedPrior?{preexisting_snapshot:{head:base.head,dirty:base.dirty,artifacts:base.dirty}}:{})};
  }catch{return null}
 }
 function reviewedAgyDirectAgentEvidence(root,m,e,lease){
@@ -5582,10 +5592,28 @@ async function main(argv,options={}){
    const occupancy=probeOperatorArchiveOccupancy(ROOT,token);
    assert(occupancy.matching_task_process_count===0&&occupancy.shared_ui_lease_available===true,
     'STOPPED_DIRECT_AGENT_PROCESS_ACTIVE');
-   const proof=e.executor==='agy-cli'?stoppedAgyDirectAgentEvidence(ROOT,m,e,lease):
+   const prove=()=>e.executor==='agy-cli'?stoppedAgyDirectAgentEvidence(ROOT,m,e,lease):
     require('../core/stopped-direct-agent-evidence.js').proveStoppedDirectAgent({
     root:ROOT,m,e,lease,expectedModel:knownHookModelId(e.model_profile),
     findTaskTranscript:require('../core/cursor-task-transcript.js').findTaskTranscript});
+   const proof=prove();
+   if(proof?.preexisting_snapshot){
+    const stopped=require('../core/stopped-writer-evidence.js');
+    const runtime=readMaybe(path.join(ROOT,'state','dispatch-auto-runtime',token+'.json'));
+    const inventory=()=>stopped.inventory(ROOT,token,e.workspace,[runtime?.runner_pid,runtime?.supervisor_pid],'agy-cli');
+    const assertStopped=()=>{const inv=inventory();assert(inv.complete===true&&inv.matching_writers===0&&
+     inv.ui_send_active===false,'STOPPED_DIRECT_AGENT_WRITER_INVENTORY_UNPROVEN');return inv};
+    const inv=assertStopped();
+    if(releasing){
+     // Preserve the pre-existing work before releasing its lock. A second
+     // pass verifies the durable blobs; changed source bytes fail closed.
+     stopped.preserveArtifacts(ROOT,token,e.workspace,proof.preexisting_snapshot,derivedScope);
+     stopped.preserveArtifacts(ROOT,token,e.workspace,proof.preexisting_snapshot,derivedScope);
+     assert(JSON.stringify(prove())===JSON.stringify(proof),'STOPPED_DIRECT_AGENT_SOURCE_CHANGED');
+     assertStopped();
+    }
+    proof.writer_inventory=inv;
+   }
    return proof?{...proof,occupancy}:null;
   };
   if(!releasing){
