@@ -26,7 +26,7 @@ function readFile(file) {
   const bytes = fs.readFileSync(file);
   return { bytes, value: JSON.parse(bytes.toString('utf8')) };
 }
-function resolveTaskReceiptCarrier(record, root) {
+function resolveLiveTaskReceiptCarrier(record, root) {
   if (!root || record?.kind !== 'task_receipt' || record.source?.role !== 'sub_controller' ||
       record.target?.role !== 'dot' || record.target.id !== 'main-controller' ||
       !Object.hasOwn(carriers, record.project_id) ||
@@ -79,6 +79,15 @@ function resolveTaskReceiptCarrier(record, root) {
     const carrier = carriers[record.project_id];
     return { ...carrier, fallback_prs: [carrier.issue] };
   } catch { return null; }
+}
+function resolveTaskReceiptCarrier(record, root) {
+  const live = resolveLiveTaskReceiptCarrier(record, root);
+  if (live || !root || record?.kind !== 'task_receipt' || record.source?.role !== 'sub_controller' ||
+      record.target?.role !== 'dot' || record.target.id !== 'main-controller' ||
+      !Object.hasOwn(carriers, record.project_id) || !record.reply_to_message_id) return live;
+  const proof = require('./archived-task-receipt.js').resolveArchivedReceipt(record, root);
+  return proof ? { ...carriers[record.project_id], fallback_prs: [carriers[record.project_id].issue],
+    archived_receipt_proof: proof } : null;
 }
 function receiptAwareRoute(record, repo, issue, root, options = {}) {
   if (record?.kind === 'task_receipt' && Object.hasOwn(carriers, record.project_id)) {

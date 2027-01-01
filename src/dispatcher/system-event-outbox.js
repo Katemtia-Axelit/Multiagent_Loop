@@ -411,6 +411,12 @@ function eventBody(record, fingerprint, repo, issueNumber, eventType, route) {
     `outcome: ${record.delivery_state}`,
     `notification_target: ${repo}#${issueNumber}`
   ];
+  if (route.archived_receipt_proof) {
+    const proof = route.archived_receipt_proof;
+    lines.push('receipt_kind: NEW_ARCHIVED_TASK_SUPPLEMENT', 'archived_outcome: UNKNOWN_NO_RETRY',
+      'original_message_id: ' + proof.original_message_id, 'archive_sha256: ' + proof.archive_sha256,
+      'release_sha256: ' + proof.release_sha256, 'lease_identity_sha256: ' + proof.lease_identity_sha256);
+  }
   if (eventType === 'runner-first-hook-review') {
     let details; try { details = JSON.parse(record.original_body); } catch {}
     for (const key of ['phase', 'task_token', 'conversation_id', 'generation_id', 'model',
@@ -714,6 +720,16 @@ function publishSystemEvent(messageId, repo, issueNumber, options = {}) {
       delete record.identity_bound;
       writeRecord(filePath, record);
       return { ok: false, code: observation.code, stage: observation.stage, diagnostic: observation.diagnostic };
+    }
+    // Claim the original unsent receipt once, across distinct supplementary
+    // UUIDs. A crash after this point requires reconciliation, never a resend.
+    if (route.archived_receipt_proof) {
+      const archived = require('./archived-task-receipt.js');
+      const proof = archived.resolveArchivedReceipt(latest.record, dataRoot);
+      if (JSON.stringify(proof) !== JSON.stringify(route.archived_receipt_proof))
+        return { ok: false, code: 'ARCHIVED_RECEIPT_PROOF_CHANGED_NO_SEND' };
+      if (!archived.claimArchivedReceipt(dataRoot, latest.record, proof))
+        return { ok: false, code: 'ARCHIVED_RECEIPT_ALREADY_CLAIMED_OR_UNKNOWN_NO_SEND' };
     }
     const fingerprint = sha256(JSON.stringify({ message_id: current.message_id, event_type: eventType,
       identity_sha256: current.identity_sha256, original_body_sha256: current.original_body_sha256,
