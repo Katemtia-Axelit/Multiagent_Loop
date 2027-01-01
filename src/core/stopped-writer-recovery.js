@@ -84,6 +84,7 @@ function decideStoppedWriter(f) {
   const cases = {
     LOCAL_BUILD_PREFLIGHT_REJECTED: ['UNKNOWN', 'BUILD_NOT_SENT'],
     ARCHIVED_PLAN_UNKNOWN: ['UNKNOWN', 'UNKNOWN'],
+    AGY_PLAN_IDENTITY_UNCONFIRMED: ['UNKNOWN', 'UNKNOWN'],
     AGY_SUCCESS_RUNNER_TIMEOUT: ['SUCCESS', 'SUBMITTED']
   };
   const expected = cases[f.evidence_kind];

@@ -48,6 +48,68 @@ function inspectStoppedWriter(root, lease, lock, { processInventory = inventory,
   const task = read('task', file('tasks')), env = read('envelope', file('envelopes'));
   const state = read('state', file('state')), runtime = read('runtime', file('state/dispatch-auto-runtime'));
   const intent = read('intent', file('state/dispatch-auto'));
+  if (env.mode === 'Plan' && env.executor === 'agy-cli' && runtime.receipt_missing === true &&
+      absent(file('dispatches'))) {
+    const ws = canonical(lease.workspace_path);
+    const journal = read('journal', path.join(root, 'state', 'agy-cli', token + '.plan.json'));
+    const eventFile = path.join(root, 'state', 'agy-cli', token + '.plan.events.jsonl');
+    const eventBytes = bytes(eventFile, 32 * 1024 * 1024);
+    sources.events = digest(eventBytes);
+    const events = eventBytes.toString('utf8').trim().split(/\r?\n/).map(line => JSON.parse(line));
+    const init = events.filter(x => x.type === 'init'), result = events.filter(x => x.type === 'result');
+    const bindingRecord = read('binding', bindings.taskBindingPath(root, token));
+    const binding = bindings.readTaskBinding(root, token);
+    const model = agy.resolveAgyProfile(env.phase_model_profiles?.plan || env.model_profile).model;
+    check(sources.task === sources.envelope && task.task_id === lease.task_id && task.task_token === token &&
+      env.task_id === lease.task_id && env.task_token === token && env.worker_id === lease.worker_id &&
+      env.mutation === 'READ_ONLY' && canonical(env.workspace) === ws &&
+      (!env.phase_write_profiles?.plan || (env.phase_write_profiles.plan.mutation === 'READ_ONLY' &&
+        Array.isArray(env.phase_write_profiles.plan.write_scope) && env.phase_write_profiles.plan.write_scope.length === 0)) &&
+      state.task_token === token && state.state === 'NEEDS_CONTROLLER_DECISION' &&
+      runtime.task_id === lease.task_id && runtime.task_token === token && runtime.no_retry === true &&
+      runtime.status === 'DECISION_REQUIRED' && runtime.state === state.state &&
+      runtime.envelope_sha256 === sources.envelope && runtime.runner_received_task_token === token &&
+      runtime.runner_receive_result === 'ACCEPTED' && runtime.runner_exit_code === 2 &&
+      typeof runtime.runner_exited_at === 'string' && Number.isFinite(Date.parse(runtime.runner_exited_at)) &&
+      [runtime.runner_pid, runtime.supervisor_pid].every(p => Number.isSafeInteger(p) && p > 0) &&
+      intent.task_id === lease.task_id && intent.task_token === token && intent.status === 'SEND_INTENT_NO_AUTO_RETRY' &&
+      intent.envelope_sha256 === sources.envelope && intent.worker_id === lease.worker_id &&
+      intent.controller_id === lease.controller_id && intent.workspace_id === lease.workspace_id,
+    'UNBOUND_PLAN_SOURCE_IDENTITY_MISMATCH');
+    check(binding?.task_id === lease.task_id && binding.task_token === token && binding.executor === 'agy-cli' &&
+      binding.state === 'ARMED' && binding.phase === 'PlanReady' && binding.no_retry === true &&
+      canonical(binding.expected_workspace) === ws && !binding.conversation_id && !binding.generation_id &&
+      !binding.build_armed_from_generation && bindingRecord.binding?.task_token === token &&
+      journal.task_id === lease.task_id && journal.task_token === token && canonical(journal.workspace) === ws &&
+      journal.executor === 'agy-cli' && journal.mode === 'Plan' && journal.phase === 'plan' &&
+      journal.status === 'FAILED_UNKNOWN_NO_RETRY' && journal.submission_state === 'UNKNOWN' &&
+      journal.no_retry === true && journal.error_code === 'AGY_RESPONSE_TOKEN_MISMATCH' &&
+      journal.failure_category === 'UNKNOWN_OUTCOME' && journal.exit_code === 0 &&
+      journal.model_verified === true && journal.requested_model === model && journal.observed_model === model &&
+      agy.isValidLocalInvocationId(journal.local_invocation_id) && uuid.test(journal.conversation_id || '') &&
+      journal.runner_pid === runtime.runner_pid && journal.events_file === eventFile &&
+      journal.events_sha256 === sources.events && journal.events_truncated !== true && journal.events_dropped_count === 0 &&
+      init.length === 1 && result.length === 1 && init[0].model === model &&
+      init[0].conversation_id === journal.conversation_id && result[0].conversation_id === journal.conversation_id &&
+      result[0].status === 'SUCCESS' && result[0].is_error === false &&
+      events.every(x => !x.conversation_id || x.conversation_id === journal.conversation_id),
+    'UNBOUND_PLAN_TERMINAL_UNPROVEN');
+    check([file('state/agy-build-invocations'), file('state/cursor-build-invocations'), file('collections'),
+      file('reviews'), path.join(root, 'state', 'agy-cli', token + '.build.events.jsonl')].every(absent),
+    'UNBOUND_PLAN_FOLLOWUP_PRESENT');
+    const live = scope.baseline(lease.workspace_path);
+    check(live.head === journal.baseline_head && live.dirty.length === 0, 'UNBOUND_PLAN_WORKSPACE_CHANGED');
+    const writers = processInventory(root, token, lease.workspace_path,
+      [runtime.runner_pid, runtime.supervisor_pid], 'agy-cli');
+    const snapshot = { head: live.head, dirty: live.dirty, artifacts: [] };
+    sources.workspace_snapshot = digest(JSON.stringify(snapshot));
+    return { observed: { task_id: task.task_id, task_token: token, worker_id: intent.worker_id,
+      controller_id: intent.controller_id, workspace_id: intent.workspace_id, workspace_path: lease.workspace_path,
+      lease_epoch: lock.lease_epoch, identity_sha256: lease.identity_sha256, lock_owner: lock.owner },
+      outcome: 'UNKNOWN', provider_outcome: 'UNKNOWN', external_action: 'UNKNOWN',
+      evidence_kind: 'AGY_PLAN_IDENTITY_UNCONFIRMED', source_hashes_verified: true, authorization_verified: true,
+      no_retry: true, writer_inventory: writers, sources, workspace_snapshot: snapshot };
+  }
   const dispatch = read('dispatch', file('dispatches'));
   const ws = canonical(lease.workspace_path);
   check(sources.task === sources.envelope && task.task_id === lease.task_id && task.task_token === token && env.task_id === lease.task_id &&
