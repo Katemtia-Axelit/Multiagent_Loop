@@ -1096,6 +1096,50 @@ function stoppedAgyDirectAgentEvidence(root,m,e,lease){
    fs.existsSync(file('reviews'))||claimRows(root,token).length!==0||
    fs.existsSync(path.join(root,'state','cursor-build-invocations',token+'.json')))return null;
   const model=agyContract.resolveAgyProfile(e.model_profile).model;
+  // A CLI eligibility failure before init has no observed model or conversation.
+  // It is never a submission success. Only the exact local evidence can qualify
+  // for UNKNOWN archival; the caller must independently prove all writers stopped.
+  if(j?.schema_version===1&&j.executor==='agy-cli'&&j.phase==='agent'&&j.mode==='Agent'&&
+   j.execution_kind==='DIRECT_AGENT'&&j.mutation==='ALLOW'&&
+   typeof j.completed_at==='string'&&Number.isFinite(Date.parse(j.completed_at))&&
+   j.task_id===m.task_id&&j.task_token===token&&j.status==='FAILED_UNKNOWN_NO_RETRY'&&
+   j.no_retry===true&&j.submission_state==='UNKNOWN'&&j.failure_category==='UNKNOWN_OUTCOME'&&
+   j.error_code==='AGY_EXIT_1'&&j.exit_code===1&&j.step_count===0&&
+   j.model_verified===false&&j.requested_model===model&&j.observed_model==null&&j.conversation_id==null&&
+   j.worker_id===lease.worker_id&&j.pool_identity_sha256===lease.identity_sha256&&
+   canonicalWorkspacePath(j.workspace)===canonicalWorkspacePath(e.workspace)&&
+   j.runner_pid===runtime.runner_pid&&agyContract.isValidLocalInvocationId(j.local_invocation_id)&&
+   j.approved_write_scope_sha256===scopeSha&&sha(JSON.stringify(j.approved_write_scope))===scopeSha&&
+   intent.allowed_write_scope_sha256===scopeSha&&
+   j.events_file===eventsFile&&j.events_truncated===false&&j.visible_response_truncated===false&&
+   j.events_dropped_count===0&&shaFile(eventsFile)===j.events_sha256&&
+   j.baseline_sha256===sha(JSON.stringify(j.baseline))&&Array.isArray(j.baseline?.dirty)&&
+   j.baseline.dirty.length===0&&j.scope_diff_verdict?.status==='WITHIN_FROZEN_SCOPE'&&
+   Array.isArray(j.scope_diff_verdict.changed_paths)&&j.scope_diff_verdict.changed_paths.length===0&&
+   Array.isArray(j.scope_diff_verdict.violations)&&j.scope_diff_verdict.violations.length===0&&
+   Array.isArray(j.scope_diff_verdict.intent_violations)&&j.scope_diff_verdict.intent_violations.length===0&&
+   j.stream_anomaly?.outcome_flags?.terminal_incomplete===true&&
+   j.stream_anomaly.outcome_flags.conversation_mismatch===false&&
+   j.stream_anomaly.outcome_flags.events_truncated===false&&
+   j.stream_anomaly.outcome_flags.tool_error===false){
+   const events=fs.readFileSync(eventsFile,'utf8').trim().split(/\r?\n/).map(JSON.parse);
+   const result=events[0],diagnostic=events[1];
+   const eligibility=/^Eligibility check failed: Post "https:\/\/daily-cloudcode-pa\.googleapis\.com\/v1internal:loadCodeAssist": EOF$/;
+   if(events.length!==2||result.type!=='result'||result.status!=='ERROR'||result.is_error!==true||
+    result.response_chars!==0||result.conversation_id!=null||typeof result.error_message!=='string'||
+    !eligibility.test(result.error_message)||typeof j.sanitized_error!=='string'||!j.sanitized_error.includes(result.error_message)||
+    diagnostic.type!=='visible_diagnostic_summary'||diagnostic.conversation_id!=null||
+    JSON.stringify(diagnostic.stream_anomaly)!==JSON.stringify(j.stream_anomaly))return null;
+   const base=derivedScope.baseline(e.workspace);
+   if(JSON.stringify(base)!==JSON.stringify(j.baseline)||base.head!==j.scope_diff_verdict.base_head||
+    base.head!==j.scope_diff_verdict.current_head||j.baseline_head!==base.head)return null;
+   return {kind:'STOPPED_AGY_DIRECT_AGENT_PREINIT_ELIGIBILITY_UNKNOWN_NO_RETRY',
+    task_id:m.task_id,task_token:token,no_retry:true,delivery_outcome:'UNKNOWN',
+    conversation_id:null,local_invocation_id:j.local_invocation_id,observed_model:null,
+    journal_sha256:shaFile(journalFile),events_sha256:j.events_sha256,envelope_sha256:envSha,
+    baseline_head:base.head,artifact_snapshot:base.dirty,
+    preexisting_snapshot:{head:base.head,dirty:base.dirty,artifacts:base.dirty}};
+  }
   if(j?.executor!=='agy-cli'||j.mode!=='Agent'||j.phase!=='agent'||j.task_id!==m.task_id||j.task_token!==token||
    j.status!=='FAILED_UNKNOWN_NO_RETRY'||j.no_retry!==true||j.submission_state!=='UNKNOWN'||
    j.error_code!=='AGY_EXIT_0'||j.exit_code!==0||j.failure_category!=='UNKNOWN_OUTCOME'||
@@ -5645,7 +5689,8 @@ async function main(argv,options={}){
   if(!releasing){
    const lease=poolStore.readLease(ROOT,resource.worker_id);
    assert(lease,'STOPPED_DIRECT_AGENT_LEASE_MISSING');
-   const proof=verify(lease); delete proof.preserved_patch_base64;
+   const proof=verify(lease); assert(proof,'STOPPED_DIRECT_AGENT_EVIDENCE_UNPROVEN');
+   delete proof.preserved_patch_base64;
    return {ok:true,stage:'STOPPED_DIRECT_AGENT_REVIEW_REQUIRED_NO_SEND',proof,no_retry:true};
   }
   const result=poolStore.releaseSlotLease(ROOT,poolIdentityFromManifest(ROOT,query,resource),{
