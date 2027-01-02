@@ -239,7 +239,9 @@ function validateTargets(config, registry = {}, observationsByWorker = null) {
     }
     check(!seenSlot.has(slotKey), 'POOL_TARGET_DUPLICATE_SLOT');
     check(!seenKey.has(target.target_key), 'POOL_TARGET_DUPLICATE_KEY');
-    if (target.identity_observed) {
+    // Configured physical identities must not alias another slot either. Admission
+    // still requires a fresh independent observation of the selected target.
+    if (target.window_id && target.cdp_page_id) {
       const windowKey = target.window_id + '|' + target.browser_key;
       const pageKey = target.cdp_page_id + '|' + target.browser_key;
       check(!seenWindow.has(windowKey), 'POOL_TARGET_DUPLICATE_WINDOW');

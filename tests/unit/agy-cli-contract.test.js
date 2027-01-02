@@ -772,7 +772,7 @@ test('pure dynamic retirement evidence and transition plan fail closed on unknow
   const resource = { executor: 'agy-cli', status: 'REGISTERED', workspace_id: 'multiagent-agy-3',
     workspace_path: 'C:\\ws\\agy-third', worker_id: 'agy-infra-worker-3', project_id: 'Multiagent_Loop',
     controller_id: 'ctl-3' };
-  const registryRecord = { revision: 1, workspaces: { 'multiagent-agy-3': { path: resource.workspace_path } },
+  const registryRecord = { revision: 1, workspaces: { 'multiagent-agy-3': { path: resource.workspace_path, executor: 'agy-cli' } },
     resources: [resource] };
   const config = { schema_version: 1, capacity: 2, resources: [
     { worker_id: 'learning-worker', workspace_path: 'D:\\ws\\learning' }

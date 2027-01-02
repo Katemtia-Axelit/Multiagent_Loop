@@ -107,8 +107,10 @@ function mergeDynamicResources(legacy, reg) {
         ? reg.workspaces[candidate.workspace_id] : null;
       if (!entry || staticIds.has(candidate.workspace_id.toLowerCase()))
         throw Error('DYNAMIC_RESOURCE_WORKSPACE_NOT_DYNAMIC');
-      if (candidate.executor !== 'agy-cli' || entry.executor !== 'agy-cli')
+      if (!['agy-cli', 'cursor'].includes(candidate.executor) || candidate.executor !== entry.executor)
         throw Error('DYNAMIC_RESOURCE_EXECUTOR_INVALID');
+      if (candidate.executor === 'cursor' && (!candidate.window_id || !candidate.cdp_page_id ||
+          candidate.cdp_port !== 41383)) throw Error('DYNAMIC_CURSOR_TARGET_REQUIRED');
       const normalized = pool.normalizeWorkspace(candidate.workspace_path);
       if (normalized === null || normalized !== pool.normalizeWorkspace(entry.path))
         throw Error('DYNAMIC_RESOURCE_PATH_MISMATCH');
@@ -296,6 +298,16 @@ function acquireSlotLease(root, request, { now = () => new Date(), observationsB
     const defaultExecutor = candidate.executor || 'cursor';
     const effectiveExecutor = request?.executor !== undefined ? request.executor : defaultExecutor;
     const isCrossExecutor = request?.executor !== undefined && effectiveExecutor !== defaultExecutor;
+    // Dynamic GUI resources always require a fresh observation, even when the
+    // requested executor is the resource's default.
+    if (defaultExecutor === 'cursor' && Object.prototype.hasOwnProperty.call(dynamic.workspaces, candidate.workspace_id)) {
+      const observed = findObservationForWorker(observationsByWorker, candidate.worker_id);
+      if (!observed || observed.evidence !== true || !observed.window_id || !observed.cdp_page_id ||
+          !observed.workspace_path || pool.normalizeWorkspace(observed.workspace_path) !== pool.normalizeWorkspace(candidate.workspace_path))
+        return { ok: false, code: 'POOL_TARGET_OBSERVATION_UNPROVEN', no_retry: true };
+      if (observed.window_id !== candidate.window_id || observed.cdp_page_id !== candidate.cdp_page_id)
+        return { ok: false, code: 'POOL_TARGET_IDENTITY_MISMATCH', no_retry: true };
+    }
 
     let effectiveConfig = config;
     let targets;
@@ -1109,7 +1121,7 @@ function drainAndRecover(root, { maintenanceId, confirmation, archiveLease, now 
   });
 }
 
-// Guarded, explicit registration of one dynamic AGY workspace + resource into
+// Guarded, explicit registration of one dynamic workspace + resource into
 // the versioned sidecar. Never writes config.json, leases, workspace locks or
 // the static manifest. Serialized under the ledger lock + pool lock; revision
 // compare-and-swap; fails closed on any validation problem.
@@ -1148,10 +1160,14 @@ function registerDynamicWorkspace(root, request, { confirmation, expectedRevisio
       return ka !== null && kb !== null && ka === kb;
     };
 
-    if (input.executor !== undefined && input.executor !== 'agy-cli')
+    const executor = input.executor ?? 'agy-cli';
+    if (!['agy-cli', 'cursor'].includes(executor))
       return reject('DYNAMIC_WORKSPACE_EXECUTOR_INVALID');
-    if (given.executor !== undefined && given.executor !== 'agy-cli')
+    if (given.executor !== undefined && given.executor !== executor)
       return reject('DYNAMIC_RESOURCE_EXECUTOR_INVALID');
+    if (executor === 'cursor' && (typeof given.window_id !== 'string' || !/^[1-9][0-9]{1,18}$/.test(given.window_id) ||
+        typeof given.cdp_page_id !== 'string' || !/^[A-Za-z0-9_-]{8,120}$/.test(given.cdp_page_id) ||
+        given.cdp_port !== 41383)) return reject('DYNAMIC_CURSOR_TARGET_REQUIRED');
 
     let capabilities;
     if (hasInputCaps || hasResourceCaps) {
@@ -1162,14 +1178,15 @@ function registerDynamicWorkspace(root, request, { confirmation, expectedRevisio
       if (hasInputCaps && hasResourceCaps && capKey(inputCaps) !== capKey(resourceCaps))
         return reject('DYNAMIC_WORKSPACE_CAPABILITIES_MISMATCH');
       const chosen = hasInputCaps ? inputCaps : resourceCaps;
-      if (!chosen.executors.includes('agy-cli'))
+      if (!chosen.executors.includes(executor) || (executor === 'cursor' && chosen.executors.length !== 1))
         return reject('DYNAMIC_WORKSPACE_CAPABILITIES_INVALID');
       capabilities = { executors: [...chosen.executors] };
     }
 
-    const resource = { executor: 'agy-cli', status: 'REGISTERED',
+    const resource = { executor, status: 'REGISTERED',
       workspace_id: input.id, workspace_path: input.path };
     for (const field of DYNAMIC_CONTROLLER_FIELDS) if (given[field] !== undefined) resource[field] = given[field];
+    if (executor === 'cursor') for (const field of ['window_id', 'cdp_page_id', 'cdp_port']) resource[field] = given[field];
     if (capabilities !== undefined) resource.capabilities = { executors: [...capabilities.executors] };
     const sameResource = (a, b) => Object.keys({ ...a, ...b }).every(k =>
       k === 'capabilities' ? sameCapabilities(a[k], b[k]) : (a[k] ?? null) === (b[k] ?? null));
@@ -1187,7 +1204,7 @@ function registerDynamicWorkspace(root, request, { confirmation, expectedRevisio
       return reject('DYNAMIC_REGISTRY_REVISION_CONFLICT', { current_revision: reg.revision });
     if (existing) return reject('DYNAMIC_WORKSPACE_ID_DUPLICATE');
 
-    const entry = { path: input.path, kind: 'workspace', executor: 'agy-cli',
+    const entry = { path: input.path, kind: 'workspace', executor,
       purpose: typeof input.purpose === 'string' ? input.purpose.slice(0, 160) : null,
       registered_at: now().toISOString(),
       registered_by: String(input.registered_by || 'operator').slice(0, 80) };
