@@ -42,6 +42,12 @@
     }
   },
   "tools": {
+    "puppeteer-core": {
+      "path": "",
+      "optional": true,
+      "purpose": "Explicit pinned CDP client package root when the legacy npm cache is unavailable or ambiguous",
+      "env_override": "CONTROLLER_LOOP_TOOL_PUPPETEER_CORE"
+    },
     "edge": {
       "path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
       "purpose": "Dedicated headless Edge profile for the focus-free ChatGPT transport",

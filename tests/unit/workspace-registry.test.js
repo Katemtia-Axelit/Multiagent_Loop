@@ -30,6 +30,7 @@ test('every registered workspace resolves to an absolute path',()=>{
 test('every registered tool resolves to an absolute path',()=>{
  for(const id of registry.toolIds()){
   const resolved=registry.toolPath(id);
+  if(!resolved && registry.manifest().tools[id].optional===true)continue;
   assert.ok(resolved,'tool '+id+' resolves');
   assert.ok(path.isAbsolute(resolved),'tool '+id+' is absolute');
  }

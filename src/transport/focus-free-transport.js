@@ -13,15 +13,14 @@ const PROFILE=path.join(ROOT,'dedicated-chatgpt-profile');
 const READINESS_SELECTORS=['#prompt-textarea','[data-testid="prompt-textarea"]','[contenteditable="true"][data-lexical-editor="true"]'];
 const clean=s=>String(s||'').replace(/\s+/g,'');
 const hash=s=>crypto.createHash('sha256').update(s).digest('hex');
-function findPuppeteer(){
-  const cache=path.join(os.homedir(),'AppData','Local','npm-cache','_npx');
-  if(!fs.existsSync(cache))throw new Error('PUPPETEER_NOT_INSTALLED');
+function resolvePinnedPuppeteer(explicit,cache){
   // Pin the verified CDP client instead of treating unrelated npx cache copies
   // as competing Cursor targets. Fail closed if this exact package is absent,
   // duplicated, or its package manifest differs from the audited copy.
   const expectedVersion='25.17.0';
   const expectedManifestSha256='9FA9F6FFB64C21AB18C6F79E589E90A3E1C1A6D1C4DD257D94BB804E3DB78A52';
-  const hits=fs.readdirSync(cache).map(x=>path.join(cache,x,'node_modules','puppeteer-core'))
+  const candidates=explicit ? [explicit] : (fs.existsSync(cache) ? fs.readdirSync(cache).map(x=>path.join(cache,x,'node_modules','puppeteer-core')) : []);
+  const hits=candidates
     .filter(x=>{
       const manifest=path.join(x,'package.json');
       if(!fs.existsSync(manifest))return false;
@@ -33,7 +32,12 @@ function findPuppeteer(){
       }catch{return false}
     });
   if(hits.length!==1)throw new Error('PUPPETEER_PINNED_RESOLUTION_FAILED_'+expectedVersion+'_'+hits.length);
-  return require(hits[0]);
+  return hits[0];
+}
+function findPuppeteer(){
+  const cache=path.join(os.homedir(),'AppData','Local','npm-cache','_npx');
+  const explicit=registry.toolPath('puppeteer-core');
+  return require(resolvePinnedPuppeteer(explicit,cache));
 }
 function validateTarget(url){
   const u=new URL(url);
@@ -188,5 +192,5 @@ async function sendOnce({page,chatUrl,event,file,journalFile}){
   atomicJson(journalFile,{event_id:id,content_hash:contentHash,status:'CONFIRMED',confirmed_at:new Date().toISOString()});
   return {code:'CONFIRMED',event_id:id};
 }
-module.exports={ROOT,PROFILE,EDGE,findPuppeteer,validateTarget,inside,ensurePrivateProfile,
+module.exports={ROOT,PROFILE,EDGE,findPuppeteer,resolvePinnedPuppeteer,validateTarget,inside,ensurePrivateProfile,
  openBrowser,getEditor,viewStatus,messageFor,messageVisible,sendOnce,atomicJson,hash,clean};
