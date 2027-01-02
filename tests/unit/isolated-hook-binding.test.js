@@ -16,6 +16,145 @@ const isolatedBinding = require('../../src/core/isolated-hook-binding.js');
 
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
 
+function makeNativeCodexProvisionScenario(t) {
+  const sx = makeProvisionScenario(t);
+  const adapter = path.join(os.tmpdir(), 'old-mal', 'src', 'watchers', 'cursor-lifecycle-hook.js');
+  const command = 'node "' + adapter + '"';
+  const entry = { timeout: 900, command };
+  const previous = Buffer.from(JSON.stringify({ hooks: {
+    stop: [{ ...entry }], afterAgentResponse: [{ ...entry }], sessionEnd: [{ ...entry }]
+  }, version: 1 }, null, 2) + '\n');
+  fs.mkdirSync(path.dirname(sx.hooksFile), { recursive: true });
+  fs.writeFileSync(sx.hooksFile, previous);
+  const git = (...args) => cp.execFileSync('git', ['-C', sx.workspace, ...args], { windowsHide: true });
+  git('init', '-q'); git('config', 'core.autocrlf', 'false');
+  git('add', '-f', '.cursor/hooks.json');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'legacy');
+  const manifest = { schema_version: 1, task_id: sx.taskId, task_token: sx.taskToken,
+    plan_token: sx.planToken, mode: 'Plan', executor: 'cursor', workspace: sx.workspace,
+    worker_id: sx.registration.worker_id, codex_thread_id: ORIGIN_SESSION,
+    controller_identity: sx.origin, isolated_codex_callback: {
+      schema_version: 1, previous_hooks_sha256: sha256(previous)
+    } };
+  const manifestPath = path.join(sx.dataRoot, 'dispatch-plans', sx.taskToken + '.json');
+  fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+  const bytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
+  fs.writeFileSync(manifestPath, bytes);
+  sx.registration.controller_identity = sx.origin;
+  delete sx.registration.isolated_deputy_dispatch;
+  sx.registration.codex_native_callback = { schema_version: 1, mode: 'CODEX_NATIVE_CURSOR',
+    manifest_sha256: sha256(bytes), previous_hooks_sha256: sha256(previous) };
+  return { ...sx, previous, manifestPath };
+}
+
+test('native Codex provision binds the exact manifest and migrates only the pinned tracked hook', t => {
+  const sx = makeNativeCodexProvisionScenario(t);
+  const opts = { confirm: 'PROVISION_ISOLATED_HOOK_BINDING', dataRoot: sx.dataRoot,
+    workspace: sx.workspace, registration: sx.registration, productionRoot: sx.prodRoot,
+    trustedRepo: sx.runtime.repo };
+  const result = isolatedBinding.provisionIsolatedHookBinding(opts);
+  assert.equal(result.code, 'ISOLATED_HOOK_PROVISIONED');
+  const tx = JSON.parse(fs.readFileSync(result.transaction_file, 'utf8'));
+  assert.equal(tx.previous_hooks_mode, 'LEGACY_PINNED_LIFECYCLE');
+  assert.equal(tx.previous_hooks_sha256, sha256(sx.previous));
+  assert.deepEqual(Buffer.from(tx.previous_hooks_bytes_base64, 'base64'), sx.previous);
+  assert.equal(result.callback_verified, false);
+  assert.equal(isolatedBinding.provisionIsolatedHookBinding(opts).code, 'ISOLATED_HOOK_ALREADY_PROVISIONED');
+  fs.appendFileSync(sx.manifestPath, ' ');
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding(opts), /CODEX_HOOK_MANIFEST_MISMATCH_NO_SEND/);
+});
+
+test('native Codex provision rejects changed legacy bytes, dirty checkout and false identity', t => {
+  const sx = makeNativeCodexProvisionScenario(t);
+  const opts = { confirm: 'PROVISION_ISOLATED_HOOK_BINDING', dataRoot: sx.dataRoot,
+    workspace: sx.workspace, registration: sx.registration, productionRoot: sx.prodRoot,
+    trustedRepo: sx.runtime.repo };
+  fs.appendFileSync(sx.hooksFile, ' ');
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding(opts), /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/);
+  fs.writeFileSync(sx.hooksFile, sx.previous);
+  fs.writeFileSync(path.join(sx.workspace, 'unrelated.txt'), 'dirty');
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding(opts), /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/);
+  const wrong = { ...sx.registration, controller_identity: sx.deputy };
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({ ...opts, registration: wrong }),
+    /ISOLATED_HOOK_REGISTRATION_INVALID_NO_SEND/);
+  assert.deepEqual(fs.readFileSync(sx.hooksFile), sx.previous);
+});
+
+test('native Codex rejects even a pinned tracked hook with duplicate JSON keys', t => {
+  const sx = makeNativeCodexProvisionScenario(t);
+  const duplicate = Buffer.from(sx.previous.toString('utf8').replace('"version": 1',
+    '"version": 1,\n  "version": 1'));
+  fs.writeFileSync(sx.hooksFile, duplicate);
+  const git = (...args) => cp.execFileSync('git', ['-C', sx.workspace, ...args], { windowsHide: true });
+  git('add', '-f', '.cursor/hooks.json');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'duplicate');
+  const manifest = JSON.parse(fs.readFileSync(sx.manifestPath, 'utf8'));
+  manifest.isolated_codex_callback.previous_hooks_sha256 = sha256(duplicate);
+  const bytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
+  fs.writeFileSync(sx.manifestPath, bytes);
+  sx.registration.codex_native_callback.previous_hooks_sha256 = sha256(duplicate);
+  sx.registration.codex_native_callback.manifest_sha256 = sha256(bytes);
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING', dataRoot: sx.dataRoot, workspace: sx.workspace,
+    registration: sx.registration, productionRoot: sx.prodRoot, trustedRepo: sx.runtime.repo
+  }), /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/);
+  assert.deepEqual(fs.readFileSync(sx.hooksFile), duplicate);
+});
+
+test('native Codex restore requires stopped ownership and exact installed bytes', t => {
+  const sx = makeNativeCodexProvisionScenario(t);
+  const result = isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING', dataRoot: sx.dataRoot, workspace: sx.workspace,
+    registration: sx.registration, productionRoot: sx.prodRoot, trustedRepo: sx.runtime.repo
+  });
+  const restore = () => isolatedBinding.restoreCodexNativeHook({
+    dataRoot: sx.dataRoot, taskToken: sx.taskToken, productionRoot: sx.prodRoot,
+    confirm: 'RESTORE_CODEX_NATIVE_HOOK'
+  });
+  assert.throws(restore, /CODEX_HOOK_RESTORE_WRITER_PRESENT_NO_SEND/);
+  fs.unlinkSync(path.join(sx.dataRoot, 'state', 'worker-pool', 'leases', sx.registration.worker_id + '.json'));
+  const installed = fs.readFileSync(sx.hooksFile);
+  fs.appendFileSync(sx.hooksFile, ' ');
+  assert.throws(restore, /CODEX_HOOK_RESTORE_CONFIG_CHANGED_NO_SEND/);
+  fs.writeFileSync(sx.hooksFile, installed);
+  const restored = restore();
+  assert.equal(restored.code, 'CODEX_HOOK_RESTORED');
+  assert.deepEqual(fs.readFileSync(sx.hooksFile), sx.previous);
+  assert.equal(JSON.parse(fs.readFileSync(restored.receipt_file, 'utf8')).state, 'RESTORED');
+  assert.equal(fs.existsSync(result.transaction_file), true);
+});
+
+test('native Codex Plan preparation provisions and arms the real isolated callback contract', t => {
+  const sx = makeNativeCodexProvisionScenario(t);
+  const dispatch = require('../../src/dispatch/controller-dispatch-task.js');
+  const m = { ...JSON.parse(fs.readFileSync(sx.manifestPath, 'utf8')),
+    codex_thread_title: 'Litorbit controller',
+    plan_model_profile: { model: 'GPT-6.2 Sol', context: '272K', reasoning: 'High', fast: false },
+    build_model_profile: { model: 'GPT-6 Luna', context: '272K', reasoning: 'High', fast: false } };
+  assert.equal(dispatch.hookFor(m, 'PlanReady', sx.dataRoot, true), 'gpt-6.2-sol-high');
+  assert.equal(dispatch.hookFor(m, 'BuildComplete', sx.dataRoot, true), require('../../src/core/first-hook-profile.js').PENDING);
+  const e = { mode: 'Plan', executor: 'cursor', workspace: sx.workspace,
+    task_id: sx.taskId, task_token: sx.taskToken, worker_id: sx.registration.worker_id,
+    controller_identity: sx.origin, origin_controller: sx.origin };
+  const plans = path.join(sx.dataRoot, 'plans'); fs.mkdirSync(plans);
+  const adapter = path.join(CODE_ROOT, 'src', 'watchers', 'cursor-lifecycle-hook.js');
+  const consumer = path.join(CODE_ROOT, 'src', 'watchers', 'cursor-hook-wake-consumer.js');
+  const verifyPinnedRuntimeFn = () => ({ consumer, consumer_sha256: isolatedBinding.sha256File(consumer),
+    adapter_sha256: isolatedBinding.sha256File(adapter) });
+  const result = dispatch.preparePlanWakeBinding(m, e, { root: sx.dataRoot, workspace: sx.workspace,
+    codeRoot: CODE_ROOT, cursorPlansDirectory: plans, productionRoot: sx.prodRoot,
+    trustedRepo: CODE_ROOT, verifyPinnedRuntimeFn, observeTargetFn: () => ({ identity_observed: true }) });
+  assert.match(result.isolated_callback_registration_sha256, /^[A-F0-9]{64}$/);
+  const ctx = isolatedBinding.validateIsolatedHookContext({ dataRoot: sx.dataRoot,
+    workspace: sx.workspace, taskToken: sx.taskToken,
+    registrationSha256: result.isolated_callback_registration_sha256,
+    installedAdapter: adapter, consumerPath: consumer, trustedRepo: CODE_ROOT,
+    verifyPinnedRuntimeFn, productionRoot: sx.prodRoot });
+  assert.equal(ctx.ok, true);
+  assert.equal(ctx.binding.controller_identity.client_kind, 'codex');
+  assert.equal(ctx.lease.worker_id, sx.registration.worker_id);
+});
+
 const ORIGIN_SESSION = '01a2785c-625d-79a1-b728-68899efd09e7';
 const DEPUTY_SESSION = '78fd4745-df10-4597-9ec6-b49e5490259d';
 const CONV_ID = 'a1111111-1111-4111-8111-111111111111';

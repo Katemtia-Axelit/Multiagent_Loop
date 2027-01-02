@@ -14,13 +14,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const cp = require('node:child_process');
 
 const { verifyPinnedRuntime } = require('./registered-hook-runtime.js');
 const poolStore = require('./worker-pool-store.js');
 const poolContract = require('./worker-resource-pool.js');
 const bindingStore = require('./cursor-wake-binding-store.js');
 const runtimeQuiescence = require('./runtime-quiescence.js');
-const { controllerIdentityEqual } = require('./controller-client-identity.js');
+const { controllerIdentityEqual, validateControllerIdentity } = require('./controller-client-identity.js');
 const workspaceRegistry = require('./workspace-registry.js');
 
 const SCHEMA_VERSION = 1;
@@ -453,6 +454,18 @@ function validateRegistrationShape(record) {
       !/^[a-f0-9]{40}$/i.test(record.runtime_commit || '') ||
       !SHA256_RE.test(record.runtime_consumer_sha256 || '') ||
       record.consumer_sha256 !== record.runtime_consumer_sha256) return false;
+  if (record.codex_native_callback !== undefined) {
+    const direct = record.codex_native_callback;
+    const identity = validateControllerIdentity(record.controller_identity, {
+      requireExecutionControl: true, requireSessionId: true
+    });
+    return record.isolated_deputy_dispatch === undefined &&
+      direct?.schema_version === 1 && direct.mode === 'CODEX_NATIVE_CURSOR' &&
+      SHA256_RE.test(direct.manifest_sha256 || '') && SHA256_RE.test(direct.previous_hooks_sha256 || '') &&
+      identity.ok && identity.normalized.client_kind === 'codex' &&
+      identity.normalized.session_id === record.codex_thread_id &&
+      controllerIdentityEqual(record.controller_identity, record.origin_controller);
+  }
   const iso = record.isolated_deputy_dispatch;
   if (!iso || typeof iso !== 'object' || Array.isArray(iso) ||
       iso.schema_version !== 1 || iso.mode !== 'ISOLATED_DEPUTY_DISPATCH' ||
@@ -464,6 +477,28 @@ function validateRegistrationShape(record) {
       iso.production_handover_committed !== false) return false;
   if (!record.controller_identity || !record.origin_controller) return false;
   return true;
+}
+
+// A native Codex callback is authorized by the exact local task manifest, not
+// by an invented AGY deputy or a caller's claim about a previous hook.
+function assertCodexNativeAuthority(record, root) {
+  const direct = record.codex_native_callback;
+  if (!direct) return;
+  const file = path.join(root, 'dispatch-plans', record.task_token + '.json');
+  const manifest = readBoundedJsonNoSymlink(file, 18000, 'CODEX_HOOK_MANIFEST_INVALID_NO_SEND');
+  const m = manifest.value;
+  if (!manifest.exists || sha256Hex(manifest.rawBytes) !== direct.manifest_sha256 ||
+      m?.task_id !== record.task_id || m?.task_token !== record.task_token ||
+      m?.plan_token !== record.plan_token || m?.mode !== 'Plan' ||
+      (m?.executor || 'cursor') !== 'cursor' ||
+      normalizeWorkspace(m?.workspace) !== normalizeWorkspace(record.workspace) ||
+      m?.worker_id !== record.worker_id || m?.codex_thread_id !== record.codex_thread_id ||
+      m?.isolated_deputy_dispatch !== undefined ||
+      m?.isolated_codex_callback?.schema_version !== 1 ||
+      m?.isolated_codex_callback?.previous_hooks_sha256 !== direct.previous_hooks_sha256 ||
+      !controllerIdentityEqual(m?.controller_identity, record.controller_identity)) {
+    fail('CODEX_HOOK_MANIFEST_MISMATCH_NO_SEND');
+  }
 }
 
 function writeIsolatedHookRegistration(dataRoot, record, {
@@ -590,6 +625,7 @@ function validateIsolatedHookContext({
   if (registration.task_token !== taskToken) {
     fail('ISOLATED_HOOK_TASK_TOKEN_MISMATCH_NO_SEND');
   }
+  assertCodexNativeAuthority(registration, resolvedRoot);
 
   if (requireHooksConfig) {
     verifyWorkspaceIsolatedHookConfig(workspace, registration.hook_adapter, {
@@ -1093,6 +1129,49 @@ function matchCanonicalStandardLifecycleHooks(parsed, { rawBytes, workspace, ada
   };
 }
 
+// Only the explicitly pinned, clean tracked legacy file may be migrated.
+// Its old adapter is never invoked or trusted as a runtime.
+function matchPinnedCodexLegacyHooks(parsed, { rawBytes, workspace, expectedLegacySha256 } = {}) {
+  if (!SHA256_RE.test(expectedLegacySha256 || '') || !Buffer.isBuffer(rawBytes) ||
+      rawBytes.length > MAX_MIGRATABLE_HOOKS_BYTES ||
+      sha256Hex(rawBytes) !== expectedLegacySha256) return null;
+  // Round-trip the original text so duplicate keys or ambiguous encodings
+  // cannot hide additional hooks from the parsed-object checks.
+  const text = rawBytes.toString('utf8').replace(/\r\n/g, '\n');
+  const canonical = JSON.stringify(parsed, null, 2);
+  if (!Buffer.from(rawBytes.toString('utf8'), 'utf8').equals(rawBytes) ||
+      (text !== canonical && text !== canonical + '\n')) return null;
+  if (!parsed || parsed.version !== 1 || Object.keys(parsed).length !== 2 ||
+      !parsed.hooks || Object.keys(parsed.hooks).length !== HOOK_EVENTS.length) return null;
+  let adapter = null;
+  for (const event of HOOK_EVENTS) {
+    const entries = parsed.hooks[event];
+    if (!Array.isArray(entries) || entries.length !== 1 ||
+        Object.keys(entries[0] || {}).some(k => !['command', 'timeout'].includes(k)) ||
+        entries[0]?.timeout !== 900) return null;
+    const cmd = parseHookCommand(entries[0].command, workspace);
+    const tokens = tokenizeShellArgs(entries[0].command);
+    if (!cmd || !tokens || !path.isAbsolute(tokens[1] || '') || cmd.restArgs.length ||
+        !/[\\/]src[\\/]watchers[\\/]cursor-lifecycle-hook\.js$/i.test(cmd.targetPath)) return null;
+    if (adapter && normPlatformPath(adapter) !== normPlatformPath(cmd.targetPath)) return null;
+    adapter = cmd.targetPath;
+  }
+  try {
+    const git = args => cp.execFileSync('git', ['-C', workspace, ...args], {
+      windowsHide: true, timeout: 10000, maxBuffer: 1024 * 1024
+    });
+    // The provisioning transaction itself holds this exact lock during its
+    // second check. No other tracked or untracked changes are permitted.
+    const status = git(['status', '--porcelain', '--untracked-files=normal', '--', '.',
+      ':(exclude).cursor/hooks.json.lock']).toString();
+    const matches = git(['hash-object', '--path=.cursor/hooks.json', '.cursor/hooks.json']).toString().trim() ===
+          git(['rev-parse', 'HEAD:.cursor/hooks.json']).toString().trim();
+    if (status.length || !matches) return null;
+  } catch { return null; }
+  return { kind: 'LEGACY_PINNED_MIGRATABLE', adapterPath: adapter, adapterSha256: null,
+    rawBytes, rawSha256: expectedLegacySha256 };
+}
+
 function classifyExistingHooksConfig(parsed, expectedHooksConfig, options = {}) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     fail('ISOLATED_HOOK_CONFIG_UNSAFE_MERGE_NO_SEND');
@@ -1100,6 +1179,8 @@ function classifyExistingHooksConfig(parsed, expectedHooksConfig, options = {}) 
   if (JSON.stringify(parsed) === JSON.stringify(expectedHooksConfig)) {
     return { kind: 'IDENTICAL' };
   }
+  const pinnedLegacy = matchPinnedCodexLegacyHooks(parsed, options);
+  if (pinnedLegacy) return pinnedLegacy;
   const standardMatch = matchCanonicalStandardLifecycleHooks(parsed, options);
   if (standardMatch) {
     return standardMatch;
@@ -1191,7 +1272,9 @@ function provisionIsolatedHookBinding({
       normalizeWorkspace(candidateRecord.workspace) !== wsNorm) {
     fail('ISOLATED_HOOK_REGISTRATION_INVALID_NO_SEND');
   }
-  if (candidateRecord.controller_identity?.client_kind !== 'agy-cli' ||
+  if (candidateRecord.codex_native_callback) {
+    assertCodexNativeAuthority(candidateRecord, resolvedRoot);
+  } else if (candidateRecord.controller_identity?.client_kind !== 'agy-cli' ||
       candidateRecord.origin_controller?.client_kind !== 'codex' ||
       candidateRecord.controller_identity.logical_controller_id !==
         candidateRecord.origin_controller.logical_controller_id ||
@@ -1286,21 +1369,40 @@ function provisionIsolatedHookBinding({
     let previousHooksSha256 = null;
     let previousHooksAdapterPath = null;
     let previousHooksAdapterSha256 = null;
+    let previousHooksMode = 'STANDARD_LIFECYCLE';
+    const legacyOptions = candidateRecord.codex_native_callback
+      ? { expectedLegacySha256: candidateRecord.codex_native_callback.previous_hooks_sha256 } : {};
+    if (candidateRecord.codex_native_callback && !hooksDirPreexisted) {
+      fail('CODEX_HOOK_PREVIOUS_CONFIG_MISSING_NO_SEND');
+    }
     if (hooksDirPreexisted) {
       const existingHooks = readBoundedJsonNoSymlink(
         expectedHooksFile,
         256 * 1024,
         'ISOLATED_HOOK_CONFIG_UNSAFE_NO_SEND'
       );
+      if (candidateRecord.codex_native_callback && !existingHooks.exists) {
+        fail('CODEX_HOOK_PREVIOUS_CONFIG_MISSING_NO_SEND');
+      }
       if (existingHooks.exists) {
         const hooksClass = classifyExistingHooksConfig(existingHooks.value, expectedHooksConfig, {
           rawBytes: existingHooks.rawBytes,
           workspace: wsReal,
-          adapterSha256: candidateRecord.adapter_sha256
+          adapterSha256: candidateRecord.adapter_sha256,
+          ...legacyOptions
         });
+        if (candidateRecord.codex_native_callback &&
+            !['IDENTICAL', 'LEGACY_PINNED_MIGRATABLE'].includes(hooksClass.kind)) {
+          fail('CODEX_HOOK_PREVIOUS_CONFIG_MISMATCH_NO_SEND');
+        }
         if (hooksClass.kind === 'IDENTICAL') {
+          if (candidateRecord.codex_native_callback && !existingTx.exists) {
+            fail('CODEX_HOOK_PROVISION_HISTORY_REQUIRED_NO_SEND');
+          }
           hooksNeedsWrite = false;
-        } else if (hooksClass.kind === 'STANDARD_MIGRATABLE') {
+        } else if (['STANDARD_MIGRATABLE', 'LEGACY_PINNED_MIGRATABLE'].includes(hooksClass.kind)) {
+          previousHooksMode = hooksClass.kind === 'LEGACY_PINNED_MIGRATABLE'
+            ? 'LEGACY_PINNED_LIFECYCLE' : 'STANDARD_LIFECYCLE';
           hooksNeedsWrite = true;
           hooksNeedsMigration = true;
           previousHooksBytes = hooksClass.rawBytes;
@@ -1448,7 +1550,7 @@ function provisionIsolatedHookBinding({
       previous_hooks_present: hooksNeedsMigration ? true : !hooksNeedsWrite,
       ...(hooksNeedsMigration ? {
         hooks_migration: true,
-        previous_hooks_mode: 'STANDARD_LIFECYCLE',
+        previous_hooks_mode: previousHooksMode,
         previous_hooks_sha256: previousHooksSha256,
         previous_hooks_size: previousHooksBytes.length,
         previous_hooks_bytes_base64: previousHooksBytes.toString('base64'),
@@ -1473,9 +1575,10 @@ function provisionIsolatedHookBinding({
         const recheckClass = classifyExistingHooksConfig(recheckHooks.value, expectedHooksConfig, {
           rawBytes: recheckHooks.rawBytes,
           workspace: wsReal,
-          adapterSha256: candidateRecord.adapter_sha256
+          adapterSha256: candidateRecord.adapter_sha256,
+          ...legacyOptions
         });
-        if (recheckClass.kind !== 'STANDARD_MIGRATABLE') {
+        if (!['STANDARD_MIGRATABLE', 'LEGACY_PINNED_MIGRATABLE'].includes(recheckClass.kind)) {
           fail('ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND');
         }
       } else if (recheckHooks.exists) {
@@ -1684,6 +1787,78 @@ function provisionIsolatedHookBinding({
   }
 }
 
+// Restore only the exact preserved configuration after all ownership has
+// ended. An interrupted restore leaves a durable intent for inspection.
+function restoreCodexNativeHook({ dataRoot, taskToken, confirm, productionRoot = DEFAULT_PRODUCTION_DATA_ROOT } = {}) {
+  if (confirm !== 'RESTORE_CODEX_NATIVE_HOOK') fail('CODEX_HOOK_RESTORE_CONFIRMATION_REQUIRED_NO_SEND');
+  const root = assertIsolatedHookDataRoot(dataRoot, { productionRoot });
+  const { registration: reg } = readIsolatedHookRegistration(root, taskToken, { productionRoot });
+  if (!reg.codex_native_callback) fail('CODEX_HOOK_RESTORE_AUTHORITY_INVALID_NO_SEND');
+  assertCodexNativeAuthority(reg, root);
+  assertUniqueRegisteredWorkspace(reg.workspace, root);
+  if (normPlatformPath(reg.hooks_file) !== normPlatformPath(path.join(reg.workspace, '.cursor', 'hooks.json'))) {
+    fail('CODEX_HOOK_RESTORE_CONFIG_INVALID_NO_SEND');
+  }
+  const taskLock = acquireExclusiveLock(path.join(root, 'state', 'isolated-hook-bindings', taskToken + '.lock'), {
+    operation: 'RESTORE_CODEX_NATIVE_HOOK', task_token: taskToken
+  });
+  let hookLock;
+  try {
+    assertNoActiveOrUnknownWriters(root, taskToken);
+    return poolStore.withPoolTransaction(root, { operation: 'RESTORE_CODEX_NATIVE_HOOK', task_token: taskToken }, () => {
+    const same = x => normalizeWorkspace(x.workspace_path) === normalizeWorkspace(reg.workspace) ||
+      x.worker_id === reg.worker_id;
+    if (poolStore.readLeases(root).some(same) || poolStore.readWorkspaceLocks(root).some(same)) {
+      fail('CODEX_HOOK_RESTORE_WRITER_PRESENT_NO_SEND');
+    }
+    const binding = bindingStore.readTaskBinding(root, taskToken);
+    const sent = ['dispatches', path.join('state', 'dispatch-auto'), path.join('state', 'dispatch-auto-runtime')]
+      .some(dir => fs.existsSync(path.join(root, dir, taskToken + '.json')));
+    if (sent && (!binding || binding.state !== 'SETTLED' || binding.task_id !== reg.task_id ||
+        binding.preflight?.isolated_callback_registration_sha256 !== reg.registration_sha256)) {
+      fail('CODEX_HOOK_RESTORE_TASK_NOT_SETTLED_NO_SEND');
+    }
+    const txFile = provisionTransactionPath(root, taskToken);
+    const tx = readBoundedJsonNoSymlink(txFile, 128 * 1024, 'CODEX_HOOK_RESTORE_TX_INVALID_NO_SEND').value;
+    if (!tx || tx.state !== 'PROVISIONED' || tx.mode !== 'ISOLATED_CALLBACK_PROVISION' ||
+        tx.registration_sha256 !== reg.registration_sha256 || tx.task_id !== reg.task_id ||
+        tx.previous_hooks_mode !== 'LEGACY_PINNED_LIFECYCLE' ||
+        tx.previous_hooks_sha256 !== reg.codex_native_callback.previous_hooks_sha256 ||
+        normPlatformPath(tx.hooks_file) !== normPlatformPath(reg.hooks_file) ||
+        typeof tx.previous_hooks_bytes_base64 !== 'string') fail('CODEX_HOOK_RESTORE_TX_INVALID_NO_SEND');
+    const previous = Buffer.from(tx.previous_hooks_bytes_base64, 'base64');
+    if (sha256Hex(previous) !== tx.previous_hooks_sha256) fail('CODEX_HOOK_RESTORE_BYTES_INVALID_NO_SEND');
+    hookLock = acquireExclusiveLock(path.join(path.dirname(reg.hooks_file), 'hooks.json.lock'), {
+      operation: 'RESTORE_CODEX_NATIVE_HOOK', task_token: taskToken
+    });
+    const current = readBoundedJsonNoSymlink(reg.hooks_file, 256 * 1024, 'CODEX_HOOK_RESTORE_CONFIG_INVALID_NO_SEND');
+    if (!current.exists || sha256Hex(current.rawBytes) !== tx.hooks_sha256) {
+      fail('CODEX_HOOK_RESTORE_CONFIG_CHANGED_NO_SEND');
+    }
+    const dir = path.join(root, 'state', 'isolated-hook-bindings', 'restores');
+    fs.mkdirSync(dir, { recursive: true });
+    const intentFile = path.join(dir, taskToken + '.intent.json');
+    const receiptFile = path.join(dir, taskToken + '.receipt.json');
+    const writeOnce = (file, obj) => {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      try { fs.writeFileSync(fd, JSON.stringify(obj, null, 2) + '\n'); fs.fsyncSync(fd); }
+      finally { fs.closeSync(fd); }
+    };
+    const proof = { schema_version: 1, task_id: reg.task_id, task_token: taskToken,
+      registration_sha256: reg.registration_sha256, provision_sha256: sha256Hex(fs.readFileSync(txFile)),
+      from_sha256: tx.hooks_sha256, to_sha256: tx.previous_hooks_sha256, no_retry: true };
+    writeOnce(intentFile, { ...proof, state: 'RESTORE_INTENT' });
+    writeAtomicJsonNoSymlink(reg.hooks_file, previous);
+    if (sha256File(reg.hooks_file) !== tx.previous_hooks_sha256) fail('CODEX_HOOK_RESTORE_READBACK_FAILED_NO_SEND');
+    writeOnce(receiptFile, { ...proof, state: 'RESTORED' });
+    return { ok: true, code: 'CODEX_HOOK_RESTORED', receipt_file: receiptFile, no_retry: true };
+    });
+  } finally {
+    if (hookLock) hookLock.release();
+    taskLock.release();
+  }
+}
+
 module.exports = {
   SCHEMA_VERSION,
   ISOLATED_MODE,
@@ -1708,5 +1883,6 @@ module.exports = {
   writeIsolatedHookRegistration,
   readIsolatedHookRegistration,
   validateIsolatedHookContext,
-  provisionIsolatedHookBinding
+  provisionIsolatedHookBinding,
+  restoreCodexNativeHook
 };

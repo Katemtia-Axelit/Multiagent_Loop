@@ -87,6 +87,7 @@ const ACTIONS=new Set(['guide','plan','prepare','preflight','run','arm-build','i
  'inspect-confirmed-plan','recover-confirmed-plan','review-frozen-driver-bootstrap','review-recorded-plan','inspect-observed-build','settle-observed-build','force-archive-stopped-binding','release-archived-task-slot','inspect-stopped-direct-agent','release-stopped-direct-agent','settle-task-slot','freeze-build-scope','review-first-hook','inspect-first-hook','notify-first-hook','continue-first-hook']);
 ACTIONS.add('inspect-frozen-existing-scope');
 ACTIONS.add('review-frozen-existing-scope');
+ACTIONS.add('restore-codex-isolated-hook');
 // guide and plan are read-only. Native modes share the verified one-shot UI path;
 // they do not waive the existing Batch/Token lifecycle when sent via run.
 const GUIDE={
@@ -103,7 +104,7 @@ const MANIFEST_FIELDS=new Set(['schema_version','task_token','task_id','batch_id
   'run_artifact_inheritance',
  'resolves_prior_task_token','codex_thread_id','codex_thread_title','codex_wake_receipt_only',
  'codex_wake_disposition','executor','executor_fallback','worker_id',
- 'controller_identity','controller_switch_evidence','isolated_deputy_dispatch']);
+ 'controller_identity','controller_switch_evidence','isolated_deputy_dispatch','isolated_codex_callback']);
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex').toUpperCase();
 const shaFile=f=>sha(fs.readFileSync(f));
 function codexWakeDisposition(m,hasExplicitTarget){
@@ -188,6 +189,16 @@ function parseManifest(raw,token){
  if(m.controller_switch_evidence!==undefined){
   assert(m.controller_switch_evidence&&typeof m.controller_switch_evidence==='object'&&
    !Array.isArray(m.controller_switch_evidence),'INVALID_CONTROLLER_SWITCH_EVIDENCE');
+ }
+ if(m.isolated_codex_callback!==undefined){
+  const iso=m.isolated_codex_callback;
+  assert(iso&&typeof iso==='object'&&!Array.isArray(iso)&&
+   Object.keys(iso).sort().join(',')==='previous_hooks_sha256,schema_version'&&
+   iso.schema_version===1&&/^[A-F0-9]{64}$/.test(iso.previous_hooks_sha256||'')&&
+   m.isolated_deputy_dispatch===undefined&&m.executor==='cursor'&&m.mode==='Plan'&&
+   m.controller_identity?.client_kind==='codex'&&m.controller_identity?.role_mode==='EXECUTION_CONTROL'&&
+   m.controller_identity?.session_id===m.codex_thread_id&&typeof m.worker_id==='string',
+   'CODEX_NATIVE_CALLBACK_CONTRACT_INVALID_NO_SEND');
  }
  if(m.isolated_deputy_dispatch!==undefined){
   const iso=m.isolated_deputy_dispatch;
@@ -349,6 +360,7 @@ function contract(m,body,{root=ROOT}={}){
  }
  if(m.controller_identity!==undefined){
   e.controller_identity=canonicalControllerIdentity(m.controller_identity);
+  if(m.isolated_codex_callback!==undefined) e.origin_controller=e.controller_identity;
   if(e.controller_identity.client_kind==='agy-cli'){
    e.origin_controller={
     logical_controller_id:e.controller_identity.logical_controller_id,
@@ -4160,6 +4172,8 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  assert(e.mode==='Plan','WAKE_BINDING_PLAN_MODE_REQUIRED');
  assert(safePlanToken(m.plan_token)&&m.plan_token!==m.task_token,'PLAN_TOKEN_REQUIRED');
  const isIsolatedDeputy=m.isolated_deputy_dispatch!==undefined;
+ const isNativeCodex=m.isolated_codex_callback!==undefined;
+ const isIsolatedCallback=isIsolatedDeputy||isNativeCodex;
  const hasCodexThreadId=m.codex_thread_id!==undefined;
  const hasCodexThreadTitle=m.codex_thread_title!==undefined;
  assert(hasCodexThreadId===hasCodexThreadTitle&&(!hasCodexThreadId||
@@ -4173,7 +4187,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  }
  const wakeDisposition=codexWakeDisposition(m,hasCodexThreadId);
  const normalizedWorkspace=path.resolve(workspace);
- const hook=verifyWakeHook(normalizedWorkspace,codeRoot,isIsolatedDeputy?{
+ const existingHook=isNativeCodex?null:verifyWakeHook(normalizedWorkspace,codeRoot,isIsolatedDeputy?{
   isolatedCallback:{dataRoot:root,workspace:normalizedWorkspace,taskToken:m.task_token},
   trustedRepo,verifyPinnedRuntimeFn,productionRoot
  }:{});
@@ -4221,6 +4235,44 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   'SETTLED_PREDECESSOR_PROOF_INVALID');
  assert(claimRows(root,m.task_token).length===0,'WAKE_TASK_ALREADY_CLAIMED_NO_RETRY');
  const expectedModel=hookFor(m,'PlanReady',root,true);
+ if(isNativeCodex){
+  assert(fresh&&poolEnabled(root)&&hasCodexThreadId&&(e.executor||'cursor')==='cursor'&&
+   e.controller_identity?.client_kind==='codex'&&e.controller_identity.session_id===m.codex_thread_id&&
+   controllerIdentityEqual(e.controller_identity,e.origin_controller),'CODEX_NATIVE_CALLBACK_IDENTITY_INVALID_NO_SEND');
+  isolatedHookBinding.assertIsolatedHookDataRoot(root,{productionRoot});
+  const query=poolQuery(e,m);
+  const lease=assertPoolLease(root,query,{requireActive:true}).lease;
+  const resource=selectPoolResource(root,query);
+  assert(resource&&resource.worker_id===m.worker_id&&lease.controller_id===m.codex_thread_id,
+   'CODEX_NATIVE_CALLBACK_LEASE_INVALID_NO_SEND');
+  observeTargetFn(root,query,resource,{requireFresh:true});
+  const lifecycle=require('../core/registered-hook-runtime.js');
+  const commit=cp.execFileSync('git',['-C',codeRoot,'rev-parse','HEAD'],
+   {encoding:'utf8',windowsHide:true,timeout:10000}).trim();
+  const adapter=path.join(codeRoot,'src','watchers','cursor-lifecycle-hook.js');
+  const verify=verifyPinnedRuntimeFn||lifecycle.verifyPinnedRuntime;
+  const verified=trustedRepo!==undefined?verify(codeRoot,commit,adapter,trustedRepo):verify(codeRoot,commit,adapter);
+  const manifest=path.join(root,'dispatch-plans',m.task_token+'.json');
+  const registration={schema_version:1,mode:'ISOLATED_CALLBACK',state:'REGISTERED',no_retry:true,
+   data_root:path.resolve(root),workspace:normalizedWorkspace,task_id:m.task_id,task_token:m.task_token,
+   plan_token:m.plan_token,codex_thread_id:m.codex_thread_id,controller_identity:e.controller_identity,
+   origin_controller:e.origin_controller,codex_native_callback:{schema_version:1,mode:'CODEX_NATIVE_CURSOR',
+    manifest_sha256:shaFile(manifest),previous_hooks_sha256:m.isolated_codex_callback.previous_hooks_sha256},
+   worker_id:lease.worker_id,controller_id:lease.controller_id,identity_sha256:lease.identity_sha256,
+   lease_epoch:lease.lease_epoch,...Object.fromEntries(['browser_key','target_key','window_id','cdp_page_id']
+    .filter(k=>lease[k]).map(k=>[k,lease[k]])),
+   hook_adapter:adapter,adapter_sha256:verified.adapter_sha256,
+   hooks_file:path.join(normalizedWorkspace,'.cursor','hooks.json'),consumer:verified.consumer,
+   consumer_sha256:verified.consumer_sha256,runtime_root:path.resolve(codeRoot),runtime_commit:commit,
+   runtime_consumer_sha256:verified.consumer_sha256,registered_at:now().toISOString()};
+  isolatedHookBinding.provisionIsolatedHookBinding({confirm:'PROVISION_ISOLATED_HOOK_BINDING',
+   dataRoot:root,workspace:normalizedWorkspace,registration,productionRoot,trustedRepo,
+   verifyPinnedRuntimeFn:verify,now});
+ }
+ const hook=existingHook||verifyWakeHook(normalizedWorkspace,codeRoot,isIsolatedCallback?{
+  isolatedCallback:{dataRoot:root,workspace:normalizedWorkspace,taskToken:m.task_token},
+  trustedRepo,verifyPinnedRuntimeFn,productionRoot
+ }:{});
  const derivedBase=m.build_scope_policy?derivedScope.saveBase(root,m.task_token,normalizedWorkspace):null;
  const codexThreadId=hasCodexThreadId?m.codex_thread_id:prior.codex_thread_id;
  const codexThreadTitle=hasCodexThreadTitle?m.codex_thread_title:prior.codex_thread_title;
@@ -4250,6 +4302,13 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
   }};
  // The caller owns the slot during binding preparation. Never acquire it twice.
  const leaseInfo=poolEnabled(root)?assertPoolLease(root,e,{requireActive:true}):null;
+ if(isNativeCodex){
+  const existing=isolatedHookBinding.readIsolatedHookRegistration(root,m.task_token,{productionRoot});
+  next.isolated_callback_registration_sha256=existing.registration.registration_sha256;
+  next.preflight.consumer_sha256=hook.consumer_sha256;
+  next.preflight.isolated_callback_registration_file=existing.file;
+  next.preflight.isolated_callback_registration_sha256=existing.registration.registration_sha256;
+ }
  if(isIsolatedDeputy){
   const isoReg=isolatedHookBinding.writeIsolatedHookRegistration(root,{
    schema_version:1,
@@ -4297,7 +4356,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  writeBindingForTask(root,next,{expectedSha:fresh?bindingDigest(null):bindingRotationTargetSha(root,prior,m.task_token)});
  return {binding_file:bindingFile,conversation_binding:'TASK_MARKED_EVENT_REQUIRED',
   expected_model:expectedModel,listener_verified:true,previous_task_disposition:priorDisposition,
-  ...(isIsolatedDeputy?{
+  ...(isIsolatedCallback?{
    isolated_callback_registration_file:next.preflight.isolated_callback_registration_file,
    isolated_callback_registration_sha256:next.isolated_callback_registration_sha256
   }:{})};
@@ -5758,6 +5817,14 @@ async function main(argv,options={}){
   const {m,e}=load(token);
   return {ok:true,token,...reviewFirstHook(m,e,{phase:'PlanReady',conversationId:argv[2],generationId:argv[3],
    threadId:argv[4],turnId:argv[5],candidateSha:argv[6],controllerConfirmed:true,reviewOnly:true})};
+ }
+ if(action==='restore-codex-isolated-hook'){
+  assert(argv.length===3&&TOKEN.test(token||'')&&argv[2]==='RESTORE_CODEX_NATIVE_HOOK',
+   'USAGE: restore-codex-isolated-hook TOKEN RESTORE_CODEX_NATIVE_HOOK');
+  const {m}=load(token);
+  assert(m.isolated_codex_callback&&m.task_token===token,'CODEX_HOOK_RESTORE_AUTHORITY_INVALID_NO_SEND');
+  return {token,...isolatedHookBinding.restoreCodexNativeHook({dataRoot:ROOT,taskToken:token,
+   confirm:argv[2]})};
  }
  if(action==='recover-pre-click-build'){
   assert(TOKEN.test(token||'')&&argv.length===3,'USAGE: recover-pre-click-build TOKEN CONTROLLER_CONFIRMED_PRE_CLICK_MENU');
