@@ -1362,6 +1362,10 @@ function observePoolTargetIdentity(root,e,resource,extra={}){
  const observed={worker_id:resource.worker_id,window_id:String(report.target_window_id||''),cdp_page_id:String(report.cdp_page_id||''),
   workspace_path:resource.workspace_path,evidence:true};
  if(!observed.window_id||!observed.cdp_page_id)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
+ if((resource.executor||'cursor')==='cursor'&&
+    ((resource.window_id&&resource.window_id!==observed.window_id)||
+     (resource.cdp_page_id&&resource.cdp_page_id!==observed.cdp_page_id)))
+  throw Error('POOL_TARGET_IDENTITY_MISMATCH');
  const candidate=cursorCandidateResource(resource,(resource.executor||'cursor')!=='cursor');
  return targetContract.resolveResourceTarget({...candidate,
   window_id:observed.window_id,cdp_page_id:observed.cdp_page_id},registry.forRoot(root), observed);
@@ -1683,7 +1687,7 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
  let observedTarget=null;
  let observationsByWorker=null;
  if(!isAgy&&resource){
-  const mustObserve=isCrossExecutor||process.env.CONTROLLER_LOOP_TARGET_OBSERVED==='1'||
+  const mustObserve=isCrossExecutor||Boolean(resource.window_id&&resource.cdp_page_id)||process.env.CONTROLLER_LOOP_TARGET_OBSERVED==='1'||
    fs.existsSync(path.join(root,'state','observed-target',resource.worker_id+'.json'));
   if(mustObserve){
    observedTarget=observeTargetFn(root,query,cursorCandidateResource(resource,isCrossExecutor));
@@ -1697,14 +1701,19 @@ function run(m,e,{root=ROOT,preflightFn=preflight,prepareBindingFn=preparePlanWa
      if(ready.observed_target[field]!==observedTarget[field])throw Error('POOL_TARGET_IDENTITY_MISMATCH');
     }
    }
-   if(isCrossExecutor){
+   if(isCrossExecutor||Boolean(resource.window_id&&resource.cdp_page_id)){
     if(observedTarget.identity_observed!==true)throw Error('POOL_TARGET_OBSERVATION_UNPROVEN');
+    if(!isCrossExecutor){
+     observationsByWorker=[{worker_id:resource.worker_id,window_id:observedTarget.window_id,
+      cdp_page_id:observedTarget.cdp_page_id,workspace_path:resource.workspace_path,evidence:true}];
+    }else{
     const defaultTarget=targetContract.resolveResourceTarget(resource,registry.forRoot(root),null);
     if(observedTarget.browser_key===defaultTarget.browser_key||
        observedTarget.target_key===defaultTarget.target_key)
      throw Error('POOL_TARGET_IDENTITY_MISMATCH');
     observationsByWorker=[{worker_id:resource.worker_id,window_id:observedTarget.window_id,
      cdp_page_id:observedTarget.cdp_page_id,workspace_path:resource.workspace_path,evidence:true}];
+    }
    }
   }
  }else if(isAgy&&resource){

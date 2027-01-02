@@ -309,7 +309,7 @@ test('read time: invalid, shadowing or conflicting sidecar entries fail closed; 
     'missing-ws': entry(path.join(good, 'nope')),
     'file-ws': entry(file),
     'bad kind': entry(good),
-    'cursor-ws': { ...entry(mk('cur')), executor: 'cursor' },
+    'cursor-ws': { ...entry(mk('cur')), executor: 'unsupported' },
     'agy-good': entry(good),
     'agy-dup': entry(good)
   }, [
@@ -781,7 +781,7 @@ test('registerDynamicWorkspace rejects malformed, contradictory capabilities and
   assert.equal(code(mismatch), 'DYNAMIC_WORKSPACE_CAPABILITIES_MISMATCH');
 
   // Contradictory executor declarations on registration.
-  assert.equal(code({ ...request('agy-cap-neg', dir, 'agy-cap-neg-w'), executor: 'cursor' }),
+  assert.equal(code({ ...request('agy-cap-neg', dir, 'agy-cap-neg-w'), executor: 'unsupported' }),
     'DYNAMIC_WORKSPACE_EXECUTOR_INVALID');
   const badResExec = request('agy-cap-neg', dir, 'agy-cap-neg-w');
   badResExec.resource.executor = 'cursor';

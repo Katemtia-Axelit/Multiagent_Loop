@@ -302,7 +302,7 @@ function validateRetirementEvidence({ registryRecord, config, leases = [], works
   }
   const entry = registryRecord.workspaces[id];
   const resource = registryRecord.resources.find(r => r && r.workspace_id === id && r.worker_id === workerId);
-  if (!resource || resource.executor !== 'agy-cli') {
+  if (!resource || !EXECUTORS.has(resource.executor) || resource.executor !== entry.executor) {
     return reject('DYNAMIC_RETIREMENT_RESOURCE_MISMATCH');
   }
   const actualSha = crypto.createHash('sha256').update(JSON.stringify(resource)).digest('hex').toUpperCase();

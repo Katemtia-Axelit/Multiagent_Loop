@@ -196,7 +196,7 @@ function validateDynamicWorkspace(id, entry, options = {}) {
   const retired = entry.workspace_state === 'RETIRED';
   if (options.allowRetired !== true && retired) return ['DYNAMIC_WORKSPACE_RETIRED'];
   if (entry.kind !== 'workspace') return ['DYNAMIC_WORKSPACE_KIND_INVALID'];
-  if (entry.executor !== 'agy-cli') return ['DYNAMIC_WORKSPACE_EXECUTOR_INVALID'];
+  if (!DYNAMIC_CAPABILITY_EXECUTORS.has(entry.executor)) return ['DYNAMIC_WORKSPACE_EXECUTOR_INVALID'];
   if (entry.capabilities !== undefined && !hasValidDynamicCapabilities(entry.capabilities)) {
     return ['DYNAMIC_WORKSPACE_CAPABILITIES_INVALID'];
   }
