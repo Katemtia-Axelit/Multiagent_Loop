@@ -80,6 +80,27 @@ test('native Codex provision rejects changed legacy bytes, dirty checkout and fa
   assert.deepEqual(fs.readFileSync(sx.hooksFile), sx.previous);
 });
 
+test('native Codex rejects even a pinned tracked hook with duplicate JSON keys', t => {
+  const sx = makeNativeCodexProvisionScenario(t);
+  const duplicate = Buffer.from(sx.previous.toString('utf8').replace('"version": 1',
+    '"version": 1,\n  "version": 1'));
+  fs.writeFileSync(sx.hooksFile, duplicate);
+  const git = (...args) => cp.execFileSync('git', ['-C', sx.workspace, ...args], { windowsHide: true });
+  git('add', '-f', '.cursor/hooks.json');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'duplicate');
+  const manifest = JSON.parse(fs.readFileSync(sx.manifestPath, 'utf8'));
+  manifest.isolated_codex_callback.previous_hooks_sha256 = sha256(duplicate);
+  const bytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
+  fs.writeFileSync(sx.manifestPath, bytes);
+  sx.registration.codex_native_callback.previous_hooks_sha256 = sha256(duplicate);
+  sx.registration.codex_native_callback.manifest_sha256 = sha256(bytes);
+  assert.throws(() => isolatedBinding.provisionIsolatedHookBinding({
+    confirm: 'PROVISION_ISOLATED_HOOK_BINDING', dataRoot: sx.dataRoot, workspace: sx.workspace,
+    registration: sx.registration, productionRoot: sx.prodRoot, trustedRepo: sx.runtime.repo
+  }), /ISOLATED_HOOK_CONFIG_CONFLICT_NO_SEND/);
+  assert.deepEqual(fs.readFileSync(sx.hooksFile), duplicate);
+});
+
 test('native Codex restore requires stopped ownership and exact installed bytes', t => {
   const sx = makeNativeCodexProvisionScenario(t);
   const result = isolatedBinding.provisionIsolatedHookBinding({

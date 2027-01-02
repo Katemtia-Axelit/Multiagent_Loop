@@ -1133,7 +1133,14 @@ function matchCanonicalStandardLifecycleHooks(parsed, { rawBytes, workspace, ada
 // Its old adapter is never invoked or trusted as a runtime.
 function matchPinnedCodexLegacyHooks(parsed, { rawBytes, workspace, expectedLegacySha256 } = {}) {
   if (!SHA256_RE.test(expectedLegacySha256 || '') || !Buffer.isBuffer(rawBytes) ||
+      rawBytes.length > MAX_MIGRATABLE_HOOKS_BYTES ||
       sha256Hex(rawBytes) !== expectedLegacySha256) return null;
+  // Round-trip the original text so duplicate keys or ambiguous encodings
+  // cannot hide additional hooks from the parsed-object checks.
+  const text = rawBytes.toString('utf8').replace(/\r\n/g, '\n');
+  const canonical = JSON.stringify(parsed, null, 2);
+  if (!Buffer.from(rawBytes.toString('utf8'), 'utf8').equals(rawBytes) ||
+      (text !== canonical && text !== canonical + '\n')) return null;
   if (!parsed || parsed.version !== 1 || Object.keys(parsed).length !== 2 ||
       !parsed.hooks || Object.keys(parsed.hooks).length !== HOOK_EVENTS.length) return null;
   let adapter = null;
