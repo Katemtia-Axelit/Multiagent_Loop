@@ -113,6 +113,22 @@ function certificate(root) {
     sha(JSON.stringify(body)) === certificate_sha256, 'CERTIFICATE_INVALID');
   return c;
 }
+// A sealed certificate is useful for recovery only while every retained
+// original remains readable and matches its content-addressed identity.
+function assertPreserved(root, record) {
+  const hashes = new Set();
+  for (const launcher of record.launchers) if (launcher.original_sha256) hashes.add(launcher.original_sha256);
+  for (const task of record.tasks) {
+    for (const artifact of task.evidence.workspace_snapshot?.artifacts || [])
+      if (artifact.sha256 !== 'ABSENT') hashes.add(artifact.sha256);
+    for (const [key, hash] of Object.entries(task.evidence.sources))
+      if (key !== 'workspace_snapshot') hashes.add(hash);
+  }
+  for (const hash of hashes) {
+    const data = optional(blob(root, hash));
+    check(data && sha(data) === hash, 'BACKUP_INVALID');
+  }
+}
 function bound(root, tx) {
   const c = certificate(root);
   if (!c || !tx || c.maintenance_id !== tx.maintenance_id ||
@@ -120,6 +136,7 @@ function bound(root, tx) {
       c.certificate_sha256 !== tx.disaster_handover_sha256) return null;
   const j = readJournal(root);
   if (j?.phase !== 'SEALED' || j.certificate_sha256 !== c.certificate_sha256) return null;
+  assertPreserved(root, c);
   for (const item of c.launchers) {
     const service = services.SERVICES.find(s => s.id === item.id);
     check(service && service.legacy === item.relative &&
@@ -313,12 +330,7 @@ function seal(root, { maintenanceId, authorizationReference, expectedSha, confir
     }
     check(observe(root, maintenanceId, authorizationReference, deps, j).observation_sha256 === expectedSha,
       'SOURCE_CHANGED');
-    for (const l of j.launchers) if (l.original_sha256)
-      check(sha(bytes(blob(root, l.original_sha256))) === l.original_sha256, 'BACKUP_INVALID');
-    for (const t of j.tasks) for (const a of t.evidence.workspace_snapshot?.artifacts || [])
-      if (a.sha256 !== 'ABSENT') check(sha(bytes(blob(root, a.sha256))) === a.sha256, 'BACKUP_INVALID');
-    for (const t of j.tasks) for (const [key, hash] of Object.entries(t.evidence.sources))
-      if (key !== 'workspace_snapshot') check(sha(bytes(blob(root, hash))) === hash, 'BACKUP_INVALID');
+    assertPreserved(root, j);
     j = { ...j, phase: 'FENCING' }; save(root, j);
     for (const l of j.launchers) {
       const file = path.join(root, l.relative), current = optional(file);
