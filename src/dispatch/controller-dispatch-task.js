@@ -4187,6 +4187,10 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
  }
  const wakeDisposition=codexWakeDisposition(m,hasCodexThreadId);
  const normalizedWorkspace=path.resolve(workspace);
+ const existingHook=isNativeCodex?null:verifyWakeHook(normalizedWorkspace,codeRoot,isIsolatedDeputy?{
+  isolatedCallback:{dataRoot:root,workspace:normalizedWorkspace,taskToken:m.task_token},
+  trustedRepo,verifyPinnedRuntimeFn,productionRoot
+ }:{});
  const bindingFile=activeBindingFileForTask(root,m.task_token);
   const prior=activePredecessorBinding(root,m,e)||activePoolScopeBinding(root,m,e);
  const fresh=!prior&&poolEnabled(root)&&hasCodexThreadId&&!m.resolves_prior_task_token;
@@ -4265,7 +4269,7 @@ function preparePlanWakeBinding(m,e,{root=ROOT,workspace=e.workspace,codeRoot=CO
    dataRoot:root,workspace:normalizedWorkspace,registration,productionRoot,trustedRepo,
    verifyPinnedRuntimeFn:verify,now});
  }
- const hook=verifyWakeHook(normalizedWorkspace,codeRoot,isIsolatedCallback?{
+ const hook=existingHook||verifyWakeHook(normalizedWorkspace,codeRoot,isIsolatedCallback?{
   isolatedCallback:{dataRoot:root,workspace:normalizedWorkspace,taskToken:m.task_token},
   trustedRepo,verifyPinnedRuntimeFn,productionRoot
  }:{});
