@@ -107,6 +107,29 @@ test('crash during fencing resumes without replacing original evidence', t => sc
   assert.throws(() => recovery.assertHandoverReady(root, tx.readTransaction(root, maintenanceId)), /HANDOVER_INCOMPLETE/);
   assert.equal(recovery.seal(root, options, deps).phase, 'SEALED');
 }));
+
+test('sealed handover rejects missing or changed retained originals on readback', t => scenario(t, 'agent', s => {
+  const { root, deps, options, maintenanceId } = s;
+  recovery.prepare(root, options, deps);
+  recovery.seal(root, options, deps);
+  const transaction = tx.readTransaction(root, maintenanceId);
+  const cert = recovery.bound(root, transaction);
+  assert.ok(cert);
+  const hashes = [cert.launchers.find(l => l.original_sha256).original_sha256,
+    cert.tasks[0].evidence.sources.task,
+    cert.tasks[0].evidence.workspace_snapshot.artifacts[0].sha256];
+  for (const hash of hashes) {
+    const file = path.join(root, '.runtime-disaster-handover', 'blobs', hash + '.blob');
+    const original = fs.readFileSync(file);
+    fs.writeFileSync(file, 'synthetic-corruption');
+    assert.throws(() => recovery.bound(root, transaction), /BACKUP_INVALID/);
+    assert.throws(() => recovery.assertHandoverReady(root, transaction), /BACKUP_INVALID/);
+    fs.unlinkSync(file);
+    assert.throws(() => recovery.bound(root, transaction), /BACKUP_INVALID/);
+    fs.writeFileSync(file, original);
+    assert.ok(recovery.bound(root, transaction));
+  }
+}));
 test('live writers, changed evidence, and stale CAS fail without publishing', t => scenario(t, 'agent', s => {
   const { root, deps, options, maintenanceId, lease } = s;
   assert.throws(() => recovery.prepare(root, { ...options, expectedSha: 'B'.repeat(64) }, deps), /CAS_MISMATCH/);
